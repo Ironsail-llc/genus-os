@@ -39,6 +39,9 @@ let current = taught;
 let malformedMutation = false;
 let paged = false;
 let releasePage: (() => void) | null = null;
+let listStatus = 200;
+let listDetail = "";
+let consumerAgents: string[] | undefined;
 
 beforeEach(() => {
   calls.length = 0;
@@ -49,6 +52,9 @@ beforeEach(() => {
   malformedMutation = false;
   paged = false;
   releasePage = null;
+  listStatus = 200;
+  listDetail = "";
+  consumerAgents = undefined;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -72,11 +78,12 @@ beforeEach(() => {
     if (url.endsWith("/taught-1")) return reply(200, { item: current });
     if (url.endsWith("/taught-2")) return reply(200, { item: { ...taught, id: "taught-2", title: "Second guide" } });
     if (url.includes("/api/knowledge")) {
+      if (listStatus !== 200) return reply(listStatus, { detail: listDetail });
       if (paged && url.includes("cursor=50")) {
         await new Promise<void>((resolve) => { releasePage = resolve; });
         return reply(200, { items: [{ ...taught, id: "taught-last", title: "Last guide" }], next_cursor: null });
       }
-      return reply(200, { items: list, next_cursor: paged ? "50" : null });
+      return reply(200, { items: list, next_cursor: paged ? "50" : null, consumer_agents: consumerAgents });
     }
     throw new Error(`unexpected ${url}`);
   });
@@ -85,6 +92,119 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Knowledge", () => {
+  it("shows current metadata and rebases only fields the editor did not change", async () => {
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByLabelText("Body");
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My new text" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    current = { ...taught, title: "Updated heading", body: "Another edit", staff_only: false, version: 3 };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const latest = await screen.findByLabelText("Current version");
+    expect(latest).toHaveTextContent("Updated heading");
+    expect(latest).toHaveTextContent("Another edit");
+    expect(latest).toHaveTextContent("Team taught");
+    fireEvent.click(screen.getByRole("button", { name: "Edit against latest version" }));
+    expect(screen.getByLabelText("Title")).toHaveValue("Updated heading");
+    expect(screen.getByLabelText("Body")).toHaveValue("My new text");
+    expect(screen.getByRole("checkbox", { name: /staff only/i })).not.toBeChecked();
+    mutationStatus = 200;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls.filter((call) => call.method === "PUT").at(-1)?.body).toMatchObject({
+      title: "Updated heading", body: "My new text", staff_only: false, expected_version: 3,
+    }));
+  });
+
+  it("keeps deliberate metadata edits when rebasing a conflict", async () => {
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByLabelText("Body");
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "My heading" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /staff only/i }));
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    current = { ...taught, title: "Other heading", body: "Other text", version: 3 };
+    mutationStatus = 409;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit against latest version" }));
+    expect(screen.getByLabelText("Title")).toHaveValue("My heading");
+    expect(screen.getByLabelText("Body")).toHaveValue("Other text");
+    expect(screen.getByRole("checkbox", { name: /staff only/i })).not.toBeChecked();
+  });
+
+  it("asks before restoring over an unsaved draft", async () => {
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByLabelText("Body");
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unsaved revision" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Restore version 1" }));
+    expect(screen.getByLabelText("Body")).toHaveValue("Unsaved revision");
+    expect(calls.some((call) => call.url.endsWith("/restore"))).toBe(false);
+    expect(screen.getByText(/restoring an earlier version will discard it/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(calls.some((call) => call.url.endsWith("/restore"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Restore version 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and restore" }));
+    await waitFor(() => expect(calls.some((call) => call.url.endsWith("/restore"))).toBe(true));
+  });
+
+  it("withdraws an earlier restore confirmation when a save is unconfirmed", async () => {
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    fireEvent.change(await screen.findByLabelText("Body"), { target: { value: "Keep this draft" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore version 1" }));
+    expect(screen.getByRole("button", { name: "Discard draft and restore" })).toBeEnabled();
+
+    mutationStatus = 502;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/change may have saved/i);
+    expect(screen.getByLabelText("Body")).toHaveValue("Keep this draft");
+    expect(screen.queryByRole("button", { name: "Discard draft and restore" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore version 1" })).toBeDisabled();
+  });
+
+  it("shows unavailable service without create or empty-list claims, and distinguishes a transient failure", async () => {
+    listStatus = 503;
+    listDetail = "Team knowledge is not configured for this workspace.";
+    const { unmount } = render(<KnowledgeView role="owner" />);
+    expect(await screen.findByText(/Knowledge is unavailable on this workspace/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New document" })).toBeNull();
+    expect(screen.queryByText("No documents found.")).toBeNull();
+    unmount();
+    listDetail = "Team knowledge is temporarily unavailable.";
+    render(<KnowledgeView role="owner" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
+    expect(screen.queryByText("No documents found.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
+  });
+
+  it("does not claim an unconfigured create may have saved", async () => {
+    render(<KnowledgeView role="owner" />);
+    await screen.findByText("Opening checklist");
+    fireEvent.click(screen.getByRole("button", { name: "New document" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "New guide" } });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "New text" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New guidance" } });
+    mutationStatus = 503;
+    conflictDetail = "Team knowledge is not configured for this workspace.";
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(await screen.findByText(/Knowledge is unavailable on this workspace/i)).toBeInTheDocument();
+    expect(screen.queryByText(/may have saved/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "New document" })).toBeNull();
+  });
+
+  it("explains consumers from the list response with a generic fallback", async () => {
+    consumerAgents = ["agent-one", "agent-two"];
+    const { unmount } = render(<KnowledgeView role="owner" />);
+    expect(await screen.findByText(/agent-one/)).toHaveTextContent("agent-two");
+    unmount();
+    consumerAgents = undefined;
+    render(<KnowledgeView role="owner" />);
+    expect(await screen.findByText(/Agents can retrieve matching documents/i)).toBeInTheDocument();
+  });
   it("keeps conflicting records visible for review without offering a write", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,

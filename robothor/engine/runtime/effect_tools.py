@@ -88,6 +88,41 @@ class EffectSpec:
 
 #: ``(plugin generation, specs)``; rebuilt when plugins reload.
 _cache: tuple[int, dict[str, EffectSpec]] | None = None
+_fresh_read_cache: tuple[int, dict[str, frozenset[str]]] | None = None
+
+
+def fresh_read_actions() -> dict[str, frozenset[str]]:
+    """Installed plugins' exact read actions, refreshed on plugin reload."""
+    global _fresh_read_cache
+    try:
+        from robothor.plugins import load_plugins
+        from robothor.plugins.loader import generation
+
+        current = generation()
+        if _fresh_read_cache is not None and _fresh_read_cache[0] == current:
+            return _fresh_read_cache[1]
+        from robothor.engine.tools.dispatch import builtin_handlers
+
+        # Match dispatch's all-or-nothing plugin selection. Filtering individual
+        # names after loading could apply a rejected plugin's other declarations
+        # to the handler a later plugin actually provides.
+        core = set(builtin_handlers())
+        declared = load_plugins(reserved_names=core).fresh_read_actions
+        reserved = core | effects.READBACK_TOOLS
+        actions = {name: value for name, value in declared.items() if name not in reserved}
+        _fresh_read_cache = (current, actions)
+        return actions
+    except Exception as exc:  # noqa: BLE001 - unavailable metadata never skips replay
+        logger.debug("plugin fresh read declarations unavailable: %s", exc)
+        return {}
+
+
+def refreshes(tool_name: str, arguments: Any) -> bool:
+    """Whether this exact action must execute instead of replaying its read result."""
+    if not isinstance(arguments, dict):
+        return False
+    action = arguments.get("action")
+    return type(action) is str and action in fresh_read_actions().get(tool_name, ())
 
 
 def plugin_specs() -> dict[str, EffectSpec]:

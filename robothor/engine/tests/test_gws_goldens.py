@@ -53,7 +53,7 @@ ASSISTANT = "agent@example.com"
 TENANT = "tenant-a"
 RUN_ID = "run-golden"
 #: What ``robothor.constants.DEFAULT_TENANT`` is pinned to while recording, so
-#: the write-through's choice of tenant is visible (it does not use the call's).
+#: the mail writer must use the calling tenant instead of this value.
 DEFAULT_TENANT_PLACEHOLDER = "tenant-default"
 
 #: Resolved CRM people, for the write-through's participant/timeline rows.
@@ -548,7 +548,17 @@ def harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Harness:
     monkeypatch.setattr(gws_handlers, "_record_sent_email", _sent)
     monkeypatch.setattr(gws_handlers, "_record_calendar_event", _cal)
     monkeypatch.setattr("robothor.db.connection.get_connection", lambda **_kw: _FakeConnection(h))
-    monkeypatch.setattr(gws_handlers, "_resolve_person_by_email", KNOWN_PEOPLE.get)
+
+    def _person(address: str, *, tenant_id: str | None = None) -> str | None:
+        # The mail writer must keep the actor scope through the nested lookup.
+        # Calendar scenarios still call the original one-argument form.
+        if tenant_id is not None:
+            from robothor.db.connection import current_tenant_scope
+
+            assert current_tenant_scope() == tenant_id == TENANT
+        return KNOWN_PEOPLE.get(address)
+
+    monkeypatch.setattr(gws_handlers, "_resolve_person_by_email", _person)
     monkeypatch.setattr("robothor.constants.DEFAULT_TENANT", DEFAULT_TENANT_PLACEHOLDER)
 
     # Calendar edits: in-memory transport, harness-driven cancellation.

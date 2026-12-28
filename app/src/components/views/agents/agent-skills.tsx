@@ -43,6 +43,27 @@ interface SkillVersion {
   chars: number;
 }
 
+interface PendingSwitch {
+  action: "switch";
+  target: string;
+  source: string | null;
+  text: string;
+  reason: string;
+  readStamp: string | null;
+  uncertain: boolean;
+}
+
+interface PendingRestore {
+  action: "restore";
+  version: SkillVersion;
+  source: string;
+  text: string;
+  reason: string;
+  readStamp: string;
+  currentText: string;
+  sourceType: Source;
+}
+
 function when(iso: string | null): string {
   if (!iso) return "";
   const date = new Date(iso);
@@ -62,6 +83,10 @@ function label(source: Source): string {
 }
 
 export function AgentSkills({ agentId }: { agentId: string }) {
+  return <AgentSkillsEditor key={agentId} agentId={agentId} />;
+}
+
+function AgentSkillsEditor({ agentId }: { agentId: string }) {
   const base = `${BRIDGE}/${encodeURIComponent(agentId)}/skills`;
   const [catalog, setCatalog] = useState<SkillList | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -77,9 +102,17 @@ export function AgentSkills({ agentId }: { agentId: string }) {
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingSwitch | PendingRestore | null>(null);
+  const pendingSwitch = pending?.action === "switch" ? pending : null;
+  const pendingRestore = pending?.action === "restore" ? pending : null;
   const request = useRef(0);
+  const switchCancel = useRef<HTMLButtonElement>(null);
+  const restoreCancel = useRef<HTMLButtonElement>(null);
   const retainDraft = useRef(false);
   const uncertainWrite = useRef<{ stamp: string; before: string; expected: string } | null>(null);
+
+  useEffect(() => { if (pendingSwitch) switchCancel.current?.focus(); }, [pendingSwitch]);
+  useEffect(() => { if (pendingRestore) restoreCancel.current?.focus(); }, [pendingRestore]);
 
   useEffect(() => {
     let live = true;
@@ -159,8 +192,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
     return () => { live = false; };
   }, [base, selected, historyOpen, detail]);
 
-  function select(name: string) {
-    if (name === selected) return;
+  function applySelection(name: string) {
     request.current += 1;
     setSelected(name);
     setDetail(null);
@@ -175,6 +207,48 @@ export function AgentSkills({ agentId }: { agentId: string }) {
     uncertainWrite.current = null;
     setError(null);
     setNotice(null);
+    setPending(null);
+  }
+
+  function select(name: string) {
+    if (name === selected) return;
+    if ((detail && (text !== detail.text || reason.trim())) || writeUncertain) {
+      setPending({ action: "switch", target: name, source: selected, text, reason,
+        readStamp: detail?.read_stamp ?? null, uncertain: writeUncertain });
+      return;
+    }
+    applySelection(name);
+  }
+
+  const switchReady = pendingSwitch && selected === pendingSwitch.source && text === pendingSwitch.text &&
+    reason === pendingSwitch.reason && detail?.read_stamp === pendingSwitch.readStamp &&
+    writeUncertain === pendingSwitch.uncertain && !busy;
+
+  function confirmSwitch() {
+    if (pendingSwitch && switchReady) applySelection(pendingSwitch.target);
+  }
+
+  const restoreReady = pendingRestore && selected === pendingRestore.source &&
+    compared?.stamp === pendingRestore.version.stamp && detail?.read_stamp === pendingRestore.readStamp &&
+    detail.text === pendingRestore.currentText && detail.source === pendingRestore.sourceType &&
+    detail.editable && text === pendingRestore.text && reason === pendingRestore.reason &&
+    !newer && !writeUncertain && !busy;
+
+  function requestRestore(version: SkillVersion) {
+    if (!detail) return;
+    if (text !== detail.text) {
+      setPending({ action: "restore", version, source: selected ?? "", text, reason,
+        readStamp: detail.read_stamp, currentText: detail.text, sourceType: detail.source });
+      return;
+    }
+    void save(version);
+  }
+
+  function confirmRestore() {
+    if (!pendingRestore || !restoreReady) return;
+    const version = pendingRestore.version;
+    setPending(null);
+    void save(version);
   }
 
   async function save(restoredFrom?: SkillVersion) {
@@ -216,6 +290,7 @@ export function AgentSkills({ agentId }: { agentId: string }) {
           saved.text !== expected) {
         throw new Error("The save response could not be verified. Reload the skill before editing again.");
       }
+      setPending(null);
       setDetail(saved);
       uncertainWrite.current = null;
       setText(saved.text);
@@ -256,6 +331,22 @@ export function AgentSkills({ agentId }: { agentId: string }) {
           ))}
         </div>
       ) : !error ? <p className="text-xs text-muted-foreground">Loading skills…</p> : null}
+      {pendingSwitch ? (
+        <div role="group" aria-labelledby="agent-skill-switch-title" aria-describedby="agent-skill-switch-description"
+          data-testid="agent-skill-switch-confirm" className="rounded-md border border-border bg-card p-3 text-sm"
+          onKeyDown={(event) => { if (event.key === "Escape") setPending(null); }}>
+          <p id="agent-skill-switch-title" className="font-medium">Switch to {pendingSwitch.target}?</p>
+          <p id="agent-skill-switch-description" className="mt-1 text-muted-foreground">
+            {pendingSwitch.uncertain
+              ? "The last save may have succeeded. Switching skills will discard this draft and its reload check."
+              : "Switching skills will discard your unsaved draft and reason."}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button ref={switchCancel} variant="outline" size="xs" data-testid="agent-skill-switch-cancel" onClick={() => setPending(null)}>Keep editing</Button>
+            <Button size="xs" data-testid="agent-skill-switch-continue" disabled={!switchReady} onClick={confirmSwitch}>Discard draft and switch</Button>
+          </div>
+        </div>
+      ) : null}
       {error ? <p className="text-xs text-destructive" data-testid="agent-skill-error">{error}</p> : null}
       {selected && !detail && !error ? <p className="text-xs text-muted-foreground">Loading skill…</p> : null}
       {detail ? (
@@ -273,35 +364,47 @@ export function AgentSkills({ agentId }: { agentId: string }) {
           ) : (
             <>
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-text">Skill text</label>
-              <textarea id="agent-skill-text" data-testid="agent-skill-text" disabled={busy} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setNotice(null); }} />
+              <textarea id="agent-skill-text" data-testid="agent-skill-text" disabled={busy} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setPending(null); setNotice(null); }} />
               <CharacterCount text={text} limit={MAX_TEXT} testId="agent-skill-count" />
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-reason">Reason for change</label>
-              <input id="agent-skill-reason" data-testid="agent-skill-reason" disabled={busy} className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <input id="agent-skill-reason" data-testid="agent-skill-reason" disabled={busy} className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => { setReason(event.target.value); setPending(null); }} />
               <div className="flex flex-wrap gap-2">
                 <Button size="xs" data-testid="agent-skill-save" disabled={!canSave} onClick={() => void save()}>{busy ? <Loader2 aria-hidden className="animate-spin" /> : null}Save</Button>
-                {text !== detail.text ? <Button variant="ghost" size="xs" disabled={busy} onClick={() => setText(detail.text)}>Discard changes</Button> : null}
+                {text !== detail.text ? <Button variant="ghost" size="xs" disabled={busy} onClick={() => { setPending(null); setText(detail.text); }}>Discard changes</Button> : null}
                 {writeUncertain ? <Button variant="outline" size="xs" onClick={() => setReload((value) => value + 1)}>Reload current skill</Button> : null}
               </div>
               {newer ? (
                 <div className="rounded-md border border-border p-3 text-xs" data-testid="agent-skill-changed">
                   <p>Someone changed this skill while you were editing. Your draft is still in the box.</p>
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{newer.text}</pre>
-                  <Button variant="outline" size="xs" onClick={() => { setDetail(newer); setNewer(null); }}>Use latest version as the base for my draft</Button>
+                  <Button variant="outline" size="xs" onClick={() => { setPending(null); setDetail(newer); setNewer(null); }}>Use latest version as the base for my draft</Button>
                 </div>
               ) : null}
               {notice ? <p className="text-xs text-success" data-testid="agent-skill-saved">{notice}</p> : null}
               <VersionHistory
                 testId={ID}
                 open={historyOpen}
-                onToggle={() => setHistoryOpen(!historyOpen)}
+                onToggle={() => { setHistoryOpen(!historyOpen); setPending(null); }}
                 versions={history}
                 title={(version) => `${version.actor || "Unknown author"} · ${when(version.at)}`}
-                onCompare={(stamp) => setCompared(history?.find((version) => version.stamp === stamp) ?? null)}
+                onCompare={(stamp) => { setCompared(history?.find((version) => version.stamp === stamp) ?? null); setPending(null); }}
               >
                 {compared ? (
                   <>
                     {!reason.trim() ? <p className="text-xs text-muted-foreground">Enter a reason above to restore this version.</p> : null}
-                    <Comparison testId={ID} intro="What restoring this version would change:" before={detail.text} after={compared.text} action="Restore this version" busy={busy} onAct={reason.trim() && reason.trim().length <= MAX_REASON && !newer && !writeUncertain ? () => void save(compared) : null} onClose={() => setCompared(null)} />
+                    <Comparison testId={ID} intro="What restoring this version would change:" before={detail.text} after={compared.text} action="Restore this version" busy={busy} onAct={reason.trim() && reason.trim().length <= MAX_REASON && !newer && !writeUncertain ? () => requestRestore(compared) : null} onClose={() => { setCompared(null); setPending(null); }} />
+                    {pendingRestore ? (
+                      <div role="group" aria-labelledby="agent-skill-restore-title" aria-describedby="agent-skill-restore-description"
+                        data-testid="agent-skill-restore-confirm" className="mt-2 rounded-md border border-border bg-card p-3 text-sm"
+                        onKeyDown={(event) => { if (event.key === "Escape") setPending(null); }}>
+                        <p id="agent-skill-restore-title" className="font-medium">Replace your unsaved skill text?</p>
+                        <p id="agent-skill-restore-description" className="mt-1 text-muted-foreground">Restoring this version will replace your draft. Your reason will be recorded with the restore.</p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Button ref={restoreCancel} variant="outline" size="xs" data-testid="agent-skill-restore-cancel" onClick={() => setPending(null)}>Keep my draft</Button>
+                          <Button size="xs" data-testid="agent-skill-restore-continue" disabled={!restoreReady} onClick={confirmRestore}>Replace draft and restore</Button>
+                        </div>
+                      </div>
+                    ) : null}
                   </>
                 ) : null}
               </VersionHistory>

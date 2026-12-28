@@ -111,6 +111,20 @@ def test_page_reads_the_acting_tenants_service_and_has_no_private_inventory(
         assert provider.call_args.kwargs["params"] == {"id": "entry-1"}
 
 
+def test_list_passes_optional_consumer_agents_through_engine_and_bridge(
+    engine, provider, controls_client_as_admin
+):
+    engine()
+    provider.side_effect = None
+    provider.return_value = {
+        "status": 200,
+        "body": {"items": [], "next_cursor": None, "consumer_agents": ["agent-one"]},
+    }
+    response = controls_client_as_admin.get(URL)
+    assert response.status_code == 200
+    assert response.json()["consumer_agents"] == ["agent-one"]
+
+
 @pytest.mark.parametrize(("method", "path", "action", "payload"), WRITES)
 def test_writes_bind_verified_identity_keep_versions_and_audit_without_content(
     method, path, action, payload, engine, provider, controls_client_as_admin, monkeypatch
