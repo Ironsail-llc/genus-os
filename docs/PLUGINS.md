@@ -818,8 +818,11 @@ reaching for `memory` has shown what it is willing to do.
 
 ### Team knowledge
 
-An installed service named `team_knowledge_v1` can expose the team's
-documents to owners and admins in the agent's tenant. It is a synchronous
+The built-in `team_knowledge_v1` service serves a tenant when no installed
+provider owns that name. An installed provider takes priority. A failed
+provider leaves the editor unavailable until it is repaired, so the engine
+does not start a second collection. The service exposes the team's documents
+to owners and admins in the agent's tenant. It is a synchronous
 callable. The engine calls it off the event loop, using the verified
 `tenant_id`, the human `actor`, one `action` and a `params` dictionary.
 A provider must reject a tenant it does not serve. Give the service the
@@ -868,6 +871,14 @@ pointing to their own editor. Do not mirror personal conversation history
 or allow local writes to an external source. A conflicting version returns
 409. A refusal returns 403. A failed or incomplete receipt is never retried
 by the bridge. Check the current version before attempting another save.
+
+With the built-in service, `search_memory` and deep reason memory searches can
+return one matching current shared document with its full body and version.
+The agent must run a search. The built-in search excludes removed and
+`staff_only` documents from general recall. Removing a document withdraws
+that source on the next search, and restoring a version makes its saved text
+available again. Independently stored facts and copied text remain in their
+own stores. Installed providers define their own recall behavior.
 
 ## Reloading without a restart
 

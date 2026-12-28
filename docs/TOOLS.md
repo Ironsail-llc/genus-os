@@ -2178,9 +2178,11 @@ Curated reference documents, grouped in collections named `<plugin>/<topic>`
 | `kb_delete_document` | Remove a document and its chunks. |
 
 **Which to use.** Use `kb_search` for curated reference documents scoped to a
-collection, and `search_memory` for the agent's own remembered facts.
+collection, and `search_memory` for remembered facts and current shared team
+guidance from the built-in knowledge service when a query matches.
 `kb_search` never returns memory facts, and `search_memory` never returns
-knowledge-base documents. The writes are refused in a benchmark run. How
+knowledge-base collection documents. The built-in general search excludes
+staff-only team documents. The writes are refused in a benchmark run. How
 collections are named and how documents are versioned:
 [Knowledge Base](knowledge-base.md).
 

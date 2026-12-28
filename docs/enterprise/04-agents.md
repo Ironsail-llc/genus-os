@@ -80,6 +80,10 @@ earlier text back or press Restore in the panel's History.
   Each save is in the audit log as
   `helm.agent_manifest.operator_instructions`, without the text.
 
+For guidance that agents may find in a shared document when they search,
+use [Workspace › Knowledge](07-operate.md#team-knowledge). The full file and
+version details are in [Agent Builder](../AGENT_BUILDER.md#standing-instructions-from-the-operator).
+
 ## Skills in the agent panel
 
 The agent panel lists the skills available to that agent and labels each one's
@@ -97,6 +101,13 @@ review before saving from it. Skill text is limited to 10,000 characters, and
 each edit or restore needs a short reason.
 Switching skills or restoring over unsaved skill text asks before discarding
 the draft; cancelling keeps the text, reason and comparison in place.
+
+An agent pinned to a fleet release may keep its pinned prompt. The panel says
+when a skill edit will apply through the current registry. Update the plugin's
+source for a change to every consumer of a plugin skill. Use this agent's
+standing instructions for a correction specific to it. Use
+[Workspace › Knowledge](07-operate.md#team-knowledge) for shared documents
+that agents can find when they search.
 
 ## Manifests are the source of truth
 
