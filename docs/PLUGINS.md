@@ -807,6 +807,12 @@ same backing store and version history as any existing teaching tool.
 | `update` | Create fields plus `id`, `expected_version` | Saved `item` |
 | `remove`, `restore` | `id`, `expected_version`, `reason`, plus `version` for restore | Saved `item` |
 
+On the first page of `list`, the provider may return `consumer_agents`, an
+array of agent ID strings for the agents that search this collection in the
+acting tenant. Keep the list the same for filtered searches. Omit the field
+when the consumers are unknown. Return `[]` only when no agents search the
+collection. The dashboard reads the first page only for this field.
+
 A list may include `warnings` for the whole collection even when the results
 are filtered or paged. Each warning carries an `id` and a `reason`. Use
 `ambiguous` for conflicting records and `untracked` for a document without
