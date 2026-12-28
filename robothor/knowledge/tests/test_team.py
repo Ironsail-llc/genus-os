@@ -1,0 +1,111 @@
+"""Versioned team teaching stays tenant-scoped and out of private recall."""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import contextmanager
+
+import pytest
+
+from robothor.knowledge import team
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def tenant(db_conn, monkeypatch):
+    name = f"test-team-{uuid.uuid4().hex}"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Test team')", (name,))
+
+    @contextmanager
+    def connection():
+        yield db_conn
+
+    monkeypatch.setattr(team, "get_connection", connection)
+    return name
+
+
+def call(tenant: str, action: str, **params):
+    return team.team_knowledge(
+        tenant_id=tenant, actor="staff-1", action=action, params=params
+    )
+
+
+def test_create_compare_and_swap_history_and_restore(tenant):
+    created = call(
+        tenant, "create", title="Office hours", body="Doors close at six.",
+        staff_only=False, reason="Initial instruction",
+    )
+    assert created["status"] == 201
+    first = created["body"]["item"]
+    assert first["kind"] == "taught" and first["version"] == 1
+    assert first["updated_by"] == "staff-1"
+    assert first["source"] == "knowledge_page" and not first["removed"]
+    assert first["updated_at"]
+
+    stale = call(
+        tenant, "update", id=first["id"], expected_version=2,
+        title="Office hours", body="Doors close at seven.",
+        staff_only=False, reason="New schedule",
+    )
+    assert stale["status"] == 409
+    assert call(tenant, "read", id=first["id"])["body"]["item"]["version"] == 1
+
+    changed = call(
+        tenant, "update", id=first["id"], expected_version=1,
+        title="Office hours", body="Doors close at seven.",
+        staff_only=False, reason="New schedule",
+    )["body"]["item"]
+    assert changed["version"] == 2 and changed["body"] == "Doors close at seven."
+    removed = call(
+        tenant, "remove", id=first["id"], expected_version=2, reason="Seasonal closure"
+    )["body"]["item"]
+    assert removed["removed"] and removed["version"] == 3
+    assert call(tenant, "list")["body"]["items"] == []
+
+    restored = call(
+        tenant, "restore", id=first["id"], expected_version=3,
+        version=1, reason="Return to original hours",
+    )["body"]["item"]
+    assert restored["version"] == 4 and restored["body"] == "Doors close at six."
+    assert not restored["removed"]
+    versions = call(tenant, "history", id=first["id"])["body"]["versions"]
+    assert [row["version"] for row in versions] == [4, 3, 2, 1]
+    assert [row["reason"] for row in versions] == [
+        "Return to original hours", "Seasonal closure", "New schedule", "Initial instruction"
+    ]
+
+
+def test_list_filter_cursor_and_private_search_boundary(tenant):
+    entries = []
+    for title, body, private in (
+        ("Schedule", "Open on Monday.", False),
+        ("Staff routing", "Internal instruction only.", True),
+        ("Schedule notes", "Open on Tuesday.", False),
+    ):
+        entries.append(call(
+            tenant, "create", title=title, body=body,
+            staff_only=private, reason="Team instruction",
+        )["body"]["item"])
+    page = call(tenant, "list", q="Schedule", limit=1)["body"]
+    assert len(page["items"]) == 1 and page["next_cursor"]
+    next_page = call(tenant, "list", q="Schedule", limit=1, cursor=page["next_cursor"])["body"]
+    assert len(next_page["items"]) == 1
+    assert page["items"][0]["id"] != next_page["items"][0]["id"]
+    assert "excerpt" in page["items"][0] and "body" not in page["items"][0]
+    found = team.search_team_knowledge(tenant_id=tenant, query="instruction", limit=50)
+    assert found == []
+    found = team.search_team_knowledge(tenant_id=tenant, query="Open", limit=50)
+    assert {row["id"] for row in found} == {entries[0]["id"], entries[2]["id"]}
+    assert all(set(row) == {"id", "version", "title", "body"} for row in found)
+
+
+def test_unknown_tenant_and_actor_are_refused(tenant):
+    assert team.team_knowledge(
+        tenant_id="test-nonexistent", actor="staff-1", action="list", params={}
+    )["status"] == 403
+    assert team.team_knowledge(
+        tenant_id=tenant, actor="", action="create",
+        params={"title": "T", "body": "B", "staff_only": False, "reason": "R"},
+    )["status"] == 403
