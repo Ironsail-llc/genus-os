@@ -18,12 +18,14 @@ class _ToolsEP:
         return self.payload
 
 
-def _load(declaration):
+def _load(declaration, *, read_only=None):
     payload = {
         "genus_contract_version": "1.0",
         "handlers": {"example_tool": lambda args, ctx=None: {}},
         "fresh_read_actions": declaration,
     }
+    if read_only is not None:
+        payload["read_only"] = read_only
     return load_plugins(entry_points=[_ToolsEP(payload)], reserved_names={"core_tool"})
 
 
@@ -67,4 +69,12 @@ def test_nested_declaration_does_not_enable_fresh_reads():
     }
     result = load_plugins(entry_points=[_ToolsEP(payload)], reserved_names=set())
     assert result.failures
+    assert not result.fresh_read_actions
+
+
+def test_a_fresh_read_declaration_cannot_reclassify_a_read_only_tool():
+    result = _load({"example_tool": ["read"]}, read_only=["example_tool"])
+    assert result.failures
+    assert not result.tools
+    assert not result.read_only
     assert not result.fresh_read_actions
