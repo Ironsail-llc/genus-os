@@ -62,6 +62,10 @@ function label(source: Source): string {
 }
 
 export function AgentSkills({ agentId }: { agentId: string }) {
+  return <AgentSkillsEditor key={agentId} agentId={agentId} />;
+}
+
+function AgentSkillsEditor({ agentId }: { agentId: string }) {
   const base = `${BRIDGE}/${encodeURIComponent(agentId)}/skills`;
   const [catalog, setCatalog] = useState<SkillList | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -161,6 +165,12 @@ export function AgentSkills({ agentId }: { agentId: string }) {
 
   function select(name: string) {
     if (name === selected) return;
+    if ((detail && (text !== detail.text || reason.trim())) || writeUncertain) {
+      const warning = writeUncertain
+        ? "The last save may have succeeded. Switching skills will discard this draft and its reload check. Continue?"
+        : "Switching skills will discard your unsaved draft and reason. Continue?";
+      if (!window.confirm(warning)) return;
+    }
     request.current += 1;
     setSelected(name);
     setDetail(null);
@@ -181,6 +191,8 @@ export function AgentSkills({ agentId }: { agentId: string }) {
     if (!selected || !detail || !detail.editable || detail.source !== "instance" || busy || writeUncertain ||
       !reason.trim() || reason.trim().length > MAX_REASON || (!restoredFrom && (!text.trim() || text.length > MAX_TEXT)) ||
       newer) return;
+    if (restoredFrom && text !== detail.text &&
+        !window.confirm("Restoring this version will replace your unsaved skill text. Continue?")) return;
     setBusy(true);
     setError(null);
     setNotice(null);

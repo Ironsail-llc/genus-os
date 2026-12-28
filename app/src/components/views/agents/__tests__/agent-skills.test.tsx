@@ -274,6 +274,24 @@ describe("AgentSkills", () => {
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
+  it("keeps an uncertain write available for reconciliation when a skill switch is cancelled", async () => {
+    respond({ [`PUT ${BASE}/local-guide`]: { status: 504, body: { detail: "Timeout" } } });
+    const confirm = vi.fn().mockReturnValue(false);
+    vi.stubGlobal("confirm", confirm);
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My unsaved draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByText("Reload current skill");
+    fireEvent.click(screen.getByText("shared-guide"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("may have succeeded"));
+    expect(screen.getByTestId("agent-skill-text")).toHaveValue("My unsaved draft.");
+    expect(screen.getByTestId("agent-skill-reason")).toHaveValue("Reviewed");
+    expect(screen.getByText("Reload current skill")).toBeInTheDocument();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
   it("cannot save a selected skill to another agent after the agent changes", async () => {
     respond();
     const view = render(<AgentSkills agentId="example-agent" />);
@@ -281,7 +299,7 @@ describe("AgentSkills", () => {
     fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My unsaved draft." } });
     fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
     view.rerender(<AgentSkills agentId="another-agent" />);
-    expect(screen.queryByTestId("agent-skill-save")).not.toBeEnabled();
+    expect(screen.queryByTestId("agent-skill-save")).not.toBeInTheDocument();
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
