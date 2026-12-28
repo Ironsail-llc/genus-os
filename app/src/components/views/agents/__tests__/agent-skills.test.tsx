@@ -293,6 +293,52 @@ describe("AgentSkills", () => {
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
   });
 
+  async function compareDraft() {
+    respond({ [`PUT ${BASE}/local-guide`]: { body: { ...CURRENT, text: "My draft.", read_stamp: "stamp-2" } } });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
+    fireEvent.click(await screen.findByText("Compare"));
+  }
+
+  it.each(["switch", "restore"])("dismisses the %s prompt when the draft is discarded", async (action) => {
+    await compareDraft();
+    fireEvent.click(action === "switch" ? screen.getByText("shared-guide") : screen.getByTestId("agent-skill-restore"));
+    const prompt = `agent-skill-${action}-confirm`;
+    expect(screen.getByTestId(prompt)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Discard changes"));
+    expect(screen.queryByTestId(prompt)).not.toBeInTheDocument();
+    expect(screen.getByTestId("agent-skill-text")).toHaveValue(CURRENT.text);
+    expect(screen.getByTestId("agent-skill-reason")).toHaveValue("Reviewed");
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  });
+
+  it("asks about only the most recent action on a draft", async () => {
+    await compareDraft();
+    fireEvent.click(screen.getByText("shared-guide"));
+    expect(screen.getByTestId("agent-skill-switch-confirm")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    expect(screen.getByTestId("agent-skill-restore-cancel")).toHaveFocus();
+    expect(screen.queryByTestId("agent-skill-switch-confirm")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("shared-guide"));
+    expect(screen.getByTestId("agent-skill-switch-cancel")).toHaveFocus();
+    expect(screen.queryByTestId("agent-skill-restore-confirm")).not.toBeInTheDocument();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  });
+
+  it("stops offering to discard a draft once the save is confirmed", async () => {
+    await compareDraft();
+    fireEvent.click(screen.getByText("shared-guide"));
+    expect(screen.getByTestId("agent-skill-switch-confirm")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByTestId("agent-skill-saved");
+    expect(screen.queryByTestId("agent-skill-switch-confirm")).not.toBeInTheDocument();
+    expect(screen.getByTestId("agent-skill-text")).toHaveValue("My draft.");
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
   it("does not act on a restore confirmation after the draft changes", async () => {
     respond();
     render(<AgentSkills agentId="example-agent" />);
