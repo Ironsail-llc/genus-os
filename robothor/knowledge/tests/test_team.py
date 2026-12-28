@@ -183,3 +183,29 @@ def test_benchmark_cannot_publish_teaching(tenant, monkeypatch):
         == 403
     )
     assert call(tenant, "list")["body"]["items"] == []
+
+
+def test_question_can_match_a_complete_title_but_not_a_single_unrelated_word(tenant):
+    current = call(
+        tenant,
+        "create",
+        title="Project review",
+        body="Hold the meeting on Friday.",
+        staff_only=False,
+        reason="Change day",
+    )["body"]["item"]
+    # A newly edited, broader reference should not beat the exact title.
+    call(
+        tenant,
+        "create",
+        title="Other meeting notes",
+        body="Bring the project review notes to Monday's daily check.",
+        staff_only=False,
+        reason="Checklist",
+    )
+    rows = team.search_team_knowledge(
+        tenant_id=tenant, query="When does our project review happen?", limit=1
+    )
+    assert [r["id"] for r in rows] == [current["id"]]
+    assert team.search_team_knowledge(tenant_id=tenant, query="Project travel limits") == []
+    assert team.search_team_knowledge(tenant_id=tenant, query="the and is") == []
