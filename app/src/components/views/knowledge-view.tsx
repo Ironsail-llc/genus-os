@@ -14,6 +14,7 @@ const BASE = "/api/bridge/api/knowledge";
 const TITLE_MAX = 80;
 const BODY_MAX = 3000;
 const REASON_MAX = 200;
+const UNCONFIGURED = "Team knowledge is not configured for this workspace.";
 
 interface KnowledgeSummary {
   id: string;
@@ -96,6 +97,8 @@ export function KnowledgeView({
   const allowed = visible && !roleLoading && isOperatorRole(role);
   const [rows, setRows] = useState<KnowledgeSummary[]>([]);
   const [warnings, setWarnings] = useState<KnowledgeWarning[]>([]);
+  const [consumerAgents, setConsumerAgents] = useState<string[] | null>(null);
+  const [providerMissing, setProviderMissing] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
@@ -108,6 +111,7 @@ export function KnowledgeView({
   const [staffOnly, setStaffOnly] = useState(false);
   const [history, setHistory] = useState<KnowledgeVersion[] | null>(null);
   const [pendingOpen, setPendingOpen] = useState<KnowledgeSummary | "create" | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<number | null>(null);
   const [conflict, setConflict] = useState<KnowledgeItem | null>(null);
   const [uncertain, setUncertain] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -131,18 +135,31 @@ export function KnowledgeView({
     if (next) params.set("cursor", next);
     try {
       const res = await fetch(`${BASE}?${params}`, { cache: "no-store" });
-      if (!res.ok) throw new Error(await readBridgeReply(res));
-      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null; warnings?: unknown };
+      if (!res.ok) {
+        const message = await readBridgeReply(res);
+        if (request === listRequest.current && res.status === 503 && message === UNCONFIGURED) {
+          setProviderMissing(true);
+          setError("");
+          return;
+        }
+        throw new Error(message);
+      }
+      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null; warnings?: unknown; consumer_agents?: unknown };
       if (request !== listRequest.current) return;
       if (!Array.isArray(reply.items) || !(reply.next_cursor === null || typeof reply.next_cursor === "string")) {
         throw new Error("The knowledge list did not answer correctly.");
       }
       setWarnings(Array.isArray(reply.warnings) ? reply.warnings.filter(isKnowledgeWarning) : []);
+      if (!next) setConsumerAgents(Array.isArray(reply.consumer_agents) && reply.consumer_agents.every((id) => typeof id === "string") ? reply.consumer_agents : null);
       setRows((previous) => next ? [...previous, ...reply.items] : reply.items);
       setCursor(reply.next_cursor);
+      setProviderMissing(false);
       setError("");
     } catch (cause) {
-      if (request === listRequest.current) setError(cause instanceof Error ? cause.message : "Knowledge is unavailable.");
+      if (request === listRequest.current) {
+        setProviderMissing(false);
+        setError(cause instanceof Error ? cause.message : "Knowledge is unavailable.");
+      }
     } finally {
       if (request === listRequest.current) setLoading(false);
     }
@@ -158,6 +175,7 @@ export function KnowledgeView({
   function startCreate() {
     editorRequest.current++;
     setPendingOpen(null);
+    setPendingRestore(null);
     setCreating(true);
     setSelected(null);
     setTitle("");
@@ -192,6 +210,7 @@ export function KnowledgeView({
       setRemoving(false);
       setHistory(null);
       setPendingOpen(null);
+      setPendingRestore(null);
       setConflict(null);
       setUncertain(false);
     } catch (cause) {
@@ -217,6 +236,7 @@ export function KnowledgeView({
 
   async function mutate(method: "POST" | "PUT" | "DELETE", url: string, payload: object) {
     editorRequest.current++;
+    setPendingRestore(null);
     setBusy(true);
     setError("");
     setNotice("");
@@ -228,6 +248,12 @@ export function KnowledgeView({
       });
       if (!res.ok) {
         const message = await readBridgeReply(res);
+        if (res.status === 503 && message === UNCONFIGURED) {
+          setProviderMissing(true);
+          setUncertain(false);
+          setError("");
+          return;
+        }
         if (res.status === 409 && selected) {
           const latest = await fetch(`${BASE}/${encodeURIComponent(selected.id)}`, { cache: "no-store" });
           const found = latest.ok ? ((await latest.json()) as { item?: unknown }).item : null;
@@ -293,6 +319,11 @@ export function KnowledgeView({
 
   function adoptCurrent(keepDraft: boolean) {
     if (!conflict) return;
+    if (keepDraft && selected) {
+      setTitle(title === selected.title ? conflict.title : title);
+      setBody(body === selected.body ? conflict.body : body);
+      setStaffOnly(staffOnly === selected.staff_only ? conflict.staff_only : staffOnly);
+    }
     setSelected(conflict);
     if (!keepDraft) {
       setTitle(conflict.title);
@@ -336,6 +367,15 @@ export function KnowledgeView({
       description="An owner or admin can edit team knowledge here. The service checks access again on every request." />
   </section>;
 
+  if (providerMissing) return <section className="space-y-4 p-5" data-testid="knowledge-view">
+    <PageHeader title="Knowledge" description="Team-taught documents and linked reference material." />
+    <EmptyState icon={FileText} title="Knowledge is unavailable on this workspace"
+      description="The knowledge service is not configured here." />
+    <Button size="sm" variant="outline" aria-label="Refresh" onClick={() => setRevision((value) => value + 1)}>
+      <RefreshCw size={15} /> Refresh
+    </Button>
+  </section>;
+
   const needsReview = warnings.some(({ id }) => id === selected?.id);
   const writeBlocked = busy || Boolean(conflict) || uncertain || needsReview;
   const canSave = title.trim().length > 0 && title.length <= TITLE_MAX &&
@@ -346,6 +386,11 @@ export function KnowledgeView({
   return (
     <section className="flex h-full flex-col gap-4 overflow-y-auto p-5" data-testid="knowledge-view">
       <PageHeader title="Knowledge" description="Team-taught documents and linked reference material." />
+      <p className="text-sm text-muted-foreground">
+        {consumerAgents === null ? "Agents can retrieve matching documents when they search this collection." :
+          consumerAgents.length === 0 ? "No agents are listed as consumers of this collection." :
+            <>Agents searching this collection: {consumerAgents.join(", ")}.</>}
+      </p>
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex min-w-48 flex-1 flex-col gap-1 text-sm">
           Search knowledge
@@ -382,8 +427,20 @@ export function KnowledgeView({
           <Button size="sm" variant="outline" onClick={discardAndOpen}>Discard draft and open</Button>
         </div>
       </div>}
+      {pendingRestore !== null && selected && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm">
+        <p>You have an unsaved draft. Restoring an earlier version will discard it.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => setPendingRestore(null)}>Keep editing</Button>
+          <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => void mutate(
+            "POST", `${documentUrl}/restore`,
+            { version: pendingRestore, expected_version: selected.version, reason: "Restored an earlier version" },
+          )}>Discard draft and restore</Button>
+        </div>
+      </div>}
       {conflict && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm" aria-label="Current version">
         <p className="font-semibold">Current version {conflict.version} · {author(conflict)} · {labelDate(conflict.updated_at)} · {labelSource(conflict)}</p>
+        <p>Title: {conflict.title}</p>
+        <p>{conflict.staff_only ? "Staff only" : "Team taught"}</p>
         <p className="whitespace-pre-wrap">{conflict.body}</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => adoptCurrent(false)}>Use current version</Button>
@@ -396,7 +453,7 @@ export function KnowledgeView({
       <div className="grid gap-4 lg:grid-cols-[minmax(240px,1fr)_minmax(320px,2fr)]">
         <div className="space-y-2" aria-label="Documents">
           {loading && rows.length === 0 && <p className="text-sm text-muted-foreground">Loading knowledge…</p>}
-          {!loading && rows.length === 0 && <p className="text-sm text-muted-foreground">No documents found.</p>}
+          {!loading && !error && rows.length === 0 && <p className="text-sm text-muted-foreground">No documents found.</p>}
           {rows.map((row) => {
             const summary = (
               <>
@@ -462,8 +519,11 @@ export function KnowledgeView({
                 <p className="whitespace-pre-wrap">{version.body}</p>
                 <p>{version.staff_only ? "Staff only" : "Team taught"}{version.removed ? " · Removed" : ""}</p>
                 {!version.removed && version.version !== selected?.version && <Button size="xs" variant="outline" aria-label={`Restore version ${version.version}`}
-                  disabled={writeBlocked} onClick={() => void mutate("POST", `${documentUrl}/restore`,
-                    { version: version.version, expected_version: selected?.version, reason: "Restored an earlier version" })}>Restore</Button>}
+                  disabled={writeBlocked} onClick={() => {
+                    if (dirty) setPendingRestore(version.version);
+                    else void mutate("POST", `${documentUrl}/restore`,
+                      { version: version.version, expected_version: selected?.version, reason: "Restored an earlier version" });
+                  }}>Restore</Button>}
               </div>)}
             </div>}
           </div>
