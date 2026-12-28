@@ -69,6 +69,9 @@ class _Cursor:
         self.log.append({"sql": self._last, "params": list(params or ())})
 
     def fetchone(self) -> Any:
+        if "FROM contact_identifiers" in self._last:
+            # Only the actor's tenant has this contact. Exercise the real resolver.
+            return ("contact-1",) if self.log[-1]["params"] == [BOB, TENANT, TENANT] else None
         if "RETURNING id, (xmax = 0) AS inserted" in self._last:
             return ("crm-message-1", True)
         if "RETURNING id" in self._last:
@@ -390,7 +393,6 @@ def _common(monkeypatch: pytest.MonkeyPatch, tmp_path: Any, env: WorkspaceEnv) -
     monkeypatch.setattr(
         "robothor.db.connection.get_connection", lambda **_kw: _Connection(env.crm_sql)
     )
-    monkeypatch.setattr(gws, "_resolve_person_by_email", lambda _email: None)
     monkeypatch.setattr("robothor.engine.tools.verification.tool_verify_mode", lambda: "enforce")
     from robothor.engine.tools.verification import reset_verification_budget
 

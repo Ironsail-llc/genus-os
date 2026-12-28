@@ -60,6 +60,12 @@ async def test_search_get_reply_stays_in_the_conversation(workspace_env: Workspa
     assert sent["to"] == [BOB, CAROL]
     assert sent["cc"] == []
     assert sent["body"].strip() == "Approved."
+    assert [(r[0], r[2], r[3], r[4]) for r in env.crm_rows("message_participant")] == [
+        (TENANT, "to", "contact-1", BOB),
+        (TENANT, "to", None, CAROL),
+    ]
+    (activity,) = env.crm_rows("timeline_activity")
+    assert activity[:2] == [TENANT, "contact-1"]
 
 
 async def test_send_returns_an_id_the_verification_reads_back(workspace_env) -> None:
@@ -366,6 +372,11 @@ async def test_crm_rows_carry_the_provider_and_its_ids(workspace_env) -> None:
     assert thread_row[1] == sent["threadId"]
     (message_row,) = env.crm_rows("message")
     assert message_row[2] == sent["id"]
+    (recipient,) = env.crm_rows("message_participant")
+    assert thread_row[0] == message_row[0] == recipient[0] == TENANT
+    assert recipient[2:] == ["to", "contact-1", BOB]
+    (activity,) = env.crm_rows("timeline_activity")
+    assert activity[:2] == [TENANT, "contact-1"]
 
     created = await env.call("gws_calendar_create", dict(MEETING))
     (event_row,) = env.crm_rows("calendar_event")
