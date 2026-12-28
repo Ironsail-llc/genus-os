@@ -78,3 +78,34 @@ def test_a_fresh_read_declaration_cannot_reclassify_a_read_only_tool():
     assert not result.tools
     assert not result.read_only
     assert not result.fresh_read_actions
+
+
+@pytest.mark.parametrize("collision", ["core_tool", "create_task"])
+def test_rejected_plugins_and_host_readback_tools_cannot_change_replay(monkeypatch, collision):
+    from robothor.engine.runtime import effect_tools
+
+    # The dispatcher discards the whole plugin if a single handler is reserved.
+    # Its declaration must not attach to the next plugin implementing that name.
+    def entry(names, *, refresh):
+        payload = {
+            "genus_contract_version": "1.0",
+            "handlers": {name: lambda args, ctx=None: {} for name in names},
+        }
+        if refresh:
+            payload["fresh_read_actions"] = {name: ["read"] for name in names}
+        return _ToolsEP(payload)
+
+    eps = [
+        entry([collision, "example_tool"], refresh=True),
+        entry(["example_tool"], refresh=False),
+    ]
+    monkeypatch.setattr(effect_tools, "_fresh_read_cache", None)
+    monkeypatch.setattr(
+        "robothor.engine.tools.dispatch.builtin_handlers", lambda: {"core_tool": None}
+    )
+    monkeypatch.setattr(
+        "robothor.plugins.load_plugins", lambda **kw: load_plugins(entry_points=eps, **kw)
+    )
+    assert not effect_tools.refreshes(collision, {"action": "read"})
+    if collision == "core_tool":
+        assert not effect_tools.refreshes("example_tool", {"action": "read"})

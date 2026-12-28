@@ -5,8 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from robothor.engine.runtime import effect_tools, effects
+from robothor.engine.runtime import effect_results, effect_tools, effects
 from robothor.engine.runtime.contracts import ExecutionContext
+from robothor.engine.tests.test_runtime_effects import (  # noqa: F401
+    context,
+    effect_db,
+    private_database,
+)
 
 
 class _Cursor:
@@ -106,6 +111,7 @@ def test_malformed_call_cannot_claim_fresh_read(monkeypatch, args):
 def test_reload_replaces_fresh_read_metadata(monkeypatch):
     from robothor.plugins import loader
 
+    monkeypatch.setattr(effect_tools, "_fresh_read_cache", None)
     generations = [10]
     loaded = [SimpleNamespace(fresh_read_actions={"example_tool": frozenset({"read"})})]
     monkeypatch.setattr(loader, "generation", lambda: generations[0])
@@ -115,3 +121,41 @@ def test_reload_replaces_fresh_read_metadata(monkeypatch):
     generations[0] += 1
     loaded[0] = SimpleNamespace(fresh_read_actions={"example_tool": frozenset({"list"})})
     assert effect_tools.fresh_read_actions()["example_tool"] == frozenset({"list"})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["list", "read", "save"])
+def test_real_ledger_refreshes_old_receipts_but_keeps_unsettled_fences(
+    effect_db,  # noqa: F811
+    monkeypatch,
+    action,
+):
+    ctx = context()
+    tool = "example_tool"
+    args = {"action": action, "id": "item"}
+
+    def admit():
+        return effects.begin(ctx, "worker", "main", tool, args)
+
+    # An existing answer, recorded before the declaration was installed.
+    monkeypatch.setattr(effect_tools, "fresh_read_actions", lambda: {})
+    first = admit()
+    assert effects.mark_dispatched(ctx, first["id"], "worker")
+    assert effect_results.record(ctx, first["id"], "worker", {"version": 1})
+    assert admit()["id"] == first["id"]
+    monkeypatch.setattr(
+        effect_tools, "fresh_read_actions", lambda: {tool: frozenset({"read", "list"})}
+    )
+    second = admit()
+    if action == "save":
+        assert second["id"] == first["id"]
+        return
+    assert second["id"] != first["id"] and second["state"] == "prepared"
+    with pytest.raises(effects.EffectPendingError):
+        admit()
+    assert effects.mark_dispatched(ctx, second["id"], "worker")
+    with pytest.raises(effects.EffectPendingError):
+        admit()
+    assert effects.finish(ctx, second["id"], "worker", uncertain=True)
+    with pytest.raises(effects.EffectPendingError):
+        admit()
