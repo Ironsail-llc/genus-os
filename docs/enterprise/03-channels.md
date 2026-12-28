@@ -114,9 +114,11 @@ time, because the email channel has no configured fallback address. See
 
 When an agent uses workspace mail to send or reply, it checks recipient
 preferences and records CRM activity in the acting tenant. A tool call
-without tenant context skips that activity record. If activity is missing,
-check the provider receipt. A CRM write failure can follow a successful
-send. Never resend while the outcome is uncertain.
+without tenant context skips that activity record. Existing records stay
+where they were written. If activity is missing or appears in the wrong
+tenant, an authorized operator should reconcile it with the original
+provider receipt. A CRM write failure can follow a successful send.
+Never resend while the outcome is uncertain.
 
 ## Asking a question on each surface
 
