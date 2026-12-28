@@ -63,7 +63,7 @@ def reserved_service_names() -> frozenset[str]:
 
 
 def _services() -> dict[str, Any]:
-    """Everything installed packages provide, cached per plugin generation."""
+    """Installed services and core defaults, cached per plugin generation."""
     global _cache, _cache_generation
     try:
         from robothor.plugins import generation, load_plugins
@@ -77,6 +77,15 @@ def _services() -> dict[str, Any]:
     try:
         loaded = load_plugins(reserved_names=set(_RESERVED))
         resolved = dict(loaded.services or {})
+        # Absence and failure have different meanings. A broken or refused
+        # service may own this team's documents. Never silently start editing
+        # a second collection when the installed provider is unavailable.
+        if "team_knowledge_v1" not in resolved and not any(
+            failure.group == "genus.services" for failure in loaded.failures
+        ):
+            from robothor.knowledge.team import team_knowledge
+
+            resolved["team_knowledge_v1"] = team_knowledge
     except Exception as exc:  # noqa: BLE001 - a lookup must never raise
         logger.warning("Plugin services unavailable: %s", exc)
         resolved = {}

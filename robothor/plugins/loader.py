@@ -336,12 +336,23 @@ def _platform_installed(dist: Any, lock: Any) -> bool:
     return bool(row is not None and row.source is not None)
 
 
+class _Discovered(list[Any]):
+    """Entry points plus which groups could not be enumerated."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[PluginFailure] = []
+
+
 def _discover() -> list[Any]:
-    found: list[Any] = []
+    found = _Discovered()
     for group in _GROUPS:
         try:
             found.extend(metadata.entry_points(group=group))
         except Exception as e:  # a broken distribution must not stop boot
+            found.failures.append(
+                PluginFailure("<discovery>", group, f"discovery failed: {type(e).__name__}")
+            )
             logger.warning("Plugin discovery failed for %s: %s", group, e)
     return found
 
@@ -380,6 +391,8 @@ def load_plugins(
     per_group_reserved = reserved_names is None
     reserved = reserved_names or set()
     eps = _discover() if entry_points is None else entry_points
+    if isinstance(eps, _Discovered):
+        result.failures.extend(eps.failures)
 
     # The operator's record, read ONCE per load rather than per entry point:
     # a distribution publishing into five groups must not cost five reads of
