@@ -23,7 +23,7 @@ def _text(value: Any, maximum: int) -> str | None:
     if not isinstance(value, str):
         return None
     clean = value.strip()
-    return clean if 0 < len(clean) <= maximum else None
+    return clean if 0 < len(clean) <= maximum and "\0" not in clean else None
 
 
 def _version(value: Any) -> int | None:
@@ -277,12 +277,26 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
     count = max(1, min(limit, 10)) if type(limit) is int else 3
     with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Prefer a named document. Conversational wording may include
+        # extra terms, but one shared noun is too little for this fallback.
         cur.execute(
-            "SELECT id, version, title, body FROM team_knowledge_items "
-            "WHERE tenant_id = %s AND NOT removed AND NOT staff_only "
-            "AND search_tsv @@ plainto_tsquery('english', %s) "
-            "ORDER BY updated_at DESC, id LIMIT %s",
-            (tenant_id, query[:200], count),
+            """
+            WITH q AS (
+                SELECT plainto_tsquery('english', %(text)s) AS terms,
+                       to_tsvector('english', %(text)s) AS words
+            )
+            SELECT k.id, k.version, k.title, k.body
+            FROM team_knowledge_items k CROSS JOIN q
+            JOIN crm_tenants t ON t.id = k.tenant_id AND t.active
+            WHERE k.tenant_id = %(tenant)s AND NOT k.removed AND NOT k.staff_only
+              AND (k.search_tsv @@ q.terms OR
+                   (length(to_tsvector('english', k.title)) >= 2
+                    AND q.words @@ phraseto_tsquery('english', k.title)))
+            ORDER BY (q.words @@ phraseto_tsquery('english', k.title)) DESC,
+                     ts_rank_cd(k.search_tsv, q.terms) DESC, k.updated_at DESC, k.id
+            LIMIT %(limit)s
+            """,
+            {"text": query[:200], "tenant": tenant_id, "limit": count},
         )
         return [
             {

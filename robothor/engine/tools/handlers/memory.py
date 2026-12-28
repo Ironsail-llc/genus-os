@@ -172,6 +172,41 @@ def _schedule_access_recording(results: list[dict[str, Any]], tenant_id: str) ->
         logger.warning("search_memory: could not schedule fact access recording: %s", exc)
 
 
+def _with_team_guidance(
+    tenant_id: str, args: dict[str, Any], results: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Include one current staff article, whole and inside the same recall budget."""
+    from robothor.engine import services
+    from robothor.knowledge import team
+    from robothor.memory.recall import pack_rows, recall_context_chars
+
+    query = args.get("query")
+    if not tenant_id or not isinstance(query, str) or not query.strip():
+        return results
+    try:
+        if services.get_service("team_knowledge_v1") is not team.team_knowledge:
+            return results
+        items = team.search_team_knowledge(tenant_id=tenant_id, query=query, limit=1)
+    except Exception as exc:
+        logger.warning("Team knowledge lookup unavailable (%s)", type(exc).__name__)
+        return results
+    if not items:
+        return results
+    item = items[0]
+    text = f"Current staff guidance — {item['title']} (v{item['version']})\n{item['body']}"
+    remaining = recall_context_chars() - len(text)
+    if remaining < 0:
+        return results  # a cut instruction could omit a restriction or exception
+    entry = {
+        "source": "team_knowledge",
+        "kind": "team_knowledge",
+        "knowledge_id": item["id"],
+        "version": item["version"],
+        "fact_text": text,
+    }
+    return [entry, *pack_rows(results, remaining)][: _recall_limit(args)]
+
+
 @_handler("search_memory")
 async def _search_memory(
     args: dict[str, Any], ctx: ToolContext, *, record_access: bool = True
@@ -237,6 +272,9 @@ async def _search_memory(
             dropped=rows_dropped_by_scope(results, _observe_scope),
             table="memory_facts",
         )
+
+    # Count only what the model receives after the staff article takes its place.
+    results = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, results)
 
     # Log fact access for outcome attribution (best-effort).
     run_id = getattr(ctx, "run_id", None)
@@ -393,6 +431,11 @@ def _format_results(rows: list[dict[str, Any]], query_class: str) -> dict[str, A
 def _format_row(r: dict[str, Any]) -> dict[str, Any]:
     return {
         **superseded_fields(r),
+        **(
+            {"knowledge_id": r["knowledge_id"], "version": r["version"]}
+            if r.get("source") == "team_knowledge"
+            else {}
+        ),
         "id": r.get("id"),
         "fact": row_text(r),
         "category": r.get("category", "")
