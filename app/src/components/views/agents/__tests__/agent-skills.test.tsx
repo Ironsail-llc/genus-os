@@ -235,8 +235,6 @@ describe("AgentSkills", () => {
 
   it("keeps an unsaved draft when restore is cancelled, then restores only with consent", async () => {
     respond({ [`PUT ${BASE}/local-guide`]: () => ({ body: { ...CURRENT, text: "Earlier guidance.", read_stamp: "stamp-2" } }) });
-    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
-    vi.stubGlobal("confirm", confirm);
     render(<AgentSkills agentId="example-agent" />);
     fireEvent.click(await screen.findByText("local-guide"));
     fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My unsaved draft." } });
@@ -244,12 +242,15 @@ describe("AgentSkills", () => {
     fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
     fireEvent.click(await screen.findByText("Compare"));
     fireEvent.click(screen.getByTestId("agent-skill-restore"));
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("agent-skill-restore-confirm")).toHaveAttribute("role", "group");
+    expect(screen.getByTestId("agent-skill-restore-cancel")).toHaveFocus();
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("agent-skill-restore-cancel"));
     expect(screen.getByTestId("agent-skill-text")).toHaveValue("My unsaved draft.");
     expect(screen.getByTestId("agent-skill-reason")).toHaveValue("Restore after review");
     expect(screen.getByTestId("agent-skill-diff")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    fireEvent.click(screen.getByTestId("agent-skill-restore-continue"));
     await screen.findByTestId("agent-skill-saved");
     expect(calls.find((call) => call.method === "PUT")?.body).toEqual({
       restored_from: "old", read_stamp: "stamp-1", reason: "Restore after review",
@@ -258,26 +259,25 @@ describe("AgentSkills", () => {
 
   it("keeps an unsaved draft when changing skills is cancelled", async () => {
     respond();
-    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
-    vi.stubGlobal("confirm", confirm);
     render(<AgentSkills agentId="example-agent" />);
     fireEvent.click(await screen.findByText("local-guide"));
     fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My unsaved draft." } });
     fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
     fireEvent.click(screen.getByText("shared-guide"));
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("agent-skill-switch-confirm")).toHaveAttribute("role", "group");
+    expect(screen.getByTestId("agent-skill-switch-cancel")).toHaveFocus();
+    fireEvent.click(screen.getByTestId("agent-skill-switch-cancel"));
     expect(screen.getByTestId("agent-skill-text")).toHaveValue("My unsaved draft.");
     expect(screen.getByTestId("agent-skill-reason")).toHaveValue("Reviewed");
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
     fireEvent.click(screen.getByText("shared-guide"));
+    fireEvent.click(screen.getByTestId("agent-skill-switch-continue"));
     expect(await screen.findByText("Packaged guidance.")).toBeInTheDocument();
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
   it("keeps an uncertain write available for reconciliation when a skill switch is cancelled", async () => {
     respond({ [`PUT ${BASE}/local-guide`]: { status: 504, body: { detail: "Timeout" } } });
-    const confirm = vi.fn().mockReturnValue(false);
-    vi.stubGlobal("confirm", confirm);
     render(<AgentSkills agentId="example-agent" />);
     fireEvent.click(await screen.findByText("local-guide"));
     fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My unsaved draft." } });
@@ -285,11 +285,28 @@ describe("AgentSkills", () => {
     fireEvent.click(screen.getByTestId("agent-skill-save"));
     await screen.findByText("Reload current skill");
     fireEvent.click(screen.getByText("shared-guide"));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("may have succeeded"));
+    expect(screen.getByTestId("agent-skill-switch-confirm")).toHaveTextContent("may have succeeded");
+    fireEvent.click(screen.getByTestId("agent-skill-switch-cancel"));
     expect(screen.getByTestId("agent-skill-text")).toHaveValue("My unsaved draft.");
     expect(screen.getByTestId("agent-skill-reason")).toHaveValue("Reviewed");
     expect(screen.getByText("Reload current skill")).toBeInTheDocument();
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
+  it("does not act on a restore confirmation after the draft changes", async () => {
+    respond();
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
+    fireEvent.click(await screen.findByText("Compare"));
+    fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    expect(screen.getByTestId("agent-skill-restore-confirm")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Different reason" } });
+    const continueButton = screen.queryByTestId("agent-skill-restore-continue");
+    if (continueButton) expect(continueButton).toBeDisabled();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
   it("cannot save a selected skill to another agent after the agent changes", async () => {
