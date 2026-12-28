@@ -103,9 +103,13 @@ def fresh_read_actions() -> dict[str, frozenset[str]]:
             return _fresh_read_cache[1]
         from robothor.engine.tools.dispatch import builtin_handlers
 
+        # Match dispatch's all-or-nothing plugin selection. Filtering individual
+        # names after loading could apply a rejected plugin's other declarations
+        # to the handler a later plugin actually provides.
         core = set(builtin_handlers())
-        declared = load_plugins(reserved_names=set()).fresh_read_actions
-        actions = {name: value for name, value in declared.items() if name not in core}
+        declared = load_plugins(reserved_names=core).fresh_read_actions
+        reserved = core | effects.READBACK_TOOLS
+        actions = {name: value for name, value in declared.items() if name not in reserved}
         _fresh_read_cache = (current, actions)
         return actions
     except Exception as exc:  # noqa: BLE001 - unavailable metadata never skips replay
