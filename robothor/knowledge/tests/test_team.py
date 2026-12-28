@@ -27,15 +27,17 @@ def tenant(db_conn, monkeypatch):
 
 
 def call(tenant: str, action: str, **params):
-    return team.team_knowledge(
-        tenant_id=tenant, actor="staff-1", action=action, params=params
-    )
+    return team.team_knowledge(tenant_id=tenant, actor="staff-1", action=action, params=params)
 
 
 def test_create_compare_and_swap_history_and_restore(tenant):
     created = call(
-        tenant, "create", title="Office hours", body="Doors close at six.",
-        staff_only=False, reason="Initial instruction",
+        tenant,
+        "create",
+        title="Office hours",
+        body="Doors close at six.",
+        staff_only=False,
+        reason="Initial instruction",
     )
     assert created["status"] == 201
     first = created["body"]["item"]
@@ -45,35 +47,63 @@ def test_create_compare_and_swap_history_and_restore(tenant):
     assert first["updated_at"]
 
     stale = call(
-        tenant, "update", id=first["id"], expected_version=2,
-        title="Office hours", body="Doors close at seven.",
-        staff_only=False, reason="New schedule",
+        tenant,
+        "update",
+        id=first["id"],
+        expected_version=2,
+        title="Office hours",
+        body="Doors close at seven.",
+        staff_only=False,
+        reason="New schedule",
     )
     assert stale["status"] == 409
     assert call(tenant, "read", id=first["id"])["body"]["item"]["version"] == 1
 
     changed = call(
-        tenant, "update", id=first["id"], expected_version=1,
-        title="Office hours", body="Doors close at seven.",
-        staff_only=False, reason="New schedule",
+        tenant,
+        "update",
+        id=first["id"],
+        expected_version=1,
+        title="Office hours",
+        body="Doors close at seven.",
+        staff_only=False,
+        reason="New schedule",
     )["body"]["item"]
     assert changed["version"] == 2 and changed["body"] == "Doors close at seven."
-    removed = call(
-        tenant, "remove", id=first["id"], expected_version=2, reason="Seasonal closure"
-    )["body"]["item"]
+    removed = call(tenant, "remove", id=first["id"], expected_version=2, reason="Seasonal closure")[
+        "body"
+    ]["item"]
     assert removed["removed"] and removed["version"] == 3
     assert call(tenant, "list")["body"]["items"] == []
+    assert (
+        call(
+            tenant,
+            "restore",
+            id=first["id"],
+            expected_version=2,
+            version=1,
+            reason="Stale return",
+        )["status"]
+        == 409
+    )
 
     restored = call(
-        tenant, "restore", id=first["id"], expected_version=3,
-        version=1, reason="Return to original hours",
+        tenant,
+        "restore",
+        id=first["id"],
+        expected_version=3,
+        version=1,
+        reason="Return to original hours",
     )["body"]["item"]
     assert restored["version"] == 4 and restored["body"] == "Doors close at six."
     assert not restored["removed"]
     versions = call(tenant, "history", id=first["id"])["body"]["versions"]
     assert [row["version"] for row in versions] == [4, 3, 2, 1]
     assert [row["reason"] for row in versions] == [
-        "Return to original hours", "Seasonal closure", "New schedule", "Initial instruction"
+        "Return to original hours",
+        "Seasonal closure",
+        "New schedule",
+        "Initial instruction",
     ]
 
 
@@ -84,10 +114,16 @@ def test_list_filter_cursor_and_private_search_boundary(tenant):
         ("Staff routing", "Internal instruction only.", True),
         ("Schedule notes", "Open on Tuesday.", False),
     ):
-        entries.append(call(
-            tenant, "create", title=title, body=body,
-            staff_only=private, reason="Team instruction",
-        )["body"]["item"])
+        entries.append(
+            call(
+                tenant,
+                "create",
+                title=title,
+                body=body,
+                staff_only=private,
+                reason="Team instruction",
+            )["body"]["item"]
+        )
     page = call(tenant, "list", q="Schedule", limit=1)["body"]
     assert len(page["items"]) == 1 and page["next_cursor"]
     next_page = call(tenant, "list", q="Schedule", limit=1, cursor=page["next_cursor"])["body"]
@@ -102,10 +138,48 @@ def test_list_filter_cursor_and_private_search_boundary(tenant):
 
 
 def test_unknown_tenant_and_actor_are_refused(tenant):
-    assert team.team_knowledge(
-        tenant_id="test-nonexistent", actor="staff-1", action="list", params={}
-    )["status"] == 403
-    assert team.team_knowledge(
-        tenant_id=tenant, actor="", action="create",
-        params={"title": "T", "body": "B", "staff_only": False, "reason": "R"},
-    )["status"] == 403
+    assert (
+        team.team_knowledge(
+            tenant_id="test-nonexistent", actor="staff-1", action="list", params={}
+        )["status"]
+        == 403
+    )
+    assert (
+        team.team_knowledge(
+            tenant_id=tenant,
+            actor="",
+            action="create",
+            params={"title": "T", "body": "B", "staff_only": False, "reason": "R"},
+        )["status"]
+        == 403
+    )
+    assert (
+        call(
+            tenant,
+            "create",
+            title="T",
+            body="B",
+            staff_only=False,
+            reason="R",
+            source=[],
+        )["status"]
+        == 422
+    )
+
+
+def test_benchmark_cannot_publish_teaching(tenant, monkeypatch):
+    monkeypatch.setattr(
+        "robothor.engine.run_context.benchmark_write_refused", lambda *_a, **_k: True
+    )
+    assert (
+        call(
+            tenant,
+            "create",
+            title="Training",
+            body="Only for staff.",
+            staff_only=True,
+            reason="Draft",
+        )["status"]
+        == 403
+    )
+    assert call(tenant, "list")["body"]["items"] == []
