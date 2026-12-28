@@ -309,6 +309,48 @@ describe("AgentSkills", () => {
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
+  it("invalidates restore confirmation when a newer skill revision appears", async () => {
+    let current = CURRENT;
+    respond({
+      [`GET ${BASE}/local-guide`]: () => ({ body: current }),
+      [`PUT ${BASE}/local-guide`]: () => {
+        current = { ...CURRENT, text: "Someone else's edit.", read_stamp: "stamp-2" };
+        return { status: 409, body: { detail: "Changed" } };
+      },
+    });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
+    fireEvent.click(await screen.findByText("Compare"));
+    fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    fireEvent.click(screen.getByTestId("agent-skill-save"));
+    await screen.findByTestId("agent-skill-changed");
+    expect(screen.getByTestId("agent-skill-restore-continue")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("agent-skill-restore-continue"));
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+  });
+
+  it("invalidates restore confirmation when a different version is selected", async () => {
+    respond({ [`GET ${BASE}/local-guide/history`]: { body: { history: [
+      { stamp: "old", at: "2026-11-01T10:00:00Z", actor: "Alice", reason: "Initial", text: "Earlier guidance." },
+      { stamp: "older", at: "2026-10-01T10:00:00Z", actor: "Alice", reason: "Earlier", text: "Oldest guidance." },
+    ] } } });
+    render(<AgentSkills agentId="example-agent" />);
+    fireEvent.click(await screen.findByText("local-guide"));
+    fireEvent.change(await screen.findByTestId("agent-skill-text"), { target: { value: "My draft." } });
+    fireEvent.change(screen.getByTestId("agent-skill-reason"), { target: { value: "Reviewed" } });
+    fireEvent.click(screen.getByTestId("agent-skill-history-toggle"));
+    await waitFor(() => expect(screen.getAllByText("Compare")).toHaveLength(2));
+    fireEvent.click(screen.getAllByText("Compare")[0]);
+    fireEvent.click(screen.getByTestId("agent-skill-restore"));
+    expect(screen.getByTestId("agent-skill-restore-confirm")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByText("Compare")[1]);
+    expect(screen.queryByTestId("agent-skill-restore-confirm")).not.toBeInTheDocument();
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  });
+
   it("cannot save a selected skill to another agent after the agent changes", async () => {
     respond();
     const view = render(<AgentSkills agentId="example-agent" />);
