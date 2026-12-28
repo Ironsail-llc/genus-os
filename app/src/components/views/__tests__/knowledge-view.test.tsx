@@ -149,6 +149,23 @@ describe("Knowledge", () => {
     await waitFor(() => expect(calls.some((call) => call.url.endsWith("/restore"))).toBe(true));
   });
 
+  it("withdraws an earlier restore confirmation when a save is unconfirmed", async () => {
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    fireEvent.change(await screen.findByLabelText("Body"), { target: { value: "Keep this draft" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore version 1" }));
+    expect(screen.getByRole("button", { name: "Discard draft and restore" })).toBeEnabled();
+
+    mutationStatus = 502;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/change may have saved/i);
+    expect(screen.getByLabelText("Body")).toHaveValue("Keep this draft");
+    expect(screen.queryByRole("button", { name: "Discard draft and restore" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore version 1" })).toBeDisabled();
+  });
+
   it("shows unavailable service without create or empty-list claims, and distinguishes a transient failure", async () => {
     listStatus = 503;
     listDetail = "Team knowledge is not configured for this workspace.";
