@@ -484,6 +484,32 @@ PLUGIN = {
 As with `read_only`, a plugin declares this only for tools it provides; a
 declaration naming another tool, or a malformed one, refuses the plugin.
 
+## Fresh reads in a mixed tool
+
+An action-based tool that both reads and writes remains a write tool. The
+effect ledger normally replays an acknowledged result when the same call is
+repeated in one request. If the tool's `read` or `list` action must see current
+data each time, declare those exact actions in the top-level `genus.tools`
+payload:
+
+```python
+PLUGIN = {
+    "genus_contract_version": "1.0",
+    "handlers": {"example_tool": example_tool},
+    "fresh_read_actions": {"example_tool": ["list", "read"]},
+}
+```
+
+Each key must name a tool this plugin provides; each value is a nonempty list
+of distinct `read` and/or `list` action names. The declaration cannot include
+a tool also declared `read_only`. Missing, malformed or differently cased call
+actions do not opt out. A fresh action executes again instead of replaying a
+finished tool-response receipt, including one stored before this declaration
+was installed. Confirmed results and operator reconciliations still replay.
+The admission journal, unresolved-write fences, verifiers and permissions are
+unchanged. This declaration does not make the tool read-only and does not
+change its write actions or effect targets.
+
 ## A tool a parent tenant may run here
 
 In a tenant hierarchy, a parent tenant's agent can run some of a child
