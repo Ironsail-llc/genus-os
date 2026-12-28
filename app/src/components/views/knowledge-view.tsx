@@ -236,6 +236,7 @@ export function KnowledgeView({
 
   async function mutate(method: "POST" | "PUT" | "DELETE", url: string, payload: object) {
     editorRequest.current++;
+    setPendingRestore(null);
     setBusy(true);
     setError("");
     setNotice("");
@@ -285,7 +286,6 @@ export function KnowledgeView({
       setCreating(false);
       setRemoving(false);
       setHistory(null);
-      setPendingRestore(null);
       setConflict(null);
       setUncertain(false);
       setTitle(item.title);
@@ -431,12 +431,10 @@ export function KnowledgeView({
         <p>You have an unsaved draft. Restoring an earlier version will discard it.</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => setPendingRestore(null)}>Keep editing</Button>
-          <Button size="sm" variant="outline" onClick={() => {
-            const version = pendingRestore;
-            setPendingRestore(null);
-            void mutate("POST", `${documentUrl}/restore`,
-              { version, expected_version: selected.version, reason: "Restored an earlier version" });
-          }}>Discard draft and restore</Button>
+          <Button size="sm" variant="outline" disabled={writeBlocked} onClick={() => void mutate(
+            "POST", `${documentUrl}/restore`,
+            { version: pendingRestore, expected_version: selected.version, reason: "Restored an earlier version" },
+          )}>Discard draft and restore</Button>
         </div>
       </div>}
       {conflict && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm" aria-label="Current version">
