@@ -44,6 +44,7 @@ interface SkillVersion {
 }
 
 interface PendingSwitch {
+  action: "switch";
   target: string;
   source: string | null;
   text: string;
@@ -53,6 +54,7 @@ interface PendingSwitch {
 }
 
 interface PendingRestore {
+  action: "restore";
   version: SkillVersion;
   source: string;
   text: string;
@@ -100,8 +102,9 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [pendingSwitch, setPendingSwitch] = useState<PendingSwitch | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<PendingRestore | null>(null);
+  const [pending, setPending] = useState<PendingSwitch | PendingRestore | null>(null);
+  const pendingSwitch = pending?.action === "switch" ? pending : null;
+  const pendingRestore = pending?.action === "restore" ? pending : null;
   const request = useRef(0);
   const switchCancel = useRef<HTMLButtonElement>(null);
   const restoreCancel = useRef<HTMLButtonElement>(null);
@@ -204,15 +207,13 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
     uncertainWrite.current = null;
     setError(null);
     setNotice(null);
-    setPendingSwitch(null);
-    setPendingRestore(null);
+    setPending(null);
   }
 
   function select(name: string) {
     if (name === selected) return;
     if ((detail && (text !== detail.text || reason.trim())) || writeUncertain) {
-      setPendingRestore(null);
-      setPendingSwitch({ target: name, source: selected, text, reason,
+      setPending({ action: "switch", target: name, source: selected, text, reason,
         readStamp: detail?.read_stamp ?? null, uncertain: writeUncertain });
       return;
     }
@@ -236,7 +237,7 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
   function requestRestore(version: SkillVersion) {
     if (!detail) return;
     if (text !== detail.text) {
-      setPendingRestore({ version, source: selected ?? "", text, reason,
+      setPending({ action: "restore", version, source: selected ?? "", text, reason,
         readStamp: detail.read_stamp, currentText: detail.text, sourceType: detail.source });
       return;
     }
@@ -246,7 +247,7 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
   function confirmRestore() {
     if (!pendingRestore || !restoreReady) return;
     const version = pendingRestore.version;
-    setPendingRestore(null);
+    setPending(null);
     void save(version);
   }
 
@@ -289,6 +290,7 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
           saved.text !== expected) {
         throw new Error("The save response could not be verified. Reload the skill before editing again.");
       }
+      setPending(null);
       setDetail(saved);
       uncertainWrite.current = null;
       setText(saved.text);
@@ -332,7 +334,7 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
       {pendingSwitch ? (
         <div role="group" aria-labelledby="agent-skill-switch-title" aria-describedby="agent-skill-switch-description"
           data-testid="agent-skill-switch-confirm" className="rounded-md border border-border bg-card p-3 text-sm"
-          onKeyDown={(event) => { if (event.key === "Escape") setPendingSwitch(null); }}>
+          onKeyDown={(event) => { if (event.key === "Escape") setPending(null); }}>
           <p id="agent-skill-switch-title" className="font-medium">Switch to {pendingSwitch.target}?</p>
           <p id="agent-skill-switch-description" className="mt-1 text-muted-foreground">
             {pendingSwitch.uncertain
@@ -340,7 +342,7 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
               : "Switching skills will discard your unsaved draft and reason."}
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
-            <Button ref={switchCancel} variant="outline" size="xs" data-testid="agent-skill-switch-cancel" onClick={() => setPendingSwitch(null)}>Keep editing</Button>
+            <Button ref={switchCancel} variant="outline" size="xs" data-testid="agent-skill-switch-cancel" onClick={() => setPending(null)}>Keep editing</Button>
             <Button size="xs" data-testid="agent-skill-switch-continue" disabled={!switchReady} onClick={confirmSwitch}>Discard draft and switch</Button>
           </div>
         </div>
@@ -362,43 +364,43 @@ function AgentSkillsEditor({ agentId }: { agentId: string }) {
           ) : (
             <>
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-text">Skill text</label>
-              <textarea id="agent-skill-text" data-testid="agent-skill-text" disabled={busy} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setPendingSwitch(null); setPendingRestore(null); setNotice(null); }} />
+              <textarea id="agent-skill-text" data-testid="agent-skill-text" disabled={busy} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm text-foreground" value={text} onChange={(event) => { setText(event.target.value); setPending(null); setNotice(null); }} />
               <CharacterCount text={text} limit={MAX_TEXT} testId="agent-skill-count" />
               <label className="text-xs font-medium text-foreground" htmlFor="agent-skill-reason">Reason for change</label>
-              <input id="agent-skill-reason" data-testid="agent-skill-reason" disabled={busy} className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => { setReason(event.target.value); setPendingSwitch(null); setPendingRestore(null); }} />
+              <input id="agent-skill-reason" data-testid="agent-skill-reason" disabled={busy} className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-sm text-foreground" maxLength={MAX_REASON} value={reason} onChange={(event) => { setReason(event.target.value); setPending(null); }} />
               <div className="flex flex-wrap gap-2">
                 <Button size="xs" data-testid="agent-skill-save" disabled={!canSave} onClick={() => void save()}>{busy ? <Loader2 aria-hidden className="animate-spin" /> : null}Save</Button>
-                {text !== detail.text ? <Button variant="ghost" size="xs" disabled={busy} onClick={() => setText(detail.text)}>Discard changes</Button> : null}
+                {text !== detail.text ? <Button variant="ghost" size="xs" disabled={busy} onClick={() => { setPending(null); setText(detail.text); }}>Discard changes</Button> : null}
                 {writeUncertain ? <Button variant="outline" size="xs" onClick={() => setReload((value) => value + 1)}>Reload current skill</Button> : null}
               </div>
               {newer ? (
                 <div className="rounded-md border border-border p-3 text-xs" data-testid="agent-skill-changed">
                   <p>Someone changed this skill while you were editing. Your draft is still in the box.</p>
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{newer.text}</pre>
-                  <Button variant="outline" size="xs" onClick={() => { setDetail(newer); setNewer(null); }}>Use latest version as the base for my draft</Button>
+                  <Button variant="outline" size="xs" onClick={() => { setPending(null); setDetail(newer); setNewer(null); }}>Use latest version as the base for my draft</Button>
                 </div>
               ) : null}
               {notice ? <p className="text-xs text-success" data-testid="agent-skill-saved">{notice}</p> : null}
               <VersionHistory
                 testId={ID}
                 open={historyOpen}
-                onToggle={() => { setHistoryOpen(!historyOpen); setPendingRestore(null); }}
+                onToggle={() => { setHistoryOpen(!historyOpen); setPending(null); }}
                 versions={history}
                 title={(version) => `${version.actor || "Unknown author"} · ${when(version.at)}`}
-                onCompare={(stamp) => { setCompared(history?.find((version) => version.stamp === stamp) ?? null); setPendingRestore(null); }}
+                onCompare={(stamp) => { setCompared(history?.find((version) => version.stamp === stamp) ?? null); setPending(null); }}
               >
                 {compared ? (
                   <>
                     {!reason.trim() ? <p className="text-xs text-muted-foreground">Enter a reason above to restore this version.</p> : null}
-                    <Comparison testId={ID} intro="What restoring this version would change:" before={detail.text} after={compared.text} action="Restore this version" busy={busy} onAct={reason.trim() && reason.trim().length <= MAX_REASON && !newer && !writeUncertain ? () => requestRestore(compared) : null} onClose={() => { setCompared(null); setPendingRestore(null); }} />
+                    <Comparison testId={ID} intro="What restoring this version would change:" before={detail.text} after={compared.text} action="Restore this version" busy={busy} onAct={reason.trim() && reason.trim().length <= MAX_REASON && !newer && !writeUncertain ? () => requestRestore(compared) : null} onClose={() => { setCompared(null); setPending(null); }} />
                     {pendingRestore ? (
                       <div role="group" aria-labelledby="agent-skill-restore-title" aria-describedby="agent-skill-restore-description"
                         data-testid="agent-skill-restore-confirm" className="mt-2 rounded-md border border-border bg-card p-3 text-sm"
-                        onKeyDown={(event) => { if (event.key === "Escape") setPendingRestore(null); }}>
+                        onKeyDown={(event) => { if (event.key === "Escape") setPending(null); }}>
                         <p id="agent-skill-restore-title" className="font-medium">Replace your unsaved skill text?</p>
                         <p id="agent-skill-restore-description" className="mt-1 text-muted-foreground">Restoring this version will replace your draft. Your reason will be recorded with the restore.</p>
                         <div className="mt-2 flex flex-wrap gap-2">
-                          <Button ref={restoreCancel} variant="outline" size="xs" data-testid="agent-skill-restore-cancel" onClick={() => setPendingRestore(null)}>Keep my draft</Button>
+                          <Button ref={restoreCancel} variant="outline" size="xs" data-testid="agent-skill-restore-cancel" onClick={() => setPending(null)}>Keep my draft</Button>
                           <Button size="xs" data-testid="agent-skill-restore-continue" disabled={!restoreReady} onClick={confirmRestore}>Replace draft and restore</Button>
                         </div>
                       </div>
