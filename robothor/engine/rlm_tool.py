@@ -11,7 +11,7 @@ Called from ``tools.py`` via ``asyncio.to_thread()`` (sync dispatch).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     import asyncio
@@ -87,7 +87,10 @@ class DeepReasonConfig:
 # (via asyncio.to_thread) with no event loop.
 
 
-def _as_tenant(tenant_id: str, call: Callable[[], Any]) -> Any:
+_T = TypeVar("_T")
+
+
+def _as_tenant(tenant_id: str, call: Callable[[], _T]) -> _T:
     """Run one memory call with its connections bound to ``tenant_id``.
 
     Naming the tenant in the query is not enough under row-level security: the

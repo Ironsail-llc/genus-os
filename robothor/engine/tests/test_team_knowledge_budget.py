@@ -21,13 +21,20 @@ def guided(monkeypatch):
         team,
         "search_team_knowledge",
         lambda **_kw: [
-            {"id": "synthetic", "version": 2, "title": "Project review", "body": "Review is Monday."}
+            {
+                "id": "synthetic",
+                "version": 2,
+                "title": "Project review",
+                "body": "Review is Monday.",
+            }
         ],
     )
     monkeypatch.setattr(
         memory,
         "_recall_fallback",
-        AsyncMock(return_value=([{"id": 1, "fact_text": "Keep the project checklist."}], "temporal")),
+        AsyncMock(
+            return_value=([{"id": 1, "fact_text": "Keep the project checklist."}], "temporal")
+        ),
     )
     monkeypatch.setattr(memory, "_schedule_access_recording", lambda *_args: None)
 
