@@ -139,6 +139,9 @@ class PluginSet:
     #: WRITE, which is the safe default and today's behaviour: a plugin
     #: that says nothing must never be assumed harmless.
     read_only: set[str] = field(default_factory=set)
+    #: Mixed tool name -> exact actions whose acknowledged read results must
+    #: be fetched again. This never classifies the tool as read-only.
+    fresh_read_actions: dict[str, frozenset[str]] = field(default_factory=dict)
     #: Tool name -> ``effect_tools.EffectSpec``: what each of a plugin's OWN
     #: write tools acts on, and its read-back verifier. Absent means the
     #: engine derives the target and nothing can read the write back.
@@ -608,6 +611,30 @@ def load_plugins(
                 continue
             declared_ro = set(raw)
 
+        declared_fresh_reads: dict[str, frozenset[str]] = {}
+        if group == "genus.tools" and "fresh_read_actions" in payload:
+            parsed_fresh_reads = _fresh_read_actions(
+                payload["fresh_read_actions"], set(contributions)
+            )
+            if isinstance(parsed_fresh_reads, str):
+                result.failures.append(PluginFailure(name, group, parsed_fresh_reads, distribution))
+                logger.warning(
+                    "Plugin %r fresh read declaration refused: %s", name, parsed_fresh_reads
+                )
+                continue
+            overlap = sorted(set(parsed_fresh_reads) & declared_ro)
+            if overlap:
+                result.failures.append(
+                    PluginFailure(
+                        name,
+                        group,
+                        f"fresh_read_actions names {overlap} are also read_only — refused",
+                        distribution,
+                    )
+                )
+                continue
+            declared_fresh_reads = parsed_fresh_reads
+
         declared_outward: set[str] = set()
         if group == "genus.tools" and "outward" in payload:
             parsed_outward = _outward_names(payload.get("outward"), set(contributions), declared_ro)
@@ -658,12 +685,36 @@ def load_plugins(
         # All-or-nothing: validated above, applied here.
         target.update(contributions)
         result.read_only |= declared_ro
+        result.fresh_read_actions.update(declared_fresh_reads)
         result.outward |= declared_outward
         result.effects.update(declared_effects)
         result.remote.update(declared_remote)
         result.loaded.append(ep)
         logger.info("Plugin %r loaded %d %s", name, len(contributions), _GROUPS[group])
 
+    return result
+
+
+def _fresh_read_actions(raw: Any, provided: set[str]) -> dict[str, frozenset[str]] | str:
+    """Validate exact refresh actions for the plugin's own mixed tools."""
+    if type(raw) is not dict:
+        return "fresh_read_actions must be a mapping of tool names to action lists — refused"
+    if any(type(tool) is not str or not tool for tool in raw):
+        return "fresh_read_actions contains an invalid tool name — refused"
+    foreign = sorted(set(raw) - provided)
+    if foreign:
+        return f"fresh_read_actions names {foreign} are not provided by this plugin — refused"
+    result: dict[str, frozenset[str]] = {}
+    for tool, actions in raw.items():
+        if (
+            type(actions) is not list
+            or not actions
+            or any(type(action) is not str for action in actions)
+            or set(actions) - {"read", "list"}
+            or len(set(actions)) != len(actions)
+        ):
+            return f"fresh_read_actions[{tool!r}] must be a unique nonempty list of read/list — refused"
+        result[tool] = frozenset(actions)
     return result
 
 
