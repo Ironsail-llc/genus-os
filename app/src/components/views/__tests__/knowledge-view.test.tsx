@@ -328,7 +328,8 @@ describe("Knowledge", () => {
     fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Check the queue." } });
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "New process" } });
     const audience = screen.getByRole("checkbox", { name: /staff only/i });
-    expect(audience).toHaveAccessibleDescription(/agents can still retrieve/i);
+    expect(audience).toHaveAccessibleDescription(/built-in service.*general agent memory search/i);
+    expect(audience).toHaveAccessibleDescription(/leave it off.*shared guidance/i);
     fireEvent.click(audience);
     fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
     await waitFor(() =>
