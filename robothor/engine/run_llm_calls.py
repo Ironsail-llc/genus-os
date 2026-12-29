@@ -31,6 +31,7 @@ from typing import Any
 # delegators/aliases below so existing call sites keep working unchanged.
 from robothor.engine.llm_attempts import (  # noqa: E402
     begin_attempts,
+    describe_completion,
     record_attempt_steps,
     take_attempts,
 )
@@ -168,20 +169,10 @@ class LLMCallMixin:
                     # GenAI semantic-convention attributes for OTel export.
                     if response is not None:
                         with contextlib.suppress(Exception):
-                            from robothor.engine.telemetry import gen_ai_attributes
+                            from robothor.engine.run_usage import client_call_attributes
 
-                            _usage = getattr(response, "usage", None)
-                            _finish = ""
-                            if getattr(response, "choices", None):
-                                _finish = getattr(response.choices[0], "finish_reason", "") or ""
                             _span.attributes.update(
-                                gen_ai_attributes(
-                                    model=getattr(response, "model", None)
-                                    or (models[0] if models else ""),
-                                    input_tokens=getattr(_usage, "prompt_tokens", 0) or 0,
-                                    output_tokens=getattr(_usage, "completion_tokens", 0) or 0,
-                                    finish_reason=_finish,
-                                )
+                                client_call_attributes(response, models[0] if models else "")
                             )
             else:
                 response = await self._do_llm_call(
@@ -251,23 +242,21 @@ class LLMCallMixin:
 
         # Record LLM call — extract standard + cache token counts
         usage = getattr(response, "usage", None)
-        input_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        output_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        measured = describe_completion(response)
+        input_tokens = measured.input_tokens
+        output_tokens = measured.output_tokens
 
         # Cache tokens: Anthropic exposes these directly; other providers
         # may use prompt_tokens_details.cached_tokens instead
         cache_creation_tokens = (
             (getattr(usage, "cache_creation_input_tokens", 0) or 0) if usage else 0
         )
-        cache_read_tokens = (getattr(usage, "cache_read_input_tokens", 0) or 0) if usage else 0
-        if usage and not cache_read_tokens:
-            details = getattr(usage, "prompt_tokens_details", None)
-            if details:
-                cache_read_tokens = getattr(details, "cached_tokens", 0) or 0
+        cache_read_tokens = measured.cached_tokens
 
         session.record_llm_call(
             model=model_used,
             input_tokens=input_tokens,
+            input_tokens_estimated=measured.estimated,
             output_tokens=output_tokens,
             cache_creation_tokens=cache_creation_tokens,
             cache_read_tokens=cache_read_tokens,
@@ -280,10 +269,10 @@ class LLMCallMixin:
             response=response,
             model_used=model_used,
             models=models,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=input_tokens or 0,
+            output_tokens=output_tokens or 0,
             cache_creation_tokens=cache_creation_tokens,
-            cache_read_tokens=cache_read_tokens,
+            cache_read_tokens=cache_read_tokens or 0,
         )
         session.run.total_cost_usd += cost
 

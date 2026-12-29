@@ -127,6 +127,7 @@ const VIEW_MODULES: Array<[path: string, exportName: string, name: string]> = [
   ["@/components/views/automations-view", "AutomationsView", "workflows"],
   ["@/components/views/health-view", "HealthView", "health"],
   ["@/components/views/memory-view", "MemoryView", "memory"],
+  ["@/components/views/knowledge-view", "KnowledgeView", "knowledge"],
   ["@/components/views/audit-view", "AuditView", "audit"],
   ["@/components/views/logs-view", "LogsView", "logs"],
   ["@/components/views/coming-soon-view", "ComingSoonView", "coming-soon"],

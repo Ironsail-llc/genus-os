@@ -26,6 +26,22 @@ intervals would be thousands of provider calls a day caused by a dashboard. The
 three checks that cost money, leave the box or fork report themselves `skip`
 with the reason. **Run the CLI when you need an answer taken just now.**
 
+## Team knowledge
+
+An owner or admin opens **Workspace › Knowledge** to search the team's taught
+documents, add or edit one, remove it, or restore an earlier version. A change
+asks for a reason and shows who last changed the document, when and from which
+surface. The page shows which agents the provider lists as consumers of this
+collection, when that information is available. Matching documents can be
+retrieved on those agents' next search. If somebody changed a document since
+you opened it, the page shows its current title, body and audience beside
+your draft. Unchanged draft fields adopt the latest values when you choose to
+edit against that version. Restoring over an unsaved draft needs confirmation.
+If the service is not configured, the page offers a refresh instead of editing
+controls; a temporary load failure remains a retryable error. External
+articles are read-only links to their source settings page. The Bridge checks
+the role and acting tenant on every request; the sidebar alone is not the gate.
+
 ## The Observe pages
 
 Four screens over the Bridge, behind the operator gate. The browser's

@@ -164,21 +164,37 @@ class TestEveryCallerOfSearchFacts:
         assert out[1]["similarity"] == 0.0
 
     @pytest.mark.asyncio
-    async def test_the_drift_check_takes_an_earlier_row(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("age", "stale"),
+        [
+            pytest.param(dt.timedelta(), True, id="recent"),
+            pytest.param(dt.timedelta(days=30, microseconds=-1), True, id="just-inside"),
+            pytest.param(dt.timedelta(days=30), False, id="cutoff"),
+            pytest.param(dt.timedelta(days=30, microseconds=1), False, id="just-outside"),
+        ],
+    )
+    async def test_the_drift_check_takes_an_earlier_row(self, monkeypatch, age, stale):
         from robothor.memory import preferences
 
         rows = _pair()
         for r in rows:
-            r["created_at"] = _NOW
+            r["created_at"] = _NOW - age
         monkeypatch.setattr("robothor.memory.facts.search_facts", AsyncMock(return_value=rows))
         prefs = [{"preference": "Alice lives in Boston", "last_confirmed": "2026-01-01"}]
         monkeypatch.setattr(preferences, "_load_preferences", lambda _t: prefs)
         saved: list[Any] = []
         monkeypatch.setattr(preferences, "_save_preferences", lambda p, _t: saved.append(p))
-        out = await preferences.detect_drift("test-tenant")
-        assert out["checked"] == 1
+        # The pair uses a fixed UTC fixture. Keep parsing and subtraction real.
+        with patch.object(preferences, "datetime", wraps=dt.datetime) as clock:
+            clock.now.return_value = _NOW
+            out = await preferences.detect_drift("test-tenant")
+        assert out == {"checked": 1, "marked_stale": int(stale)}
+        assert saved == [prefs]
         # Only the current row counts as evidence; the earlier value never does.
-        assert prefs[0].get("stale_evidence_fact_ids") == [2]
+        if stale:
+            assert prefs[0].get("stale_evidence_fact_ids") == [2]
+        else:
+            assert "stale_evidence_fact_ids" not in prefs[0]
 
 
 class TestPacking:

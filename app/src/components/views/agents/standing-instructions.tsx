@@ -77,7 +77,10 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
       method: "PUT",
       body: { text: next, ...(restoredFrom ? { restored_from: restoredFrom } : {}) },
       text: next,
-      done: (doc) => (doc.pinned ? done : `${done} The agent uses it from its next run.`),
+      done: (doc, alreadySaved) => {
+        if (alreadySaved) return "These instructions were already saved. No new version was created.";
+        return doc.pinned ? done : `${done} The agent uses it from its next run.`;
+      },
     });
   }
 
@@ -87,7 +90,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
   const outside = Boolean(last && !last.actor && !last.nothing_yet);
 
   return (
-    <div className="flex flex-col gap-1" data-testid="standing-instructions">
+    <div id="agent-standing-instructions" className="flex flex-col gap-1" data-testid="standing-instructions">
       <label className={LABEL} htmlFor="standing-instructions-text">
         Standing instructions
       </label>
@@ -160,7 +163,9 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
         testId={ID}
         open={kept.historyOpen}
         onToggle={kept.toggleHistory}
-        versions={kept.history}
+        // The engine lists the current text first, including an outside edit.
+        currentLabel={unreadable ? "unreadable" : saved?.pinned ? "saved for later" : "in use"}
+        versions={kept.history?.map((version, index) => ({ ...version, in_force: index === 0 })) ?? null}
         title={savedBy}
         onCompare={(stamp) => void kept.compare(stamp)}
       >
@@ -171,7 +176,7 @@ export function StandingInstructions({ agentId }: { agentId: string }) {
             before={saved?.text ?? ""}
             after={compared.text}
             action="Restore this version"
-            busy={busy}
+            busy={busy || unreadable || !saved}
             onAct={() => save(compared.text, compared.stamp)}
             onClose={kept.closeCompared}
           />

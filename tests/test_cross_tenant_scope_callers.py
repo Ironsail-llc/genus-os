@@ -46,6 +46,10 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # Reached only through target_scope / run_handler / a dry run's read, each
     # behind cross_tenant.admit (pinned in EXPECTED_CROSS_TENANT).
     "robothor/engine/tools/cross_tenant.py::_scope": 1,
+    # Post-condition readback runs in the admitted target scope, while its
+    # evidence row belongs to the calling run. Dispatch records that run's
+    # source tenant before entering the target scope.
+    "robothor/engine/tools/verification.py::_record": 1,
     # The rollup reads each tenant it is GIVEN in that tenant's scope; its
     # engine caller (handlers/org.py) passes cross_tenant.reachable_tenants.
     "robothor/tenancy/rollup.py::tenant_rollup": 1,
@@ -71,6 +75,10 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/runtime/chat_effect_recovery.py::reconcile_record": 1,
     "robothor/engine/runtime/classification_audit.py::_has_run": 1,
     "robothor/engine/runtime/classified_deadline.py::_persist": 1,
+    # Mail recipient preferences, outgoing activity and nested identity
+    # lookups use the ToolContext tenant, independent of the tool payload.
+    "robothor/engine/tools/handlers/gws.py::_dnc_refusal": 1,
+    "robothor/engine/tools/handlers/gws.py::_record_sent_email": 1,
     # Reads back a CRM reference (message, conversation, person, company) in
     # the tenant recorded on the effect row it settles (record["tenant_id"]).
     "robothor/engine/runtime/crm_ref_recovery.py::verify": 1,

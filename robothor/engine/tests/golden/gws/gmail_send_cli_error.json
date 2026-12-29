@@ -22,6 +22,7 @@
             "hint": "rate_limited"
           },
           "subject": "S",
+          "tenant_id": "tenant-a",
           "to": "bob@example.com"
         }
       }

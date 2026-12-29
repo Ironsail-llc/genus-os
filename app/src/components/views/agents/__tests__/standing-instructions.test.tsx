@@ -119,6 +119,27 @@ function puts(): Call[] {
 }
 
 describe("StandingInstructions", () => {
+  it("marks the instructions in use and offers restore only for earlier versions", async () => {
+    await renderStanding();
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const latest = await screen.findByTestId(`standing-instructions-version-${HISTORY.history[0].stamp}`);
+    expect(latest).toHaveTextContent("in use");
+    expect(within(latest).queryByRole("button", { name: /compare/i })).not.toBeInTheDocument();
+    const previous = screen.getByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    expect(within(previous).getByRole("button", { name: /compare/i })).toBeEnabled();
+  });
+
+  it("shows the current version as saved for later while a pinned release ignores it", async () => {
+    await renderStanding({ [`GET ${BASE}`]: { body: { ...CURRENT, pinned: true } } });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const latest = await screen.findByTestId(`standing-instructions-version-${HISTORY.history[0].stamp}`);
+    expect(latest).toHaveTextContent("saved for later");
+    expect(latest).not.toHaveTextContent("in use");
+    expect(within(latest).queryByRole("button")).not.toBeInTheDocument();
+    const previous = screen.getByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    expect(within(previous).getByRole("button", { name: /compare/i })).toBeEnabled();
+  });
+
   it("loads the text, counts it against the limit and says when it applies", async () => {
     await renderStanding();
     expect(screen.getByTestId("standing-instructions-count")).toHaveTextContent(
@@ -235,6 +256,34 @@ describe("StandingInstructions", () => {
     await screen.findByTestId("standing-instructions-saved");
     expect(puts()[2].body).toEqual({ text: "Mine.", read_stamp: "f6e5d4c3b2a1" });
     expect(screen.queryByTestId("standing-instructions-changed")).not.toBeInTheDocument();
+  });
+
+  it("does not claim a restore when another editor already saved that text", async () => {
+    let reads = 0;
+    await renderStanding({
+      [`GET ${BASE}`]: () => ({
+        body: ++reads === 1 ? CURRENT : { ...CURRENT, text: OLDER.text, read_stamp: "updated" },
+      }),
+      [`PUT ${BASE}`]: { status: 409, body: { detail: "instructions changed" } },
+    });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    fireEvent.click(await screen.findByTestId("standing-instructions-restore"));
+    const notice = await screen.findByTestId("standing-instructions-saved");
+    expect(notice).toHaveTextContent("already saved");
+    expect(notice).not.toHaveTextContent("Restored");
+    expect(screen.getByTestId("standing-instructions-text")).toHaveValue(OLDER.text);
+    expect(puts()).toHaveLength(1);
+  });
+
+  it("disables restore when the current instructions are unreadable", async () => {
+    await renderStanding({ [`GET ${BASE}`]: { body: { ...CURRENT, readable: false } } });
+    fireEvent.click(screen.getByTestId("standing-instructions-history-toggle"));
+    const row = await screen.findByTestId(`standing-instructions-version-${OLDER.stamp}`);
+    fireEvent.click(within(row).getByRole("button", { name: /compare/i }));
+    expect(await screen.findByTestId("standing-instructions-restore")).toBeDisabled();
+    expect(puts()).toHaveLength(0);
   });
 
   it("does not restore over what somebody saved meanwhile either", async () => {

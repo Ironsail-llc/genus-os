@@ -24,6 +24,8 @@ admission fields and the complement (what an override is allowed to change).
 """
 
 from dataclasses import replace
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from robothor.engine.models import AgentConfig
 
@@ -122,4 +124,23 @@ def _build_heartbeat_config(agent_config: AgentConfig) -> AgentConfig:
         # Scout filings attributed to `hb.task_authorship_agent` (if set)
         # for CRM timeline clarity — agent_id on the run stays 'main'.
         task_author_override=hb.task_authorship_agent,
+    )
+
+
+def build_cron_payload(config: AgentConfig) -> str:
+    """Build the cron payload message with local date/time alongside UTC."""
+    now_utc = datetime.now(UTC)
+    try:
+        tz = ZoneInfo(config.timezone or "America/New_York")
+        now_local = now_utc.astimezone(tz)
+        now = (
+            f"{now_local.strftime('%A, %B %d, %Y %I:%M %p %Z')} "
+            f"({now_utc.strftime('%Y-%m-%d %H:%M UTC')})"
+        )
+    except Exception:  # noqa: BLE001 - invalid timezone falls back to UTC
+        now = now_utc.strftime("%Y-%m-%d %H:%M UTC")
+    return (
+        f"Current time: {now}\n\n"
+        f"You are {config.name} ({config.id}). "
+        f"Execute your scheduled tasks as described in your instructions."
     )

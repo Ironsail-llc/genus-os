@@ -550,9 +550,16 @@ def _fetch_one_evidence(cur: Any, flag: str, src: Any) -> Evidence:
     if row is None or row[0] is None:
         return Evidence(note=f"no {src.table}")
 
+    all_tenant_evidence = src.table in {"agent_guardrail_events", "agent_run_evidence"}
     rows_7d: dict[str, int] = {}
     last_fired: dt.datetime | None = None
     try:
+        if all_tenant_evidence:
+            # The preceding flag may have rolled back, ending transaction-local
+            # RLS widening. Apply it for this one evidence source only.
+            from robothor.db.connection import read_every_tenant_in_transaction
+
+            read_every_tenant_in_transaction(cur.connection)
         if src.table == "agent_guardrail_events":
             # The only evidence table with an `action` column, and the one the
             # promotion decision is actually made on: `observed` is what would
@@ -573,16 +580,16 @@ def _fetch_one_evidence(cur: Any, flag: str, src: Any) -> Evidence:
                 f"FROM {src.table} WHERE {src.where}"
             )
             fired, n = cur.fetchone()
-            return Evidence(
-                rows_7d={"rows": int(n or 0)},
-                last_fired=fired,
-                last_probe=_fetch_last_probe(cur, flag),
-            )
-        (last_fired,) = cur.fetchone()
+            rows_7d, last_fired = {"rows": int(n or 0)}, fired
+        if src.table == "agent_guardrail_events":
+            (last_fired,) = cur.fetchone()
     except Exception:  # noqa: BLE001 — a drifted schema must not abort the audit
         cur.connection.rollback()
         return Evidence(note=f"query failed on {src.table}")
 
+    if all_tenant_evidence:
+        # Probes live in agent_runs and remain scoped to the process tenant.
+        cur.connection.rollback()
     return Evidence(rows_7d=rows_7d, last_fired=last_fired, last_probe=_fetch_last_probe(cur, flag))
 
 

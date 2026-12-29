@@ -1238,8 +1238,10 @@ no tenant). Everyone else — a child tenant's admin, and a root admin acting in
 a child — reads `/api/audit/events`, its CSV and `/api/audit/stats` for the
 acting tenant and, for an owner or admin, its descendants, and never the
 untenanted rows. The `<tenant>` in the filename is the acting tenant. The
-guardrail change log and `/api/audit/guardrails` have no tenant at all and
-stay with the platform's operator or auditor at home.
+guardrail change log remains appliance-wide. `/api/audit/guardrails` inherits
+tenant scope from its parent runs, but its appliance-wide view stays with the
+platform's operator or auditor at home; that root-only reader and the
+guardrail part of `/api/audit/stats` widen RLS for their queries.
 
 **Logs.** `GET /api/logs/units` lists the units that may be followed — derived
 from the unit files `scripts/install-units.sh` installs, so a unit added to

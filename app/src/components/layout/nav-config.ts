@@ -40,6 +40,7 @@ export type ViewId =
   | "workflows"
   | "dashboard"
   | "marketplace"
+  | "knowledge"
   | "runs"
   | "fleet"
   | "memory"
@@ -246,6 +247,7 @@ export const navGroups: NavGroup[] = [
       { id: "workflows", label: "Automations", view: "workflows", icon: Workflow },
       { id: "dashboard", label: "Dashboard", view: "dashboard", icon: LayoutDashboard },
       { id: "marketplace", label: "Marketplace", view: "marketplace", icon: Store },
+      { id: "knowledge", label: "Knowledge", view: "knowledge", icon: FileText, requires: "operator" },
     ],
   },
   {
@@ -307,6 +309,7 @@ export const viewTitles: Record<ViewId, string> = {
   workflows: "Automations",
   dashboard: "Dashboard",
   marketplace: "Marketplace",
+  knowledge: "Knowledge",
   runs: "Runs",
   fleet: "Fleet",
   memory: "Memory",

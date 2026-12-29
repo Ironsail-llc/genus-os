@@ -91,7 +91,7 @@ class CompletionShape:
     reasoning_tokens: int | None = None
     #: Prompt tokens served from the provider's cache, where it reports them.
     cached_tokens: int | None = None
-    #: The provider reported no usage; the counts are the engine's estimate.
+    #: Prompt usage is estimated by the provider or by the engine.
     estimated: bool = False
 
     @property
@@ -130,7 +130,26 @@ def _reasoning_present(message: Any) -> bool:
 
 
 def _int_or_none(value: Any) -> int | None:
-    return value if isinstance(value, int) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def usage_is_estimated(result: Any) -> bool:
+    """Read explicit estimate metadata on ordinary responses and stream chunks."""
+    if getattr(result, "usage_estimated", None) is True:
+        return True
+    if getattr(getattr(result, "usage", None), "usage_estimated", None) is True:
+        return True
+    for extras in (getattr(result, "model_extra", None), getattr(result, "_hidden_params", None)):
+        if not isinstance(extras, dict):
+            continue
+        if extras.get("usage_estimated") is True:
+            return True
+        if any(
+            isinstance(value, dict) and value.get("usage_estimated") is True
+            for value in list(extras.values())[:32]
+        ):
+            return True
+    return False
 
 
 def describe_completion(result: Any) -> CompletionShape:
@@ -145,6 +164,7 @@ def describe_completion(result: Any) -> CompletionShape:
     content_present = bool(content.strip()) if isinstance(content, str) else content is not None
     usage = getattr(result, "usage", None)
     details = getattr(usage, "completion_tokens_details", None)
+    missing_provider_usage = getattr(result, "usage_missing", False) is True
     return CompletionShape(
         parsed=True,
         finish_reason=getattr(choice, "finish_reason", None),
@@ -152,10 +172,18 @@ def describe_completion(result: Any) -> CompletionShape:
         tool_calls_present=bool(getattr(message, "tool_calls", None)),
         reasoning_present=_reasoning_present(message),
         input_tokens=_int_or_none(getattr(usage, "prompt_tokens", None)),
-        output_tokens=_int_or_none(getattr(usage, "completion_tokens", None)),
-        reasoning_tokens=_int_or_none(getattr(details, "reasoning_tokens", None)),
-        cached_tokens=_cached_tokens(usage),
-        estimated=getattr(result, "usage_estimated", False) is True,
+        output_tokens=(
+            None
+            if missing_provider_usage
+            else _int_or_none(getattr(usage, "completion_tokens", None))
+        ),
+        reasoning_tokens=(
+            None
+            if missing_provider_usage
+            else _int_or_none(getattr(details, "reasoning_tokens", None))
+        ),
+        cached_tokens=None if missing_provider_usage else _cached_tokens(usage),
+        estimated=usage_is_estimated(result),
     )
 
 
@@ -165,10 +193,16 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
     A stream is asked for its usage, but a provider that does not report it
     leaves the rebuilt response with input 0 (and output counted from the
     text). The engine's own estimate replaces the zero, and the response is
-    marked so the ``event=llm_call`` line says ``estimated=true``. Never raises.
+    marked so the ``event=llm_call`` line says ``estimated=true`` and the
+    synthetic output and cache counts are not reported as provider-measured.
+    Never raises.
     """
     try:
-        if rebuilt is None or any(getattr(chunk, "usage", None) for chunk in chunks):
+        if rebuilt is None:
+            return rebuilt
+        if any(usage_is_estimated(chunk) for chunk in chunks):
+            setattr(rebuilt, "usage_estimated", True)  # noqa: B010 - response extension
+        if any(getattr(chunk, "usage", None) for chunk in chunks):
             return rebuilt
         from robothor.engine.context import estimate_tokens
 
@@ -177,6 +211,7 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
             usage.prompt_tokens = estimate_tokens(messages)
             usage.total_tokens = usage.prompt_tokens + (usage.completion_tokens or 0)
             setattr(rebuilt, "usage_estimated", True)  # noqa: B010 - not on litellm's type
+            setattr(rebuilt, "usage_missing", True)  # noqa: B010 - no chunk carried usage
     except Exception:  # noqa: BLE001 - accounting must never fail the call
         logger.debug("usage estimate failed", exc_info=True)
     return rebuilt
@@ -185,10 +220,11 @@ def estimate_missing_usage(rebuilt: Any, chunks: list[Any], messages: list[dict[
 def _cached_tokens(usage: Any) -> int | None:
     """Cache-read prompt tokens: OpenAI-style details, or Anthropic-style usage."""
     details = getattr(usage, "prompt_tokens_details", None)
-    cached = _int_or_none(getattr(details, "cached_tokens", None))
-    if cached is None:
-        cached = _int_or_none(getattr(usage, "cache_read_input_tokens", None))
-    return cached
+    detail = getattr(details, "cached_tokens", None)
+    direct = getattr(usage, "cache_read_input_tokens", None)
+    if detail is not None and direct is not None and _int_or_none(detail) != _int_or_none(direct):
+        return None
+    return _int_or_none(detail if detail is not None else direct)
 
 
 @dataclass(frozen=True)
@@ -198,8 +234,10 @@ class LLMAttempt:
     model: str
     outcome: str
     duration_ms: int
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    input_tokens_estimated: bool = False
     finish_reason: str | None = None
     detail: str | None = None
 
@@ -283,8 +321,10 @@ def note_outcome(
             model=model,
             outcome=outcome,
             duration_ms=duration_ms,
-            input_tokens=shape.input_tokens or 0,
-            output_tokens=shape.output_tokens or 0,
+            input_tokens=shape.input_tokens,
+            output_tokens=shape.output_tokens,
+            cached_tokens=shape.cached_tokens,
+            input_tokens_estimated=shape.estimated,
             finish_reason=shape.finish_reason,
             detail=None if outcome == OUTCOME_SUCCESS else shape.describe(),
         )
@@ -348,6 +388,8 @@ def record_attempt_steps(session: AgentSession, attempts: list[LLMAttempt]) -> i
                 duration_ms=attempt.duration_ms,
                 input_tokens=attempt.input_tokens,
                 output_tokens=attempt.output_tokens,
+                cache_read_tokens=attempt.cached_tokens,
+                input_tokens_estimated=attempt.input_tokens_estimated,
                 error_message=attempt.error_message(),
             )
         except Exception as e:  # noqa: BLE001 - telemetry must not fail a run
@@ -420,9 +462,12 @@ def _log_call(
         else:
             shape = shape if shape is not None else CompletionShape()
             fields["outcome"] = OUTCOME_REASONING_ONLY_RETRY if self_healed else shape.outcome
-            fields["input_tokens"] = shape.input_tokens or 0
-            fields["output_tokens"] = shape.output_tokens or 0
-            fields["cached_tokens"] = shape.cached_tokens or 0
+            if shape.input_tokens is not None:
+                fields["input_tokens"] = shape.input_tokens
+            if shape.output_tokens is not None:
+                fields["output_tokens"] = shape.output_tokens
+            if shape.cached_tokens is not None:
+                fields["cached_tokens"] = shape.cached_tokens
             fields["finish_reason"] = shape.finish_reason
             if shape.estimated:
                 fields["estimated"] = True

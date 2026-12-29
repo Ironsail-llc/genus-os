@@ -60,6 +60,63 @@ def _adapter_dir(tmp_path, name: str, document: dict):
 
 
 class TestExportLayout:
+    @pytest.mark.parametrize("archive", [False, True])
+    def test_export_keeps_skill_assets_without_private_editor_state(
+        self, tmp_repo, tmp_path, archive
+    ):
+        skill = _add_skill(tmp_repo, "triage")
+        (skill / "schema.json").write_text('{"type": "object"}\n')
+        (skill / "meta.json").write_text(
+            '{"origin": "instance", "created_by": "account-123", '
+            '"revision_history": [{"reason": "private correction"}]}\n'
+        )
+        (skill / "state.json").write_text('{"usage_count": 7, "last_used": "private"}\n')
+        history = skill / ".history"
+        history.mkdir()
+        (history / "earlier.json").write_text(
+            '{"actor": "account-123", "reason": "private correction", '
+            '"text": "earlier private text"}\n'
+        )
+        (history / ".publishing.json").write_text(
+            '{"actor": "account-123", "reason": "pending correction", '
+            '"text": "earlier private text"}\n'
+        )
+        _install_agent(tmp_repo, manifest=MANIFEST + "\nrequires:\n  skills: [triage]\n")
+        out = tmp_path / ("bundle.tar.gz" if archive else "bundle")
+
+        manifest = export_agent("test-agent", out=out, repo_root=tmp_repo).manifest
+
+        carried = set(manifest.file_paths())
+        assert {
+            "skills/triage/SKILL.md",
+            "skills/triage/reference.md",
+            "skills/triage/schema.json",
+        } <= carried
+        assert not any(
+            part in {".history", "meta.json", "state.json", ".publishing.json"}
+            for name in carried
+            for part in name.split("/")
+        )
+        if archive:
+            with tarfile.open(out, "r:gz") as bundle:
+                assert {member.name.removeprefix("test-agent/") for member in bundle} == (
+                    carried | {BUNDLE_FILENAME}
+                )
+                contents = b"".join(bundle.extractfile(name).read() for name in bundle.getnames())
+        else:
+            verify_bundle_files(out, manifest)
+            assert {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()} == (
+                carried | {BUNDLE_FILENAME}
+            )
+            contents = b"".join(p.read_bytes() for p in out.rglob("*") if p.is_file())
+        for private in (
+            b"account-123",
+            b"private correction",
+            b"pending correction",
+            b"earlier private text",
+        ):
+            assert private not in contents
+
     def test_writes_a_bundle_whose_hashes_verify(self, tmp_repo, tmp_path):
         _install_agent(tmp_repo)
         out = tmp_path / "out"

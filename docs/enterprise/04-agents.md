@@ -80,6 +80,24 @@ earlier text back or press Restore in the panel's History.
   Each save is in the audit log as
   `helm.agent_manifest.operator_instructions`, without the text.
 
+## Skills in the agent panel
+
+The agent panel lists the skills available to that agent and labels each one's
+source. An instance skill can be edited there with a reason for the change;
+History shows earlier text, author, date and reason, and Restore puts an earlier
+version back after a comparison. A change takes effect when the agent next
+reads the skill. The same instance skill may be used by other agents in the
+tenant, so its panel says that the change can affect them too.
+
+Bundled, plugin and managed skills are read-only in the panel. To correct one
+agent's behavior, use its **Standing instructions** box above the skills; that
+text is specific to the agent and survives plugin updates. The panel keeps a
+draft when another operator saves first, shows the newer text, and requires a
+review before saving from it. Skill text is limited to 10,000 characters, and
+each edit or restore needs a short reason.
+Switching skills or restoring over unsaved skill text asks before discarding
+the draft; cancelling keeps the text, reason and comparison in place.
+
 ## Manifests are the source of truth
 
 The browser is a convenience over files. What the engine runs is

@@ -35,6 +35,7 @@ _skills_cache: tuple[tuple[float, tuple[str, ...]], dict[str, SkillDefinition]] 
 
 _KEBAB_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])?$")
 _MAX_CONTENT_LEN = 10_000
+_SKILL_DOCUMENT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -73,8 +74,13 @@ def _parse_skill_file(path: Path) -> SkillDefinition | None:
         logger.debug("Failed to read skill file %s: %s", path, e)
         return None
 
+    return parse_skill_document(path, text)
+
+
+def parse_skill_document(path: Path, text: str) -> SkillDefinition | None:
+    """Parse a single read, so the displayed text and edit stamp share one snapshot."""
     # Parse YAML frontmatter (--- delimited)
-    match = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)", text, re.DOTALL)
+    match = _SKILL_DOCUMENT.match(text)
     if not match:
         logger.debug("No YAML frontmatter in %s", path)
         return None
@@ -1028,6 +1034,89 @@ def write_skill_file(
     _skills_cache = None
 
     return path
+
+
+def _next_revision(
+    meta: dict[str, Any], prior_hash: str, text: str, actor: str, reason: str, when: str
+) -> dict[str, Any]:
+    version = int(meta.get("revision", 1))
+    previous = {k: v for k, v in meta.items() if k not in RUNTIME_STATE_KEYS}
+    revisions = [
+        *previous.get("revision_history", []),
+        {
+            "revision": version,
+            "date": when,
+            "actor": actor,
+            "content_hash": prior_hash,
+            "reason": reason,
+        },
+    ]
+    return {
+        **previous,
+        "content_hash": _content_hash(text),
+        "revision": version + 1,
+        "last_revised_by": actor,
+        "last_revised_at": when,
+        "revision_history": revisions,
+    }
+
+
+def confirm_instance_revision(name: str, row: dict[str, Any]) -> None:
+    """Repair a metadata write interrupted after the new skill body reached disk."""
+    from robothor.engine.manifest_store import ManifestError
+
+    meta = read_skill_meta(name, base=instance_skills_dir())
+    if not meta or not is_instance_skill_meta(meta):
+        raise ManifestError(403, "This is not an editable instance skill.")
+    prior = row.get("prior_revision")
+    revision = int(meta.get("revision", 1))
+    if (
+        isinstance(prior, int)
+        and revision == prior + 1
+        and meta.get("content_hash") == _content_hash(row["text"])
+    ):
+        return
+    if revision != prior or not row.get("prior_hash"):
+        raise ManifestError(409, "The interrupted skill edit needs review.")
+    edited = _next_revision(
+        meta, row["prior_hash"], row["text"], row["actor"], row["reason"], row["at"]
+    )
+    write_skill_meta(name, edited)
+
+
+def replace_instance_body(name: str, original: str, text: str, actor: str, reason: str) -> None:
+    """Replace only the body of an operator-verified instance skill.
+
+    Keep the original frontmatter byte-for-byte, including fields unknown
+    to this engine. State (usage counters) has its own file and writer.
+    """
+    from robothor.engine.manifest_store import ManifestError, write_atomically
+
+    global _skills_cache
+    path = _skill_write_path(name)
+    meta = read_skill_meta(name, base=instance_skills_dir())
+    if not meta or not is_instance_skill_meta(meta):
+        raise ManifestError(403, "This is not an editable instance skill.")
+    parsed = _SKILL_DOCUMENT.match(original)
+    if not parsed or original != path.read_text(encoding="utf-8"):
+        raise ManifestError(409, "This skill changed. Reopen it before saving.")
+    edited = _next_revision(
+        meta,
+        _content_hash(parsed.group(2).strip()),
+        text,
+        actor,
+        reason,
+        datetime.now(UTC).isoformat(),
+    )
+    content = original[: parsed.start(2)] + text + "\n"
+    write_atomically(path, content)
+    try:
+        write_skill_meta(name, edited)
+    except Exception:
+        write_atomically(path, original)
+        raise
+    finally:
+        _skills_cache = None
 
 
 def increment_usage(name: str, base: Path | None = None) -> None:

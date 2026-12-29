@@ -26,6 +26,7 @@ import { reconcileNote as readReconcile, warningsOf } from "@/lib/agents/reconci
 import { readBridgeReply } from "@/lib/bridge/read-reply";
 
 import { StandingInstructions } from "./standing-instructions";
+import { AgentSkills } from "./agent-skills";
 
 /**
  * The agent builder panel — three fields, and everything else behind Advanced.
@@ -635,7 +636,12 @@ export function AgentPanel({ agentId, models, onClose, onSaved }: AgentPanelProp
         <FieldErrors field="instructions" />
       </div>
 
-      {editing && agentId !== null ? <StandingInstructions agentId={agentId} /> : null}
+      {editing && agentId !== null ? (
+        <>
+          <StandingInstructions agentId={agentId} />
+          <AgentSkills agentId={agentId} />
+        </>
+      ) : null}
 
       <div>
         <Button

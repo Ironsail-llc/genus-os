@@ -286,3 +286,71 @@ class TestTheRecordingThreadKeepsTheBinding:
         assert seen == ["benchmark-sandbox"], (
             "the tenant override did not reach the thread that records the run"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["cron", "hook", "workflow"])
+async def test_unattended_warmup_uses_the_run_tenant(runner, basic_agent_config, trigger):
+    from robothor.engine.models import TriggerType
+
+    basic_agent_config.warmup_memory_blocks = ["persona"]
+    with (
+        patch("robothor.engine.runner.create_run"),
+        patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.create_steps_batch"),
+        patch("robothor.engine.run_finalizer.create_step"),
+        patch("robothor.engine.warmup.build_warmth_preamble", return_value=("", {})) as build,
+        patch("litellm.acompletion", return_value=_make_response("done")),
+        tenant_scope("nested-tenant"),
+    ):
+        run = await runner.execute(
+            "basic-agent",
+            "Review",
+            agent_config=basic_agent_config,
+            trigger_type=TriggerType(trigger),
+        )
+    assert run.tenant_id == "nested-tenant"
+    build.assert_called_once()
+    assert build.call_args.args[2] == run.tenant_id
+
+
+@pytest.mark.asyncio
+async def test_auto_task_belongs_to_run_tenant(runner, basic_agent_config):
+    basic_agent_config.auto_task = True
+    with (
+        patch("robothor.engine.runner.create_run"),
+        patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.create_steps_batch"),
+        patch("robothor.engine.run_finalizer.create_step"),
+        patch("robothor.crm.dal.create_task", return_value=None) as create,
+        patch("litellm.acompletion", return_value=_make_response("done")),
+    ):
+        run = await runner.execute(
+            "basic-agent", "Review", agent_config=basic_agent_config, tenant_id="explicit-tenant"
+        )
+    create.assert_called_once()
+    assert run.tenant_id == "explicit-tenant"
+    assert create.call_args.kwargs["tenant_id"] == run.tenant_id
+
+
+@pytest.mark.asyncio
+async def test_stall_recovery_uses_the_run_tenant(runner, basic_agent_config):
+    from unittest.mock import PropertyMock
+
+    with (
+        patch("robothor.engine.runner.create_run"),
+        patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.create_steps_batch"),
+        patch("robothor.engine.run_finalizer.create_step"),
+        patch.object(runner, "_run_loop", side_effect=TimeoutError),
+        patch(
+            "robothor.engine.runner._StallWatchdog.was_stall_timeout",
+            new_callable=PropertyMock,
+            return_value=True,
+        ),
+        patch("robothor.engine.runner.spawn_post_stall_autodream") as recover,
+        tenant_scope("nested-tenant"),
+    ):
+        run = await runner.execute("basic-agent", "Recover", agent_config=basic_agent_config)
+    assert run.tenant_id == "nested-tenant"
+    recover.assert_called_once_with("basic-agent", run.tenant_id)

@@ -89,6 +89,17 @@ def test_the_exempt_tables_are_tenant_tables_a_migration_actually_creates() -> N
     assert not stale, f"RLS exemptions name no tenant_id table: {stale}"
 
 
+def test_untenanted_conversation_child_tables_have_rls_policy() -> None:
+    """Untenanted conversation child tables inherit tenancy from their parent
+    and must carry an explicit tenant_isolation RLS policy in the manifest."""
+    combined = "\n".join(sql for _name, sql in _ordered_migrations())
+    required = ("chat_messages", "memory_segment_windows")
+    missing = sorted(t for t in required if not _policies_inline(combined, t))
+    assert not missing, (
+        "Conversation child tables without tenant_isolation RLS policy: " + ", ".join(missing)
+    )
+
+
 def test_no_migration_policies_an_exempt_table() -> None:
     """Exempt means exempt: a migration that put tenant_isolation on one would
     make the bridge's per-request binding hide rows from the root reader."""

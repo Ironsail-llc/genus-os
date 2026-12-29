@@ -350,7 +350,16 @@ def _copy_skill(repo_root: Path, staging: Path, skill: str) -> None:
         )
     destination = contained_path(staging, f"skills/{skill}", label="staged skill path")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, destination, symlinks=False, ignore_dangling_symlinks=False)
+    # Only the skill and its assets travel. Revision history, an interrupted
+    # publication, and local metadata/state can contain editor identities and
+    # reasons even when the current SKILL.md no longer contains that text.
+    shutil.copytree(
+        source,
+        destination,
+        symlinks=False,
+        ignore_dangling_symlinks=False,
+        ignore=shutil.ignore_patterns(".history", ".publishing.json", "meta.json", "state.json"),
+    )
 
 
 def _staged_texts(staging: Path) -> list[tuple[str, str]]:
