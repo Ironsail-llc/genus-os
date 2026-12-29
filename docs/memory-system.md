@@ -366,6 +366,16 @@ pool, and gives rows scoring at least 0.5 a small blend bonus.
 every path. `MEMORY_NARROW_SEARCH` is read by the `search_memory` tool, which
 decides the `include_*` arguments.
 
+For repeated `search_memory` rows the model can receive a shorter JSON
+message with `columns_by_first_field`. The first value of each result selects
+its ordered column list. Each remaining value corresponds to one column,
+starting with `id` and `fact`. Read the source, origin, conflict and
+supersession fields on that same row. The order and all values survive,
+including the difference between missing and null fields. A row with other
+fields gets its own column list. This encoding is used only if shorter,
+after authorization and redaction, inside the untrusted-content boundary.
+It leaves the tool API, recorded step and verbatim offload unchanged.
+
 The `search_memory` tool passes the reader on both paths (direct and RIP 15),
 and the reader of a private conversation or a private fact is decided by the
 run, not inferred from its principal or its identity: `ToolContext.private_reader`

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.deliverable_contract import task_text_for_column
+from robothor.engine.memory_delivery import compact_memory_results
 from robothor.engine.models import AgentRun, RunStatus, RunStep, StepType, TriggerType
 from robothor.engine.reasoning_replay import PRODUCER_MODEL_KEY, REASONING_FIELDS
 from robothor.engine.untrusted import neutralise_boundary
@@ -812,6 +813,8 @@ class AgentSession:
             and not is_readback
         ):
             content = self._offload_tool_result(content, tool_name)
+        elif call_name == "search_memory":
+            content = compact_memory_results(model_output, content)
 
         # Symbolic short-term memory (Rip 13): build a per-run task-state graph
         # node for this step. Observe-safe — does NOT change `content`; the
