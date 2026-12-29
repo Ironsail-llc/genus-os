@@ -31,7 +31,7 @@ from robothor.engine.operator_instructions import OperatorTextRequest  # noqa: T
 from robothor.engine.text_history import safe_stamp
 from routers import agent_manifests as manifests
 from routers._audit import audited
-from routers._operator import require_tenant_admin
+from routers._operator import check_editor_assignment, require_tenant_admin
 
 router = APIRouter(tags=["agent-manifests"])
 
@@ -50,6 +50,7 @@ def _stamp(stamp: str) -> str:
 async def get_operator_instructions(agent_id: str, request: Request) -> dict[str, Any]:
     """The agent's standing instructions, and when they were last saved."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     path = manifests._engine_path(manifests._safe_id(agent_id), _ACTION)
     result: dict[str, Any] = await manifests._forward(request, "GET", path)
     if result.get("readable") is False:
@@ -65,6 +66,7 @@ async def put_operator_instructions(
     """Save them. A restore is this, with the stamp it restored. A 409: somebody
     else saved since the page read them."""
     operator = require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = manifests._safe_id(agent_id)
     if body.read_stamp.startswith(REPAIR_PREFIX):
         raise HTTPException(status_code=422, detail="Cannot save unreadable instructions here.")
@@ -89,6 +91,7 @@ async def put_operator_instructions(
 async def operator_instructions_history(agent_id: str, request: Request) -> dict[str, Any]:
     """Every kept version, newest first: who saved it and when."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     path = manifests._engine_path(manifests._safe_id(agent_id), f"{_ACTION}/history")
     result: dict[str, Any] = await manifests._forward(request, "GET", path)
     return result
@@ -100,6 +103,7 @@ async def operator_instructions_version(
 ) -> dict[str, Any]:
     """One kept version's text, to compare with the current one or restore."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = manifests._safe_id(agent_id)
     path = manifests._engine_path(agent_id, f"{_ACTION}/history/{_stamp(stamp)}")
     result: dict[str, Any] = await manifests._forward(request, "GET", path)

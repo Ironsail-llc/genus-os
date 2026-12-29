@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from routers._audit import audited
 from routers._engine_client import engine_request
-from routers._operator import require_tenant_admin
+from routers._operator import check_editor_assignment, require_tenant_admin
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 Version = Annotated[int, Field(gt=0, strict=True)]
@@ -44,6 +44,7 @@ class Restore(Removal):
 async def _forward(request: Request, operator: str, action: str, **params: Any) -> JSONResponse:
     # One fixed destination. Text, search terms and document ids never form
     # part of an engine URL. The browser cannot pick a service or an actor.
+    await check_editor_assignment(request)
     status, body = await engine_request(
         "POST",
         "/api/admin/knowledge",

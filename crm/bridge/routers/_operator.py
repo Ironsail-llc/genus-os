@@ -30,6 +30,8 @@ surface.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any, NamedTuple
 
 from fastapi import HTTPException, Request
@@ -90,6 +92,44 @@ def require_tenant_admin(request: Request) -> str:
     if not _human_with_role(auth, OPERATOR_ROLES):
         raise HTTPException(status_code=403, detail="tenant administrator role required")
     return f"operator:{auth.actor_id}"
+
+
+def _has_editor_assignment(user: str, home: str, tenant: str) -> bool:
+    """Read the current assignment in its home scope, never the editor's workspace."""
+    from robothor.auth import accounts, acting
+    from robothor.db.connection import tenant_scope
+
+    if not user or not home or not tenant:
+        return False
+    if home != tenant:
+        return acting.acting_role(user, home, tenant) in OPERATOR_ROLES
+    with tenant_scope(home):
+        account = accounts.get_admin_account(user, home)
+    return bool(
+        account
+        and str(account["id"]) == user
+        and account["tenant_id"] == home
+        and account["status"] == "active"
+        and account["role"] in OPERATOR_ROLES
+    )
+
+
+async def check_editor_assignment(request: Request) -> None:
+    """After the tenant gate, recheck current staff access before calling the engine.
+
+    A draft or a session can outlive an assignment. Check each request, including
+    reads of earlier versions. An unavailable directory cannot authorize teaching.
+    """
+    auth = _auth(request)
+    if _human_with_role(auth, OPERATOR_ROLES):
+        try:
+            if await asyncio.to_thread(
+                _has_editor_assignment, auth.user_id, auth.home_tenant_id, auth.tenant_id
+            ):
+                return
+        except Exception:
+            logging.getLogger(__name__).warning("Could not verify staff editor assignment")
+    raise HTTPException(status_code=403, detail="Current administrator role required")
 
 
 def require_tenant_audit_reader(request: Request) -> str:

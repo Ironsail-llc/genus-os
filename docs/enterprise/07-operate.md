@@ -26,6 +26,18 @@ intervals would be thousands of provider calls a day caused by a dashboard. The
 three checks that cost money, leave the box or fork report themselves `skip`
 with the reason. **Run the CLI when you need an answer taken just now.**
 
+## Who can teach an agent
+
+The dashboard checks your current owner or admin role each time you open,
+change or restore standing instructions, skills or team knowledge. Viewing an
+earlier version requires the same access. When you work in another organization,
+the Bridge checks that your home organization can still administer it.
+
+An open draft does not preserve earlier permissions. If the Bridge cannot
+confirm your current access, it refuses the request before sending anything
+to the engine. Ask an administrator to check your role and the selected
+organization before trying again.
+
 ## Team knowledge
 
 An owner or admin opens **Workspace › Knowledge** to search the team's taught
