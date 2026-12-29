@@ -32,7 +32,7 @@ WRITES = [
 
 
 @pytest.fixture
-def engine(monkeypatch, _controls_auth_key):
+def engine(monkeypatch, _controls_auth_key, active_teaching_account):
     """Use signed service tokens and the actual routing and auth on both sides."""
     monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
 
