@@ -1,3 +1,9 @@
+## [1.161.2](https://github.com/Ironsail-llc/genus-os/compare/v1.161.1...v1.161.2) (2026-12-29)
+
+### Performance Improvements
+
+* **engine:** compact repeated memory fields without loss (GEN-1473) ([#1075](https://github.com/Ironsail-llc/genus-os/issues/1075)) ([3bfb83f](https://github.com/Ironsail-llc/genus-os/commit/3bfb83fbe8dabeaa7c674994708959ef011a48e2))
+
 ## [1.161.1](https://github.com/Ironsail-llc/genus-os/compare/v1.161.0...v1.161.1) (2026-12-28)
 
 ### Bug Fixes
