@@ -5,7 +5,7 @@ editing it in place stops it receiving the plugin's updates. So the operator's
 own words live beside it, in ``brain/agents/<id>.d/operator.md``: a file no
 plugin may write (``robothor/plugins/assets.py``), which ``build_system_prompt``
 appends after every file the manifest names, under a fixed heading. An edit
-reaches the agent's next run through the prompt cache's mtime check.
+reaches the agent's next run through the prompt cache's file identity check.
 
 Every save is kept in ``brain/agents/<id>.d/.history/`` (``text_history.py``).
 The main agent saves here as well, for an owner or admin in the chat
@@ -132,9 +132,9 @@ def write_operator(
 ) -> dict[str, Any]:
     """Save the standing instructions, keeping what they replace.
 
-    Clearing writes an empty file rather than deleting it, so the mtime the
-    prompt cache reads moves and the next run drops the section. If a caller
-    supplies ``written_from``, require the revision it read even if somebody
+    Clearing writes an empty file. Its new identity tells the prompt cache
+    to drop the section on the next run. If a caller supplies
+    ``written_from``, require the revision it read even if somebody
     restored the same text. A direct repair requires the exact bytes.
     """
     agent_id = store.safe_id(agent_id)
