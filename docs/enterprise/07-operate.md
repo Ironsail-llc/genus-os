@@ -29,7 +29,7 @@ with the reason. **Run the CLI when you need an answer taken just now.**
 ## Who can teach an agent
 
 The dashboard checks your current owner or admin role each time you open,
-change or restore standing instructions, skills or team knowledge. Viewing an
+change or restore standing instructions, skills, team knowledge or memory facts. Viewing an
 earlier version requires the same access. When you work in another organization,
 the Bridge checks that your home organization can still administer it.
 

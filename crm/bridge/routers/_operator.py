@@ -114,6 +114,23 @@ def _has_editor_assignment(user: str, home: str, tenant: str) -> bool:
     )
 
 
+def check_editor_assignment_sync(request: Request) -> None:
+    """Synchronous current-assignment gate for threadpool Bridge routes.
+
+    Matches :func:`check_editor_assignment`: rechecks the caller's live
+    administrator assignment before reading or mutating memory/teaching state,
+    failing closed with 403 if revoked, disabled, or unreadable.
+    """
+    auth = _auth(request)
+    if _human_with_role(auth, OPERATOR_ROLES):
+        try:
+            if _has_editor_assignment(auth.user_id, auth.home_tenant_id, auth.tenant_id):
+                return
+        except Exception:
+            logging.getLogger(__name__).warning("Could not verify staff editor assignment")
+    raise HTTPException(status_code=403, detail="Current administrator role required")
+
+
 async def check_editor_assignment(request: Request) -> None:
     """After the tenant gate, recheck current staff access before calling the engine.
 
