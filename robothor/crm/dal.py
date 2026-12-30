@@ -277,8 +277,24 @@ def get_person(
         return person_to_dict(row) if row else None
 
 
-def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a person's fields. Only sets non-None fields."""
+def _unchanged_since(expected_rev: int | None) -> tuple[str, list[Any]]:
+    """A WHERE clause that lets an update through only while the row is still the
+    one the caller read: ``expected_rev`` is its ``updated_at`` in microseconds
+    (``robothor.views.sources.micros``). Nothing to add when it is None."""
+    if expected_rev is None:
+        return "", []
+    return " AND (extract(epoch FROM updated_at) * 1000000)::bigint = %s", [expected_rev]
+
+
+def update_person(
+    person_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_rev: int | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a person's fields. Only sets non-None fields. With
+    ``expected_rev``, False when the record changed since."""
     for key in ("job_title", "city", "first_name", "last_name"):
         if key in fields and fields[key] is not None:
             fields[key] = scrub_null_string(fields[key])
@@ -315,13 +331,14 @@ def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any
 
     sets.append("updated_at = NOW()")
     vals.extend([person_id, tenant_id])
+    unchanged, rev = _unchanged_since(expected_rev)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                vals,
+                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
+                [*vals, *rev],
             )
             ok: bool = cur.rowcount > 0
             conn.commit()
@@ -931,8 +948,15 @@ def get_company(company_id: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, A
         return company_to_dict(row) if row else None
 
 
-def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a company's fields. Only sets non-None fields."""
+def update_company(
+    company_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_rev: int | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a company's fields. Only sets non-None fields. With
+    ``expected_rev``, False when the record changed since."""
     col_map = {
         "domain_name": "domain_name",
         "employees": "employees",
@@ -959,13 +983,14 @@ def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: A
 
     sets.append("updated_at = NOW()")
     vals.extend([company_id, tenant_id])
+    unchanged, rev = _unchanged_since(expected_rev)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                vals,
+                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
+                [*vals, *rev],
             )
             ok: bool = cur.rowcount > 0
             conn.commit()
@@ -2808,9 +2833,10 @@ def update_task(
     add_tags: list[str] | None = None,
     remove_tags: list[str] | None = None,
     allow_dropping_engine_tags: bool = False,
+    expected_rev: int | None = None,
     **fields: Any,
 ) -> bool | dict[str, Any]:
-    """Update a task.
+    """Update a task. With ``expected_rev``, False when it changed since.
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
@@ -2946,9 +2972,10 @@ def update_task(
                 if new_status in ("REVIEW", "DONE"):
                     subtask_warning = _check_subtask_completion(cur, task_id)
 
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                vals,
+                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
+                [*vals, *rev],
             )
             ok_bool: bool = cur.rowcount > 0
             # Record transition history
