@@ -582,3 +582,56 @@ def test_an_unconfirmed_save_cannot_claim_a_new_editor_or_a_restorable_version(
     assert refused.value.status_code == 409
     assert store.operator_history(AGENT) == history
     assert store.read_operator(AGENT) == "In force."
+
+
+def test_a_restored_wording_does_not_revalidate_an_earlier_draft(
+    store, workspace, monkeypatch
+):
+    from robothor.engine import text_history
+
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(text_history, "now", lambda: moment)
+    first = store.write_operator(AGENT, "First.", "alice")
+    original_version = store.operator_history(AGENT)[0]["stamp"]
+    store.write_operator(AGENT, "Second.", "bob", written_from=first["read_stamp"])
+    restored = store.write_operator(AGENT, "First.", "bob", restored_from=original_version)
+    before = store.operator_history(AGENT)
+
+    with pytest.raises(store.ManifestError) as refused:
+        store.write_operator(AGENT, "Stale.", "alice", written_from=first["read_stamp"])
+
+    assert refused.value.status_code == 409
+    assert store.read_operator(AGENT) == "First."
+    assert store.operator_history(AGENT) == before
+    assert first["read_stamp"] != restored["read_stamp"]
+    store.write_operator(AGENT, "Reviewed.", "alice", written_from=restored["read_stamp"])
+    assert store.read_operator(AGENT) == "Reviewed."
+
+
+@pytest.mark.parametrize("original", [b"", b"From outside."])
+def test_restored_file_bytes_do_not_revalidate_an_earlier_draft(
+    store, workspace, original
+):
+    path = store.operator_path(AGENT)
+    if original:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(original)
+        before = path.stat().st_mtime_ns
+    old_text, readable, _, old_receipt = store._read(AGENT)
+    assert readable
+    store.write_operator(AGENT, "Edited.", "alice", written_from=old_receipt)
+    if original:
+        path.write_bytes(original)
+        os.utime(path, ns=(before, before))
+    else:
+        path.unlink()
+    current_text, current_readable, _, current_receipt = store._read(AGENT)
+    assert current_readable and current_text == old_text
+
+    with pytest.raises(store.ManifestError) as refused:
+        store.write_operator(AGENT, "Stale.", "bob", written_from=old_receipt)
+
+    assert refused.value.status_code == 409
+    assert store.read_operator(AGENT) == old_text
+    store.write_operator(AGENT, "Reviewed.", "bob", written_from=current_receipt)
+    assert store.read_operator(AGENT) == "Reviewed."
