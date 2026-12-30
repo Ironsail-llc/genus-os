@@ -221,7 +221,7 @@ def test_drift_refuses_over_budget_block_without_losing_existing_content(monkeyp
             ]
         }
     )
-    cur = Cursor([[(8, "Stopped drinking tea")], (current, 20, None)])
+    cur = Cursor([[(8, "Stopped drinking tea")], (current, 20, None), [(7,)]])
 
     @contextmanager
     def connection():

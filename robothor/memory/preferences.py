@@ -86,13 +86,34 @@ def _credited_ids(prefs: list[dict[str, Any]]) -> set[int]:
 def _current_ids(cur: Any, tenant_id: str, ids: set[int]) -> set[int]:
     if not ids:
         return set()
+    from robothor.memory.withdrawal import _SUMMARY_SOURCE
+
+    # Keep the original citation. Automatic consolidation archives that
+    # fact without withdrawing it. Follow only the exact summary chain, so
+    # an ordinary replacement cannot lend its support to the old words.
+    # UNION also terminates if historical pointers form a cycle.
+    eligible = """
+        f.tenant_id = %(tenant)s AND f.scope_kind = 'shared' AND f.scope_id IS NULL
+        AND (f.valid_from IS NULL OR f.valid_from <= NOW())
+        AND (f.valid_to IS NULL OR f.valid_to > NOW())
+        AND COALESCE(f.metadata->'forgotten', 'null'::jsonb) = 'null'::jsonb
+    """
     cur.execute(
-        "SELECT id FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
-        "AND is_active = TRUE AND superseded_by IS NULL "
-        "AND scope_kind = 'shared' AND scope_id IS NULL "
-        "AND (valid_from IS NULL OR valid_from <= NOW()) "
-        "AND (valid_to IS NULL OR valid_to > NOW())",
-        (tenant_id, sorted(ids)),
+        f"""
+        WITH RECURSIVE support(original, id, active, successor) AS (
+            SELECT f.id, f.id, f.is_active, f.superseded_by FROM memory_facts f
+            WHERE f.id = ANY(%(ids)s::bigint[]) AND {eligible}
+            UNION
+            SELECT s.original, f.id, f.is_active, f.superseded_by
+            FROM support s JOIN memory_facts f ON f.id = s.successor
+            WHERE NOT s.active AND {eligible}
+              AND f.source_type = 'consolidation' AND f.source_content = %(source)s
+              AND (f.metadata->'source_fact_ids' IS NULL
+                   OR f.metadata->'source_fact_ids' @> jsonb_build_array(s.id))
+        )
+        SELECT original FROM support WHERE active AND successor IS NULL
+        """,
+        {"tenant": tenant_id, "ids": sorted(ids), "source": _SUMMARY_SOURCE},
     )
     return {int(row[0]) for row in cur.fetchall()}
 
@@ -651,6 +672,10 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
         if parsed is None:
             return 0
         prefs = parsed["preferences"]
+        # The reader projects expired support out of each entry. Match
+        # that same projection under the lock, retaining the original
+        # citation history in storage. A changed source set cannot match.
+        current = _current_ids(cur, tenant_id, _credited_ids(prefs))
         marked = 0
         for name, evidence, confirmed, contradictions in updates:
             eligible = [fid for fid, words in contradictions if (fid, words) in valid]
@@ -662,7 +687,9 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
                     for p in prefs
                     if isinstance(p, dict)
                     and p.get("preference") == name
-                    and tuple(p.get("evidence_fact_ids") or []) == evidence
+                    and tuple(i for i in _citations(p, "evidence_fact_ids") if i in current)
+                    == evidence
+                    and (evidence or not p.get("evidence_fact_ids"))
                     and (p.get("last_confirmed") or "") == confirmed
                 ),
                 None,
