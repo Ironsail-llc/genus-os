@@ -52,25 +52,35 @@ def linked_summaries(cur: Any, *, tenant_id: str, fact_id: int, lock: bool = Tru
     return linked
 
 
-def _archived_sources(cur: Any, tenant_id: str, fact_id: int) -> list[int]:
-    """Find only archived inputs below this exact source chain."""
+def _archived_sources(
+    cur: Any, tenant_id: str, fact_id: int, *, uncited_by: tuple[int, ...] = ()
+) -> list[int]:
+    """Find archived inputs, or just the original sources outside a set of citations.
+
+    A citation covers the branch below it. Intermediate summaries do not
+    introduce evidence of their own. A withdrawal still needs every node.
+    """
+    cited = list(uncited_by)
     cur.execute(
         """
-        WITH RECURSIVE inputs(id) AS (
-            SELECT id FROM memory_facts WHERE tenant_id = %s AND id = %s
+        WITH RECURSIVE inputs(id, summary) AS (
+            SELECT id, NULL::bigint FROM memory_facts WHERE tenant_id = %s AND id = %s
             UNION
-            SELECT f.id FROM inputs i
+            SELECT f.id, p.id::bigint FROM inputs i
             JOIN memory_facts p ON p.id = i.id AND p.tenant_id = %s
             JOIN memory_facts f ON f.superseded_by = p.id AND f.tenant_id = p.tenant_id
             WHERE p.source_type = 'consolidation' AND p.source_content = %s
               AND f.scope_kind = p.scope_kind AND f.scope_id IS NOT DISTINCT FROM p.scope_id
-              AND NOT f.is_active
+              AND NOT f.is_active AND p.id <> ALL(%s::bigint[])
               AND (p.metadata->'source_fact_ids' IS NULL
                    OR p.metadata->'source_fact_ids' @> jsonb_build_array(f.id))
         )
-        SELECT id FROM inputs ORDER BY id
+        SELECT DISTINCT n.id FROM inputs n
+        WHERE %s OR (n.id <> ALL(%s::bigint[])
+          AND NOT EXISTS (SELECT 1 FROM inputs child WHERE child.summary = n.id))
+        ORDER BY n.id
         """,
-        (tenant_id, fact_id, tenant_id, _SUMMARY_SOURCE),
+        (tenant_id, fact_id, tenant_id, _SUMMARY_SOURCE, cited, not cited, cited),
     )
     return [int(row[0]) for row in cur.fetchall()]
 
@@ -133,7 +143,9 @@ def archived_sibling_impact(
     return int(cur.fetchone()[0])
 
 
-def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list[int]:
+def invalidate_fact_evidence(
+    conn: Any, *, tenant_id: str, fact_id: int, tags_only: bool = False
+) -> list[int]:
     """Retire only exact generated descendants in the caller's transaction."""
     cur = conn.cursor()
     summaries = linked_summaries(cur, tenant_id=tenant_id, fact_id=fact_id)
@@ -167,7 +179,13 @@ def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list
         (tenant_id, evidence),
     )
     if cur.fetchone():
+        from robothor.memory.preferences import withdraw_preferences
         from robothor.memory.working_context import refresh_after_fact_change
 
+        # Both projections are shared. Tags can invalidate a summary but
+        # leave the original preference source unchanged.
+        withdraw_preferences(
+            cur, tenant_id=tenant_id, fact_ids=summaries if tags_only else evidence
+        )
         refresh_after_fact_change(conn, tenant_id)
     return retired
