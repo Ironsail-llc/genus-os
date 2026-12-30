@@ -3410,3 +3410,96 @@ async def test_preference_scan_can_replace_a_cited_empty_label(
     assert note == manual
     assert learned["preference"] == "Prefers daylight"
     assert learned["evidence_fact_ids"] == [source]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["real", "legacy", "ordinary", "mismatch", "expired"])
+async def test_preference_retains_only_verified_consolidated_evidence(
+    world: World, case: str
+) -> None:
+    from robothor.memory import lifecycle, preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    anchor = "The reader prefers paper."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(
+        world, "The reader chooses paper for drafts.", origin="user_stated", anchor=anchor
+    )
+    world.db.q("UPDATE memory_facts SET category='preference' WHERE id=ANY(%s)", ([first, second],))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    learned = {
+        "preference": "Prefers paper",
+        "confidence": 0.75,
+        "evidence_fact_ids": [first],
+        "last_confirmed": "2026-01-01",
+    }
+    before = _preference_record(world, learned)
+    summary = await lifecycle.store_consolidated(group, "The reader prefers paper for drafts.")
+    assert summary
+    if case == "legacy":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata-'source_fact_ids' WHERE id=%s", (summary,)
+        )
+    elif case == "ordinary":
+        world.db.q("UPDATE memory_facts SET source_type='manual' WHERE id=%s", (summary,))
+    elif case == "mismatch":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata || "
+            "jsonb_build_object('source_fact_ids',jsonb_build_array(%s::int)) WHERE id=%s",
+            (second, summary),
+        )
+    elif case == "expired":
+        world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (first,))
+
+    assert preferences._load_preferences(TENANT) == (
+        [learned] if case in {"real", "legacy"} else []
+    )
+    assert _stored_preferences(world) == before
+    if case in {"real", "legacy"}:
+        with psycopg2.connect(world.db.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (summary,))
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=summary)
+        assert preferences._load_preferences(TENANT) == []
+        assert "Prefers paper" not in _stored_preferences(world)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "replace", "expire"])
+async def test_drift_matches_visible_support_without_removing_the_rest(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from robothor.memory import preferences
+
+    ended = _seed(world, "Earlier preference for tea.", origin="user_stated")
+    live = _seed(world, "Prefers tea.", origin="user_stated")
+    other = _seed(world, "Now drinks water.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (ended,))
+    entry = {"preference": "Prefers tea", "evidence_fact_ids": [ended, live]}
+    _preference_record(world, entry)
+
+    async def search(query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        if change == "replace":
+            _preference_record(world, dict(entry, evidence_fact_ids=[other]))
+        if change == "expire":
+            world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (live,))
+        return [
+            {
+                "id": other,
+                "created_at": datetime.now(UTC),
+                "fact_text": "Now drinks water.",
+                "similarity": 0.9,
+                "kind": "fact",
+            }
+        ]
+
+    monkeypatch.setattr("robothor.memory.facts.search_facts", search)
+    result = await preferences.detect_drift(tenant_id=TENANT)
+    assert result == {"checked": 1, "marked_stale": int(change == "same")}
+    (saved,) = json.loads(_stored_preferences(world))["preferences"]
+    if change == "same":
+        assert saved == dict(entry, stale=True, stale_evidence_fact_ids=[other])
+    else:
+        assert "stale" not in saved
