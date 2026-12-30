@@ -3940,17 +3940,21 @@ def resolve_task(
     resolution: str,
     agent_id: str | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    by_operator: bool = False,
 ) -> bool | dict[str, Any]:
     """Mark a task as DONE with a resolution summary.
 
     Returns dict with error if the task has requires_human=True and the caller
-    is not the instance owner, ``"helm-user"``, or ``"main"``.
+    is not the instance owner, ``"helm-user"``, or ``"main"``. ``by_operator``
+    says the caller has verified a signed-in owner or admin of the tenant, who
+    may resolve it too.
     """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, requires_human FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, requires_human FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -3966,7 +3970,7 @@ def resolve_task(
             # Guard: requires_human tasks can only be resolved by the owner.
             # Accepts owner's first_name (legacy), "helm-user", "main", or the
             # operator's canonical first/full name from owner.yaml.
-            if row and row.get("requires_human"):
+            if row and row.get("requires_human") and not by_operator:
                 allowed: set[str] = {"helm-user", "main"}
                 from robothor.owner_config import load_owner_config
 
@@ -4055,7 +4059,7 @@ def approve_task(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -4121,7 +4125,7 @@ def reject_task(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -4201,6 +4205,8 @@ def answer_question(
     advance_to: str | None = None,
     channel: str = "helm",
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    only_if_waiting: bool = False,
 ) -> bool | dict[str, Any]:
     """The operator answered a planner-set question.
 
@@ -4219,6 +4225,9 @@ def answer_question(
         the current status (→ 422, matching reject_task / update_task): the
         task exists, so 404 is reserved for a genuinely missing task.
 
+    ``only_if_waiting`` refuses (the error dict) a task that no longer waits on
+    a person, so the second of two people answering at once changes nothing.
+
     Sends a ``question_answered`` notification to the assigned agent so the
     next heartbeat picks it up.
     """
@@ -4226,14 +4235,16 @@ def answer_question(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                """SELECT status, assigned_to_agent, escalation_count
+                """SELECT status, assigned_to_agent, escalation_count, requires_human
                    FROM crm_tasks
-                   WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s""",
+                   WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE""",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
             if not row:
                 return False
+            if only_if_waiting and not row.get("requires_human"):
+                return {"error": "Already answered: this task no longer waits on a person"}
             current_status = row["status"]
             prev_escalation = row.get("escalation_count") or 0
 
@@ -4881,29 +4892,37 @@ def send_notification(
     metadata: dict[str, Any] | None = None,
     task_id: str | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    cur: Any = None,
 ) -> str | None:
-    """Send an agent-to-agent notification. Returns notification UUID."""
+    """Send an agent-to-agent notification. Returns notification UUID.
+
+    With ``cur`` it is written in the caller's transaction, which commits it
+    (or not) with the caller's own rows; a failure is then raised, not logged.
+    """
     notif_id = str(uuid.uuid4())
+    insert = """INSERT INTO crm_agent_notifications
+                   (id, tenant_id, from_agent, to_agent, notification_type,
+                    subject, body, metadata, task_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    values = (
+        notif_id,
+        tenant_id,
+        from_agent,
+        to_agent,
+        notification_type,
+        subject,
+        body,
+        json.dumps(metadata) if metadata else None,
+        task_id,
+    )
+    if cur is not None:
+        cur.execute(insert, values)
+        return notif_id
     with get_connection() as conn:
         cur = conn.cursor()
         try:
-            cur.execute(
-                """INSERT INTO crm_agent_notifications
-                   (id, tenant_id, from_agent, to_agent, notification_type,
-                    subject, body, metadata, task_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    notif_id,
-                    tenant_id,
-                    from_agent,
-                    to_agent,
-                    notification_type,
-                    subject,
-                    body,
-                    json.dumps(metadata) if metadata else None,
-                    task_id,
-                ),
-            )
+            cur.execute(insert, values)
             conn.commit()
             _safe_audit(
                 "create",

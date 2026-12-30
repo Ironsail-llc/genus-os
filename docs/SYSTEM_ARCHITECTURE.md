@@ -1608,6 +1608,16 @@ the answer text is content, not an identifier). `escalation` stays
 platform-only (`require_operator`) and is proxied to the engine, because
 settling it means waking a coroutine in that process.
 
+**The Inbox list.** `GET /api/decisions` (`crm/bridge/routers/decisions.py` over
+`robothor/decisions/`) reads the same three sources plus tasks with
+`requires_human` as one paged SQL statement, so its totals are exact. What
+people change about an item (owner, backup, due date, dismissed) is a row in
+`decision_owners`; the source rows are never touched. The watchdog runs
+`robothor.decisions.reminders.sweep` every minute, and each notice is written in
+one transaction with its `decision_notices` claim, so a restart repeats nothing.
+`SUMMARY_SOURCES` in the router is where another list of work adds one line of
+its own. Rules and routes: [Decisions in the Inbox](DECISIONS.md).
+
 **Member approval** is the one place this gate widens, and the narrowest
 change that lets a person approve the email their own agent turn drafted.
 `require_tenant_member` admits a `member` or `user` person of the acting tenant

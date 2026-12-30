@@ -1,407 +1,426 @@
-import { describe, it, expect, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Decision } from "@/lib/inbox/decisions";
+import { navigateTo } from "@/lib/rooms/navigate";
+import { ALICE, BOB, bridge, decision, id, reply, task } from "../inbox/__tests__/fixtures";
 import { InboxView } from "../inbox-view";
-import type { PendingItem } from "@/lib/inbox/pending";
 
-const QUESTION: PendingItem = {
-  kind: "question",
-  id: "11111111-1111-4111-8111-111111111111",
-  run_id: "abcdef12-3456-4789-8abc-def012345678",
-  agent_id: "invoice-chaser",
-  question: "Which vendor should I chase first?",
-  detail: "",
-  options: ["Alice", "Bob"],
-  expires_at: "2026-06-15T13:00:00Z",
-  created_at: "2026-06-15T11:30:00Z",
-};
+/** The Inbox's own measured width. jsdom lays nothing out, so it is given. */
+let width = 1200;
+let resized: Array<() => void> = [];
 
-const APPROVAL: PendingItem = {
-  kind: "workflow",
-  id: "22222222-2222-4222-8222-222222222222",
-  run_id: "99887766-5544-4332-8110-aabbccddeeff",
-  agent_id: "",
-  question: "Send the quote to Alice?",
-  detail: Array.from({ length: 12 }, (_, i) => `Line ${i + 1} of the draft.`).join(" "),
-  options: [],
-  expires_at: "2026-06-15T14:00:00Z",
-  created_at: "2026-06-15T11:45:00Z",
-};
+beforeEach(() => {
+  width = 1200;
+  resized = [];
+  window.history.replaceState(null, "", "/?v=inbox");
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(callback: () => void) {
+        resized.push(callback);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => width);
+});
 
-const PROPOSAL: PendingItem = {
-  kind: "action",
-  id: "44444444-4444-4444-8444-444444444444",
-  run_id: "",
-  agent_id: "",
-  action_kind: "sales.email",
-  question: "sales.email: Intro to Acme",
-  detail: '{"subject": "Intro to Acme"}',
-  options: [],
-  expires_at: "2026-06-16T11:00:00Z",
-  created_at: "2026-06-15T11:00:00Z",
-};
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
-function renderView(overrides: Partial<React.ComponentProps<typeof InboxView>> = {}) {
-  const props: React.ComponentProps<typeof InboxView> = {
-    visible: true,
-    items: [QUESTION, APPROVAL],
-    isLoading: false,
-    error: null,
-    unrenderable: 0,
-    refusedAsNonOperator: false,
-    onRefresh: vi.fn(),
-    onAnswer: vi.fn().mockResolvedValue({ settled: true, message: null }),
-    onOpenRuns: vi.fn(),
-    role: "owner",
-    roleLoading: false,
-    ...overrides,
-  };
-  return { props, ...render(<InboxView {...props} />) };
+function show(rows: Decision[], options: Parameters<typeof bridge>[1] = {}) {
+  const mock = bridge(rows, options);
+  vi.stubGlobal("fetch", mock.fetchMock);
+  return { ...mock, ...render(<InboxView visible />) };
 }
+const row = (n: number) => screen.findByTestId(`decision-row-${id(n)}`);
+const rows = () => screen.queryAllByTestId(/^decision-row-/).map((r) => r.getAttribute("data-testid")!.slice(13));
 
-describe("InboxView", () => {
-  it("renders both kinds with their own pill and the agent that raised them", () => {
-    renderView();
-    expect(screen.getByTestId(`inbox-kind-${QUESTION.id}`).textContent).toBe("Question");
-    expect(screen.getByTestId(`inbox-kind-${APPROVAL.id}`).textContent).toBe("Approval");
-    expect(screen.getByTestId(`inbox-who-${QUESTION.id}`).textContent).toBe("invoice-chaser");
-    // A workflow row carries no agent; saying so beats an empty slot.
-    expect(screen.getByTestId(`inbox-who-${APPROVAL.id}`).textContent).toBe("workflow");
-    expect(screen.getByTestId(`inbox-question-${QUESTION.id}`).textContent).toBe(
-      QUESTION.question
-    );
+describe("the list", () => {
+  it("groups what is waiting, with the true total and each group's count", async () => {
+    show([decision(1), decision(2), task(3)]);
+    await row(1);
+    expect(rows()).toEqual([id(1), id(2), id(3)]);
+    expect(screen.getByTestId("decision-group-action:acme.note")).toHaveTextContent(/Acme note\s*2/);
+    expect(screen.getByTestId("decision-group-task")).toHaveTextContent(/Tasks that need a person\s*1/);
+    expect(screen.getByTestId("inbox-total")).toHaveTextContent("3 waiting");
   });
 
-  it("colour-codes the two kinds differently", () => {
-    renderView();
-    const question = screen.getByTestId(`inbox-kind-${QUESTION.id}`).className;
-    const approval = screen.getByTestId(`inbox-kind-${APPROVAL.id}`).className;
-    expect(question).not.toBe(approval);
+  it("pages through more than a hundred without repeating one", async () => {
+    show(Array.from({ length: 120 }, (_, i) => decision(i + 1)));
+    await row(1);
+    expect(screen.getByTestId("inbox-total")).toHaveTextContent("Showing 50 of 120");
+    fireEvent.click(screen.getByTestId("inbox-more"));
+    await row(100);
+    fireEvent.click(screen.getByTestId("inbox-more"));
+    await row(120);
+    expect(new Set(rows()).size).toBe(120);
+    expect(screen.queryByTestId("inbox-more")).toBeNull();
   });
 
-  it("keeps the list in the order the route sorted it — soonest deadline first", () => {
-    renderView();
-    const cards = screen.getAllByTestId(/^inbox-card-/);
-    expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual([
-      `inbox-card-${QUESTION.id}`,
-      `inbox-card-${APPROVAL.id}`,
+  it("filters by owner, group and words, each on the server", async () => {
+    const { calls } = show([decision(1, { owner: { userId: ALICE, name: "Alice" } }), decision(2), task(3)]);
+    await row(3);
+    expect(screen.getByTestId("inbox-owner-mine")).toHaveTextContent("Mine 1");
+    expect(screen.getByTestId("inbox-owner-unassigned")).toHaveTextContent("Unassigned 2");
+    fireEvent.click(screen.getByTestId("inbox-owner-mine"));
+    await waitFor(() => expect(rows()).toEqual([id(1)]));
+    expect(screen.getByTestId("inbox-owner-mine")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("inbox-owner-all"));
+    fireEvent.change(await screen.findByLabelText("Group"), { target: { value: "task" } });
+    await waitFor(() => expect(rows()).toEqual([id(3)]));
+    fireEvent.change(screen.getByLabelText("Group"), { target: { value: "" } });
+    fireEvent.change(screen.getByTestId("inbox-search"), { target: { value: "note 2" } });
+    await waitFor(() => expect(rows()).toEqual([id(2)]));
+    expect(calls.some((c) => c.params.get("q") === "note 2")).toBe(true);
+  });
+
+  it("says the Inbox is clear, and what would appear there", async () => {
+    show([]);
+    expect(await screen.findByTestId("inbox-empty")).toHaveTextContent(/nothing is waiting/i);
+  });
+
+  it("says a filter hid everything, with the way back", async () => {
+    show([decision(1)]);
+    await row(1);
+    fireEvent.click(screen.getByTestId("inbox-owner-mine"));
+    const empty = await screen.findByTestId("inbox-empty");
+    fireEvent.click(within(empty).getByRole("button", { name: "Clear filters" }));
+    await row(1);
+  });
+
+  it("shows a loading state, then a failure with a way to try again", async () => {
+    let broken = true;
+    show([decision(1)], {
+      on: (c) => (c.path === "/decisions" && broken ? reply({ message: "The database is restarting." }, 503) : undefined),
+    });
+    expect(screen.getByTestId("inbox-loading")).toBeInTheDocument();
+    expect(await screen.findByTestId("inbox-error")).toHaveTextContent("The database is restarting.");
+    broken = false;
+    fireEvent.click(screen.getByTestId("inbox-retry"));
+    await row(1);
+  });
+
+  it("says who can help when the bridge refuses the reader", async () => {
+    show([], { on: (c) => (c.path === "/decisions" ? reply({ detail: "Not allowed" }, 403) : undefined) });
+    expect(await screen.findByTestId("inbox-restricted")).toHaveTextContent(/owner or administrator/i);
+    expect(screen.queryByTestId("inbox-error")).toBeNull();
+  });
+
+  it("gives a member their own list and no tenant controls", async () => {
+    show([decision(1)], { scope: "own" });
+    fireEvent.click(await row(1));
+    expect(await screen.findByTestId(`inbox-approve-${id(1)}`)).toBeInTheDocument();
+    for (const gone of ["inbox-owner-mine", "decision-edit-owner"]) expect(screen.queryByTestId(gone)).toBeNull();
+    expect(within(screen.getByLabelText("Show")).queryByText(/Practice/)).toBeNull();
+  });
+
+  it("opens a review list instead of answering it", async () => {
+    const link = `/?v=chat&room=${id(50)}`;
+    show([decision(5, { kind: "review_summary", title: "Vendors: 12 items need a decision", actions: ["open"], link })]);
+    const push = vi.spyOn(window.history, "pushState");
+    fireEvent.click(await row(5));
+    expect(push).toHaveBeenCalledWith(null, "", link);
+  });
+
+  it("is hidden rather than unmounted when another view is on screen, and reads nothing", () => {
+    const { fetchMock } = bridge([]);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<InboxView visible={false} />);
+    expect(screen.getByTestId("inbox-view")).toHaveStyle({ display: "none" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("one item", () => {
+  it("is answered in the panel, leaves the list, and offers the next one without a second verdict", async () => {
+    const changed = vi.fn();
+    window.addEventListener("genus:decisions-changed", changed);
+    const { calls } = show([decision(1), decision(2)]);
+    fireEvent.click(await row(1));
+    fireEvent.click(await screen.findByTestId(`inbox-approve-${id(1)}`));
+    expect(await screen.findByTestId("decision-settled")).toHaveTextContent("Approved");
+    await waitFor(() => expect(rows()).toEqual([id(2)]));
+    expect(changed).toHaveBeenCalled();
+    // No Approve button takes the place of the one just pressed.
+    expect(screen.queryByTestId(/^inbox-approve-/)).toBeNull();
+    fireEvent.click(screen.getByTestId("decision-next"));
+    expect(await screen.findByTestId(`inbox-approve-${id(2)}`)).toBeInTheDocument();
+    expect(calls.filter((c) => c.path.startsWith("/approvals/")).map((c) => c.body)).toEqual([{ approved: true }]);
+    window.removeEventListener("genus:decisions-changed", changed);
+  });
+
+  it("keeps the item and says why when somebody else was first", async () => {
+    show([decision(1)], {
+      on: (c) =>
+        c.path.startsWith("/approvals/") ? reply({ settled: false, message: "Already decided or expired." }) : undefined,
+    });
+    fireEvent.click(await row(1));
+    fireEvent.click(await screen.findByTestId(`inbox-approve-${id(1)}`));
+    expect(await screen.findByTestId(`inbox-message-${id(1)}`)).toHaveTextContent("Already decided or expired.");
+    expect(screen.queryByTestId("decision-settled")).toBeNull();
+  });
+
+  it("opens from a link, and from one followed while the Inbox is open", async () => {
+    window.history.replaceState(null, "", `/?v=inbox&item=action:${id(2)}`);
+    show([decision(1), decision(2)]);
+    expect(await screen.findByTestId("decision-detail")).toHaveTextContent("Note 2");
+    act(() => navigateTo(`/?v=inbox&item=action:${id(1)}`));
+    await waitFor(() => expect(screen.getByTestId("decision-detail")).toHaveTextContent("Note 1"));
+  });
+
+  it("says a linked item is not here rather than showing nothing", async () => {
+    window.history.replaceState(null, "", `/?v=inbox&item=action:${id(9)}`);
+    show([decision(1)]);
+    expect(await screen.findByTestId("decision-detail")).toHaveTextContent("There is no such item here.");
+  });
+
+  it("says a linked item was decided, with nothing to press", async () => {
+    window.history.replaceState(null, "", `/?v=inbox&item=action:${id(1)}`);
+    show([decision(1, { state: "done", actions: [], reason: "This was approved." })]);
+    expect(await screen.findByTestId("decision-reason")).toHaveTextContent("This was approved.");
+    expect(screen.queryByTestId(`inbox-approve-${id(1)}`)).toBeNull();
+  });
+
+  it("shows a workspace email exactly as it would be sent", async () => {
+    const mail = decision(1);
+    mail.item.email = { from: "agent@example.com", to: ["bob@example.com"], cc: [], subject: "Hello", body: "Hi Bob" };
+    show([mail]);
+    fireEvent.click(await row(1));
+    expect(await screen.findByTestId("room-email-to")).toHaveTextContent("bob@example.com");
+    expect(screen.getByTestId("room-email-body")).toHaveTextContent("Hi Bob");
+  });
+
+  it("finishes a task, and answers one that asked", async () => {
+    const { calls } = show([task(3), task(4, { title: "Which list?", actions: ["answer"] })]);
+    fireEvent.click(await row(3));
+    fireEvent.change(await screen.findByLabelText("Your note"), { target: { value: "Checked both" } });
+    fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+    await screen.findByTestId("decision-settled");
+    fireEvent.click(await row(4));
+    const send = await screen.findByRole("button", { name: "Send answer" });
+    expect(send).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Your note"), { target: { value: "The second" } });
+    fireEvent.click(send);
+    await screen.findByTestId("decision-settled");
+    expect(calls.filter((c) => c.path.startsWith("/tasks/")).map((c) => [c.path, c.body])).toEqual([
+      [`/tasks/${id(3)}/resolve`, { resolution: "Checked both" }],
+      [`/tasks/${id(4)}/answer`, { answer: "The second", onlyIfWaiting: true }],
     ]);
   });
 
-  it("dates every card relatively, with the instant on hover", () => {
-    renderView();
-    const raised = screen.getByTestId(`inbox-raised-${QUESTION.id}`);
-    expect(raised.textContent).toMatch(/ago|just now/);
-    expect(raised.getAttribute("title")).toContain("2026");
-    expect(screen.getByTestId(`inbox-expires-${QUESTION.id}`).getAttribute("title")).toContain(
-      "2026"
-    );
+  it("gives an item to somebody else, from the version that was read", async () => {
+    const { calls } = show([decision(1, { rev: 4 })]);
+    fireEvent.click(await row(1));
+    expect(await screen.findByTestId("decision-owner")).toHaveTextContent("Administrators");
+    fireEvent.click(screen.getByTestId("decision-edit-owner"));
+    await screen.findAllByRole("option", { name: "Bob" });
+    fireEvent.change(screen.getByLabelText("Owner"), { target: { value: `user:${BOB}` } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByTestId("decision-owner")).toHaveTextContent("Bob"));
+    const put = calls.find((c) => c.method === "PUT")!;
+    expect(put.body).toEqual({ owner: { userId: BOB }, expectedRev: 4 });
   });
+});
 
-  it("links to Runs and shows the short run id beside it", () => {
-    const onOpenRuns = vi.fn();
-    renderView({ onOpenRuns });
-    expect(screen.getByTestId(`inbox-run-id-${QUESTION.id}`).textContent).toBe("abcdef12");
-    fireEvent.click(screen.getByTestId(`inbox-run-${QUESTION.id}`));
-    expect(onOpenRuns).toHaveBeenCalled();
-  });
-
-  it("collapses a long detail behind a more control", () => {
-    renderView();
-    const detail = screen.getByTestId(`inbox-detail-${APPROVAL.id}`);
-    expect(detail.className).toContain("line-clamp-3");
-    fireEvent.click(screen.getByTestId(`inbox-detail-toggle-${APPROVAL.id}`));
-    expect(screen.getByTestId(`inbox-detail-${APPROVAL.id}`).className).not.toContain(
-      "line-clamp-3"
-    );
-  });
-
-  it("offers no more control for a detail short enough to be shown whole", () => {
-    // A "more" that reveals nothing is noise on every card that has a
-    // one-line detail, which is most of them.
-    const short = { ...APPROVAL, detail: "The draft sits on the run." };
-    renderView({ items: [short] });
-    expect(screen.getByTestId(`inbox-detail-${short.id}`).textContent).toBe(short.detail);
-    expect(screen.getByTestId(`inbox-detail-${short.id}`).className).not.toContain("line-clamp-3");
-    expect(screen.queryByTestId(`inbox-detail-toggle-${short.id}`)).toBeNull();
-  });
-
-  it("renders a row that carries no question, with its controls intact", () => {
-    // Somebody is waiting on this row. A blank card the operator can still
-    // answer beats a row that was silently erased from the queue.
-    const blank = { ...APPROVAL, question: "", detail: "" };
-    renderView({ items: [blank] });
-    expect(screen.getByTestId(`inbox-question-${blank.id}`).textContent).toMatch(
-      /no prompt recorded/i
-    );
-    expect(screen.getByTestId(`inbox-kind-${blank.id}`).textContent).toBe("Approval");
-    expect(screen.getByTestId(`inbox-run-id-${blank.id}`).textContent).toBe("99887766");
-    expect(screen.getByTestId(`inbox-approve-${blank.id}`)).toBeInTheDocument();
-  });
-
-  it("says so when the route is waiting on more rows than it could render", () => {
-    // A badge reading 2 above a list of 1 is the confusion the old silent
-    // drop hid. The line admits the list is short rather than quietly
-    // pretending the queue is what fits on screen.
-    renderView({ items: [QUESTION], unrenderable: 1 });
-    expect(screen.getByTestId("inbox-unrenderable").textContent).toMatch(/One more row/);
-
-    renderView({ items: [QUESTION], unrenderable: 3 });
-    expect(screen.getAllByTestId("inbox-unrenderable")[1].textContent).toMatch(/3 more rows/);
-  });
-
-  it("says nothing about unrenderable rows when the counts agree", () => {
-    renderView({ unrenderable: 0 });
-    expect(screen.queryByTestId("inbox-unrenderable")).toBeNull();
-  });
-
-  it("shows the Refresh control working while a populated list reloads", () => {
-    const { rerender, props } = renderView({ isLoading: true });
-    // The loading card is suppressed once there are cards, so the button
-    // itself has to say that something is happening.
-    expect(screen.queryByTestId("inbox-loading")).toBeNull();
-    expect(screen.getByTestId("inbox-refresh").querySelector(".animate-spin")).not.toBeNull();
-    rerender(<InboxView {...props} isLoading={false} />);
-    expect(screen.getByTestId("inbox-refresh").querySelector(".animate-spin")).toBeNull();
-  });
-
-  it("offers no detail control for a card that has no detail", () => {
-    renderView({ items: [QUESTION] });
-    expect(screen.queryByTestId(`inbox-detail-${QUESTION.id}`)).toBeNull();
-    expect(screen.queryByTestId(`inbox-detail-toggle-${QUESTION.id}`)).toBeNull();
-  });
-
-  it("posts the option the operator clicked as the answer", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({ settled: true, message: null });
-    renderView({ onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-option-${QUESTION.id}-1`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(QUESTION.id, "question", { answer: "Bob" })
-    );
-  });
-
-  it("posts typed free text as the answer", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({ settled: true, message: null });
-    renderView({ onAnswer });
-    fireEvent.change(screen.getByTestId(`inbox-answer-${QUESTION.id}`), {
-      target: { value: "Neither — ask Bob first" },
+describe("two people changing one item", () => {
+  it("keeps saying so after the other person's change is loaded", async () => {
+    const { store } = show([decision(1)], {
+      on: (c) => {
+        if (c.method !== "PUT") return undefined;
+        const now = store.get(id(1))!;
+        store.set(id(1), { ...now, rev: 1, owner: { userId: ALICE, name: "Alice" } });
+        return reply({ message: "Someone else changed this. Look again before you change it." }, 409);
+      },
     });
-    fireEvent.click(screen.getByTestId(`inbox-send-${QUESTION.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(QUESTION.id, "question", {
-        answer: "Neither — ask Bob first",
-      })
-    );
+    fireEvent.click(await row(1));
+    fireEvent.click(await screen.findByTestId("decision-edit-owner"));
+    await screen.findAllByRole("option", { name: "Bob" });
+    fireEvent.change(screen.getByLabelText("Owner"), { target: { value: `user:${BOB}` } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByTestId("decision-owner")).toHaveTextContent("Alice"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Someone else changed this.");
   });
 
-  it("will not send an empty answer", () => {
-    const onAnswer = vi.fn();
-    renderView({ onAnswer });
-    expect(screen.getByTestId(`inbox-send-${QUESTION.id}`)).toBeDisabled();
-    fireEvent.click(screen.getByTestId(`inbox-send-${QUESTION.id}`));
-    expect(onAnswer).not.toHaveBeenCalled();
+  it("promises no more than the link does", async () => {
+    show([task(3)]);
+    fireEvent.click(await row(3));
+    expect(await screen.findByRole("link", { name: "Go to Tasks" })).toBeInTheDocument();
+  });
+});
+
+describe("expired and practice", () => {
+  const gone = decision(6, { state: "expired", reason: "Nobody decided in time.", actions: ["renew", "dismiss"] });
+
+  it("keeps an expired item findable with its reason, never approvable", async () => {
+    show([gone, decision(1)]);
+    await row(1);
+    expect(screen.getByLabelText("Show")).toHaveTextContent("Expired (1)");
+    fireEvent.change(screen.getByLabelText("Show"), { target: { value: "expired" } });
+    fireEvent.click(await row(6));
+    expect(await screen.findByTestId("decision-reason")).toHaveTextContent("Nobody decided in time.");
+    expect(screen.queryByTestId(`inbox-approve-${id(6)}`)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(rows()).toEqual([]));
   });
 
-  it("renders a proposed action as a proposal named by what it would do", () => {
-    renderView({ items: [PROPOSAL] });
-    expect(screen.getByTestId(`inbox-kind-${PROPOSAL.id}`).textContent).toBe("Proposal");
-    expect(screen.getByTestId(`inbox-who-${PROPOSAL.id}`).textContent).toBe("sales.email");
-    expect(screen.queryByTestId(`inbox-run-${PROPOSAL.id}`)).toBeNull();
+  it("proposes one again and opens the new item, undecided", async () => {
+    window.history.replaceState(null, "", `/?v=inbox&item=action:${id(6)}`);
+    show([gone]);
+    fireEvent.click(await screen.findByRole("button", { name: "Propose again" }));
+    expect(await screen.findByTestId(`inbox-approve-${id(777)}`)).toBeInTheDocument();
   });
 
-  it("approves and rejects a proposed action as a verdict", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({ settled: false, message: "x" });
-    renderView({ items: [PROPOSAL], onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-approve-${PROPOSAL.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(PROPOSAL.id, "action", { approved: true })
-    );
-    fireEvent.click(screen.getByTestId(`inbox-reject-${PROPOSAL.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(PROPOSAL.id, "action", { approved: false })
-    );
+  it("lists practice activity to read, with nothing to decide or select", async () => {
+    show([decision(7, { state: "practice", actions: [], groupable: false })]);
+    await screen.findByTestId("inbox-empty");
+    fireEvent.change(screen.getByLabelText("Show"), { target: { value: "practice" } });
+    fireEvent.click(await row(7));
+    expect(await screen.findByTestId("decision-detail")).toHaveTextContent("Text of Note 7");
+    expect(screen.queryByTestId(`inbox-approve-${id(7)}`)).toBeNull();
+    expect(screen.queryByTestId("decision-edit-owner")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Select/ })).toBeNull();
+  });
+});
+
+describe("group review", () => {
+  const many = [1, 2, 3].map((n) => decision(n, { groupable: true }));
+  const select = async (n: number) => fireEvent.click(await screen.findByTestId(`decision-select-${id(n)}`));
+
+  it("is offered only where the group allows it", async () => {
+    show([...many, decision(4, { groupKey: "action:room.email", groupLabel: "Emails from workspaces" })]);
+    await row(4);
+    expect(screen.getByTestId(`decision-select-${id(1)}`)).toBeInTheDocument();
+    expect(screen.queryByTestId(`decision-select-${id(4)}`)).toBeNull();
   });
 
-  it("shows who a proposed email goes to, and everything it says, before Approve", () => {
-    const body = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1} of the email.`).join("\n");
-    renderView({
-      items: [
-        {
-          ...PROPOSAL,
-          detail: body,
-          envelope: {
-            sender: "agent@example.com",
-            recipient: "bob@example.com",
-            purpose: "introduction",
-            subject: "Intro to Acme",
-            claims: "claim-1",
-            evidence: "ev-1, ev-2",
-          },
-        },
-      ],
+  it("previews every item before anything can be decided, then reports each", async () => {
+    const { calls } = show(many, {
+      on: (c) =>
+        c.path === "/decisions/group"
+          ? reply({
+              settled: 1,
+              decision: "approved",
+              results: [
+                { kind: "action", id: id(1), settled: true, message: "" },
+                { kind: "action", id: id(2), settled: false, message: "Someone already decided this." },
+              ],
+            })
+          : undefined,
     });
-    expect(screen.getByTestId(`inbox-envelope-${PROPOSAL.id}`).textContent).toBe(
-      "agent@example.com → bob@example.com · introduction"
-    );
-    expect(screen.getByTestId(`inbox-references-${PROPOSAL.id}`).textContent).toBe(
-      "Claims: claim-1 · Evidence: ev-1, ev-2"
-    );
-    const detail = screen.getByTestId(`inbox-detail-${PROPOSAL.id}`);
-    expect(detail.textContent).toBe(body);
-    expect(detail.className).not.toContain("line-clamp");
-    expect(screen.queryByTestId(`inbox-detail-toggle-${PROPOSAL.id}`)).toBeNull();
-  });
-
-  it("names no envelope for a proposal that carries none", () => {
-    renderView({ items: [PROPOSAL] });
-    expect(screen.queryByTestId(`inbox-envelope-${PROPOSAL.id}`)).toBeNull();
-  });
-
-  it("offers a proposal no note, because the ledger does not keep one", () => {
-    renderView({ items: [PROPOSAL] });
-    expect(screen.queryByTestId(`inbox-note-${PROPOSAL.id}`)).toBeNull();
-  });
-
-  it("approves with the note beside the button", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({ settled: true, message: null });
-    renderView({ onAnswer });
-    fireEvent.change(screen.getByTestId(`inbox-note-${APPROVAL.id}`), {
-      target: { value: "Figures check out." },
+    await select(1);
+    await select(2);
+    expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
+    fireEvent.click(screen.getByTestId("group-review"));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Text of Note 1")).toBeInTheDocument();
+    expect(calls.some((c) => c.path === "/decisions/group")).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve 2" }));
+    expect(await within(dialog).findByText("Someone already decided this.")).toBeInTheDocument();
+    expect(within(dialog).getByTestId("group-outcome")).toHaveTextContent("1 of 2 approved");
+    expect(calls.find((c) => c.path === "/decisions/group")!.body).toEqual({
+      groupKey: "action:acme.note",
+      ids: [id(1), id(2)],
+      approved: true,
     });
-    fireEvent.click(screen.getByTestId(`inbox-approve-${APPROVAL.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(APPROVAL.id, "workflow", {
-        approved: true,
-        note: "Figures check out.",
-      })
-    );
   });
 
-  it("sends no note at all when none was typed", async () => {
-    // The brief says the note goes only when the operator wrote one; an empty
-    // string is a note the operator did not write.
-    const onAnswer = vi.fn().mockResolvedValue({ settled: true, message: null });
-    renderView({ onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-reject-${APPROVAL.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(APPROVAL.id, "workflow", { approved: false })
-    );
-  });
-
-  it("ignores a note of nothing but spaces", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({ settled: true, message: null });
-    renderView({ onAnswer });
-    fireEvent.change(screen.getByTestId(`inbox-note-${APPROVAL.id}`), {
-      target: { value: "   " },
+  it("decides only what the preview said it could", async () => {
+    const { calls } = show(many, {
+      on: (c) =>
+        c.path === "/decisions/group/preview"
+          ? reply({
+              items: [
+                { kind: "action", id: id(1), ok: true, message: "", title: "Note 1", detail: "", envelope: {} },
+                { kind: "action", id: id(2), ok: false, message: "This expired.", title: "Note 2", detail: "", envelope: {} },
+              ],
+            })
+          : undefined,
     });
-    fireEvent.click(screen.getByTestId(`inbox-approve-${APPROVAL.id}`));
-    await waitFor(() =>
-      expect(onAnswer).toHaveBeenCalledWith(APPROVAL.id, "workflow", { approved: true })
-    );
+    await select(1);
+    await select(2);
+    fireEvent.click(screen.getByTestId("group-review"));
+    fireEvent.click(await screen.findByRole("button", { name: "Reject 1" }));
+    await screen.findByTestId("group-outcome");
+    expect(calls.find((c) => c.path === "/decisions/group")!.body).toMatchObject({ ids: [id(1)], approved: false });
+  });
+});
+
+describe("layout and keyboard", () => {
+  it("puts the panel beside the list only while the list keeps 560px", async () => {
+    show([decision(1), decision(2)]);
+    fireEvent.click(await row(1));
+    await screen.findByTestId("decision-detail");
+    expect(screen.getByTestId("inbox-view")).toHaveAttribute("data-detail", "beside");
+    expect(screen.queryByTestId("decision-back")).toBeNull();
+    width = 900;
+    act(() => resized.forEach((tell) => tell()));
+    expect(screen.getByTestId("inbox-view")).toHaveAttribute("data-detail", "covering");
+    expect(screen.getByTestId("inbox-list")).toHaveAttribute("inert");
   });
 
-  it("shows the card as in flight while the answer is on the wire", async () => {
-    let release: (value: { settled: boolean; message: string | null }) => void = () => {};
-    const onAnswer = vi.fn(
-      () =>
-        new Promise<{ settled: boolean; message: string | null }>((resolve) => {
-          release = resolve;
-        })
-    );
-    renderView({ onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-option-${QUESTION.id}-0`));
-
-    expect(await screen.findByTestId(`inbox-pending-${QUESTION.id}`)).toBeInTheDocument();
-    expect(screen.getByTestId(`inbox-send-${QUESTION.id}`)).toBeDisabled();
-
-    release({ settled: true, message: null });
-    await waitFor(() =>
-      expect(screen.queryByTestId(`inbox-pending-${QUESTION.id}`)).toBeNull()
-    );
+  it("comes Back to the same scroll, filters and selection", async () => {
+    width = 390;
+    show([decision(1, { groupable: true }), decision(2, { groupable: true }), task(3)]);
+    await row(1);
+    fireEvent.change(screen.getByLabelText("Group"), { target: { value: "action:acme.note" } });
+    await waitFor(() => expect(rows()).toEqual([id(1), id(2)]));
+    fireEvent.click(screen.getByTestId(`decision-select-${id(1)}`));
+    const list = screen.getByTestId("inbox-list");
+    list.scrollTop = 240;
+    fireEvent.click(await row(2));
+    fireEvent.click(await screen.findByTestId("decision-back"));
+    expect(screen.queryByTestId("decision-detail")).toBeNull();
+    expect(screen.getByTestId("inbox-list")).toBe(list);
+    expect(list.scrollTop).toBe(240);
+    expect(list).not.toHaveAttribute("inert");
+    expect(screen.getByLabelText("Group")).toHaveValue("action:acme.note");
+    expect(screen.getByTestId(`decision-select-${id(1)}`)).toBeChecked();
+    expect(await row(2)).toHaveFocus();
   });
 
-  it("renders the server's own message when it did not settle", async () => {
-    const onAnswer = vi.fn().mockResolvedValue({
-      settled: false,
-      message: "Already answered — nothing changed.",
+  it("moves with the arrows, opens with Enter and closes with Escape", async () => {
+    show([decision(1), decision(2), decision(3)]);
+    const first = await row(1);
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(await row(2)).toHaveFocus();
+    fireEvent.keyDown(await row(2), { key: "End" });
+    expect(await row(3)).toHaveFocus();
+    fireEvent.click(await row(3)); // what Enter does on a button
+    const detail = await screen.findByTestId("decision-detail");
+    fireEvent.keyDown(detail, { key: "Escape" });
+    expect(screen.queryByTestId("decision-detail")).toBeNull();
+    expect(await row(3)).toHaveFocus();
+  });
+});
+
+describe("the address", () => {
+  it("names the open item, and does not carry it to another page", async () => {
+    const { rerender } = show([decision(1)]);
+    fireEvent.click(await row(1));
+    expect(new URLSearchParams(window.location.search).get("item")).toBe(`action:${id(1)}`);
+    window.history.replaceState(null, "", `/?v=work&item=action:${id(1)}`);
+    rerender(<InboxView visible={false} />);
+    expect(window.location.search).toBe("?v=work");
+  });
+});
+
+describe("the daily summary", () => {
+  it("is off until the reader asks for it, in their own time zone", async () => {
+    const { calls } = show([]);
+    const box = await screen.findByRole("checkbox", { name: "Send me a daily summary" });
+    expect(box).not.toBeChecked();
+    fireEvent.click(box);
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({
+      dailySummary: true,
+      hour: 8,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
-    renderView({ onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-option-${QUESTION.id}-0`));
-    expect((await screen.findByTestId(`inbox-message-${QUESTION.id}`)).textContent).toBe(
-      "Already answered — nothing changed."
-    );
-  });
-
-  it("renders a refusal's detail rather than a generic apology", async () => {
-    const onAnswer = vi
-      .fn()
-      .mockResolvedValue({ settled: false, message: "workflow ids are UUIDs" });
-    renderView({ onAnswer });
-    fireEvent.click(screen.getByTestId(`inbox-approve-${APPROVAL.id}`));
-    expect((await screen.findByTestId(`inbox-message-${APPROVAL.id}`)).textContent).toBe(
-      "workflow ids are UUIDs"
-    );
-  });
-
-  it("never asks a browser dialog to confirm anything", () => {
-    const confirmSpy = vi.spyOn(window, "confirm");
-    renderView();
-    fireEvent.click(screen.getByTestId(`inbox-reject-${APPROVAL.id}`));
-    expect(confirmSpy).not.toHaveBeenCalled();
-    confirmSpy.mockRestore();
-  });
-
-  it("gives a non-operator the list with no controls and a reason", () => {
-    renderView({ role: "viewer" });
-    expect(screen.getByTestId(`inbox-card-${QUESTION.id}`)).toBeInTheDocument();
-    expect(screen.queryByTestId(`inbox-option-${QUESTION.id}-0`)).toBeNull();
-    expect(screen.queryByTestId(`inbox-send-${QUESTION.id}`)).toBeNull();
-    expect(screen.queryByTestId(`inbox-approve-${APPROVAL.id}`)).toBeNull();
-    expect(screen.getByTestId("inbox-readonly").textContent).toMatch(/operator/i);
-  });
-
-  it("decides nothing while the session is still resolving", () => {
-    renderView({ role: undefined, roleLoading: true });
-    expect(screen.queryByTestId("inbox-readonly")).toBeNull();
-    expect(screen.getByTestId(`inbox-send-${QUESTION.id}`)).toBeInTheDocument();
-  });
-
-  it("says the listing is the operator's when the bridge refuses a member", () => {
-    renderView({ items: [], refusedAsNonOperator: true, role: "viewer" });
-    expect(screen.getByTestId("inbox-restricted").textContent).toMatch(/operator/i);
-    expect(screen.queryByTestId("inbox-empty")).toBeNull();
-  });
-
-  it("says nothing is waiting, and where review tasks still live", () => {
-    renderView({ items: [] });
-    const empty = screen.getByTestId("inbox-empty");
-    expect(empty.textContent).toMatch(/Nothing is waiting on you\./);
-    expect(empty.textContent).toMatch(/Tasks/);
-  });
-
-  it("shows a loading state before the first answer arrives", () => {
-    renderView({ items: [], isLoading: true });
-    expect(screen.getByTestId("inbox-loading")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-empty")).toBeNull();
-  });
-
-  it("shows a failed listing with a way to try again", () => {
-    const onRefresh = vi.fn();
-    renderView({ items: [], error: "the engine is down", onRefresh });
-    expect(screen.getByTestId("inbox-error").textContent).toContain("the engine is down");
-    fireEvent.click(screen.getByTestId("inbox-retry"));
-    expect(onRefresh).toHaveBeenCalled();
-  });
-
-  it("refreshes on demand", () => {
-    const onRefresh = vi.fn();
-    renderView({ onRefresh });
-    fireEvent.click(screen.getByTestId("inbox-refresh"));
-    expect(onRefresh).toHaveBeenCalled();
-  });
-
-  it("is hidden rather than unmounted when another view is on screen", () => {
-    renderView({ visible: false });
-    expect(screen.getByTestId("inbox-view")).toHaveStyle({ display: "none" });
   });
 });

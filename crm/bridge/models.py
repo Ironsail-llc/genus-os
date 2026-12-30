@@ -327,6 +327,9 @@ class AnswerQuestionRequest(BaseModel):
     answer: str
     advanceTo: str | None = None
     channel: str = "helm"
+    #: Refuse (422) when the task no longer waits on a person, so a second
+    #: answer to the same question changes nothing.
+    onlyIfWaiting: bool = False
 
 
 # ─── Notifications ──────────────────────────────────────────────────────

@@ -1,10 +1,11 @@
 "use client";
 
 import { ArrowUpRight, Bell } from "lucide-react";
+import { DailySummary } from "./daily-summary";
 import { Button } from "@/components/ui/button";
-import { useMyNotifications } from "@/hooks/use-inbox";
+import { useMyNotifications } from "@/hooks/use-my-notifications";
 import { absoluteTime, relativeTime } from "@/lib/inbox/pending";
-import { roomOfNotification, type InboxNotification } from "@/lib/inbox/notifications";
+import { linkOfNotification, roomOfNotification, type InboxNotification } from "@/lib/inbox/notifications";
 import { ROOM_LABEL } from "@/lib/rooms/labels";
 import { isPlainClick, navigateTo } from "@/lib/rooms/navigate";
 import { roomLink } from "@/lib/rooms/room-id";
@@ -26,6 +27,7 @@ export function InboxNotifications({ visible }: { visible: boolean }) {
         <Bell className="size-3.5" aria-hidden />
         Notifications
       </h2>
+      <DailySummary visible={visible} />
       {error ? (
         <p className="text-xs text-muted-foreground" data-testid="inbox-notifications-error">
           Your notifications could not be read ({error.status || "no answer"}).
@@ -49,6 +51,7 @@ export function InboxNotifications({ visible }: { visible: boolean }) {
 
 function NotificationRow({ note, onRead }: { note: InboxNotification; onRead: () => void }) {
   const roomId = roomOfNotification(note);
+  const link = roomId ? null : linkOfNotification(note);
   const unread = !note.readAt;
   const when = relativeTime(note.createdAt);
   return (
@@ -65,7 +68,7 @@ function NotificationRow({ note, onRead }: { note: InboxNotification; onRead: ()
         <p className={`text-sm wrap-anywhere ${unread ? "font-medium text-foreground" : "text-foreground/80"}`}>
           {note.subject || "Notification"}
         </p>
-        {note.body && <p className="mt-0.5 text-xs text-muted-foreground wrap-anywhere">{note.body}</p>}
+        {note.body && <p className="mt-0.5 whitespace-pre-line text-xs text-muted-foreground wrap-anywhere">{note.body}</p>}
         {when && (
           <p className="mt-0.5 text-[11px] text-muted-foreground" title={absoluteTime(note.createdAt)}>
             {when}
@@ -85,6 +88,21 @@ function NotificationRow({ note, onRead }: { note: InboxNotification; onRead: ()
             data-testid={`inbox-notification-open-${note.id}`}
           >
             Open {ROOM_LABEL.singular}
+            <ArrowUpRight className="size-3" aria-hidden />
+          </a>
+        )}
+        {link && (
+          <a
+            href={link}
+            onClick={(event) => {
+              if (!isPlainClick(event)) return;
+              event.preventDefault();
+              navigateTo(link);
+            }}
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-xs text-foreground transition-colors hover:bg-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            data-testid={`inbox-notification-link-${note.id}`}
+          >
+            Open
             <ArrowUpRight className="size-3" aria-hidden />
           </a>
         )}

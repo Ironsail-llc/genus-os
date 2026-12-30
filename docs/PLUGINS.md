@@ -355,12 +355,48 @@ async def acme_execute_action(args, ctx=None):
   Ship a scheduled sweep calling `claim_action(kind=...)` as well: the event
   is best effort and reaches one engine.
 
+### Practice mode
+
+To let people watch what your plugin would do before it does anything, propose
+in practice mode. Wrap the proposal in an envelope and set `mode` to
+`"observe"`:
+
+```python
+ops.propose(
+    "acme-plugin.act",
+    key,
+    {
+        "plugin": "acme-plugin",          # required: a non-empty name
+        "mode": "observe",                # required: exactly this string
+        "payload": {"title": "..."},      # required: what you would have proposed
+        "kind": "acme-plugin.note",       # optional: names the group in the Inbox
+        "rationale": "Why the rule chose this",   # optional: shown beside it
+    },
+    proposed_by=PLUGIN_NAME,
+)
+```
+
+Those three keys are the whole rule, and any other key is yours. The platform
+then lists the proposal under **Practice** in the Inbox, to read only. It is not
+counted, nobody is reminded, and no person can approve it. With any other
+`mode`, or without the envelope, the proposal is a decision like every other.
+Put a `title`, `summary` or `subject` in the inner payload: the Inbox shows the
+first one it finds as the item's title.
+
+### Reviewing several together, and proposing again
+
+Pass `groupable=True` when it is safe for a person to read several of these
+drafts and decide them at once. Never pass it for something that reaches a
+person outside. Pass `renewable=True` when the same payload would still be right
+after it expired, so the Inbox may offer **Propose again**. Both are off unless
+you say so. See [Decisions in the Inbox](DECISIONS.md).
+
 Everything a plugin needs is a method on `Operations`, so it never writes SQL
 against `operation_actions` or `operation_audit` itself:
 
 | Method | Does |
 |---|---|
-| `propose(kind, key, payload, proposed_by=...)` | Creates an immutable draft, idempotent on `kind` + `key` |
+| `propose(kind, key, payload, proposed_by=..., groupable=False, renewable=False)` | Creates an immutable draft, idempotent on `kind` + `key` |
 | `decide(action_id, approved, actor)` | Approves or rejects; `policy:<plugin>:<version>` for your own drafts |
 | `get_action(action_id)` | One row, or `None` |
 | `list_actions(kinds=None, status=None, proposed_by=None, limit=100)` | Rows, newest first; `limit` is 1–1000 |

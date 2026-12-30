@@ -219,7 +219,8 @@ def decide_approval(
     second operator, a double-tap on a Telegram button, or a retried tool
     call all return False and change nothing. Returning False is not an
     error — it means "already decided", which callers should report rather
-    than treat as a failure.
+    than treat as a failure. A question past its deadline is also False, even
+    before the driver has stamped it expired: nothing is approved late.
     """
     from robothor.db.connection import get_connection
 
@@ -228,7 +229,8 @@ def decide_approval(
         cur.execute(
             """UPDATE workflow_approvals
                   SET status = %s, decided_by = %s, decided_at = NOW(), decision_note = %s
-                WHERE run_id = %s AND step_id = %s AND tenant_id = %s AND status = 'pending'""",
+                WHERE run_id = %s AND step_id = %s AND tenant_id = %s AND status = 'pending'
+                  AND expires_at > NOW()""",
             (
                 decision.value,
                 decided_by,
@@ -275,7 +277,7 @@ def decide_approval_by_id(
         cur.execute(
             """UPDATE workflow_approvals
                   SET status = %s, decided_by = %s, decided_at = NOW(), decision_note = %s
-                WHERE id = %s AND tenant_id = %s AND status = 'pending'""",
+                WHERE id = %s AND tenant_id = %s AND status = 'pending' AND expires_at > NOW()""",
             (decision.value, decided_by, note, approval_id, tenant_id or DEFAULT_TENANT),
         )
         settled = bool(cur.rowcount > 0)

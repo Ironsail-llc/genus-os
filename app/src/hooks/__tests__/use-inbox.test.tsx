@@ -83,6 +83,20 @@ describe("useInbox", () => {
     expect(result.current.isLoading).toBe(false);
   });
 
+  it("badges everything that waits, tasks included, when the route says so", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ count: 2, waiting: 7, pending: [QUESTION, APPROVAL] }));
+    const { result } = renderHook(() => useInbox({ active: false }));
+    await waitFor(() => expect(result.current.count).toBe(7));
+    expect(result.current.unrenderable).toBe(0);
+  });
+
+  it("reads again when the Inbox says a decision was made", async () => {
+    renderHook(() => useInbox({ active: false }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    act(() => void window.dispatchEvent(new Event("genus:decisions-changed")));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  });
+
   it("lists proposed actions in review alongside approvals and questions", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ count: 3, pending: [QUESTION, APPROVAL, PROPOSAL] }));
     const { result } = renderHook(() => useInbox({ active: true }));

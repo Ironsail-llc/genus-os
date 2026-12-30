@@ -37,6 +37,20 @@ MUTATION_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 # Exact method/path pairs are intentional: a prefix would exempt neighboring
 # routes that BridgeMiddleware's is_instantly_webhook() matcher does not exempt.
 EXACT_JUSTIFIED_WITHOUT_OPERATOR_GATE = {
+    ("PUT", "/api/decisions/settings"): (
+        "The caller's own daily summary: the row's user id is the verified session's, never "
+        "a parameter, and _any_reader() admits only the tenant's operators and members. "
+        "test_decisions_router.py proves one person's change leaves another's alone."
+    ),
+    **{
+        ("POST", f"/api/decisions/item/{{kind}}/{{item_id}}/{verb}"): (
+            "_actor_for() calls require_tenant_operator for an operator; anybody else must be "
+            "a member of the tenant and the item one of their OWN expired actions "
+            "(robothor.rooms.approvals), else 404. Neither route approves or sends anything. "
+            "test_decisions_router.py covers the member and cross-tenant refusals."
+        )
+        for verb in ("dismiss", "renew")
+    },
     ("POST", "/api/integrations/instantly/{tenant_id}/webhook"): (
         "BridgeMiddleware delegates this exact POST to ingestion.webhook(), which "
         "compares the Authorization bearer header with the selected tenant's vault "
