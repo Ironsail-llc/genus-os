@@ -104,6 +104,28 @@ CREATE TABLE IF NOT EXISTS room_review_views (
 CREATE INDEX IF NOT EXISTS idx_room_review_views_room
     ON room_review_views (tenant_id, room_id, shared, created_by);
 
+CREATE TABLE IF NOT EXISTS room_review_suggested_views (
+    tenant_id      TEXT NOT NULL,
+    room_id        UUID NOT NULL REFERENCES rooms (id) ON DELETE CASCADE,
+    user_id        UUID NOT NULL,
+    filters        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sort           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    search         TEXT NOT NULL DEFAULT '',
+    select_item_id UUID,
+    label          TEXT NOT NULL DEFAULT '',
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, room_id, user_id)
+);
+
+ALTER TABLE room_review_suggested_views ENABLE ROW LEVEL SECURITY;
+ALTER TABLE room_review_suggested_views FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON room_review_suggested_views;
+CREATE POLICY tenant_isolation ON room_review_suggested_views
+    USING (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (current_setting('app.tenant_id', true) IS NULL OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true));
+
 ALTER TABLE room_review_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE room_review_items FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON room_review_items;

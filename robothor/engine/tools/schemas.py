@@ -2559,19 +2559,19 @@ _ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
     "room_create": _room_tool(
         "room_create",
         "Create a workspace (shown to people as a Workspace) for the person you are talking "
-        "to: kind 'report' (a scheduled report with editions) or 'agent' (another "
-        "conversation with an agent). BEFORE calling, restate the title, the period each "
-        "run covers, the schedule and time zone, the data sources the instructions use "
-        "and who it will be shared with, and get a yes. The person becomes its assigned "
-        "owner and scheduled runs use their permissions. For a scheduled report a person "
-        "will read, use this rather than register_user_cron, which re-runs you with a "
-        "prompt and has no workspace, sharing or editions. Without a schedule it exists unscheduled; tell them how to "
-        "add one." + _ROOM_LINK_RULE,
+        "to: kind 'report' (a scheduled report with editions), 'agent' (another conversation "
+        "with an agent), or 'review' (a structured review list with review_schema). BEFORE "
+        "calling, restate the title, the period each run covers, the schedule and time zone, "
+        "the data sources the instructions use and who it will be shared with, and get a yes. "
+        "The person becomes its assigned owner and scheduled runs use their permissions. For "
+        "a scheduled report a person will read, use this rather than register_user_cron, "
+        "which re-runs you with a prompt and has no workspace, sharing or editions. Without a "
+        "schedule it exists unscheduled; tell them how to add one." + _ROOM_LINK_RULE,
         {
             "kind": {
                 "type": "string",
-                "enum": ["report", "agent"],
-                "description": "report or agent",
+                "enum": ["report", "agent", "review"],
+                "description": "report, agent, or review",
             },
             "title": {"type": "string", "description": "Short title"},
             "instructions": {
@@ -2588,6 +2588,14 @@ _ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "enum": ["day", "week", "month", "custom"],
                 "description": "The period an edition covers",
+            },
+            "review_schema": {
+                "type": "object",
+                "description": "Required for kind='review': columns, statuses, editable_fields, and actions",
+            },
+            "default_action_expiry_seconds": {
+                "type": "integer",
+                "description": "Optional approval expiry in seconds for kind='review' (300..604800; default 172800)",
             },
             "share_with": {
                 "type": "array",
@@ -3018,6 +3026,10 @@ _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "subject": {"type": "string", "description": "One line"},
             "body": {"type": "string", "description": "Plain text"},
+            "expires_seconds": {
+                "type": "integer",
+                "description": "Optional approval expiry in seconds (300..604800; defaults to workspace setting or 24h)",
+            },
         },
         ["to", "subject", "body"],
     ),
@@ -3102,7 +3114,20 @@ _ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
             "priority_score": {"type": "number"},
             "fields": {"type": "object"},
             "suggested_fields": {"type": "object"},
-            "sections": {"type": "array", "items": {"type": "object"}},
+            "sections": {
+                "type": "array",
+                "description": (
+                    "Structured display sections. Supported kinds: "
+                    "summary {kind, title?, text}, "
+                    "markdown {kind, title?, content}, "
+                    "reasons {kind, title?, items: string[]}, "
+                    "evidence_links {kind, title?, links: [{label, url, note?}]}, "
+                    "metrics {kind, title?, items: [{label, value, note?}]}, "
+                    "key_value {kind, title?, rows: [{label, value}]}, "
+                    "draft_email {kind, title?, body, from?, reply_to?, to?, subject?}"
+                ),
+                "items": {"type": "object"},
+            },
             "crm_person_id": {"type": "string"},
             "crm_company_id": {"type": "string"},
             "operation_action_id": {"type": "string"},

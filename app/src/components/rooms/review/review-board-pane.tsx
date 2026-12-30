@@ -32,19 +32,25 @@ export function ReviewBoardPane({
   onToggleCheck,
 }: ReviewBoardPaneProps) {
   const previewCols = schema.columns.filter((c) => c.default_visible !== false).slice(0, 2);
+  const knownIds = new Set(schema.statuses.map((s) => s.id));
   const grouped = new Map<string, ReviewItem[]>();
   for (const status of schema.statuses) {
     grouped.set(status.id, []);
   }
+  const otherItems: ReviewItem[] = [];
   for (const item of items) {
-    const bucket = grouped.get(item.status);
-    if (bucket) {
-      bucket.push(item);
+    if (knownIds.has(item.status)) {
+      grouped.get(item.status)!.push(item);
     } else {
-      const other = grouped.get(item.status) ?? [];
-      other.push(item);
-      grouped.set(item.status, other);
+      otherItems.push(item);
     }
+  }
+  const columns =
+    otherItems.length > 0
+      ? [...schema.statuses, { id: "__other__", label: "Other", needs_decision: true }]
+      : schema.statuses;
+  if (otherItems.length > 0) {
+    grouped.set("__other__", otherItems);
   }
 
   return (
@@ -52,7 +58,7 @@ export function ReviewBoardPane({
       className="flex h-full min-h-0 flex-1 gap-3 overflow-x-auto bg-muted/15 p-3"
       data-testid="review-board-pane"
     >
-      {schema.statuses.map((status) => {
+      {columns.map((status) => {
         const colItems = grouped.get(status.id) ?? [];
         return (
           <section

@@ -40,22 +40,30 @@ __all__ = [
     "ALLOWED_EDITABLE_TYPES",
     "ALLOWED_FILTER_OPS",
     "ALLOWED_SECTION_KINDS",
+    "DEFAULT_ACTION_EXPIRY_SECONDS",
     "MAX_ACTION_EXPIRY_SECONDS",
     "MAX_BULK_DECIDE_ITEMS",
     "MIN_ACTION_EXPIRY_SECONDS",
     "ReviewItem",
     "ReviewView",
+    "action_expiry_seconds",
     "apply_query",
     "bulk_decide_items",
+    "clear_suggested_view",
     "create_view",
     "decide_item",
     "decision_json",
     "delete_view",
     "get_item",
+    "get_linked_action",
+    "get_suggested_view",
     "inbox_summaries",
     "item_json",
     "list_items",
     "list_views",
+    "review_linked_action_ids",
+    "review_room_ids",
+    "set_suggested_view",
     "update_view",
     "upsert_item",
     "validate_action_expiry",
@@ -74,12 +82,14 @@ ALLOWED_SECTION_KINDS = frozenset(
 )
 ALLOWED_FILTER_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "in", "contains", "is_null"})
 MIN_ACTION_EXPIRY_SECONDS = 300
+DEFAULT_ACTION_EXPIRY_SECONDS = 172800  # 48 hours
 MAX_ACTION_EXPIRY_SECONDS = 604800  # 7 days
 MAX_BULK_DECIDE_ITEMS = 100
 
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,79}$")
 _OPERATOR_ROLES = frozenset({"owner", "admin"})
+_UNSET: Any = object()
 
 
 @dataclass(frozen=True)
@@ -332,8 +342,17 @@ def validate_review_schema(schema: Any) -> dict[str, Any]:
     }
 
 
+def _is_safe_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    u = value.strip()
+    return u.startswith(("https://", "http://", "/"))
+
+
 def validate_sections(sections: Any) -> list[dict[str, Any]]:
-    """Validate structured display sections; refuses arbitrary HTML/scripts."""
+    """Validate structured display sections and each kind's required shape;
+    refuses arbitrary HTML/scripts and malformed section payloads that could
+    break UI rendering."""
     if sections is None:
         return []
     if not isinstance(sections, list):
@@ -345,7 +364,111 @@ def validate_sections(sections: Any) -> list[dict[str, Any]]:
         kind = str(sec.get("kind") or "").strip()
         if kind not in ALLOWED_SECTION_KINDS:
             raise ValueError(f"section {idx} has unsupported kind {kind!r}")
-        out.append(dict(sec))
+        title = sec.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError(f"section {idx} title must be a string")
+        clean: dict[str, Any] = {"kind": kind}
+        if title is not None:
+            clean["title"] = title
+        if kind == "summary":
+            text = sec.get("text")
+            if not isinstance(text, str):
+                raise ValueError(f"section {idx} (summary) requires string 'text'")
+            clean["text"] = text
+        elif kind == "markdown":
+            content = sec.get("content")
+            if not isinstance(content, str):
+                raise ValueError(f"section {idx} (markdown) requires string 'content'")
+            clean["content"] = content
+        elif kind == "reasons":
+            items = sec.get("items")
+            if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+                raise ValueError(f"section {idx} (reasons) requires string list 'items'")
+            clean["items"] = list(items)
+        elif kind == "evidence_links":
+            links = sec.get("links")
+            if not isinstance(links, list):
+                raise ValueError(
+                    f"section {idx} (evidence_links) requires list 'links' of {{label, url}}"
+                )
+            clean_links: list[dict[str, Any]] = []
+            for li, link in enumerate(links):
+                if (
+                    not isinstance(link, Mapping)
+                    or not isinstance(link.get("label"), str)
+                    or not _is_safe_url(link.get("url"))
+                ):
+                    raise ValueError(
+                        f"section {idx} (evidence_links) link {li} requires string 'label' "
+                        "and http(s) or relative 'url'"
+                    )
+                entry: dict[str, Any] = {
+                    "label": link["label"],
+                    "url": str(link["url"]).strip(),
+                }
+                if isinstance(link.get("note"), str):
+                    entry["note"] = link["note"]
+                clean_links.append(entry)
+            clean["links"] = clean_links
+        elif kind == "metrics":
+            items = sec.get("items")
+            if not isinstance(items, list):
+                raise ValueError(
+                    f"section {idx} (metrics) requires list 'items' of {{label, value}}"
+                )
+            clean_metrics: list[dict[str, Any]] = []
+            for mi, item in enumerate(items):
+                if (
+                    not isinstance(item, Mapping)
+                    or not isinstance(item.get("label"), str)
+                    or item.get("value") is None
+                    or isinstance(item.get("value"), (dict, list))
+                ):
+                    raise ValueError(
+                        f"section {idx} (metrics) item {mi} requires string 'label' and scalar 'value'"
+                    )
+                entry = {"label": item["label"], "value": str(item["value"])}
+                if isinstance(item.get("note"), str):
+                    entry["note"] = item["note"]
+                clean_metrics.append(entry)
+            clean["items"] = clean_metrics
+        elif kind == "key_value":
+            rows = sec.get("rows")
+            if not isinstance(rows, list):
+                raise ValueError(
+                    f"section {idx} (key_value) requires list 'rows' of {{label, value}}"
+                )
+            clean_rows: list[dict[str, Any]] = []
+            for ri, row in enumerate(rows):
+                if (
+                    not isinstance(row, Mapping)
+                    or not isinstance(row.get("label"), str)
+                    or row.get("value") is None
+                    or isinstance(row.get("value"), (dict, list))
+                ):
+                    raise ValueError(
+                        f"section {idx} (key_value) row {ri} requires string 'label' and scalar 'value'"
+                    )
+                clean_rows.append({"label": row["label"], "value": str(row["value"])})
+            clean["rows"] = clean_rows
+        elif kind == "draft_email":
+            body = sec.get("body")
+            if not isinstance(body, str):
+                raise ValueError(f"section {idx} (draft_email) requires string 'body'")
+            clean["body"] = body
+            for opt_str in ("from", "reply_to", "subject", "expires_at"):
+                if sec.get(opt_str) is not None:
+                    if not isinstance(sec[opt_str], str):
+                        raise ValueError(
+                            f"section {idx} (draft_email) '{opt_str}' must be a string"
+                        )
+                    clean[opt_str] = sec[opt_str]
+            if sec.get("to") is not None:
+                to_val = sec["to"]
+                if not isinstance(to_val, list) or not all(isinstance(x, str) for x in to_val):
+                    raise ValueError(f"section {idx} (draft_email) 'to' must be a list of strings")
+                clean["to"] = list(to_val)
+        out.append(clean)
     return out
 
 
@@ -600,55 +723,100 @@ def _list_room_items(tenant_id: str, room_id: str) -> list[ReviewItem]:
         return [_row_to_item(r) for r in cur.fetchall()]
 
 
-def _save_item(item: ReviewItem) -> ReviewItem:
+def _save_item(item: ReviewItem, *, expected_rev: int | None = None) -> ReviewItem:
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(
-            """INSERT INTO room_review_items
-               (tenant_id, id, room_id, external_key, item_kind, title, subtitle, status,
-                needs_decision, priority_score, fields, suggested_fields, sections,
-                crm_person_id, crm_company_id, operation_action_id, rev, decided_by, decided_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (tenant_id, id) DO UPDATE SET
-                 title = EXCLUDED.title,
-                 subtitle = EXCLUDED.subtitle,
-                 status = EXCLUDED.status,
-                 needs_decision = EXCLUDED.needs_decision,
-                 priority_score = EXCLUDED.priority_score,
-                 fields = EXCLUDED.fields,
-                 suggested_fields = EXCLUDED.suggested_fields,
-                 sections = EXCLUDED.sections,
-                 crm_person_id = EXCLUDED.crm_person_id,
-                 crm_company_id = EXCLUDED.crm_company_id,
-                 operation_action_id = EXCLUDED.operation_action_id,
-                 rev = EXCLUDED.rev,
-                 decided_by = EXCLUDED.decided_by,
-                 decided_at = EXCLUDED.decided_at,
-                 updated_at = now()
-               RETURNING *""",
-            (
-                item.tenant_id,
-                item.id,
-                item.room_id,
-                item.external_key,
-                item.item_kind,
-                item.title,
-                item.subtitle,
-                item.status,
-                item.needs_decision,
-                item.priority_score,
-                Json(item.fields),
-                Json(item.suggested_fields),
-                Json(item.sections),
-                item.crm_person_id,
-                item.crm_company_id,
-                item.operation_action_id,
-                item.rev,
-                item.decided_by,
-                item.decided_at,
-            ),
-        )
-        saved = _row_to_item(cur.fetchone())
+        if expected_rev is not None:
+            cur.execute(
+                """UPDATE room_review_items SET
+                     title = %s,
+                     subtitle = %s,
+                     status = %s,
+                     needs_decision = %s,
+                     priority_score = %s,
+                     fields = %s,
+                     suggested_fields = %s,
+                     sections = %s,
+                     crm_person_id = %s,
+                     crm_company_id = %s,
+                     operation_action_id = %s,
+                     rev = %s,
+                     decided_by = %s,
+                     decided_at = %s,
+                     updated_at = now()
+                   WHERE tenant_id = %s AND id = %s AND rev = %s
+                   RETURNING *""",
+                (
+                    item.title,
+                    item.subtitle,
+                    item.status,
+                    item.needs_decision,
+                    item.priority_score,
+                    Json(item.fields),
+                    Json(item.suggested_fields),
+                    Json(item.sections),
+                    item.crm_person_id,
+                    item.crm_company_id,
+                    item.operation_action_id,
+                    item.rev,
+                    item.decided_by,
+                    item.decided_at,
+                    item.tenant_id,
+                    item.id,
+                    expected_rev,
+                ),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise RevisionConflict(expected_rev)
+            saved = _row_to_item(row)
+        else:
+            cur.execute(
+                """INSERT INTO room_review_items
+                   (tenant_id, id, room_id, external_key, item_kind, title, subtitle, status,
+                    needs_decision, priority_score, fields, suggested_fields, sections,
+                    crm_person_id, crm_company_id, operation_action_id, rev, decided_by, decided_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (tenant_id, id) DO UPDATE SET
+                     title = EXCLUDED.title,
+                     subtitle = EXCLUDED.subtitle,
+                     status = EXCLUDED.status,
+                     needs_decision = EXCLUDED.needs_decision,
+                     priority_score = EXCLUDED.priority_score,
+                     fields = EXCLUDED.fields,
+                     suggested_fields = EXCLUDED.suggested_fields,
+                     sections = EXCLUDED.sections,
+                     crm_person_id = EXCLUDED.crm_person_id,
+                     crm_company_id = EXCLUDED.crm_company_id,
+                     operation_action_id = EXCLUDED.operation_action_id,
+                     rev = EXCLUDED.rev,
+                     decided_by = EXCLUDED.decided_by,
+                     decided_at = EXCLUDED.decided_at,
+                     updated_at = now()
+                   RETURNING *""",
+                (
+                    item.tenant_id,
+                    item.id,
+                    item.room_id,
+                    item.external_key,
+                    item.item_kind,
+                    item.title,
+                    item.subtitle,
+                    item.status,
+                    item.needs_decision,
+                    item.priority_score,
+                    Json(item.fields),
+                    Json(item.suggested_fields),
+                    Json(item.sections),
+                    item.crm_person_id,
+                    item.crm_company_id,
+                    item.operation_action_id,
+                    item.rev,
+                    item.decided_by,
+                    item.decided_at,
+                ),
+            )
+            saved = _row_to_item(cur.fetchone())
         conn.commit()
     return saved
 
@@ -663,58 +831,72 @@ def _record_decision(
     reason: str,
     field_changes: dict[str, Any],
     operation_action_id: str | None,
+    cur: Any = None,
 ) -> dict[str, Any]:
     decision_id = str(uuid.uuid4())
-    with get_connection() as conn:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(
-            """UPDATE room_review_items
-               SET status = %s, needs_decision = %s, fields = %s, rev = %s,
-                   decided_by = %s, decided_at = now(), updated_at = now()
-               WHERE tenant_id = %s AND id = %s AND rev = %s
-               RETURNING *""",
-            (
-                item.status,
-                item.needs_decision,
-                Json(item.fields),
-                item.rev,
-                decided_by,
-                item.tenant_id,
-                item.id,
-                item.rev - 1,
-            ),
-        )
-        if cur.fetchone() is None:
-            cur.execute(
-                "SELECT rev FROM room_review_items WHERE tenant_id = %s AND id = %s",
-                (item.tenant_id, item.id),
+    if cur is None:
+        with get_connection() as conn:
+            own_cur = conn.cursor(cursor_factory=RealDictCursor)
+            row = _record_decision(
+                item,
+                action_id=action_id,
+                from_status=from_status,
+                to_status=to_status,
+                decided_by=decided_by,
+                reason=reason,
+                field_changes=field_changes,
+                operation_action_id=operation_action_id,
+                cur=own_cur,
             )
-            current = cur.fetchone()
-            raise RevisionConflict(int(current["rev"]) if current else 0)
+            conn.commit()
+            return row
+
+    cur.execute(
+        """UPDATE room_review_items
+           SET status = %s, needs_decision = %s, fields = %s, rev = %s,
+               decided_by = %s, decided_at = now(), updated_at = now()
+           WHERE tenant_id = %s AND id = %s AND rev = %s
+           RETURNING *""",
+        (
+            item.status,
+            item.needs_decision,
+            Json(item.fields),
+            item.rev,
+            decided_by,
+            item.tenant_id,
+            item.id,
+            item.rev - 1,
+        ),
+    )
+    if cur.fetchone() is None:
         cur.execute(
-            """INSERT INTO room_review_decisions
-               (tenant_id, id, room_id, item_id, item_rev, action_id, from_status, to_status,
-                decided_by, reason, field_changes, operation_action_id)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-               RETURNING *""",
-            (
-                item.tenant_id,
-                decision_id,
-                item.room_id,
-                item.id,
-                item.rev,
-                action_id,
-                from_status,
-                to_status,
-                decided_by,
-                reason,
-                Json(field_changes),
-                operation_action_id,
-            ),
+            "SELECT rev FROM room_review_items WHERE tenant_id = %s AND id = %s",
+            (item.tenant_id, item.id),
         )
-        row = dict(cur.fetchone())
-        conn.commit()
-    return row
+        current = cur.fetchone()
+        raise RevisionConflict(int(current["rev"]) if current else 0)
+    cur.execute(
+        """INSERT INTO room_review_decisions
+           (tenant_id, id, room_id, item_id, item_rev, action_id, from_status, to_status,
+            decided_by, reason, field_changes, operation_action_id)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           RETURNING *""",
+        (
+            item.tenant_id,
+            decision_id,
+            item.room_id,
+            item.id,
+            item.rev,
+            action_id,
+            from_status,
+            to_status,
+            decided_by,
+            reason,
+            Json(field_changes),
+            operation_action_id,
+        ),
+    )
+    return dict(cur.fetchone())
 
 
 def _list_decisions(tenant_id: str, room_id: str, item_id: str) -> list[dict[str, Any]]:
@@ -729,6 +911,26 @@ def _list_decisions(tenant_id: str, room_id: str, item_id: str) -> list[dict[str
         return [dict(r) for r in cur.fetchall()]
 
 
+def _validate_linked_action(tenant_id: str, room_id: str, action_id: str) -> None:
+    """Require any linked ``operation_action_id`` to belong to this review workspace.
+
+    Prevents a prompt-injected or buggy agent from attaching an unrelated
+    tenant action (e.g. an admin action or another user's draft) to a shared
+    review item.
+    """
+    with get_connection(read_only=True) as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT room_id FROM operation_actions WHERE tenant_id = %s AND id = %s",
+            (tenant_id, action_id),
+        )
+        row = cur.fetchone()
+    if row is None or str(row.get("room_id") or "") != room_id:
+        raise ValueError(
+            "linked operation_action_id must exist in this tenant and belong to this review workspace"
+        )
+
+
 def _decide_linked_action(
     tenant_id: str,
     room_id: str,
@@ -736,13 +938,29 @@ def _decide_linked_action(
     action_id: str,
     approved: bool,
     actor_str: str,
-) -> None:
+    *,
+    cur: Any = None,
+) -> dict[str, Any] | None:
+    from robothor.operations.store import NotPermitted
+
     ops = Operations(tenant_id)
+    if cur is not None:
+        cur.execute(
+            "SELECT room_id FROM operation_actions WHERE tenant_id = %s AND id = %s FOR UPDATE",
+            (tenant_id, action_id),
+        )
+        bound_row = cur.fetchone()
+        if bound_row is None or str(bound_row.get("room_id") or "") != room_id:
+            raise NotPermitted(
+                "Linked action is not bound to this review workspace and cannot be decided here"
+            )
     if actor_str.startswith("member:"):
         member_uid = actor_str.partition(":")[2]
 
-        def _check_review_member(cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
-            cur.execute(
+        def _check_review_member(lock_cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
+            if str(row.get("room_id") or "") != room_id:
+                return None
+            lock_cur.execute(
                 "SELECT 1 FROM room_review_items i "
                 "JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id "
                 "JOIN room_members m ON m.tenant_id = r.tenant_id AND m.room_id = r.id "
@@ -752,34 +970,63 @@ def _decide_linked_action(
                 "AND m.user_id = %s",
                 (tenant_id, item_id, room_id, row["id"], member_uid),
             )
-            if cur.fetchone() is None:
+            if lock_cur.fetchone() is None:
                 return None
             return {"review_workspace": True, "room_id": room_id, "item_id": item_id}
 
-        ops.decide(
+        return ops.decide(
             action_id,
             approved,
             actor_str,
             member_check=_check_review_member,
             shared_workspace_member=True,
+            cur=cur,
+            announce=cur is None,
         )
-    else:
-        ops.decide(action_id, approved, actor_str)
+    return ops.decide(action_id, approved, actor_str, cur=cur, announce=cur is None)
 
 
-def _cancel_linked_action(tenant_id: str, action_id: str, reason: str, actor_str: str) -> None:
+def _cancel_linked_action(
+    tenant_id: str,
+    action_id: str,
+    reason: str,
+    actor_str: str,
+    *,
+    room_id: str | None = None,
+    item_id: str | None = None,
+    cur: Any = None,
+    for_decision: bool = False,
+) -> None:
+    from robothor.operations.store import NotPermitted
+
     ops = Operations(tenant_id)
-    row = ops.get_action(action_id)
+    if cur is not None:
+        cur.execute(
+            "SELECT status, proposed_by, room_id FROM operation_actions "
+            "WHERE tenant_id = %s AND id = %s FOR UPDATE",
+            (tenant_id, action_id),
+        )
+        row = cur.fetchone()
+    else:
+        row = ops.get_action(action_id)
     if row is None or row.get("status") not in {"review", "approved"}:
         return
+    if room_id is not None and str(row.get("room_id") or "") != room_id:
+        if for_decision:
+            raise NotPermitted(
+                "Linked action is not bound to this review workspace and cannot be cancelled here"
+            )
+        return
+    # For a review decision rejecting a still-pending draft, settle via Operations.decide(approved=False)
+    # so member authorization, room binding, and audit match the Approve path symmetrically.
+    if for_decision and row.get("status") == "review" and room_id and item_id:
+        _decide_linked_action(tenant_id, room_id, item_id, action_id, False, actor_str, cur=cur)
+        return
     proposed_by = row.get("proposed_by")
-    try:
-        if proposed_by:
-            ops.cancel_action(action_id, reason, proposed_by=proposed_by)
-        else:
-            ops.cancel_action(action_id, reason, actor=actor_str)
-    except Conflict:
-        logger.debug("linked action %s already settled before cancellation", action_id)
+    if proposed_by:
+        ops.cancel_action(action_id, reason, proposed_by=proposed_by, cur=cur, room_id=room_id)
+    else:
+        ops.cancel_action(action_id, reason, actor=actor_str, cur=cur, room_id=room_id)
 
 
 def _publish_event(stream: str, event_type: str, payload: dict[str, Any], tenant_id: str) -> None:
@@ -790,6 +1037,19 @@ def _publish_event(stream: str, event_type: str, payload: dict[str, Any], tenant
 
 
 # ─── public domain operations ────────────────────────────────────────────
+
+
+def action_expiry_seconds(room: Any) -> int:
+    """Default expiry (seconds) for pending actions proposed in a review room."""
+    settings = getattr(room, "settings", None) or {}
+    raw = settings.get("default_action_expiry_seconds")
+    if (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and MIN_ACTION_EXPIRY_SECONDS <= raw <= MAX_ACTION_EXPIRY_SECONDS
+    ):
+        return raw
+    return DEFAULT_ACTION_EXPIRY_SECONDS
 
 
 def _require_review_room(tenant_id: str, room_id: str) -> tuple[Any, dict[str, Any]]:
@@ -809,6 +1069,21 @@ def _status_needs_decision(schema: Mapping[str, Any], status: str) -> bool:
     raise ValueError(f"unknown review status {status!r}")
 
 
+def _default_initial_status(schema: Mapping[str, Any]) -> str:
+    for st in schema.get("statuses", ()):
+        if st.get("needs_decision"):
+            return str(st["id"])
+    return str(schema["statuses"][0]["id"])
+
+
+def _action_next_statuses(schema: Mapping[str, Any]) -> set[str]:
+    return {
+        str(a["next_status"])
+        for a in schema.get("actions", ())
+        if isinstance(a, Mapping) and a.get("next_status")
+    }
+
+
 def upsert_item(
     tenant_id: str,
     room_id: str,
@@ -816,21 +1091,27 @@ def upsert_item(
     external_key: str,
     title: str,
     subtitle: str = "",
-    status: str = "new",
+    status: str | None = None,
     priority_score: float | None = None,
     fields: Mapping[str, Any] | None = None,
     suggested_fields: Mapping[str, Any] | None = None,
     sections: list[dict[str, Any]] | None = None,
     crm_person_id: str | None = None,
     crm_company_id: str | None = None,
-    operation_action_id: str | None = None,
+    operation_action_id: str | None | Any = _UNSET,
     preserve_human_fields: bool = True,
+    allow_editable_fields: bool = False,
+    allow_terminal_status: bool = False,
 ) -> ReviewItem:
     """Create or refresh an item in a review workspace.
 
-    Preserves human-confirmed editable fields on refreshes so an automated
-    update never silently overwrites a human reviewer's ratings, bumps ``rev``,
-    and cancels any superseded ``operation_action_id``.
+    Preserves human-confirmed editable fields and already-recorded human
+    decisions across automated refreshes, refuses agent attempts to write
+    editable fields (unless ``allow_editable_fields=True``) or decision-only
+    statuses on undecided items, verifies any linked ``operation_action_id``
+    belongs to this review workspace, keeps an existing linked action when
+    ``operation_action_id`` is omitted, and uses an optimistic ``rev`` guard
+    with retry so refreshes never clobber concurrent human decisions.
     """
     if not isinstance(external_key, str) or not external_key.strip():
         raise ValueError("external_key is required")
@@ -838,73 +1119,133 @@ def upsert_item(
         raise ValueError("title is required")
 
     room, schema = _require_review_room(tenant_id, room_id)
-    needs_decision = _status_needs_decision(schema, status)
     clean_sections = validate_sections(sections)
     person_id = canonical_uuid(crm_person_id) if crm_person_id else None
     company_id = canonical_uuid(crm_company_id) if crm_company_id else None
-    action_id = canonical_uuid(operation_action_id) if operation_action_id else None
 
-    existing = _fetch_item_by_key(tenant_id, room.id, external_key.strip())
+    explicit_action = operation_action_id is not _UNSET
+    if explicit_action and operation_action_id is not None:
+        parsed_action = canonical_uuid(operation_action_id)
+        if parsed_action is None:
+            raise ValueError("operation_action_id must be a valid UUID")
+        _validate_linked_action(tenant_id, room.id, parsed_action)
+        requested_action_id: str | None = parsed_action
+    else:
+        requested_action_id = None
+
+    initial_status = _default_initial_status(schema)
+    decision_targets = _action_next_statuses(schema)
     editable_keys = {ef["key"] for ef in schema.get("editable_fields", ())}
 
-    merged_fields = dict(fields or {})
-    if existing is not None and preserve_human_fields:
-        for key in editable_keys:
-            if key in existing.fields and key not in merged_fields:
-                merged_fields[key] = existing.fields[key]
+    for attempt in range(3):
+        existing = _fetch_item_by_key(tenant_id, room.id, external_key.strip())
 
-    if (
-        existing is not None
-        and existing.operation_action_id
-        and action_id != existing.operation_action_id
-    ):
-        _cancel_linked_action(
-            tenant_id,
-            existing.operation_action_id,
-            "superseded by updated review item",
-            "operator:system",
+        if existing is not None and existing.decided_at is not None:
+            # Preserve the human reviewer's recorded decision across agent refreshes.
+            effective_status = existing.status
+            needs_decision = existing.needs_decision
+        else:
+            if status is None or not str(status).strip():
+                effective_status = existing.status if existing is not None else initial_status
+            else:
+                effective_status = str(status).strip()
+            needs_decision = _status_needs_decision(schema, effective_status)
+            if not allow_terminal_status and (
+                not needs_decision
+                or (effective_status in decision_targets and effective_status != initial_status)
+            ):
+                raise ValueError(
+                    f"agents cannot set decision status {effective_status!r}; "
+                    "decisions must be recorded by a human reviewer"
+                )
+
+        merged_fields = dict(fields or {})
+        if not allow_editable_fields:
+            for key in editable_keys:
+                merged_fields.pop(key, None)
+        if existing is not None and preserve_human_fields:
+            for key in editable_keys:
+                if key in existing.fields and (
+                    not allow_editable_fields or key not in merged_fields
+                ):
+                    merged_fields[key] = existing.fields[key]
+
+        effective_action_id = (
+            requested_action_id
+            if explicit_action
+            else (existing.operation_action_id if existing else None)
         )
 
-    item = ReviewItem(
-        tenant_id=tenant_id,
-        id=existing.id if existing else str(uuid.uuid4()),
-        room_id=room.id,
-        external_key=external_key.strip(),
-        item_kind=str(schema["item_kind"]),
-        title=title.strip(),
-        subtitle=(subtitle or "").strip(),
-        status=status,
-        needs_decision=needs_decision,
-        priority_score=float(priority_score) if priority_score is not None else None,
-        fields=merged_fields,
-        suggested_fields=dict(suggested_fields or {}),
-        sections=clean_sections,
-        crm_person_id=person_id
-        if person_id is not None
-        else (existing.crm_person_id if existing else None),
-        crm_company_id=company_id
-        if company_id is not None
-        else (existing.crm_company_id if existing else None),
-        operation_action_id=action_id,
-        rev=(existing.rev + 1) if existing else 1,
-        decided_by=existing.decided_by if existing else None,
-        decided_at=existing.decided_at if existing else None,
-    )
-    saved = _save_item(item)
-    _publish_event(
-        "agent",
-        "room.review_item",
-        {
-            "room_id": room.id,
-            "tenant_id": tenant_id,
-            "item_id": saved.id,
-            "external_key": saved.external_key,
-            "status": saved.status,
-            "rev": saved.rev,
-        },
-        tenant_id=tenant_id,
-    )
-    return saved
+        item = ReviewItem(
+            tenant_id=tenant_id,
+            id=existing.id if existing else str(uuid.uuid4()),
+            room_id=room.id,
+            external_key=external_key.strip(),
+            item_kind=str(schema["item_kind"]),
+            title=title.strip(),
+            subtitle=(subtitle or "").strip(),
+            status=effective_status,
+            needs_decision=needs_decision,
+            priority_score=float(priority_score) if priority_score is not None else None,
+            fields=merged_fields,
+            suggested_fields=dict(suggested_fields or {}),
+            sections=clean_sections,
+            crm_person_id=person_id
+            if person_id is not None
+            else (existing.crm_person_id if existing else None),
+            crm_company_id=company_id
+            if company_id is not None
+            else (existing.crm_company_id if existing else None),
+            operation_action_id=effective_action_id,
+            rev=(existing.rev + 1) if existing else 1,
+            decided_by=existing.decided_by if existing else None,
+            decided_at=existing.decided_at if existing else None,
+        )
+        try:
+            saved = (
+                _save_item(item, expected_rev=existing.rev)
+                if existing is not None
+                else _save_item(item)
+            )
+        except RevisionConflict:
+            if attempt == 2:
+                raise
+            continue
+
+        if (
+            explicit_action
+            and existing is not None
+            and existing.operation_action_id
+            and effective_action_id != existing.operation_action_id
+        ):
+            try:
+                _cancel_linked_action(
+                    tenant_id,
+                    existing.operation_action_id,
+                    "superseded by updated review item",
+                    "operator:system",
+                    room_id=room.id,
+                )
+            except Conflict:
+                logger.debug(
+                    "superseded linked action %s already settled", existing.operation_action_id
+                )
+
+        _publish_event(
+            "agent",
+            "room.review_item",
+            {
+                "room_id": room.id,
+                "tenant_id": tenant_id,
+                "item_id": saved.id,
+                "external_key": saved.external_key,
+                "status": saved.status,
+                "rev": saved.rev,
+            },
+            tenant_id=tenant_id,
+        )
+        return saved
+    raise RevisionConflict(0)
 
 
 def list_items(
@@ -936,44 +1277,95 @@ def get_item(actor: Actor, room_id: str, item_id: str) -> tuple[ReviewItem, list
     return item, decisions
 
 
-def decide_item(
+def _execute_decision_tx(
+    *,
     actor: Actor,
     room_id: str,
     item_id: str,
-    *,
+    schema: Mapping[str, Any],
+    action_spec: Mapping[str, Any],
     action_id: str,
     expected_rev: int,
-    reason: str = "",
-    field_updates: Mapping[str, Any] | None = None,
-) -> tuple[ReviewItem, dict[str, Any]]:
-    """Record a human decision on a review item.
-
-    Enforces: human actor with ``decide_review`` access on the room, fixed
-    ``action_id`` from ``review_schema``, optimistic ``expected_rev`` lock,
-    required human-confirmed fields (never AI ``suggested_fields``), required
-    reason, and atomic approval/cancellation of any linked ``operation_action``.
-    """
-    if actor.is_service:
-        raise RoomNotFound("review decisions require a signed-in human")
-    room = access.require(actor, room_id, "decide_review")
-    if room.kind != "review":
-        raise RoomNotFound(f"review workspace {room_id!r} not found")
-    schema = room.settings.get("review_schema")
-    if not isinstance(schema, Mapping):
-        raise ValueError("review workspace has no review_schema configured")
-
-    action_spec = next((a for a in schema.get("actions", ()) if a["id"] == action_id), None)
-    if action_spec is None:
-        raise ValueError(f"unknown review action {action_id!r}")
-
-    item = _fetch_item(actor.tenant_id, room.id, item_id)
-    if item is None:
+    clean_reason: str,
+    field_updates: Mapping[str, Any] | None,
+    actor_str: str,
+) -> tuple[ReviewItem, ReviewItem, dict[str, Any], dict[str, Any] | None]:
+    """Lock the item row, validate revision/fields, update item + decision + linked action in one transaction."""
+    iid = canonical_uuid(item_id)
+    if iid is None:
         raise RoomNotFound(f"review item {item_id!r} not found")
-    if isinstance(expected_rev, bool) or not isinstance(expected_rev, int):
-        raise ValueError("expected_rev must be an integer")
-    if item.rev != expected_rev:
-        raise RevisionConflict(item.rev)
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT set_config('app.tenant_id', %s, true)", (actor.tenant_id,))
+        cur.execute(
+            "SELECT * FROM room_review_items "
+            "WHERE tenant_id = %s AND room_id = %s AND id = %s FOR UPDATE",
+            (actor.tenant_id, room_id, iid),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise RoomNotFound(f"review item {item_id!r} not found")
+        item = _row_to_item(row)
+        if item.rev != expected_rev:
+            raise RevisionConflict(item.rev)
 
+        updated, field_changes = _build_updated_item(
+            item,
+            schema=schema,
+            action_spec=action_spec,
+            action_id=action_id,
+            actor_user_id=actor.user_id,
+            field_updates=field_updates,
+        )
+
+        decision_row = _record_decision(
+            updated,
+            action_id=action_id,
+            from_status=item.status,
+            to_status=updated.status,
+            decided_by=actor.user_id,
+            reason=clean_reason,
+            field_changes=field_changes,
+            operation_action_id=item.operation_action_id,
+            cur=cur,
+        )
+
+        approval_notice: dict[str, Any] | None = None
+        if item.operation_action_id:
+            if action_spec.get("approves_action"):
+                approval_notice = _decide_linked_action(
+                    actor.tenant_id,
+                    room_id,
+                    item.id,
+                    item.operation_action_id,
+                    True,
+                    actor_str,
+                    cur=cur,
+                )
+            elif action_spec.get("cancels_action"):
+                _cancel_linked_action(
+                    actor.tenant_id,
+                    item.operation_action_id,
+                    clean_reason or f"review action {action_id}",
+                    actor_str,
+                    room_id=room_id,
+                    item_id=item.id,
+                    cur=cur,
+                    for_decision=True,
+                )
+        conn.commit()
+    return item, updated, decision_row, approval_notice
+
+
+def _build_updated_item(
+    item: ReviewItem,
+    *,
+    schema: Mapping[str, Any],
+    action_spec: Mapping[str, Any],
+    action_id: str,
+    actor_user_id: str,
+    field_updates: Mapping[str, Any] | None,
+) -> tuple[ReviewItem, dict[str, Any]]:
     editable_by_key = {ef["key"]: ef for ef in schema.get("editable_fields", ())}
     new_fields = dict(item.fields)
     field_changes: dict[str, Any] = {}
@@ -990,10 +1382,6 @@ def decide_item(
     for req_key in action_spec.get("requires_fields", ()):
         if new_fields.get(req_key) is None or new_fields.get(req_key) == "":
             raise ValueError(f"required field {req_key!r} must be confirmed before {action_id!r}")
-
-    clean_reason = (reason or "").strip()
-    if action_spec.get("requires_reason") and not clean_reason:
-        raise ValueError(f"a reason is required for {action_id!r}")
 
     next_status = str(action_spec["next_status"])
     needs_decision = _status_needs_decision(schema, next_status)
@@ -1015,40 +1403,77 @@ def decide_item(
         crm_company_id=item.crm_company_id,
         operation_action_id=item.operation_action_id,
         rev=item.rev + 1,
-        decided_by=actor.user_id,
+        decided_by=actor_user_id,
         decided_at=datetime.now(UTC),
         created_at=item.created_at,
         updated_at=datetime.now(UTC),
     )
+    return updated, field_changes
+
+
+def decide_item(
+    actor: Actor,
+    room_id: str,
+    item_id: str,
+    *,
+    action_id: str,
+    expected_rev: int,
+    reason: str = "",
+    field_updates: Mapping[str, Any] | None = None,
+) -> tuple[ReviewItem, dict[str, Any]]:
+    """Record a human decision on a review item.
+
+    Enforces: human actor with ``decide_review`` access on the room, fixed
+    ``action_id`` from ``review_schema``, optimistic ``expected_rev`` lock
+    checked under ``SELECT ... FOR UPDATE``, required human-confirmed fields
+    (never AI ``suggested_fields``), required reason, and single-transaction
+    atomic approval/cancellation of any linked room-bound ``operation_action``.
+    """
+    if actor.is_service:
+        raise RoomNotFound("review decisions require a signed-in human")
+    room = access.require(actor, room_id, "decide_review")
+    if room.kind != "review":
+        raise RoomNotFound(f"review workspace {room_id!r} not found")
+    schema = room.settings.get("review_schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("review workspace has no review_schema configured")
+
+    action_spec = next((a for a in schema.get("actions", ()) if a["id"] == action_id), None)
+    if action_spec is None:
+        raise ValueError(f"unknown review action {action_id!r}")
+    if isinstance(expected_rev, bool) or not isinstance(expected_rev, int):
+        raise ValueError("expected_rev must be an integer")
+
+    clean_reason = (reason or "").strip()
+    if action_spec.get("requires_reason") and not clean_reason:
+        raise ValueError(f"a reason is required for {action_id!r}")
 
     actor_str = (
         f"operator:{actor.user_id}" if actor.role in _OPERATOR_ROLES else f"member:{actor.user_id}"
     )
 
-    if item.operation_action_id:
-        if action_spec.get("approves_action"):
-            _decide_linked_action(
-                actor.tenant_id, room.id, item.id, item.operation_action_id, True, actor_str
-            )
-        elif action_spec.get("cancels_action"):
-            _cancel_linked_action(
-                actor.tenant_id,
-                item.operation_action_id,
-                clean_reason or f"review action {action_id}",
-                actor_str,
-            )
-
-    decision_row = _record_decision(
-        updated,
+    item, updated, decision_row, approval_notice = _execute_decision_tx(
+        actor=actor,
+        room_id=room.id,
+        item_id=item_id,
+        schema=schema,
+        action_spec=action_spec,
         action_id=action_id,
-        from_status=item.status,
-        to_status=next_status,
-        decided_by=actor.user_id,
-        reason=clean_reason,
-        field_changes=field_changes,
-        operation_action_id=item.operation_action_id,
+        expected_rev=expected_rev,
+        clean_reason=clean_reason,
+        field_updates=field_updates,
+        actor_str=actor_str,
     )
 
+    if approval_notice is not None:
+        Operations(actor.tenant_id)._announce_approval(
+            approval_notice["action_id"],
+            approval_notice["kind"],
+            approval_notice["proposed_by"],
+            actor_str,
+        )
+
+    field_changes = dict(decision_row.get("field_changes") or {})
     event_payload = {
         "room_id": room.id,
         "tenant_id": actor.tenant_id,
@@ -1057,7 +1482,7 @@ def decide_item(
         "item_kind": updated.item_kind,
         "action_id": action_id,
         "from_status": item.status,
-        "to_status": next_status,
+        "to_status": updated.status,
         "decided_by": actor.user_id,
         "actor": actor_str,
         "reason": clean_reason,
@@ -1399,3 +1824,135 @@ def review_room_ids(tenant_id: str) -> set[str]:
             (tenant_id,),
         )
         return {str(r["id"]) for r in cur.fetchall()}
+
+
+def get_linked_action(tenant_id: str, room_id: str, action_id: str | None) -> dict[str, Any] | None:
+    """Return the exact, non-truncated ``operation_actions`` payload bound to this
+    review workspace so reviewers see the real payload before authorizing it."""
+    if not action_id:
+        return None
+    row = Operations(tenant_id).get_action(action_id)
+    if row is None or str(row.get("room_id") or "") != room_id:
+        return None
+    return {
+        "id": str(row["id"]),
+        "kind": str(row.get("kind") or ""),
+        "status": str(row.get("status") or ""),
+        "payload": dict(row["payload"]) if isinstance(row.get("payload"), Mapping) else {},
+        "expiresAt": _iso(row.get("expires_at")),
+        "decidedBy": str(row["decided_by"]) if row.get("decided_by") else None,
+        "decidedAt": _iso(row.get("decided_at")),
+    }
+
+
+def set_suggested_view(
+    actor: Actor,
+    room_id: str,
+    *,
+    filters: list[dict[str, Any]] | None = None,
+    sort: list[dict[str, Any]] | None = None,
+    search: str = "",
+    select_item_id: str | None = None,
+    label: str = "",
+) -> dict[str, Any]:
+    """Persist an agent-suggested filter/sort view scoped to one user in one room."""
+    room = access.require(actor, room_id, "read")
+    if room.kind != "review":
+        raise RoomNotFound(f"review workspace {room_id!r} not found")
+    schema = dict(room.settings.get("review_schema") or {})
+    clean_filters = validate_filters(filters, schema)
+    clean_sort = validate_sort(sort, schema)
+    clean_search = str(search or "")[:200]
+    clean_select = canonical_uuid(select_item_id) if select_item_id else None
+    clean_label = str(label or "").strip()[:120]
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """INSERT INTO room_review_suggested_views
+               (tenant_id, room_id, user_id, filters, sort, search, select_item_id, label, updated_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+               ON CONFLICT (tenant_id, room_id, user_id) DO UPDATE SET
+                 filters = EXCLUDED.filters,
+                 sort = EXCLUDED.sort,
+                 search = EXCLUDED.search,
+                 select_item_id = EXCLUDED.select_item_id,
+                 label = EXCLUDED.label,
+                 updated_at = now()
+               RETURNING *""",
+            (
+                actor.tenant_id,
+                room.id,
+                actor.user_id,
+                Json(clean_filters),
+                Json(clean_sort),
+                clean_search,
+                clean_select,
+                clean_label,
+            ),
+        )
+        row = dict(cur.fetchone())
+        conn.commit()
+    return {
+        "filters": list(row["filters"] or []),
+        "sort": list(row["sort"] or []),
+        "search": str(row.get("search") or ""),
+        "selectItemId": str(row["select_item_id"]) if row.get("select_item_id") else None,
+        "label": str(row.get("label") or ""),
+        "updatedAt": _iso(row.get("updated_at")),
+    }
+
+
+def get_suggested_view(actor: Actor, room_id: str) -> dict[str, Any] | None:
+    """Return the signed-in user's current chat-suggested view, if any."""
+    room = access.require(actor, room_id, "read")
+    if room.kind != "review":
+        raise RoomNotFound(f"review workspace {room_id!r} not found")
+    with get_connection(read_only=True) as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT * FROM room_review_suggested_views "
+            "WHERE tenant_id = %s AND room_id = %s AND user_id = %s",
+            (actor.tenant_id, room.id, actor.user_id),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return {
+        "filters": list(row["filters"] or []),
+        "sort": list(row["sort"] or []),
+        "search": str(row.get("search") or ""),
+        "selectItemId": str(row["select_item_id"]) if row.get("select_item_id") else None,
+        "label": str(row.get("label") or ""),
+        "updatedAt": _iso(row.get("updated_at")),
+    }
+
+
+def clear_suggested_view(actor: Actor, room_id: str) -> None:
+    room = access.require(actor, room_id, "read")
+    if room.kind != "review":
+        raise RoomNotFound(f"review workspace {room_id!r} not found")
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "DELETE FROM room_review_suggested_views "
+            "WHERE tenant_id = %s AND room_id = %s AND user_id = %s",
+            (actor.tenant_id, room.id, actor.user_id),
+        )
+        conn.commit()
+
+
+def review_linked_action_ids(tenant_id: str) -> set[str]:
+    """Ids of pending ``operation_actions`` linked to any active review item."""
+    with get_connection(read_only=True) as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """SELECT DISTINCT i.operation_action_id
+               FROM room_review_items i
+               JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id
+               WHERE i.tenant_id = %s
+                 AND r.kind = 'review'
+                 AND r.archived_at IS NULL
+                 AND i.operation_action_id IS NOT NULL""",
+            (tenant_id,),
+        )
+        return {str(r["operation_action_id"]) for r in cur.fetchall()}

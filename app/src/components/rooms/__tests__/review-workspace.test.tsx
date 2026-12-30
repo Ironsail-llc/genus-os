@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -18,8 +19,18 @@ vi.mock("@/lib/event-bus/use-event-stream", () => ({
   useEventStream: () => ({ events: [], connected: true, synced: true }),
 }));
 
+vi.mock("next-auth/react", () => ({
+  useSession: () => ({ data: { user: { id: "user-1" } } }),
+}));
+
+let chatMountCount = 0;
 vi.mock("@/components/chat-panel", () => ({
-  ChatPanel: () => <div data-testid="mock-chat-panel" />,
+  ChatPanel: function MockChatPanel() {
+    useEffect(() => {
+      chatMountCount += 1;
+    }, []);
+    return <div data-testid="mock-chat-panel" />;
+  },
 }));
 
 afterEach(() => {
@@ -271,6 +282,119 @@ describe("Inbox review_summary rollup", () => {
     });
     expect(pending).toHaveLength(1);
     expect(pending[0].kind).toBe("review_summary");
+  });
+});
+
+describe("Review linked action visibility & SSE room gate", () => {
+  it("renders the exact non-truncated linked operation_action payload above Approve", () => {
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        linkedAction={{
+          id: "action-1",
+          kind: "room.email",
+          status: "review",
+          payload: {
+            sender: "assistant@example.com",
+            reply_to: "reviewer@example.com",
+            recipient: ["real-recipient@example.com"],
+            subject: "Real Linked Subject",
+            body: "Exact payload text that will be sent on approval.",
+          },
+          expiresAt: "2027-01-06T00:00:00Z",
+          decidedBy: null,
+          decidedAt: null,
+        }}
+        canDecide={true}
+        onDecide={vi.fn().mockResolvedValue({ ok: true })}
+      />,
+    );
+
+    const card = screen.getByTestId("review-linked-action");
+    expect(card.textContent).toContain("real-recipient@example.com");
+    expect(card.textContent).toContain("Real Linked Subject");
+    expect(card.textContent).toContain("Exact payload text that will be sent on approval.");
+    expect(card.textContent).toContain("2027-01-06T00:00:00Z");
+  });
+
+  it("strips non-ID fields from room.review_view through createRoomGate while keeping user_id", async () => {
+    const { createRoomGate } = await import("@/lib/event-bus/room-gate");
+    const gate = createRoomGate({
+      loadRoomIds: async () => new Set(["11111111-1111-4111-8111-111111111111"]),
+    });
+    const out = await gate.filter([
+      {
+        type: "room.review_view",
+        payload: {
+          room_id: "11111111-1111-4111-8111-111111111111",
+          tenant_id: "tenant-a",
+          user_id: "user-1",
+          filters: [{ field: "score", op: "gte", value: 75 }],
+          search: "secret",
+        },
+      },
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0].payload).toEqual({
+      room_id: "11111111-1111-4111-8111-111111111111",
+      tenant_id: "tenant-a",
+      user_id: "user-1",
+    });
+  });
+
+  it("handles boolean toggles and decimal/empty number inputs accurately", async () => {
+    const numBoolSchema: ReviewSchema = {
+      ...SCHEMA,
+      editable_fields: [
+        { key: "confirmed_score", label: "Confirmed score", type: "number" },
+        { key: "verified", label: "Verified", type: "boolean" },
+      ],
+      actions: [
+        {
+          id: "approve",
+          label: "Approve",
+          style: "primary",
+          next_status: "approved",
+          requires_fields: ["confirmed_score", "verified"],
+        },
+      ],
+    };
+    const onDecide = vi.fn().mockResolvedValue({ ok: true });
+    render(
+      <ReviewItemPane
+        schema={numBoolSchema}
+        item={{ ...ITEMS[0], fields: {}, suggestedFields: {} }}
+        decisions={[]}
+        canDecide={true}
+        onDecide={onDecide}
+      />,
+    );
+
+    const approveBtn = screen.getByTestId("review-action-approve") as HTMLButtonElement;
+    const numInput = screen.getByTestId("field-confirmed_score-input") as HTMLInputElement;
+    // Typing decimal "84." preserves text while typing, then "84.5" sets numeric 84.5.
+    fireEvent.change(numInput, { target: { value: "84." } });
+    expect(numInput.value).toBe("84.");
+    fireEvent.change(numInput, { target: { value: "84.5" } });
+    // Clearing input leaves required field unset (NOT 0!).
+    fireEvent.change(numInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("field-verified-bool-true"));
+    expect(approveBtn.disabled).toBe(true);
+
+    // Entering valid decimal + boolean enables Approve and submits real typed values.
+    fireEvent.change(numInput, { target: { value: "84.5" } });
+    expect(approveBtn.disabled).toBe(false);
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(onDecide).toHaveBeenCalledWith({
+        actionId: "approve",
+        expectedRev: 1,
+        reason: "",
+        fields: { confirmed_score: 84.5, verified: true },
+      });
+    });
   });
 });
 
@@ -604,12 +728,115 @@ describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
     ).toBe(true);
 
     // Toggle to Board view -> groups items by status, clicking a card opens ReviewItemPane with fixed buttons.
+    const mountsBeforeToggle = chatMountCount;
     fireEvent.click(screen.getByTestId("review-mode-board"));
     expect(screen.getByTestId("review-board-pane")).toBeTruthy();
+    // ChatPanel stays mounted across List <-> Board transitions (zero remounts!).
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+    fireEvent.click(screen.getByTestId("review-mode-list"));
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+    fireEvent.click(screen.getByTestId("review-mode-board"));
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+
     fireEvent.click(screen.getByTestId("review-board-open-item-1"));
     expect(screen.getByTestId("review-item-pane")).toBeTruthy();
     expect(screen.getByTestId("review-action-approve")).toBeTruthy();
     expect(screen.getByTestId("review-action-hold")).toBeTruthy();
     expect(screen.getByTestId("review-action-reject")).toBeTruthy();
+  });
+
+  it("sends the rev captured at checkbox tick time even after background list refresh bumps rev", async () => {
+    let listFetches = 0;
+    const postedBodies: Array<{ items: Array<{ itemId: string; expectedRev: number }> }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/review/views")) {
+        return new Response(JSON.stringify({ views: VIEWS }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items/bulk-decide") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        postedBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            decided: [],
+            conflicts: [{ itemId: "item-1", expectedRev: 1, currentRev: 2 }],
+            errors: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.match(/\/review\/items\/item-\d+$/)) {
+        return new Response(JSON.stringify({ item: ITEMS[0], decisions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items")) {
+        listFetches += 1;
+        // Second fetch bumps item-1 rev from 1 -> 2 in the background!
+        const list = listFetches === 1 ? [ITEMS[0]] : [{ ...ITEMS[0], rev: 2 }];
+        return new Response(JSON.stringify({ items: list }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ReviewWorkspace
+          room={reviewRoom()}
+          canPost={true}
+          canDecide={true}
+          archived={false}
+          chatRefresh={0}
+          onActivityRead={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Tick item-1 while it is at rev 1.
+    await screen.findByTestId("review-row-item-1");
+    fireEvent.click(screen.getByTestId("review-check-item-1"));
+
+    // Simulate background refetch bumping item-1 to rev 2.
+    await client.invalidateQueries({ queryKey: ["rooms", "room-1", "review-items"] });
+    await waitFor(() => expect(listFetches).toBeGreaterThanOrEqual(2));
+
+    // Bulk Hold must still send expectedRev: 1 (captured when ticked!), NOT 2.
+    fireEvent.click(screen.getByTestId("review-bulk-action-hold"));
+    fireEvent.change(screen.getByTestId("review-bulk-reason-input"), {
+      target: { value: "Hold check" },
+    });
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+
+    await screen.findByTestId("review-bulk-result");
+    expect(postedBodies).toHaveLength(1);
+    expect(postedBodies[0].items).toEqual([{ itemId: "item-1", expectedRev: 1 }]);
+    expect(screen.getByTestId("review-bulk-result")).toHaveTextContent(/changed since selected/i);
+    // Conflicted item was unticked so retrying requires a fresh review.
+    expect((screen.getByTestId("review-check-item-1") as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("renders an Other column in ReviewBoardPane for items with statuses not in schema", () => {
+    render(
+      <ReviewBoardPane
+        schema={SCHEMA}
+        items={[{ ...ITEMS[0], id: "item-unknown", title: "Mystery", status: "legacy_stage" }]}
+        selectedItemId={null}
+        checkedIds={new Set()}
+        onSelectItem={vi.fn()}
+        onToggleCheck={vi.fn()}
+      />,
+    );
+    const otherCol = screen.getByTestId("review-board-col-__other__");
+    expect(within(otherCol).getByText("Other")).toBeTruthy();
+    expect(within(otherCol).getByText("Mystery")).toBeTruthy();
   });
 });

@@ -2,6 +2,7 @@
 
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSession } from "next-auth/react";
 import { LayoutGrid, List, Search, X } from "lucide-react";
 
 import { ChatPanel } from "@/components/chat-panel";
@@ -17,11 +18,13 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import { RoomRequestError } from "@/lib/rooms/api";
 import {
   bulkDecideReviewItems,
+  clearSuggestedReviewView,
   createReviewView,
   decideReviewItem,
   fetchReviewItem,
   fetchReviewItems,
   fetchReviewViews,
+  fetchSuggestedReviewView,
   type DecidePayload,
   type ReviewFilter,
   type ReviewSchema,
@@ -36,6 +39,7 @@ export interface ReviewWorkspaceProps {
   archived: boolean;
   chatRefresh: number;
   onActivityRead: () => void;
+  currentUserId?: string;
 }
 
 type ViewMode = "list" | "board";
@@ -61,8 +65,11 @@ export function ReviewWorkspace({
   archived,
   chatRefresh,
   onActivityRead,
+  currentUserId,
 }: ReviewWorkspaceProps) {
   const client = useAppQueryClient();
+  const { data: session } = useSession();
+  const viewerUserId = currentUserId ?? session?.user?.id ?? "";
   const schema = useMemo<ReviewSchema>(() => {
     const raw = room.settings?.review_schema;
     return raw && typeof raw === "object" ? (raw as ReviewSchema) : FALLBACK_SCHEMA;
@@ -76,7 +83,9 @@ export function ReviewWorkspace({
   const [search, setSearch] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [boardDetailOpen, setBoardDetailOpen] = useState(false);
-  const [checkedIdList, setCheckedIdList] = useState<string[]>([]);
+  // Maps checked itemId -> the rev observed when the reviewer ticked it so
+  // background updates cannot silently bypass the optimistic concurrency lock.
+  const [checkedRevs, setCheckedRevs] = useState<Record<string, number>>({});
   const [compareMode, setCompareMode] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkResultBanner, setBulkResultBanner] = useState<string | null>(null);
@@ -127,8 +136,8 @@ export function ReviewWorkspace({
 
   const checkedIds = useMemo(() => {
     const visible = new Set(items.map((i) => i.id));
-    return new Set(checkedIdList.filter((id) => visible.has(id)));
-  }, [checkedIdList, items]);
+    return new Set(Object.keys(checkedRevs).filter((id) => visible.has(id)));
+  }, [checkedRevs, items]);
 
   const checkedItems = useMemo(
     () => items.filter((item) => checkedIds.has(item.id)),
@@ -158,35 +167,61 @@ export function ReviewWorkspace({
       onActivityRead();
     } else if (event.type === "room.review_view") {
       const p = (event.payload ?? {}) as Record<string, unknown>;
-      if (Array.isArray(p.filters)) setAiFilters(p.filters as ReviewFilter[]);
-      if (Array.isArray(p.sort)) setAiSort(p.sort as ReviewSort[]);
-      if (typeof p.search === "string") setSearch(p.search);
-      if (typeof p.select_item_id === "string" && p.select_item_id) {
-        setSelectedItemId(p.select_item_id);
+      const targetUserId = typeof p.user_id === "string" ? p.user_id : "";
+      if (!targetUserId || !viewerUserId || targetUserId !== viewerUserId) {
+        return;
       }
-      setAiLabel(typeof p.label === "string" && p.label ? p.label : "Custom chat view");
+      void fetchSuggestedReviewView(room.id)
+        .then((suggested) => {
+          if (!suggested) return;
+          setAiFilters(Array.isArray(suggested.filters) ? suggested.filters : []);
+          setAiSort(Array.isArray(suggested.sort) ? suggested.sort : []);
+          setSearch(typeof suggested.search === "string" ? suggested.search : "");
+          if (suggested.selectItemId) setSelectedItemId(suggested.selectItemId);
+          setAiLabel(suggested.label || "Custom chat view");
+        })
+        .catch(() => {
+          // Keep current view intact if suggested view could not be read.
+        });
     }
   });
 
-  const handleToggleCheck = useCallback((itemId: string) => {
-    setBulkResultBanner(null);
-    setCheckedIdList((prev) =>
-      prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId],
-    );
-  }, []);
+  const handleToggleCheck = useCallback(
+    (itemId: string) => {
+      setBulkResultBanner(null);
+      const found = items.find((i) => i.id === itemId);
+      setCheckedRevs((prev) => {
+        if (Object.hasOwn(prev, itemId)) {
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        }
+        return { ...prev, [itemId]: found?.rev ?? 1 };
+      });
+    },
+    [items],
+  );
 
-  const handleToggleCheckAll = useCallback((itemIds: string[], checked: boolean) => {
-    setBulkResultBanner(null);
-    setCheckedIdList((prev) => {
-      if (!checked) {
-        const drop = new Set(itemIds);
-        return prev.filter((id) => !drop.has(id));
-      }
-      const next = new Set(prev);
-      for (const id of itemIds) next.add(id);
-      return Array.from(next);
-    });
-  }, []);
+  const handleToggleCheckAll = useCallback(
+    (itemIds: string[], checked: boolean) => {
+      setBulkResultBanner(null);
+      const revById = new Map(items.map((i) => [i.id, i.rev]));
+      setCheckedRevs((prev) => {
+        const next = { ...prev };
+        if (!checked) {
+          for (const id of itemIds) delete next[id];
+          return next;
+        }
+        for (const id of itemIds) {
+          if (!Object.hasOwn(next, id)) {
+            next[id] = revById.get(id) ?? 1;
+          }
+        }
+        return next;
+      });
+    },
+    [items],
+  );
 
   const handleDecide = useCallback(
     async (payload: DecidePayload) => {
@@ -216,22 +251,53 @@ export function ReviewWorkspace({
       setBulkBusy(true);
       setBulkResultBanner(null);
       try {
-        const result = await bulkDecideReviewItems(room.id, {
-          items: checkedItems.map((item) => ({ itemId: item.id, expectedRev: item.rev })),
-          actionId,
-          reason,
+        const MAX_BULK_BATCH = 100;
+        const payloadItems = checkedItems.map((item) => ({
+          itemId: item.id,
+          expectedRev: checkedRevs[item.id] ?? item.rev,
+        }));
+        const allDecided: Array<{ itemId: string }> = [];
+        const allConflicts: Array<{ itemId: string; currentRev: number }> = [];
+        const allErrors: Array<{ itemId: string; error: string }> = [];
+
+        for (let offset = 0; offset < payloadItems.length; offset += MAX_BULK_BATCH) {
+          const chunk = payloadItems.slice(offset, offset + MAX_BULK_BATCH);
+          const result = await bulkDecideReviewItems(room.id, {
+            items: chunk,
+            actionId,
+            reason,
+          });
+          allDecided.push(...result.decided);
+          allConflicts.push(...result.conflicts);
+          allErrors.push(...result.errors);
+        }
+
+        // Untick decided items AND conflicted items so stale items require a fresh look before retrying.
+        const untickSet = new Set([
+          ...allDecided.map((d) => d.itemId),
+          ...allConflicts.map((c) => c.itemId),
+        ]);
+        setCheckedRevs((prev) => {
+          const next = { ...prev };
+          for (const id of untickSet) delete next[id];
+          return next;
         });
-        const decidedSet = new Set(result.decided.map((d) => d.itemId));
-        setCheckedIdList((prev) => prev.filter((id) => !decidedSet.has(id)));
+
+        const titleById = new Map(checkedItems.map((i) => [i.id, i.title]));
         const parts: string[] = [];
-        if (result.decided.length > 0) parts.push(`${result.decided.length} updated`);
-        if (result.conflicts.length > 0) {
+        if (allDecided.length > 0) parts.push(`${allDecided.length} updated`);
+        if (allConflicts.length > 0) {
+          const names = allConflicts
+            .slice(0, 3)
+            .map((c) => titleById.get(c.itemId) ?? c.itemId)
+            .join(", ");
+          const suffix = allConflicts.length > 3 ? ` +${allConflicts.length - 3} more` : "";
           parts.push(
-            `${result.conflicts.length} ${result.conflicts.length === 1 ? "conflict" : "conflicts"}`,
+            `${allConflicts.length} ${allConflicts.length === 1 ? "conflict" : "conflicts"} (changed since selected — review again: ${names}${suffix})`,
           );
         }
-        if (result.errors.length > 0) {
-          parts.push(`${result.errors.length} ${result.errors.length === 1 ? "error" : "errors"}`);
+        if (allErrors.length > 0) {
+          parts.push(`${allErrors.length} ${allErrors.length === 1 ? "error" : "errors"}`);
         }
         setBulkResultBanner(parts.join(" · ") || "No items updated");
         void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
@@ -246,7 +312,7 @@ export function ReviewWorkspace({
         setBulkBusy(false);
       }
     },
-    [canDecide, checkedItems, client, detailKey, effectiveSelectedId, room.id],
+    [canDecide, checkedItems, checkedRevs, client, detailKey, effectiveSelectedId, room.id],
   );
 
   const handleSaveView = useCallback(
@@ -284,18 +350,19 @@ export function ReviewWorkspace({
 
   const uiContext = useMemo(
     () => ({
-      workspaceKind: "review",
-      viewMode,
-      selectedItemId: effectiveSelectedId,
-      activeViewId,
-      activeFilters: effectiveFilters,
-      activeSort: effectiveSort,
+      workspace_kind: "review",
+      view_mode: viewMode,
+      selected_item_id: effectiveSelectedId,
+      view_id: activeViewId,
+      filters: effectiveFilters,
+      sort: effectiveSort,
       search,
     }),
     [activeViewId, effectiveFilters, effectiveSelectedId, effectiveSort, search, viewMode],
   );
 
   const activeItem = detailQuery.data?.item ?? items.find((i) => i.id === effectiveSelectedId) ?? null;
+  const activeLinkedAction = detailQuery.data?.linkedAction ?? null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="review-workspace">
@@ -348,6 +415,7 @@ export function ReviewWorkspace({
                   setAiFilters(null);
                   setAiSort(null);
                   setAiLabel(null);
+                  void clearSuggestedReviewView(room.id).catch(() => {});
                 }}
                 className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
                   activeViewId === null
@@ -366,6 +434,7 @@ export function ReviewWorkspace({
                     setAiFilters(null);
                     setAiSort(null);
                     setAiLabel(null);
+                    void clearSuggestedReviewView(room.id).catch(() => {});
                   }}
                   className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
                     activeViewId === view.id
@@ -403,7 +472,7 @@ export function ReviewWorkspace({
           resultBanner={bulkResultBanner}
           compareOpen={compareOpen}
           onClear={() => {
-            setCheckedIdList([]);
+            setCheckedRevs({});
             setCompareMode(false);
           }}
           onCompare={() => setCompareMode((prev) => !prev)}
@@ -421,77 +490,65 @@ export function ReviewWorkspace({
         </div>
       ) : null}
 
-      {viewMode === "list" ? (
-        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[300px_1fr_360px]">
-          <ReviewListPane
-            schema={schema}
-            items={items}
-            views={views}
-            activeViewId={activeViewId}
-            selectedItemId={effectiveSelectedId}
-            search={search}
-            aiViewLabel={aiLabel}
-            checkedIds={checkedIds}
-            onToggleCheck={handleToggleCheck}
-            onToggleCheckAll={handleToggleCheckAll}
-            onResetAiView={() => {
-              setAiFilters(null);
-              setAiSort(null);
-              setAiLabel(null);
-              setSearch("");
-            }}
-            onSearchChange={setSearch}
-            onSelectView={(vid) => {
-              setActiveViewId(vid);
-              setAiFilters(null);
-              setAiSort(null);
-              setAiLabel(null);
-            }}
-            onSelectItem={(id) => {
-              setSelectedItemId(id);
-              setCompareMode(false);
-            }}
-            onSaveView={canDecide ? (name) => void handleSaveView(name) : undefined}
-          />
-
-          {compareOpen ? (
-            <ReviewComparePane
+      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_360px]">
+        {viewMode === "list" ? (
+          <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[300px_1fr]">
+            <ReviewListPane
               schema={schema}
-              items={checkedItems}
-              onOpenItem={handleOpenItemFromCompare}
-              onClose={() => setCompareMode(false)}
-            />
-          ) : (
-            <ReviewItemPane
-              schema={schema}
-              item={activeItem}
-              decisions={detailQuery.data?.decisions ?? []}
-              canDecide={canDecide}
-              onDecide={handleDecide}
-              onReload={() => {
-                void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
-                void client.invalidateQueries({ queryKey: detailKey });
+              items={items}
+              views={views}
+              activeViewId={activeViewId}
+              selectedItemId={effectiveSelectedId}
+              search={search}
+              aiViewLabel={aiLabel}
+              checkedIds={checkedIds}
+              onToggleCheck={handleToggleCheck}
+              onToggleCheckAll={handleToggleCheckAll}
+              onResetAiView={() => {
+                setAiFilters(null);
+                setAiSort(null);
+                setAiLabel(null);
+                setSearch("");
+                void clearSuggestedReviewView(room.id).catch(() => {});
               }}
+              onSearchChange={setSearch}
+              onSelectView={(vid) => {
+                setActiveViewId(vid);
+                setAiFilters(null);
+                setAiSort(null);
+                setAiLabel(null);
+                void clearSuggestedReviewView(room.id).catch(() => {});
+              }}
+              onSelectItem={(id) => {
+                setSelectedItemId(id);
+                setCompareMode(false);
+              }}
+              onSaveView={canDecide ? (name) => void handleSaveView(name) : undefined}
             />
-          )}
 
-          <div className="min-h-0 border-l border-border">
-            <ChatPanel
-              variant="dock"
-              room={{
-                id: room.id,
-                readOnly: !canPost,
-                ...(!canPost
-                  ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) }
-                  : {}),
-                refreshKey: chatRefresh,
-                uiContext,
-              }}
-            />
+            {compareOpen ? (
+              <ReviewComparePane
+                schema={schema}
+                items={checkedItems}
+                onOpenItem={handleOpenItemFromCompare}
+                onClose={() => setCompareMode(false)}
+              />
+            ) : (
+              <ReviewItemPane
+                schema={schema}
+                item={activeItem}
+                decisions={detailQuery.data?.decisions ?? []}
+                linkedAction={activeLinkedAction}
+                canDecide={canDecide}
+                onDecide={handleDecide}
+                onReload={() => {
+                  void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+                  void client.invalidateQueries({ queryKey: detailKey });
+                }}
+              />
+            )}
           </div>
-        </div>
-      ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_360px]">
+        ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {compareOpen ? (
               <ReviewComparePane
@@ -533,6 +590,7 @@ export function ReviewWorkspace({
                         schema={schema}
                         item={activeItem}
                         decisions={detailQuery.data?.decisions ?? []}
+                        linkedAction={activeLinkedAction}
                         canDecide={canDecide}
                         onDecide={handleDecide}
                         onReload={() => {
@@ -546,23 +604,23 @@ export function ReviewWorkspace({
               </div>
             )}
           </div>
+        )}
 
-          <div className="min-h-0 border-l border-border">
-            <ChatPanel
-              variant="dock"
-              room={{
-                id: room.id,
-                readOnly: !canPost,
-                ...(!canPost
-                  ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) }
-                  : {}),
-                refreshKey: chatRefresh,
-                uiContext,
-              }}
-            />
-          </div>
+        <div className="min-h-0 border-l border-border">
+          <ChatPanel
+            variant="dock"
+            room={{
+              id: room.id,
+              readOnly: !canPost,
+              ...(!canPost
+                ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) }
+                : {}),
+              refreshKey: chatRefresh,
+              uiContext,
+            }}
+          />
         </div>
-      )}
+      </div>
     </div>
   );
 }

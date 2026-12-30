@@ -130,6 +130,25 @@ export interface ReviewView {
   updatedAt?: string | null;
 }
 
+export interface LinkedOperationAction {
+  id: string;
+  kind: string;
+  status: string;
+  payload: Record<string, unknown>;
+  expiresAt: string | null;
+  decidedBy: string | null;
+  decidedAt: string | null;
+}
+
+export interface SuggestedReviewView {
+  filters: ReviewFilter[];
+  sort: ReviewSort[];
+  search: string;
+  selectItemId: string | null;
+  label: string;
+  updatedAt?: string | null;
+}
+
 export interface DecidePayload {
   actionId: string;
   expectedRev: number;
@@ -216,11 +235,31 @@ export async function fetchReviewItem(
   roomId: string,
   itemId: string,
   signal?: AbortSignal,
-): Promise<{ item: ReviewItem; decisions: ReviewDecision[] }> {
-  return getJson<{ item: ReviewItem; decisions: ReviewDecision[] }>(
-    roomEndpoint(roomId, `/review/items/${encodeURIComponent(itemId)}`),
+): Promise<{
+  item: ReviewItem;
+  decisions: ReviewDecision[];
+  linkedAction?: LinkedOperationAction | null;
+}> {
+  return getJson<{
+    item: ReviewItem;
+    decisions: ReviewDecision[];
+    linkedAction?: LinkedOperationAction | null;
+  }>(roomEndpoint(roomId, `/review/items/${encodeURIComponent(itemId)}`), signal);
+}
+
+export async function fetchSuggestedReviewView(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<SuggestedReviewView | null> {
+  const data = await getJson<{ suggestedView?: SuggestedReviewView | null }>(
+    roomEndpoint(roomId, "/review/suggested-view"),
     signal,
   );
+  return data?.suggestedView ?? null;
+}
+
+export async function clearSuggestedReviewView(roomId: string): Promise<void> {
+  await mutateJson<{ cleared: boolean }>(roomEndpoint(roomId, "/review/suggested-view"), "DELETE");
 }
 
 export async function decideReviewItem(

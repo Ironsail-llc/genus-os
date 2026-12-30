@@ -88,6 +88,8 @@ class ChatTarget:
                 parts.append(f"selected_item_id={item_id}")
             if view_id := self.ui_context.get("view_id"):
                 parts.append(f"view_id={view_id}")
+            if search := self.ui_context.get("search"):
+                parts.append(f"search={search!r}")
             if filters := self.ui_context.get("filters"):
                 parts.append(f"filters={filters}")
             if sort := self.ui_context.get("sort"):
@@ -170,21 +172,44 @@ def _by_key(auth: Any, key: str, action: Action) -> Room | None:
 
 
 def _ui_context(source: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Bounded read-only UI focus passed by a workspace on a chat send."""
+    """Bounded read-only UI focus passed by a workspace on a chat send.
+
+    Accepts canonical snake_case keys and camelCase aliases produced by the UI,
+    and supports both list-form (review filter/sort specs) and dict-form payloads.
+    """
     raw = source.get("ui_context")
     if not isinstance(raw, dict):
         return None
     out: dict[str, Any] = {}
-    for key in ("selected_item_id", "view_id"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip() and len(val) <= 128:
-            out[key] = val.strip()
-    filters = raw.get("filters")
-    if isinstance(filters, dict) and len(filters) <= 16:
+    str_keys = (
+        ("workspace_kind", ("workspace_kind", "workspaceKind"), 32),
+        ("selected_item_id", ("selected_item_id", "selectedItemId"), 128),
+        ("view_id", ("view_id", "activeViewId", "viewId"), 128),
+        ("search", ("search",), 200),
+    )
+    for canonical, aliases, max_len in str_keys:
+        for alias in aliases:
+            val = raw.get(alias)
+            if isinstance(val, str) and val.strip() and len(val) <= max_len:
+                out[canonical] = val.strip()
+                break
+
+    filters = raw.get("filters") if "filters" in raw else raw.get("activeFilters")
+    if isinstance(filters, dict) and 0 < len(filters) <= 16:
         out["filters"] = dict(filters)
-    sort = raw.get("sort")
-    if isinstance(sort, dict) and len(sort) <= 4:
+    elif isinstance(filters, list) and 0 < len(filters) <= 16:
+        clean_filters = [dict(f) for f in filters if isinstance(f, dict) and len(f) <= 8]
+        if clean_filters:
+            out["filters"] = clean_filters
+
+    sort = raw.get("sort") if "sort" in raw else raw.get("activeSort")
+    if isinstance(sort, dict) and 0 < len(sort) <= 4:
         out["sort"] = dict(sort)
+    elif isinstance(sort, list) and 0 < len(sort) <= 4:
+        clean_sort = [dict(s) for s in sort if isinstance(s, dict) and len(s) <= 4]
+        if clean_sort:
+            out["sort"] = clean_sort
+
     return out or None
 
 

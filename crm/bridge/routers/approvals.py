@@ -251,6 +251,13 @@ def _review_summaries(actor: Actor) -> list[dict[str, Any]]:
         return []
 
 
+def _review_linked_action_ids(tenant_id: str) -> set[str]:
+    try:
+        return room_review.review_linked_action_ids(tenant_id)
+    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
+        return set()
+
+
 def _pending(tenant_id: str, *, actor: Actor | None = None) -> list[dict]:
     """Everything waiting on a person in ``tenant_id``, newest deadline last.
 
@@ -289,9 +296,11 @@ def _pending(tenant_id: str, *, actor: Actor | None = None) -> list[dict]:
         for q in list_pending_questions(tenant_id=tenant_id)
     )
     review_rooms = _review_room_ids(tenant_id)
+    linked_actions = _review_linked_action_ids(tenant_id)
     for row in Operations(tenant_id).list_review():
         rid = str(row.get("room_id") or "")
-        if rid and rid in review_rooms:
+        aid = str(row.get("id") or "")
+        if (rid and rid in review_rooms) or (aid and aid in linked_actions):
             continue
         out.append(_action_item(row))
     if actor is not None:
@@ -356,6 +365,7 @@ def _list_own(me: Actor) -> Any:
     try:
         with tenant_scope(me.tenant_id):
             rows = list_member_actions(me)
+            linked_actions = _review_linked_action_ids(me.tenant_id)
             summaries = _review_summaries(me)
     except Exception:
         logger.exception("member approvals could not be listed")
@@ -363,6 +373,7 @@ def _list_own(me: Actor) -> Any:
     pending = [
         {**_action_item(row), "room_id": str(row["room_id"]), "task_id": str(row["task_id"])}
         for row in rows
+        if str(row.get("id") or "") not in linked_actions
     ]
     pending.extend(summaries)
     return {"count": len(pending), "pending": pending, "scope": "own"}

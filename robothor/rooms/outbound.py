@@ -230,7 +230,7 @@ def propose_email(
     subject: Any,
     body: Any,
     attachments: Any = None,
-    expires_seconds: int = 86400,
+    expires_seconds: int | None = None,
 ) -> ProposedEmail:
     """Propose an email from the member's own turn in their task workspace.
 
@@ -259,10 +259,21 @@ def propose_email(
         "room_id": turn["room_id"],
         "task_id": turn["task_id"],
     }
+    if expires_seconds is None:
+        from robothor.rooms import dal, review
+
+        room = dal.get_room(actor.tenant_id, turn["room_id"])
+        effective_expiry = (
+            review.action_expiry_seconds(room)
+            if room is not None and room.kind == "review"
+            else 86400
+        )
+    else:
+        effective_expiry = expires_seconds
     if (
-        isinstance(expires_seconds, bool)
-        or not isinstance(expires_seconds, int)
-        or not 300 <= expires_seconds <= 604800
+        isinstance(effective_expiry, bool)
+        or not isinstance(effective_expiry, int)
+        or not 300 <= effective_expiry <= 604800
     ):
         raise EmailRefused("expires_seconds must be between 300 and 604800 seconds")
     ops = Operations(actor.tenant_id)
@@ -270,7 +281,7 @@ def propose_email(
         KIND,
         f"room-email:{uuid4()}",
         payload,
-        expires_seconds=expires_seconds,
+        expires_seconds=effective_expiry,
         proposer=Proposer(
             run_id=str(canonical_uuid(run_id)),
             user_id=sender.on_behalf_of.user_id,

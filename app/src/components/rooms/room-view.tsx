@@ -1,11 +1,12 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BarChart3, Bot, ClipboardCheck, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
+import { ListSkeleton } from "@/components/business/list-skeleton";
 import { ChatPanel } from "@/components/chat-panel";
 import { EditionCard } from "@/components/rooms/edition-card";
-import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
 import { RoomCanvas } from "@/components/rooms/room-canvas";
 import { DEFAULT_ROOM_SLOTS, type RoomSlotContext, type RoomViewSlots } from "@/components/rooms/room-slots";
 import { useRoomEvents } from "@/hooks/use-rooms";
@@ -17,6 +18,11 @@ import { MAIN_CONVERSATION_LINK } from "@/lib/rooms/room-id";
 import type { Access, Edition, Room } from "@/lib/rooms/types";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useAppQueryClient } from "@/lib/query/query-client";
+
+const ReviewWorkspace = dynamic(
+  () => import("@/components/rooms/review/review-workspace").then((m) => m.ReviewWorkspace),
+  { ssr: false, loading: () => <ListSkeleton testId="review-loading" label="Loading the list" className="p-4" /> },
+);
 
 const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ClipboardCheck } as const;
 

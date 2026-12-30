@@ -48,13 +48,12 @@ def _resolve_room_id(args: dict[str, Any], ctx: ToolContext) -> str | None:
     return _bound_room_id(ctx.tenant_id)
 
 
-def _publish_view_event(
-    tenant_id: str, room_id: str, user_id: str, payload: dict[str, Any]
-) -> None:
+def _publish_view_event(tenant_id: str, room_id: str, user_id: str) -> None:
+    """IDs-only SSE signal; content lives server-side in room_review_suggested_views."""
     bus.publish(
         "agent",
         "room.review_view",
-        {"room_id": room_id, "tenant_id": tenant_id, "user_id": user_id, **payload},
+        {"room_id": room_id, "tenant_id": tenant_id, "user_id": user_id},
         tenant_id=tenant_id,
     )
 
@@ -144,22 +143,52 @@ async def _room_review_upsert_item(args: dict[str, Any], ctx: ToolContext) -> di
             return _NOT_FOUND
         except RoomForbidden as exc:
             return {"error": str(exc)}
+    else:
+        bound = _bound_room_id(ctx.tenant_id)
+        if bound is None or bound != room_id:
+            return {
+                "error": (
+                    "Unattended runs may only upsert review items into their own "
+                    "bound review workspace."
+                )
+            }
+        # Also verify the room's run-as person still holds ``post`` when configured.
+        from robothor.rooms import dal, definition
+
+        room = await asyncio.to_thread(dal.get_room, ctx.tenant_id, bound)
+        if room is None:
+            return _NOT_FOUND
+        run_as = await asyncio.to_thread(definition.run_as_actor, ctx.tenant_id, bound)
+        if run_as is not None:
+            try:
+                await asyncio.to_thread(access.require, run_as, bound, "post")
+            except (RoomNotFound, RoomForbidden) as exc:
+                return {"error": str(exc)}
+    raw_status = args.get("status")
+    status_arg = (
+        str(raw_status).strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    )
+    upsert_kwargs: dict[str, Any] = {
+        "external_key": str(args.get("external_key") or ""),
+        "title": str(args.get("title") or ""),
+        "subtitle": str(args.get("subtitle") or ""),
+        "status": status_arg,
+        "priority_score": args.get("priority_score"),
+        "fields": args.get("fields"),
+        "suggested_fields": args.get("suggested_fields"),
+        "sections": args.get("sections"),
+        "crm_person_id": args.get("crm_person_id"),
+        "crm_company_id": args.get("crm_company_id"),
+        "allow_editable_fields": False,
+    }
+    if "operation_action_id" in args:
+        upsert_kwargs["operation_action_id"] = args.get("operation_action_id")
     try:
         saved = await asyncio.to_thread(
             review.upsert_item,
             ctx.tenant_id,
             room_id,
-            external_key=str(args.get("external_key") or ""),
-            title=str(args.get("title") or ""),
-            subtitle=str(args.get("subtitle") or ""),
-            status=str(args.get("status") or "new"),
-            priority_score=args.get("priority_score"),
-            fields=args.get("fields"),
-            suggested_fields=args.get("suggested_fields"),
-            sections=args.get("sections"),
-            crm_person_id=args.get("crm_person_id"),
-            crm_company_id=args.get("crm_company_id"),
-            operation_action_id=args.get("operation_action_id"),
+            **upsert_kwargs,
         )
     except RoomNotFound:
         return _NOT_FOUND
@@ -188,34 +217,25 @@ async def _room_review_set_view(args: dict[str, Any], ctx: ToolContext) -> dict[
     if room_id is None:
         return _NOT_FOUND
     try:
-        room = await asyncio.to_thread(access.require, actor, room_id, "read")
+        saved_view = await asyncio.to_thread(
+            review.set_suggested_view,
+            actor,
+            room_id,
+            filters=args.get("filters"),
+            sort=args.get("sort"),
+            search=str(args.get("search") or ""),
+            select_item_id=args.get("select_item_id"),
+            label=str(args.get("label") or "").strip(),
+        )
     except RoomNotFound:
         return _NOT_FOUND
-    except RoomForbidden as exc:
+    except (RoomForbidden, RoomError, ValueError) as exc:
         return {"error": str(exc)}
-    if room.kind != "review":
-        return _NOT_FOUND
-    schema = dict(room.settings.get("review_schema") or {})
     try:
-        clean_filters = review.validate_filters(args.get("filters"), schema)
-        clean_sort = review.validate_sort(args.get("sort"), schema)
-    except ValueError as exc:
-        return {"error": str(exc)}
-    selected_item_id = (
-        canonical_uuid(args.get("select_item_id")) if args.get("select_item_id") else None
-    )
-    payload: dict[str, Any] = {
-        "filters": clean_filters,
-        "sort": clean_sort,
-        "search": str(args.get("search") or ""),
-        "select_item_id": selected_item_id,
-        "label": str(args.get("label") or "").strip(),
-    }
-    try:
-        await asyncio.to_thread(_publish_view_event, ctx.tenant_id, room.id, actor.user_id, payload)
+        await asyncio.to_thread(_publish_view_event, ctx.tenant_id, room_id, actor.user_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning("room_review_set_view event publish failed: %s", exc)
-    return {"ok": True, "room_id": room.id, "link": room_link(room.id), "view": payload}
+    return {"ok": True, "room_id": room_id, "link": room_link(room_id), "view": saved_view}
 
 
 HANDLERS["room_review_list_items"] = _room_review_list_items

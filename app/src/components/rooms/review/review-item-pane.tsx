@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type {
   DecidePayload,
+  LinkedOperationAction,
   ReviewAction,
   ReviewDecision,
   ReviewEditableField,
@@ -20,6 +21,7 @@ export interface ReviewItemPaneProps {
   schema: ReviewSchema;
   item: ReviewItem | null;
   decisions: ReviewDecision[];
+  linkedAction?: LinkedOperationAction | null;
   canDecide: boolean;
   onDecide: (payload: DecidePayload) => Promise<{ ok: boolean; error?: string; conflict?: boolean }>;
   onReload?: () => void;
@@ -41,11 +43,12 @@ function SectionBlock({ section }: { section: ReviewSection }) {
     );
   }
   if (section.kind === "reasons") {
+    const items = Array.isArray(section.items) ? section.items : [];
     return (
       <section className="rounded-lg border border-border bg-card p-3">
         {section.title && <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</h3>}
         <ul className="list-disc space-y-1 pl-4 text-xs text-foreground">
-          {section.items.map((line, i) => (
+          {items.map((line, i) => (
             <li key={i}>{line}</li>
           ))}
         </ul>
@@ -53,11 +56,12 @@ function SectionBlock({ section }: { section: ReviewSection }) {
     );
   }
   if (section.kind === "evidence_links") {
+    const links = Array.isArray(section.links) ? section.links : [];
     return (
       <section className="rounded-lg border border-border bg-card p-3">
         {section.title && <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</h3>}
         <ul className="space-y-1.5 text-xs">
-          {section.links.map((link, i) => (
+          {links.map((link, i) => (
             <li key={i} className="flex flex-wrap items-center gap-2">
               <a
                 href={link.url}
@@ -115,11 +119,12 @@ function SectionBlock({ section }: { section: ReviewSection }) {
     );
   }
   if (section.kind === "metrics") {
+    const items = Array.isArray(section.items) ? section.items : [];
     return (
       <section className="rounded-lg border border-border bg-card p-3">
         {section.title && <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</h3>}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {section.items.map((m, i) => (
+          {items.map((m, i) => (
             <div key={i} className="rounded-md border border-border/70 bg-muted/20 p-2">
               <div className="text-[11px] text-muted-foreground">{m.label}</div>
               <div className="font-mono text-sm font-semibold text-foreground">{m.value}</div>
@@ -131,11 +136,12 @@ function SectionBlock({ section }: { section: ReviewSection }) {
     );
   }
   if (section.kind === "key_value") {
+    const rows = Array.isArray(section.rows) ? section.rows : [];
     return (
       <section className="rounded-lg border border-border bg-card p-3">
         {section.title && <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.title}</h3>}
         <dl className="grid grid-cols-[8rem_1fr] gap-y-1 text-xs">
-          {section.rows.map((r, i) => (
+          {rows.map((r, i) => (
             <div key={i} className="contents">
               <dt className="text-muted-foreground">{r.label}</dt>
               <dd className="text-foreground">{r.value}</dd>
@@ -153,6 +159,84 @@ function SectionBlock({ section }: { section: ReviewSection }) {
   );
 }
 
+function LinkedActionCard({ action }: { action: LinkedOperationAction }) {
+  const payload = action.payload ?? {};
+  const recipients = Array.isArray(payload.recipient)
+    ? payload.recipient
+    : Array.isArray(payload.to)
+      ? payload.to
+      : typeof payload.to === "string"
+        ? [payload.to]
+        : [];
+  const cc = Array.isArray(payload.cc) ? payload.cc : [];
+  const sender = typeof payload.sender === "string" ? payload.sender : typeof payload.from === "string" ? payload.from : "";
+  const replyTo = typeof payload.reply_to === "string" ? payload.reply_to : "";
+  const subject = typeof payload.subject === "string" ? payload.subject : "";
+  const body = typeof payload.body === "string" ? payload.body : "";
+  const isEmailLike = recipients.length > 0 || Boolean(subject) || Boolean(body);
+
+  return (
+    <section
+      className="rounded-lg border border-primary/30 bg-primary/5 p-3"
+      data-testid="review-linked-action"
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-foreground">
+          <Mail className="size-3.5 text-primary" aria-hidden />
+          Exact action to be authorized ({action.kind})
+        </div>
+        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <Badge variant="outline">{action.status}</Badge>
+          {action.expiresAt && <span>Expires {action.expiresAt}</span>}
+        </div>
+      </div>
+      {isEmailLike ? (
+        <>
+          <dl className="mb-2 grid grid-cols-[5rem_1fr] gap-y-1 text-xs">
+            {sender && (
+              <>
+                <dt className="text-muted-foreground">From</dt>
+                <dd className="text-foreground">{sender}</dd>
+              </>
+            )}
+            {replyTo && (
+              <>
+                <dt className="text-muted-foreground">Reply-To</dt>
+                <dd className="text-foreground">{replyTo}</dd>
+              </>
+            )}
+            {recipients.length > 0 && (
+              <>
+                <dt className="text-muted-foreground">To</dt>
+                <dd className="text-foreground">{recipients.map(String).join(", ")}</dd>
+              </>
+            )}
+            {cc.length > 0 && (
+              <>
+                <dt className="text-muted-foreground">CC</dt>
+                <dd className="text-foreground">{cc.map(String).join(", ")}</dd>
+              </>
+            )}
+            {subject && (
+              <>
+                <dt className="text-muted-foreground">Subject</dt>
+                <dd className="font-medium text-foreground">{subject}</dd>
+              </>
+            )}
+          </dl>
+          <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2.5 font-sans text-xs text-foreground">
+            {body}
+          </pre>
+        </>
+      ) : (
+        <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2.5 font-mono text-xs text-foreground">
+          {JSON.stringify(payload, null, 2)}
+        </pre>
+      )}
+    </section>
+  );
+}
+
 /**
  * Fixed detail & human-decision surface for one review item.
  * Layout and button mechanics stay fixed; AI only supplies suggestions & evidence.
@@ -161,11 +245,13 @@ export function ReviewItemPane({
   schema,
   item,
   decisions,
+  linkedAction,
   canDecide,
   onDecide,
   onReload,
 }: ReviewItemPaneProps) {
   const [draftFields, setDraftFields] = useState<Record<string, unknown>>({});
+  const [rawNumbers, setRawNumbers] = useState<Record<string, string>>({});
   const [reason, setReason] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -178,12 +264,19 @@ export function ReviewItemPane({
   if (itemKey !== trackedItemKey) {
     setTrackedItemKey(itemKey);
     const initial: Record<string, unknown> = {};
+    const initialRaw: Record<string, string> = {};
     if (item) {
       for (const ef of editableFields) {
-        if (item.fields[ef.key] !== undefined) initial[ef.key] = item.fields[ef.key];
+        if (item.fields[ef.key] !== undefined) {
+          initial[ef.key] = item.fields[ef.key];
+          if (ef.type === "number" && item.fields[ef.key] !== null) {
+            initialRaw[ef.key] = String(item.fields[ef.key]);
+          }
+        }
       }
     }
     setDraftFields(initial);
+    setRawNumbers(initialRaw);
     setReason("");
     setError(null);
     setConflict(false);
@@ -206,6 +299,19 @@ export function ReviewItemPane({
 
   async function handleAction(action: ReviewAction) {
     if (!item || !canDecide || busyAction) return;
+    // Validate any in-progress numeric strings before submission.
+    for (const ef of editableFields) {
+      if (ef.type === "number") {
+        const raw = rawNumbers[ef.key];
+        if (raw !== undefined && raw.trim() !== "") {
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed)) {
+            setError(`${ef.label} must be a valid number.`);
+            return;
+          }
+        }
+      }
+    }
     const missing = missingRequiredFields(action);
     if (missing.length > 0) {
       setError(`Confirm required fields first: ${missing.join(", ")}`);
@@ -254,7 +360,12 @@ export function ReviewItemPane({
                   size="xs"
                   variant="outline"
                   data-testid={`accept-suggestion-${ef.key}`}
-                  onClick={() => setDraftFields((prev) => ({ ...prev, [ef.key]: suggested }))}
+                  onClick={() => {
+                    setDraftFields((prev) => ({ ...prev, [ef.key]: suggested }));
+                    if (ef.type === "number") {
+                      setRawNumbers((prev) => ({ ...prev, [ef.key]: String(suggested) }));
+                    }
+                  }}
                 >
                   <Check className="size-3" aria-hidden />
                   Accept
@@ -285,6 +396,71 @@ export function ReviewItemPane({
               );
             })}
           </div>
+        ) : ef.type === "boolean" ? (
+          <div className="flex gap-1.5">
+            {(
+              [
+                { label: "Yes", value: true },
+                { label: "No", value: false },
+              ] as const
+            ).map((opt) => {
+              const active = current === opt.value;
+              return (
+                <button
+                  key={opt.label}
+                  type="button"
+                  disabled={!canDecide}
+                  data-testid={`field-${ef.key}-bool-${String(opt.value)}`}
+                  onClick={() => setDraftFields((prev) => ({ ...prev, [ef.key]: opt.value }))}
+                  className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                    active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-background text-foreground hover:bg-accent"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : ef.type === "number" ? (
+          <Input
+            type="text"
+            inputMode="decimal"
+            disabled={!canDecide}
+            value={
+              rawNumbers[ef.key] !== undefined
+                ? rawNumbers[ef.key]
+                : current === undefined || current === null
+                  ? ""
+                  : String(current)
+            }
+            onChange={(e) => {
+              const raw = e.target.value;
+              setRawNumbers((prev) => ({ ...prev, [ef.key]: raw }));
+              const trimmed = raw.trim();
+              if (trimmed === "") {
+                setDraftFields((prev) => {
+                  const next = { ...prev };
+                  delete next[ef.key];
+                  return next;
+                });
+                return;
+              }
+              const parsed = Number(trimmed);
+              if (Number.isFinite(parsed)) {
+                setDraftFields((prev) => ({ ...prev, [ef.key]: parsed }));
+              } else {
+                setDraftFields((prev) => {
+                  const next = { ...prev };
+                  delete next[ef.key];
+                  return next;
+                });
+              }
+            }}
+            className="h-8 text-xs"
+            data-testid={`field-${ef.key}-input`}
+          />
         ) : (
           <Input
             disabled={!canDecide}
@@ -292,7 +468,7 @@ export function ReviewItemPane({
             onChange={(e) =>
               setDraftFields((prev) => ({
                 ...prev,
-                [ef.key]: ef.type === "number" ? Number(e.target.value) : e.target.value,
+                [ef.key]: e.target.value,
               }))
             }
             className="h-8 text-xs"
@@ -341,6 +517,8 @@ export function ReviewItemPane({
           {item.sections.map((section, idx) => (
             <SectionBlock key={idx} section={section} />
           ))}
+
+          {linkedAction && <LinkedActionCard action={linkedAction} />}
 
           {decisions.length > 0 && (
             <section className="rounded-lg border border-border bg-card p-3" data-testid="review-decision-history">
