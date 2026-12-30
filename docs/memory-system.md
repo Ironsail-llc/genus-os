@@ -2779,13 +2779,23 @@ if not is_already_ingested("email", "msg-123", h):
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
 
-**Learned preferences.** Agents can request the `preferences` block at
-warmup. Its generated entries cite shared facts. A correction or forget
-removes the affected citations in the same transaction. A preference
-remains if it has other current support. A contradictory fact backs only
-the warning. Withdrawing the last such fact clears that warning. A later
-extraction can publish the corrected preference. Reprocessing a cited
-fact alone cannot confirm the preference again.
+**Learned preferences.** An agent that names `preferences` in
+`warmup_memory_blocks` can read this block at startup. Its generated
+entries cite shared facts. Personal chat facts stay outside this scan.
+Warmup can also show reminders to check older preferences. Similarity
+to a newer fact is a reason to ask. It does not prove a contradiction.
+
+A correction or forget removes the affected citations in the same
+transaction. A preference remains if it has other current support.
+Withdrawing the last source of a reminder clears that warning.
+A later extraction can publish the corrected preference.
+
+The scan considers up to 80 recent candidates. It checks for current
+sources and gives uncited facts priority. A fact already credited as
+support is skipped before generation and cannot confirm itself again.
+A generated label such as “Prefers” with no object cannot serve as a
+preference. Its source remains eligible for another attempt. Repeated
+attempts can still use inference capacity.
 
 A fresh block read checks cited facts against their current validity
 windows, including preferences written in the older summary and JSON
