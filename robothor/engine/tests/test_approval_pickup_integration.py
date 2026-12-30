@@ -318,3 +318,50 @@ async def test_undecided_question_is_not_claimed_or_reentered() -> None:
             assert cur.fetchone() == before
     finally:
         _cleanup(first.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_long_wait_preserves_terminal_state_and_wall_clock(interrupted):
+    from robothor.engine import daemon
+
+    data = _wf(approval_timeout_hours=24 * 40)
+    engine = _engine(data)
+    with patch.object(engine, "_notify_approval_request"):
+        first = await engine.execute(data["id"], trigger_type="cron")
+    started = datetime.now(UTC) - timedelta(days=30)
+    try:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE workflow_runs SET started_at=%s WHERE id=%s", (started, first.id))
+            conn.commit()
+        assert decide_approval(
+            first.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        if interrupted:
+            state = engine._load_suspended_run(first.id)
+            assert state is not None and engine._claim_decided_run(*state) == "claimed"
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET resume_claimed_at=NOW()-INTERVAL '3 hours' WHERE id=%s",
+                    (first.id,),
+                )
+                conn.commit()
+            assert daemon._cleanup_stale_workflow_runs(TENANT) >= 1
+            expected = RunStatus.TIMEOUT
+        else:
+            finished = await engine.resume_run(first.id)
+            assert finished is not None and finished.status == RunStatus.COMPLETED
+            assert finished.duration_ms >= 30 * 86400000
+            expected = RunStatus.COMPLETED
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, started_at, completed_at, duration_ms FROM workflow_runs WHERE id=%s",
+                (first.id,),
+            )
+            status, origin, end, elapsed = cur.fetchone()
+        assert status == expected.value
+        assert origin == started and end - origin >= timedelta(days=30)
+        # The timestamps still carry the exact duration beyond int4.
+        assert elapsed is None
+    finally:
+        _cleanup(first.id)
