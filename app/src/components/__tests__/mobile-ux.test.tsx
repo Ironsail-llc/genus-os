@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 
 // Legitimately slow first test: the first AppShell render
 // imports the whole shell (about 1.8 s idle). Vitest's default 5 s is spent by that cold import alone on a
@@ -162,25 +162,29 @@ describe("Mobile UX — AppShell", () => {
     expect(screen.queryByTestId("header-bar")).not.toBeInTheDocument();
   });
 
-  it("shows 4 tabs: Chat, Inbox, Agents, More (chat first)", async () => {
-    const { AppShell } = await import("../layout/app-shell");
-    render(<AppShell />);
-    const tabBar = screen.getByTestId("mobile-tab-bar");
-    const tabs = tabBar.querySelectorAll("button");
-    // Chat should be the first tab
-    expect(tabs[0]).toHaveAttribute("data-testid", "mobile-tab-chat");
-    expect(within(tabBar).getByTestId("mobile-tab-inbox")).toBeInTheDocument();
-    expect(within(tabBar).getByTestId("mobile-tab-agents")).toBeInTheDocument();
-    expect(within(tabBar).getByTestId("mobile-tab-more")).toBeInTheDocument();
-  });
-
-  it("reaches everything else through the More sheet", async () => {
+  it("shows the places as tabs, chat first, and reaches the rest through a place's own tabs", async () => {
     const { AppShell } = await import("../layout/app-shell");
     const { fireEvent } = await import("@testing-library/react");
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("mobile-tab-more"));
-    fireEvent.click(screen.getByTestId("more-nav-dashboard"));
-    expect(screen.getByTestId("header-title").textContent).toBe("Dashboard");
+    const tabs = screen.getByTestId("mobile-tab-bar").querySelectorAll("button");
+    expect(tabs[0]).toHaveAttribute("data-testid", "mobile-tab-chat");
+    fireEvent.click(screen.getByTestId("mobile-tab-work"));
+    fireEvent.click(await screen.findByTestId("tab-tasks"));
+    expect(screen.getByTestId("header-title").textContent).toBe("Work");
+    expect(screen.getByTestId("tab-tasks")).toHaveAttribute("aria-current", "page");
+  });
+
+  it("switches between the chat and the canvas at full width", async () => {
+    const { AppShell } = await import("../layout/app-shell");
+    const { fireEvent } = await import("@testing-library/react");
+    render(<AppShell />);
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("chat-face-canvas"));
+    expect(screen.getByTestId("canvas-panel")).toBeVisible();
+    // The conversation keeps its state behind the canvas.
+    expect(screen.getByTestId("chat-panel")).not.toBeVisible();
+    fireEvent.click(screen.getByTestId("chat-face-chat"));
+    expect(screen.getByTestId("chat-panel")).toBeVisible();
   });
 
   it("tab buttons meet 44px minimum touch target", async () => {
@@ -469,93 +473,6 @@ describe("Mobile UX — MetricGrid", () => {
     // container is wide enough.
     expect(grid.className.split(/\s+/)).toContain("grid-cols-2");
     expect(grid.className).not.toMatch(/(md|lg):grid-cols-/);
-  });
-});
-
-describe("Mobile UX — MobileTabBar", () => {
-  it("has safe-area-bottom class for notched phones", async () => {
-    const { MobileTabBar } = await import("../layout/mobile-tab-bar");
-    render(
-      <MobileTabBar
-        activeView="chat"
-        activeSettingsPage="providers"
-        onNavigate={vi.fn()}
-        reviewCount={0}
-        unhealthyCount={0}
-        inboxCount={0}
-      />
-    );
-    const tabBar = screen.getByTestId("mobile-tab-bar");
-    expect(tabBar.className).toContain("safe-area-bottom");
-  });
-
-  it("chat tab is first in the tab bar", async () => {
-    const { MobileTabBar } = await import("../layout/mobile-tab-bar");
-    render(
-      <MobileTabBar
-        activeView="chat"
-        activeSettingsPage="providers"
-        onNavigate={vi.fn()}
-        reviewCount={0}
-        unhealthyCount={0}
-        inboxCount={0}
-      />
-    );
-    const tabs = screen.getByTestId("mobile-tab-bar").querySelectorAll("button");
-    expect(tabs[0]).toHaveAttribute("data-testid", "mobile-tab-chat");
-  });
-
-  it("shows badge counts on tabs", async () => {
-    const { MobileTabBar } = await import("../layout/mobile-tab-bar");
-    render(
-      <MobileTabBar
-        activeView="chat"
-        activeSettingsPage="providers"
-        onNavigate={vi.fn()}
-        reviewCount={5}
-        unhealthyCount={2}
-        inboxCount={0}
-      />
-    );
-    // Tasks now lives behind More, so the review queue badges that tab.
-    expect(screen.getByTestId("mobile-tab-more").textContent).toContain("5");
-    expect(screen.getByTestId("mobile-tab-agents").textContent).toContain("2");
-  });
-
-  it("highlights active tab with primary color", async () => {
-    const { MobileTabBar } = await import("../layout/mobile-tab-bar");
-    render(
-      <MobileTabBar
-        activeView="chat"
-        activeSettingsPage="providers"
-        onNavigate={vi.fn()}
-        reviewCount={0}
-        unhealthyCount={0}
-        inboxCount={0}
-      />
-    );
-    const chatTab = screen.getByTestId("mobile-tab-chat");
-    expect(chatTab.className).toContain("text-primary");
-    const agentsTab = screen.getByTestId("mobile-tab-agents");
-    expect(agentsTab.className).toContain("text-muted-foreground");
-  });
-
-  it("chat tab has visual accent (background highlight) when active", async () => {
-    const { MobileTabBar } = await import("../layout/mobile-tab-bar");
-    render(
-      <MobileTabBar
-        activeView="chat"
-        activeSettingsPage="providers"
-        onNavigate={vi.fn()}
-        reviewCount={0}
-        unhealthyCount={0}
-        inboxCount={0}
-      />
-    );
-    const chatTab = screen.getByTestId("mobile-tab-chat");
-    // Chat tab wraps icon in a highlighted container when active
-    const highlightDiv = chatTab.querySelector(".rounded-full");
-    expect(highlightDiv?.className).toContain("bg-primary/15");
   });
 });
 

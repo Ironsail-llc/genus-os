@@ -174,10 +174,13 @@ describe("AppShell", () => {
     expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
   });
 
-  it("header title updates when view changes", () => {
+  it("header names the place, whichever of its tabs is open", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-tasks"));
-    expect(screen.getByTestId("header-title")).toHaveTextContent("Tasks");
+    fireEvent.click(screen.getByTestId("nav-work"));
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
+    fireEvent.click(screen.getByTestId("tab-tasks"));
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Work");
   });
 
   it("header shows system status dot", () => {
@@ -193,18 +196,61 @@ describe("AppShell", () => {
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
   });
 
-  it("defaults to the chat view, with the old dashboard one click away", async () => {
+  it("opens on chat with Today beside it, and mounts no other place", () => {
     render(<AppShell />);
     expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
-    // A view is mounted on its first visit, not on page load.
-    expect(screen.queryByTestId("dashboard-view")).toBeNull();
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    expect((await screen.findByTestId("dashboard-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
-    expect(screen.queryByTestId("tasks-view")).toBeNull();
+    expect(screen.getByTestId("canvas-panel")).toBeVisible();
+    expect(screen.getByTestId("today-panel")).toBeVisible();
+    // The generated canvas costs a model call, so nothing mounts it on load.
+    expect(screen.queryByTestId("live-canvas")).toBeNull();
+    expect(screen.queryByTestId("place-work")).toBeNull();
   });
 
-  it("centres the chat home stage at a readable width", () => {
+  it("puts the canvas after the chat, in a container a view can measure, with no third column", () => {
     render(<AppShell />);
+    const chat = screen.getByTestId("chat-container");
+    const canvas = screen.getByTestId("canvas-panel");
+    expect(chat.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(canvas.className).toContain("@container/canvas");
+    expect(canvas.className).toContain("min-w-0");
+    expect(chat.className).toContain("w-[400px]");
+    const row = canvas.parentElement!;
+    const shown = [...row.children].filter((el) => !el.className.includes("hidden"));
+    expect(shown).toEqual([chat, canvas]);
+  });
+
+  it("collapses the canvas and remembers it for this person only", () => {
+    const as = (id: string) =>
+      mockUseSession.mockReturnValue({ data: { user: { id } }, status: "authenticated", update: vi.fn() });
+    as("u-alice");
+    const first = render(<AppShell />);
+    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
+    expect(screen.getByTestId("canvas-rail-toggle")).toHaveAttribute("aria-pressed", "false");
+    first.unmount();
+
+    const second = render(<AppShell />);
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
+    second.unmount();
+
+    as("u-bob");
+    render(<AppShell />);
+    expect(screen.getByTestId("canvas-panel")).toBeInTheDocument();
+  });
+
+  it("draws the generated canvas only when asked, and goes back to Today", async () => {
+    render(<AppShell />);
+    fireEvent.click(screen.getByTestId("canvas-draw-ai"));
+    expect(await screen.findByTestId("live-canvas")).toBeInTheDocument();
+    expect(screen.queryByTestId("today-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("canvas-today"));
+    expect(screen.getByTestId("today-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("live-canvas")).toBeNull();
+  });
+
+  it("centres the chat home stage at a readable width once the canvas is collapsed", () => {
+    render(<AppShell />);
+    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
     const stage = screen.getByTestId("chat-container");
     const wrapper = stage.querySelector(".max-w-5xl");
     expect(wrapper).not.toBeNull();
@@ -215,14 +261,15 @@ describe("AppShell", () => {
 
   it("does not cap the docked chat beside another view", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     expect(screen.getByTestId("chat-container").querySelector(".max-w-5xl")).toBeNull();
   });
 
   it("tells the chat panel it is the page on the chat home and the dock elsewhere", () => {
     render(<AppShell />);
+    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "page");
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "dock");
   });
 
@@ -246,28 +293,27 @@ describe("AppShell", () => {
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-owner", "");
   });
 
-  it("on mobile, a landing quick action that opened a view takes the operator to it", async () => {
-    mockScreenSize.mockReturnValue("mobile");
+  it.each(["mobile", "tablet"])("on a %s, a quick action that opened a view shows it at full width", (size) => {
+    mockScreenSize.mockReturnValue(size);
     render(<AppShell />);
-    // The mobile chat home has no canvas, so the pushed view must be shown
-    // where it renders: the Dashboard view.
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
     fireEvent.click(screen.getByTestId("panel-view-opened"));
-    expect(new URL(window.location.href).searchParams.get("v")).toBe("dashboard");
-    expect((await screen.findByTestId("dashboard-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
+    expect(screen.getByTestId("canvas-panel")).toBeVisible();
+    expect(screen.getByTestId("chat-panel")).not.toBeVisible();
+    expect(window.location.search).toBe("");
   });
 
-  it("on desktop, the canvas rail shows an opened view, so the chat home is not navigated away", () => {
+  it("on desktop, the canvas shows an opened view by itself", () => {
     render(<AppShell />);
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-view-opened-handler", "no");
   });
 
-  it("switches to tasks view", async () => {
+  it("switches between the tabs of a place, keeping each mounted", async () => {
+    window.history.replaceState(null, "", "/?v=work&tab=tasks");
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    await screen.findByTestId("dashboard-view", {}, CHUNK_WAIT);
-    fireEvent.click(screen.getByTestId("nav-tasks"));
     expect((await screen.findByTestId("tasks-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
-    expect(screen.getByTestId("dashboard-view").style.display).toBe("none");
+    fireEvent.click(screen.getByTestId("tab-workspaces"));
+    expect(screen.getByTestId("tasks-view").style.display).toBe("none");
   });
 
   it("switches to agents view", async () => {
@@ -279,7 +325,7 @@ describe("AppShell", () => {
   it("toggles the docked chat panel beside another view", () => {
     render(<AppShell />);
     // The docked width only applies off the chat view, which owns the column.
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const chatContainer = screen.getByTestId("chat-container");
     // Initially open (400px)
     expect(chatContainer.style.width).toBe("400px");
@@ -291,7 +337,7 @@ describe("AppShell", () => {
 
   it("collapses the docked chat from the panel's own header", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const chatContainer = screen.getByTestId("chat-container");
     expect(chatContainer.style.width).toBe("400px");
     fireEvent.click(screen.getByTestId("chat-dock-close"));
@@ -302,7 +348,7 @@ describe("AppShell", () => {
 
   it("reopens a collapsed dock from the tab at the right edge", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     expect(screen.queryByTestId("chat-dock-open")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("chat-dock-close"));
     const tab = screen.getByTestId("chat-dock-open");
@@ -315,7 +361,7 @@ describe("AppShell", () => {
 
   it("remembers a collapse and a reopen across loads", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     fireEvent.click(screen.getByTestId("chat-dock-close"));
     expect(window.localStorage.getItem("genus.chatDockOpen")).toBe("false");
     fireEvent.click(screen.getByTestId("chat-dock-open"));
@@ -327,7 +373,7 @@ describe("AppShell", () => {
   it("starts collapsed when the browser remembered a collapse", () => {
     window.localStorage.setItem("genus.chatDockOpen", "false");
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     expect(screen.getByTestId("chat-container").style.width).toBe("0px");
     expect(screen.getByTestId("chat-panel-toggle")).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByTestId("chat-dock-open")).toBeInTheDocument();
@@ -335,7 +381,7 @@ describe("AppShell", () => {
 
   it("follows a collapse made in another tab when it is written", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const chatContainer = screen.getByTestId("chat-container");
     expect(chatContainer.style.width).toBe("400px");
     // Another tab writes the key; this tab hears it through the storage event.
@@ -351,7 +397,7 @@ describe("AppShell", () => {
 
   it("follows another tab's write even after a dock control was used here", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const chatContainer = screen.getByTestId("chat-container");
     fireEvent.click(screen.getByTestId("chat-dock-close"));
     expect(chatContainer.style.width).toBe("0px");
@@ -367,7 +413,7 @@ describe("AppShell", () => {
 
   it("moves focus to the reopen tab when the dock collapses from its header", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const close = screen.getByTestId("chat-dock-close");
     close.focus();
     fireEvent.click(close);
@@ -376,7 +422,7 @@ describe("AppShell", () => {
 
   it("takes a collapsed dock's controls out of reach, and gives focus back on reopen", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const dock = screen.getByTestId("chat-panel").parentElement!;
     expect(dock).not.toHaveAttribute("inert");
     fireEvent.click(screen.getByTestId("chat-dock-close"));
@@ -388,7 +434,7 @@ describe("AppShell", () => {
 
   it("ignores another tab's write to a different key", () => {
     render(<AppShell />);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
     const chatContainer = screen.getByTestId("chat-container");
     window.localStorage.setItem("genus.chatDockOpen", "false");
     act(() => {
@@ -404,14 +450,16 @@ describe("AppShell", () => {
     render(<AppShell />);
     expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-panel-toggle")).not.toBeInTheDocument();
     expect(screen.queryByTestId("chat-dock-close")).not.toBeInTheDocument();
     expect(screen.queryByTestId("chat-dock-open")).not.toBeInTheDocument();
   });
 
-  it("shows review badge count from tasks", () => {
+  it("badges Work, and its Tasks tab, with the tasks in review", () => {
     render(<AppShell />);
-    const badge = screen.getByTestId("badge-tasks");
-    expect(badge.textContent).toBe("1"); // 1 REVIEW task
+    expect(screen.getByTestId("badge-work").textContent).toBe("1"); // 1 REVIEW task
+    fireEvent.click(screen.getByTestId("nav-work"));
+    expect(screen.getByTestId("badge-tab-tasks").textContent).toBe("1");
   });
 
   it("shows unhealthy badge count from agents", () => {
@@ -425,14 +473,12 @@ describe("AppShell", () => {
     expect(mockUseTasks).toHaveBeenCalledWith({ live: true });
   });
 
-  it("keeps every opened view mounted at once, showing only the active one", async () => {
+  it("keeps an opened place mounted, showing only the active one", async () => {
+    window.history.replaceState(null, "", "/?v=work&tab=tasks");
     render(<AppShell />);
-    for (const view of ["dashboard", "tasks", "agents"]) {
-      fireEvent.click(screen.getByTestId(`nav-${view}`));
-      await screen.findByTestId(`${view}-view`, {}, CHUNK_WAIT);
-    }
-    expect(screen.getByTestId("dashboard-view").style.display).toBe("none");
-    expect(screen.getByTestId("tasks-view").style.display).toBe("none");
-    expect(screen.getByTestId("agents-view").style.display).toBe("flex");
+    await screen.findByTestId("tasks-view", {}, CHUNK_WAIT);
+    fireEvent.click(screen.getByTestId("nav-agents"));
+    expect((await screen.findByTestId("agents-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
+    expect(screen.getByTestId("tasks-view")).not.toBeVisible();
   });
 });

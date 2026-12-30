@@ -93,21 +93,21 @@ describe("Layout (AppShell)", () => {
     expect(screen.getByTestId("app-shell")).toBeInTheDocument();
   });
 
-  it("contains sidebar, dashboard view, and chat panel", async () => {
+  it("contains sidebar, a place, and chat panel", async () => {
     render(<AppShell />);
     expect(screen.getByTestId("sidebar")).toBeInTheDocument();
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    expect(await screen.findByTestId("dashboard-view", {}, CHUNK_WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-agents"));
+    expect(await screen.findByTestId("agents-view", {}, CHUNK_WAIT)).toBeInTheDocument();
   });
 
   it("keeps opened views mounted together (display:none pattern)", async () => {
     render(<AppShell />);
-    for (const view of ["dashboard", "tasks", "agents"]) {
-      fireEvent.click(screen.getByTestId(`nav-${view}`));
-      await screen.findByTestId(`${view}-view`, {}, CHUNK_WAIT);
-    }
-    expect(screen.getByTestId("dashboard-view")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-work"));
+    fireEvent.click(await screen.findByTestId("tab-tasks"));
+    await screen.findByTestId("tasks-view", {}, CHUNK_WAIT);
+    fireEvent.click(screen.getByTestId("nav-agents"));
+    await screen.findByTestId("agents-view", {}, CHUNK_WAIT);
     expect(screen.getByTestId("tasks-view")).toBeInTheDocument();
     expect(screen.getByTestId("agents-view")).toBeInTheDocument();
   });

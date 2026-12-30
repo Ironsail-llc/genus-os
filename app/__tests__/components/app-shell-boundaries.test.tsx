@@ -139,6 +139,11 @@ import { AppShell } from "@/components/layout/app-shell";
  * One surface failing to render must not take the shell down: the chat panel
  * and each view sit behind their own boundary, mounted by the shell.
  */
+function openTasks() {
+  fireEvent.click(screen.getByTestId("nav-work"));
+  fireEvent.click(screen.getByTestId("tab-tasks"));
+}
+
 describe("AppShell surface boundaries", () => {
   beforeEach(() => {
     chatThrows = false;
@@ -174,7 +179,7 @@ describe("AppShell surface boundaries", () => {
     expect(screen.getByTestId("sidebar")).toBeInTheDocument();
     const notice = screen.getByTestId("surface-error-chat");
     expect(notice).toHaveTextContent(/Chat/);
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    openTasks();
     // A view may load on first visit, so wait for it rather than expect it now.
     expect(await screen.findByTestId("task-board")).toBeInTheDocument();
   });
@@ -185,10 +190,10 @@ describe("AppShell surface boundaries", () => {
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
     // The failed view is hidden while another view is active.
     expect(screen.queryByTestId("surface-error-tasks")).toBeNull();
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    openTasks();
     expect(await screen.findByTestId("surface-error-tasks")).toHaveTextContent(/Tasks/);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    expect((await screen.findByTestId("dashboard-view")).style.display).toBe("flex");
+    fireEvent.click(screen.getByTestId("nav-agents"));
+    expect((await screen.findByTestId("agents-view")).style.display).toBe("flex");
     expect(screen.queryByTestId("surface-error-tasks")).toBeNull();
   });
 

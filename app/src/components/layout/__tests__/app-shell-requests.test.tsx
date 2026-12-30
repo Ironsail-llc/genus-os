@@ -2,7 +2,7 @@
  * What one page load costs the bridge.
  *
  * The shell reads tasks and agents for the sidebar badges; the chat home's
- * landing and the Dashboard view show the same figures. Three readers of one
+ * landing and the Today panel show the same figures. Three readers of one
  * listing must cost one request, not three.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -82,6 +82,7 @@ function count(tool: string) {
 
 beforeEach(() => {
   toolCalls.length = 0;
+  window.localStorage.clear();
   Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1280 });
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: query.includes("min-width: 1024px"),
@@ -103,16 +104,25 @@ afterEach(() => {
 });
 
 describe("AppShell — requests on load", () => {
-  it("reads tasks and agents once each across the shell, the landing and the Dashboard view", async () => {
+  it("asks no model for anything while the opening screen draws", async () => {
+    const { AppShell } = await import("../app-shell");
+    render(<AppShell />);
+    expect(await screen.findByTestId("today-panel", {}, { timeout: 10_000 })).toBeInTheDocument();
+    await waitFor(() => expect(count("agent_status")).toBeGreaterThan(0));
+    const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(urls.filter((url) => /dashboard\/|chat\/send|\/api\/session/.test(url))).toEqual([]);
+    expect(screen.queryByTestId("live-canvas")).toBeNull();
+  }, 20_000);
+
+  it("reads tasks and agents once each across the shell, the landing and Today", async () => {
     const { AppShell } = await import("../app-shell");
     render(<AppShell />);
 
-    // The shell's badges and the chat home's landing read on load. The
-    // Dashboard view is opened as well, so its reader is counted whether views
-    // mount up front (behind display:none) or on first visit.
+    // The shell's badges and Today read on load; collapsing the canvas shows
+    // the chat home's landing, a third reader.
+    expect(await screen.findByTestId("today-panel", {}, { timeout: 10_000 })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
     expect(await screen.findByTestId("chat-landing", {}, { timeout: 10_000 })).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    expect(await screen.findByTestId("default-dashboard", {}, { timeout: 10_000 })).toBeInTheDocument();
     await waitFor(() => expect(count("list_tasks")).toBeGreaterThan(0));
     await waitFor(() => expect(count("agent_status")).toBeGreaterThan(0));
     // Let any straggling effects fire before counting.

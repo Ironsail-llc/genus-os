@@ -15,7 +15,7 @@
  *   and it must not be a weaker one.
  * * A non-operator gets the list and no write affordances at all.
  */
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentManifests } from "../agent-manifests";
@@ -1203,6 +1203,17 @@ describe("AgentManifests — opened from a link", () => {
     await screen.findByTestId("agent-panel");
     expect(new URLSearchParams(window.location.search).has("agent")).toBe(false);
     expect(new URLSearchParams(window.location.search).get("v")).toBe("agents");
+  });
+
+  it("opens the editor for a link followed while the page is already open", async () => {
+    window.history.replaceState(null, "", "/?v=agents");
+    await renderPage();
+    expect(screen.queryByTestId("agent-panel")).toBeNull();
+    act(() => {
+      window.history.pushState(null, "", "/?v=agents&agent=invoice-chaser");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(await screen.findByTestId("agent-panel")).toBeVisible();
   });
 
   it("opens nothing for an id the fleet does not have", async () => {
