@@ -62,9 +62,9 @@ describe("Inbox — notifications", () => {
     const push = vi.spyOn(window.history, "pushState");
     renderView();
     const link = await screen.findByTestId(`inbox-notification-open-${NOTE_ID}`);
-    expect(link).toHaveAttribute("href", `/?v=chat&room=${REPORT_ID}`);
+    expect(link).toHaveAttribute("href", `/?v=work&room=${REPORT_ID}`);
     fireEvent.click(link);
-    expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${REPORT_ID}`);
+    expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${REPORT_ID}`);
     push.mockRestore();
   });
 

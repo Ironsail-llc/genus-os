@@ -22,7 +22,7 @@ describe("room ids", () => {
   });
 
   it("links to the chat view with the room parameter, as every room tool result does", () => {
-    expect(roomLink(REPORT_ID)).toBe(`/?v=chat&room=${REPORT_ID}`);
+    expect(roomLink(REPORT_ID)).toBe(`/?v=work&room=${REPORT_ID}`);
   });
 });
 

@@ -45,6 +45,8 @@ describe("workLink", () => {
     expect(workLink({ tab: "workspaces", room: REPORT_ID, item: "i-1" })).toBe(`/?v=work&room=${REPORT_ID}&item=i-1`);
     expect(workLink({ tab: "tasks", task: "t-1" })).toBe("/?v=work&tab=tasks&task=t-1");
     expect(workLink({ tab: "goals" })).toBe("/?v=work&tab=goals");
+    expect(workLink({ tab: "views", view: "v-1" })).toBe("/?v=work&tab=views&view=v-1");
+    expect(parseWorkRoute("?v=work&tab=views&view=v-1")).toEqual({ tab: "views", view: "v-1" });
   });
 });
 

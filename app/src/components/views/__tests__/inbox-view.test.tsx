@@ -120,7 +120,7 @@ describe("the list", () => {
   });
 
   it("opens a review list instead of answering it", async () => {
-    const link = `/?v=chat&room=${id(50)}`;
+    const link = `/?v=work&room=${id(50)}`;
     show([decision(5, { kind: "review_summary", title: "Vendors: 12 items need a decision", actions: ["open"], link })]);
     const push = vi.spyOn(window.history, "pushState");
     fireEvent.click(await row(5));
@@ -138,20 +138,16 @@ describe("the list", () => {
 
 describe("one item", () => {
   it("is answered in the panel, leaves the list, and offers the next one without a second verdict", async () => {
-    const changed = vi.fn();
-    window.addEventListener("genus:decisions-changed", changed);
     const { calls } = show([decision(1), decision(2)]);
     fireEvent.click(await row(1));
     fireEvent.click(await screen.findByTestId(`inbox-approve-${id(1)}`));
     expect(await screen.findByTestId("decision-settled")).toHaveTextContent("Approved");
     await waitFor(() => expect(rows()).toEqual([id(2)]));
-    expect(changed).toHaveBeenCalled();
     // No Approve button takes the place of the one just pressed.
     expect(screen.queryByTestId(/^inbox-approve-/)).toBeNull();
     fireEvent.click(screen.getByTestId("decision-next"));
     expect(await screen.findByTestId(`inbox-approve-${id(2)}`)).toBeInTheDocument();
     expect(calls.filter((c) => c.path.startsWith("/approvals/")).map((c) => c.body)).toEqual([{ approved: true }]);
-    window.removeEventListener("genus:decisions-changed", changed);
   });
 
   it("keeps the item and says why when somebody else was first", async () => {
@@ -246,10 +242,10 @@ describe("two people changing one item", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Someone else changed this.");
   });
 
-  it("promises no more than the link does", async () => {
+  it("links to the task itself", async () => {
     show([task(3)]);
     fireEvent.click(await row(3));
-    expect(await screen.findByRole("link", { name: "Go to Tasks" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Open task" })).toHaveAttribute("href", `/?v=work&tab=tasks&task=${id(3)}`);
   });
 });
 

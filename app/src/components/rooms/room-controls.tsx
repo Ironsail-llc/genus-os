@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -35,7 +35,7 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import type { RoomAction } from "@/lib/rooms/access";
 import { archiveRoom, duplicateRoom, runRoom, unarchiveRoom } from "@/lib/rooms/api";
 import { refusalText } from "@/components/rooms/controls-shared";
-import { RoomLinkContext } from "@/components/rooms/room-link-context";
+import { roomLink } from "@/lib/rooms/room-id";
 import { navigateTo } from "@/lib/rooms/navigate";
 import type { Edition } from "@/lib/rooms/types";
 
@@ -52,7 +52,6 @@ type Panel = "settings" | "share" | "provenance" | "notify" | "archive" | "previ
 export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
   const { room } = ctx;
   const client = useAppQueryClient();
-  const linkTo = useContext(RoomLinkContext);
   // `ctx.can` already applies the archived rule (only read, archive,
   // duplicate and list_all in an archived room).
   const allowed = (action: RoomAction) => ctx.can(action);
@@ -119,7 +118,7 @@ export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
       async () => {
         const copy = await duplicateRoom(room.id);
         reloadLists();
-        if (copy?.id) navigateTo(linkTo(copy.id));
+        if (copy?.id) navigateTo(roomLink(copy.id));
       },
       "duplicate it",
       () => setPanel(null),
@@ -413,7 +412,7 @@ function ArchiveConfirm({
         <DialogHeader>
           <DialogTitle>Archive “{title}”?</DialogTitle>
           <DialogDescription>
-            It leaves everyone&apos;s rail and its schedule stops. Its history, editions and tasks are kept, and an
+            It leaves everyone&apos;s list and its schedule stops. Its history, editions and tasks are kept, and an
             admin can restore it.
           </DialogDescription>
         </DialogHeader>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { useSession } from "next-auth/react";
 import { PanelRight, PanelRightOpen, Zap } from "lucide-react";
@@ -12,6 +12,9 @@ import { ViewBoundary } from "./places/lazy-view";
 import { PLACE_MOUNTS } from "./places/mounts";
 import { ShellContext, type ShellValue } from "./places/shell-context";
 import { ChatPanel } from "@/components/chat-panel";
+import { PageTitleShown } from "@/components/business/page-header";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
+import type { ShownView } from "@/components/canvas/view-pane";
 import { SurfaceBoundary } from "@/components/surface-boundary";
 import { MfaSetupBanner } from "@/components/mfa-setup-banner";
 import { ActingTenantBanner, TenantSwitcher } from "@/components/layout/tenant-switcher";
@@ -27,6 +30,7 @@ import { useViewRoute } from "@/hooks/use-view-route";
 import { useVisualState } from "@/hooks/use-visual-state";
 import { QueryProvider } from "@/lib/query/query-client";
 import { canvasStorageKey, readCanvasOpen, writeCanvasOpen } from "@/lib/chat/canvas-state";
+import { takeLinkedView } from "@/lib/views/on-screen";
 import { readChatDockOpen, subscribeChatDockOpen, writeChatDockOpen } from "@/lib/chat/dock-state";
 import { useRooms } from "@/hooks/use-rooms";
 
@@ -116,6 +120,12 @@ function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: bo
   return {
     open,
     show,
+    /** Bring what was drawn to the front, because the person asked for it. */
+    reveal: () => {
+      setDrawing(true);
+      if (sideBySide) setChosen(true);
+      else show("canvas");
+    },
     toggle: () => {
       if (!sideBySide) return show(open ? "chat" : "canvas");
       setChosen(!open);
@@ -222,6 +232,20 @@ function AppShellBody() {
     sideBySide: screenSize === "desktop",
   });
   const canvasShown = isChat && canvas.open;
+  // On Chat a reply's view opens on the canvas; docked elsewhere, over the chat.
+  const { showView } = useVisualState();
+  const showInCanvas = (view: ShownView) => {
+    showView(view);
+    canvas.reveal();
+  };
+  // A link to a view, from the assistant or a colleague.
+  const openLinkedView = useEffectEvent(() => {
+    const view = takeLinkedView();
+    if (view) showInCanvas(view);
+  });
+  useEffect(() => {
+    if (route.view) openLinkedView();
+  }, [route.view]);
   // Side by side the chat is a column; otherwise an open canvas has the screen.
   const canvasCovers = canvasShown && screenSize !== "desktop";
   // An open workspace has its own conversation: two side by side only confuse.
@@ -345,6 +369,9 @@ function AppShellBody() {
               className={`relative flex-1 min-w-0 min-h-0 ${isChat ? "hidden" : ""}`}
               data-testid="views-container"
             >
+              {/* The header above names the place and its tab bar the screen, so
+                  no screen draws its own title a second time. */}
+              <PageTitleShown value>
               {(Object.keys(PLACE_MOUNTS) as (keyof typeof PLACE_MOUNTS)[]).map((id) => {
                 const Mount = PLACE_MOUNTS[id];
                 return (
@@ -355,6 +382,7 @@ function AppShellBody() {
                   )
                 );
               })}
+              </PageTitleShown>
             </div>
 
             {/* The main conversation: the page on Chat, a column beside an open
@@ -386,6 +414,7 @@ function AppShellBody() {
                   }`}
                 >
                   <SurfaceBoundary name="Chat">
+                    <ShowViewContext.Provider value={isChat ? showInCanvas : null}>
                     <ChatPanel
                       variant={isChat && !canvasShown ? "page" : "dock"}
                       ownerName={ownerName}
@@ -394,6 +423,7 @@ function AppShellBody() {
                       // Side by side the canvas shows an opened view by itself.
                       onViewOpened={screenSize === "desktop" ? undefined : () => canvas.show("canvas")}
                     />
+                    </ShowViewContext.Provider>
                   </SurfaceBoundary>
                 </div>
               </div>
@@ -445,7 +475,9 @@ function AppShellBody() {
           </div>
           <div className="flex-1 min-h-0" hidden={canvas.open}>
             <SurfaceBoundary name="Chat">
-              <ChatPanel mobile variant="page" ownerName={ownerName} onViewOpened={() => canvas.show("canvas")} />
+              <ShowViewContext.Provider value={showInCanvas}>
+                <ChatPanel mobile variant="page" ownerName={ownerName} onViewOpened={() => canvas.show("canvas")} />
+              </ShowViewContext.Provider>
             </SurfaceBoundary>
           </div>
           {canvas.open && <CanvasPanel {...canvas.panel} />}

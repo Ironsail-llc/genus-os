@@ -39,7 +39,6 @@ export interface RoomSlotContext {
  * Lane 11 (hub, inbox, tasks tab, open as thread):
  * - `sections`: below the edition pane and above the conversation — the
  *   room's tasks tab.
- * - The rail's "new in your workspaces" digest is `RoomRail`'s `header` prop.
  * - Thread links are `roomLink(id)` in `lib/rooms/room-id.ts`.
  */
 export interface RoomViewSlots {

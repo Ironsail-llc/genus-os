@@ -36,7 +36,7 @@ describe("getVisualCanvasPrompt with workspaces", () => {
 
   it("tells the agent to link workspaces with markdown links to the room route", () => {
     expect(prompt).toMatch(/workspace/i);
-    expect(prompt).toContain("/?v=chat&room=");
+    expect(prompt).toContain("/?v=work&room=");
     expect(prompt).toMatch(/markdown link/i);
   });
 

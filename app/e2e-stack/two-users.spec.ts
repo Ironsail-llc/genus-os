@@ -36,7 +36,7 @@ test("1. Alice asks the main agent for a daily sales report; it restates, then c
   await say(alicePage, "Please create a daily sales report", { main: true });
   await expect(restated).toHaveCount(restatedBefore + 1, { timeout: 30000 });
   // The main conversation keeps earlier runs' answers: wait for a NEW link.
-  const answers = alicePage.getByText(/Open it: \/\?v=chat&room=/);
+  const answers = alicePage.getByText(/Open it: \/\?v=work&room=/);
   const before = await answers.count();
   await say(alicePage, "yes, create it. share with bob@example.com", { main: true });
   await expect(answers).toHaveCount(before + 1, { timeout: 30000 });

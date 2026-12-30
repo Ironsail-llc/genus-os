@@ -6,7 +6,7 @@
  * back.
  */
 const WORKSPACE_RULES = `Workspaces (shared conversations below the main one, with their own reports, tasks and people):
-- Link a workspace with a markdown link to the link its tool result gives, for example [Weekly sales](/?v=chat&room=<id>). Never point at a workspace with a marker: markers are stripped from history, so on reload the link would be gone.
+- Link a workspace with a markdown link to the link its tool result gives, for example [Weekly sales](/?v=work&room=<id>). Never point at a workspace with a marker: markers are stripped from history, so on reload the link would be gone.
 - Inside a workspace, publish report visuals with room_publish_edition so they are kept with the workspace, rather than only drawing them on the canvas.
 - Before room_create, restate what you will set up (kind, title, agent, schedule, who it is shared with) and wait for the user to confirm.
 - Never describe a workspace the tools did not return. To answer "what is new in my workspaces", call room_list (and room_read for detail) and link each one you name.`;

@@ -8,7 +8,7 @@
  * the bridge checks again.
  */
 import { readBridgeReply } from "@/lib/bridge/read-reply";
-import { roomLink } from "@/lib/rooms/room-id";
+import { recordLink } from "@/lib/records/ref";
 import { postApprovalAnswer } from "./answer";
 import type { AnswerBody, AnswerOutcome, PendingItem, PendingKind } from "./pending";
 
@@ -144,11 +144,11 @@ const send = <T>(method: "POST" | "PUT", path: string, body?: unknown) =>
 
 export const PAGE_SIZE = 50;
 
-export function fetchDecisions(filters: DecisionFilters, offset: number, signal?: AbortSignal) {
+export function fetchDecisions(filters: DecisionFilters, offset: number, signal?: AbortSignal, limit = PAGE_SIZE) {
   const params = new URLSearchParams({
     state: filters.state,
     owner: filters.owner,
-    limit: String(PAGE_SIZE),
+    limit: String(limit),
     offset: String(offset),
   });
   if (filters.group) params.set("group", filters.group);
@@ -231,15 +231,8 @@ export function partyName(party: Party | null | undefined): string {
   return ROLE_NAMES[party.role ?? ""] ?? party.role ?? "Nobody";
 }
 
-/**
- * Where a record opens. The label says what the link does today: Tasks and Runs
- * open as pages, and the address already names the record for when they read it.
- */
+/** Where the record an item is about opens, and what to call that. */
 export function refLink(ref: RecordRef | null): { href: string; label: string } | null {
-  if (ref?.type === "workspace") return { href: roomLink(ref.id), label: "Open workspace" };
-  if (ref?.type === "task")
-    return { href: `/?v=tasks&task=${encodeURIComponent(ref.id)}`, label: "Go to Tasks" };
-  if (ref?.type === "run")
-    return { href: `/?v=runs&run=${encodeURIComponent(ref.id)}`, label: "Go to Runs" };
-  return null;
+  const href = ref && recordLink(ref);
+  return href ? { href, label: `Open ${ref.type.replace("_", " ")}` } : null;
 }

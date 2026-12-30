@@ -110,7 +110,7 @@ export function unique(title: string): string {
 }
 
 export function roomLink(roomId: string): string {
-  return `/?v=chat&room=${roomId}`;
+  return `/?v=work&room=${roomId}`;
 }
 
 /**

@@ -5,7 +5,7 @@ import { useViewEdits } from "../edits";
 import { filterText, formatCell, opsFor } from "../format";
 import { parseViewRoute } from "@/hooks/use-view-route";
 import { takeLinkedView } from "../on-screen";
-import { recordLink } from "../record";
+import { recordLink } from "@/lib/records/ref";
 import { leaveScreen, reportScreen, screenContext } from "../screen";
 import type { ViewSpec } from "../types";
 import { mockViews, refusal, savedView, TASK_SPEC, tasks } from "./fixtures";
@@ -120,12 +120,15 @@ describe("words", () => {
   it("links a record only to a page the app really opens", () => {
     const agent = recordLink({ type: "agent", id: "a&b" })!;
     expect(agent).toBe("/?v=agents&agent=a%26b");
-    expect(parseViewRoute(agent.slice(1)).view).toBe("agents");
+    expect(parseViewRoute(agent.slice(1)).place).toBe("agents");
     const room = "11111111-1111-4111-8111-111111111111";
-    expect(parseViewRoute(recordLink({ type: "workspace", id: room })!.slice(1))).toMatchObject({ view: "chat", room });
-    for (const type of ["person", "company", "task", "run", "decision", "review_item"] as const) {
-      expect(recordLink({ type, id: "x" })).toBeNull();
-    }
+    expect(parseViewRoute(recordLink({ type: "workspace", id: room })!.slice(1))).toMatchObject({ place: "work", room });
+    expect(recordLink({ type: "person", id: room })).toBe(`/?v=records&type=person&id=${room}`);
+    expect(recordLink({ type: "task", id: "t1" })).toBe("/?v=work&tab=tasks&task=t1");
+    expect(recordLink({ type: "run", id: "r1" })).toBe("/?v=admin&tab=runs&run=r1");
+    // An id no link can carry, or a type this app has no page for.
+    expect(recordLink({ type: "person", id: "x" })).toBeNull();
+    expect(recordLink({ type: "unheard-of", id: "x" })).toBeNull();
   });
   it("takes the view out of a link once, and only a real id", () => {
     const id = "22222222-2222-4222-8222-222222222222";

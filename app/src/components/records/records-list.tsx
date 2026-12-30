@@ -168,13 +168,6 @@ const SORTS: Record<RecordsQuery["kind"], { value: string; label: string }[]> = 
 /** The direction a column starts in; choosing it again turns it round. */
 const STARTS_UP = new Set(["name", "company"]);
 
-export interface ViewMenuProps {
-  /** The list as it is on screen. */
-  query: RecordsQuery;
-  /** Show another list: a saved view that was picked. */
-  apply: (query: RecordsQuery) => void;
-}
-
 export function RecordsList({
   query,
   offset,
@@ -184,7 +177,7 @@ export function RecordsList({
   onOpen,
   onAdd,
   enabled,
-  viewMenu,
+  actions,
 }: {
   query: RecordsQuery;
   offset: number;
@@ -196,7 +189,7 @@ export function RecordsList({
   /** Absent for a role that may only read. */
   onAdd?: () => void;
   enabled: boolean;
-  viewMenu?: (props: ViewMenuProps) => ReactNode;
+  actions?: ReactNode;
 }) {
   const client = useAppQueryClient();
   const { kind } = query;
@@ -323,7 +316,7 @@ export function RecordsList({
             <X aria-hidden /> Clear
           </Button>
         )}
-        <div className="ml-auto flex items-center gap-2">{viewMenu?.({ query, apply: onQuery })}</div>
+        <div className="ml-auto flex items-center gap-2">{actions}</div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4" aria-busy={list.isFetching}>

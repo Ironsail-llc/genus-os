@@ -1,6 +1,6 @@
 "use client";
 
-import { createElement, useMemo, useState, type ReactNode } from "react";
+import { createElement, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Archive, Layers, PauseCircle } from "lucide-react";
 import { EmptyState } from "@/components/business/empty-state";
@@ -52,18 +52,15 @@ function matches(room: RoomSummary, { search, kind, owner, state }: Filters): bo
 export interface WorkspacesTabProps {
   /** The caller's own list, as the bridge answered it (`useRooms`). */
   rooms: RoomSummary[];
-  available: boolean;
   isLoading: boolean;
   error: { status: number } | null;
   onRetry: () => void;
   /** An owner or admin: may also look through every workspace of the company. */
   operator: boolean;
   onOpen: (roomId: string) => void;
-  /** Saved views, drawn under the workspaces. */
-  savedViews?: ReactNode;
 }
 
-export function WorkspacesTab({ operator, onOpen, savedViews, ...own }: WorkspacesTabProps) {
+export function WorkspacesTab({ operator, onOpen, ...own }: WorkspacesTabProps) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const set = (key: keyof Filters) => (value: string) => setFilters((now) => ({ ...now, [key]: value }));
 
@@ -80,7 +77,6 @@ export function WorkspacesTab({ operator, onOpen, savedViews, ...own }: Workspac
     },
     useAppQueryClient(),
   );
-  const { available } = own;
   const rooms: Row[] = useMemo(() => (wide ? (wider.data ?? []) : own.rooms), [wide, wider.data, own.rooms]);
   const isLoading = wide ? wider.isPending : own.isLoading;
   const error = wide ? wider.error : own.error;
@@ -124,13 +120,7 @@ export function WorkspacesTab({ operator, onOpen, savedViews, ...own }: Workspac
         <FilterSelect label="State" value={filters.state} onChange={set("state")} options={STATES} />
       </WorkToolbar>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pb-6">
-        {!available ? (
-          <EmptyState
-            icon={Layers}
-            title="Workspaces are not set up here"
-            description="Ask whoever runs this server to turn them on."
-          />
-        ) : error ? (
+        {error ? (
           <WorkError what="Workspaces" onRetry={onRetry} />
         ) : isLoading && rooms.length === 0 ? (
           <ListSkeleton testId="workspaces-loading" label="Loading workspaces" className="px-4" />
@@ -161,7 +151,6 @@ export function WorkspacesTab({ operator, onOpen, savedViews, ...own }: Workspac
             </section>
           ))
         )}
-        {savedViews && <div data-slot="saved-views">{savedViews}</div>}
         <div className="px-4">
           <RailAdminEntry onOpenRoom={onOpen} />
         </div>

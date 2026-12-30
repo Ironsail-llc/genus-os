@@ -37,6 +37,8 @@ export interface ViewRoute {
   room?: string;
   /** The run whose details are open: `?v=admin&tab=runs&run={id}`. */
   run?: string;
+  /** A saved view for the canvas: `?v=chat&view={id}`. The shell opens it and takes it out of the address. */
+  view?: string;
   /** A search handed to Logs: `?v=admin&tab=logs&q={query}`. */
   query?: string;
   /**
@@ -51,6 +53,7 @@ const TAB_PARAM = "tab";
 const SETTINGS_PARAM = "s";
 const ROOM_PARAM = "room";
 const RUN_PARAM = "run";
+const CANVAS_VIEW_PARAM = "view";
 const QUERY_PARAM = "q";
 const SINCE_PARAM = "since";
 
@@ -61,6 +64,7 @@ const SINCE_PARAM = "since";
  */
 const RECORD_PARAMS: Readonly<Record<string, readonly PlaceId[]>> = {
   task: ["work"],
+  view: ["work", "chat"],
   item: ["work", "inbox"],
   type: ["records"],
   id: ["records"],
@@ -102,6 +106,8 @@ export function parseViewRoute(search: string): ViewRoute {
   const run = place === "admin" && (!tab || tab === "runs") && RUN_ID.test(rawRun) ? rawRun : undefined;
   if (run) tab = "runs";
 
+  const view = (place === "chat" && params.get(CANVAS_VIEW_PARAM)) || undefined;
+
   const rawSettings = params.get(SETTINGS_PARAM);
   const settingsPage =
     tab === "settings"
@@ -119,6 +125,7 @@ export function parseViewRoute(search: string): ViewRoute {
     settingsPage,
     ...(room && { room }),
     ...(run && { run }),
+    ...(view && { view }),
     ...(query && { query }),
     ...(since && { since }),
   };

@@ -9,7 +9,7 @@ import { ROOMS_ENDPOINT, fetchRooms, postRoomRead } from "@/lib/rooms/api";
 import { isRoomEventType, roomIdOf } from "@/lib/rooms/events";
 import type { RoomSummary } from "@/lib/rooms/types";
 
-/** The cache entry for the caller's rooms, shared by every reader (rail, badges). */
+/** The cache entry for the caller's rooms, shared by every reader (Work, badges, the chat landing). */
 export const ROOMS_QUERY_KEY = ["rooms", "mine"] as const;
 
 const STALE_MS = 30_000;
@@ -48,7 +48,7 @@ export function useRooms(options: UseRoomsOptions = {}) {
     client,
   );
   const rooms = useMemo(() => query.data ?? [], [query.data]);
-  // When the list answers 404 the feature is hidden: no rail, no live
+  // When the list answers 404 the feature is hidden: no Workspaces tab, no live
   // subscription, no re-reads. Any other refusal is shown as one.
   const available = !notServed(query.error);
   const error = available ? refusalOf(query.error) : null;
@@ -80,7 +80,7 @@ export function useRooms(options: UseRoomsOptions = {}) {
 
   return {
     rooms,
-    /** False when nothing serves the rooms list (404): the shell shows no rail. */
+    /** False when nothing serves the rooms list (404): Work shows no Workspaces tab. */
     available,
     totalUnread,
     isLoading: query.isPending,

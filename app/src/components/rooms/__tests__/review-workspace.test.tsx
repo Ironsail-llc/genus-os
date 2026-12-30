@@ -8,7 +8,6 @@ import { ReviewComparePane } from "@/components/rooms/review/review-compare-pane
 import { ReviewItemPane } from "@/components/rooms/review/review-item-pane";
 import { ReviewListPane } from "@/components/rooms/review/review-list-pane";
 import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
-import { InboxView } from "@/components/views/inbox-view";
 import { normalizePending } from "@/lib/inbox/pending";
 import { can } from "@/lib/rooms/access";
 import { ROOM_GROUP_LABELS, ROOM_KIND_LABELS } from "@/lib/rooms/labels";
@@ -253,7 +252,7 @@ describe("ReviewItemPane", () => {
 });
 
 describe("Inbox review_summary rollup", () => {
-  it("normalizes and renders a single-line workspace summary card in InboxView", () => {
+  it("reads one line per review list", () => {
     const pending = normalizePending({
       scope: "own",
       count: 1,
@@ -263,33 +262,15 @@ describe("Inbox review_summary rollup", () => {
           id: "room-1",
           room_id: "room-1",
           question: "Creators to review: 12 items need a decision",
-          detail: "/?v=chat&room=room-1",
+          detail: "/?v=work&room=room-1",
           pending_count: 12,
-          link: "/?v=chat&room=room-1",
+          link: "/?v=work&room=room-1",
           mine: true,
         },
       ],
     });
     expect(pending).toHaveLength(1);
     expect(pending[0].kind).toBe("review_summary");
-
-    render(
-      <InboxView
-        visible={true}
-        items={pending}
-        isLoading={false}
-        error={null}
-        unrenderable={0}
-        refusedAsNonOperator={false}
-        onRefresh={vi.fn()}
-        onAnswer={vi.fn()}
-        onOpenRuns={vi.fn()}
-        role="member"
-      />,
-    );
-
-    expect(screen.getByText("Creators to review: 12 items need a decision")).toBeTruthy();
-    expect(screen.getByTestId("inbox-review-open-room-1")).toBeTruthy();
   });
 });
 

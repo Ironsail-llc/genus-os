@@ -59,7 +59,7 @@ describe("ChatLanding — new in your workspaces", () => {
     const push = vi.spyOn(window.history, "pushState");
     landing();
     fireEvent.click(await screen.findByTestId(`new-in-workspaces-item-${REPORT_ID}`));
-    expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${REPORT_ID}`);
+    expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${REPORT_ID}`);
     push.mockRestore();
   });
 

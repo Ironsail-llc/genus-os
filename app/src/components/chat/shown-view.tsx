@@ -1,10 +1,11 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { LayoutList } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
 import type { ShownView } from "@/components/canvas/view-pane";
 
 const ViewPane = dynamic(() => import("@/components/canvas/view-pane").then((m) => m.ViewPane), { ssr: false });
@@ -26,12 +27,13 @@ export function ShownViewDialog({ view, onShow }: { view: ShownView; onShow: (vi
   );
 }
 
-/** Under a reply that drew a view: opens it again. */
+/** Under a reply that drew a view: opens it again, where the conversation opens its views. */
 export function ShownViewCard({ view }: { view: ShownView }) {
+  const show = useContext(ShowViewContext);
   const [open, setOpen] = useState<ShownView | null>(null);
   return (
     <>
-      <Button variant="outline" size="sm" className="mt-2 max-w-full justify-start" data-testid="shown-view" onClick={() => setOpen(view)}>
+      <Button variant="outline" size="sm" className="mt-2 max-w-full justify-start" data-testid="shown-view" onClick={() => (show ?? setOpen)(view)}>
         <LayoutList aria-hidden /> <span className="truncate">Open “{view.title}”</span>
       </Button>
       {open && <ShownViewDialog view={open} onShow={setOpen} />}

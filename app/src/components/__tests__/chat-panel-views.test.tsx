@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { leaveScreen, reportScreen } from "@/lib/views/screen";
 import { savedView } from "@/lib/views/__tests__/fixtures";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
 import { ChatPanel } from "../chat-panel";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -47,6 +48,7 @@ async function send(ui = <ChatPanel />) {
 describe("ChatPanel and views", () => {
   beforeEach(() => {
     localStorage.clear();
+    window.history.replaceState(null, "", "/?v=chat");
     visual.currentView = null;
   });
   afterEach(() => {
@@ -84,28 +86,42 @@ describe("ChatPanel and views", () => {
     expect(visual.notifyConversationUpdate).not.toHaveBeenCalled();
   });
 
-  it("in a workspace it stays with the reply, off the main canvas", async () => {
+  it("in a workspace it opens beside that conversation, and never on the main canvas", async () => {
     backend([{ event: "room", data: { roomId: ROOM } }, VIEW, { event: "done", data: { text: "Here" } }]);
-    await send(<ChatPanel room={{ id: ROOM }} />);
-    expect(await screen.findByTestId("shown-view")).toBeInTheDocument();
+    const show = vi.fn();
+    await send(
+      <ShowViewContext.Provider value={show}>
+        <ChatPanel room={{ id: ROOM }} />
+      </ShowViewContext.Provider>,
+    );
+    await waitFor(() => expect(show).toHaveBeenCalledWith({ viewId: "v1", rev: 3, title: "Open tasks" }));
+    show.mockClear();
+    fireEvent.click(await screen.findByTestId("shown-view"));
+    expect(show).toHaveBeenCalledTimes(1);
     expect(visual.showView).not.toHaveBeenCalled();
   });
 
-  it("opens the view a link names: on the canvas, or over the chat on a phone", async () => {
-    const id = "22222222-2222-4222-8222-222222222222";
-    backend([]);
-    window.history.replaceState(null, "", `/?v=chat&view=${id}`);
-    const { unmount } = render(<ChatPanel />);
-    await waitFor(() => expect(visual.showView).toHaveBeenCalledWith({ viewId: id, rev: 0, title: "View" }));
-    expect(window.location.search).toBe("?v=chat");
-    unmount();
-    visual.showView.mockClear();
-
-    vi.stubGlobal("innerWidth", 390);
-    window.history.replaceState(null, "", `/?v=chat&view=${id}`);
-    render(<ChatPanel mobile />);
+  it("opens over the chat where no canvas stands beside it", async () => {
+    backend([VIEW, { event: "done", data: { text: "Here" } }]);
+    await send();
+    fireEvent.click(await screen.findByTestId("shown-view"));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
-    expect(visual.showView).not.toHaveBeenCalled();
+  });
+
+  it("a workspace message says both what is on screen and what its list has open", async () => {
+    reportScreen("t", { viewId: "v1", selection: [{ type: "task", id: "t1" }] });
+    const sent = backend([{ event: "done", data: { text: "ok" } }]);
+    window.history.replaceState(null, "", `/?v=work&room=${ROOM}`);
+    await send(<ChatPanel room={{ id: ROOM, uiContext: { workspaceKind: "review", selectedItemId: "i1" } }} />);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].ui_context).toEqual({
+      place: "work",
+      roomId: ROOM,
+      viewId: "v1",
+      selection: [{ type: "task", id: "t1" }],
+      workspaceKind: "review",
+      selectedItemId: "i1",
+    });
   });
 
   it("finds the view again when the stream was lost", async () => {

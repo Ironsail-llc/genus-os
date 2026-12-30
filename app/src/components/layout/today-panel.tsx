@@ -8,12 +8,13 @@ import { useHomeMetrics } from "@/components/business/use-home-metrics";
 import { useQuickActions } from "@/components/business/quick-actions";
 import { Button } from "@/components/ui/button";
 import type { AgentInfo } from "@/hooks/use-agents";
-import { kindLabel, relativeTime } from "@/lib/inbox/pending";
+import { isOperatorRole } from "@/components/layout/nav-config";
+import { relativeTime } from "@/lib/inbox/pending";
+import { navigateTo } from "@/lib/rooms/navigate";
 import { ROOM_KIND_LABELS, ROOM_LABEL } from "@/lib/rooms/labels";
 import type { RoomSummary } from "@/lib/rooms/types";
 import { useShell } from "./places/shell-context";
 
-const WAITING_SHOWN = 3;
 const ROWS_SHOWN = 5;
 
 /**
@@ -63,8 +64,11 @@ export function TodayPanel({
 }
 
 function NeedsYou() {
-  const { inbox, reviewCount, tasks, navigate } = useShell();
-  const waiting = inbox.items.slice(0, WAITING_SHOWN);
+  const { inbox, tasks, role, navigate } = useShell();
+  const waiting = inbox.items;
+  // An operator's Inbox already lists the tasks that need a person.
+  const inInbox = isOperatorRole(role);
+  const reviewCount = (tasks?.tasks ?? []).filter((t) => t.status === "REVIEW" && !(inInbox && t.requiresHuman)).length;
   const reading = inbox.isLoading && inbox.items.length === 0;
   const tasksError = tasks?.error;
   const nothing = !reading && !inbox.error && !tasksError && inbox.count === 0 && reviewCount === 0;
@@ -75,14 +79,14 @@ function NeedsYou() {
       {tasksError && <Unread what="Your tasks" />}
       {nothing && <Note>Nothing is waiting on you.</Note>}
       {waiting.map((item) => {
-        const due = relativeTime(item.expires_at);
+        const due = relativeTime(item.dueAt);
         return (
           <Row
-            key={item.id}
-            title={item.question || kindLabel(item.kind)}
-            detail={kindLabel(item.kind)}
-            aside={due && (due.startsWith("in ") ? `Due ${due}` : `Expired ${due}`)}
-            onClick={() => navigate("inbox")}
+            key={`${item.kind}:${item.id}`}
+            title={item.title}
+            detail={item.groupLabel}
+            aside={due && (due.startsWith("in ") ? `Due ${due}` : "Overdue")}
+            onClick={() => navigateTo(item.link)}
           />
         );
       })}

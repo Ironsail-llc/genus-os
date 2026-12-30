@@ -311,9 +311,9 @@ describe("AppShell", () => {
   it("switches between the tabs of a place, keeping each mounted", async () => {
     window.history.replaceState(null, "", "/?v=work&tab=tasks");
     render(<AppShell />);
-    expect((await screen.findByTestId("tasks-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
+    expect(await screen.findByTestId("work-tasks", {}, CHUNK_WAIT)).toBeVisible();
     fireEvent.click(await screen.findByTestId("tab-workspaces"));
-    expect(screen.getByTestId("tasks-view").style.display).toBe("none");
+    expect(screen.getByTestId("work-tasks")).not.toBeVisible();
   });
 
   it("switches to agents view", async () => {
@@ -476,9 +476,9 @@ describe("AppShell", () => {
   it("keeps an opened place mounted, showing only the active one", async () => {
     window.history.replaceState(null, "", "/?v=work&tab=tasks");
     render(<AppShell />);
-    await screen.findByTestId("tasks-view", {}, CHUNK_WAIT);
+    await screen.findByTestId("work-tasks", {}, CHUNK_WAIT);
     fireEvent.click(screen.getByTestId("nav-agents"));
     expect((await screen.findByTestId("agents-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
-    expect(screen.getByTestId("tasks-view")).not.toBeVisible();
+    expect(screen.getByTestId("work-tasks")).not.toBeVisible();
   });
 });

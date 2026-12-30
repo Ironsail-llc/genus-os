@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 
 import {
@@ -9,11 +9,12 @@ import {
   type Decision,
   type DecisionFilters,
 } from "@/lib/inbox/decisions";
-import { DECISIONS_CHANGED } from "@/lib/inbox/pending";
+import { DECISIONS_QUERY_KEY, WAITING_QUERY_KEY } from "@/lib/inbox/pending";
 import { useAppQueryClient } from "@/lib/query/query-client";
 
-const LIST = ["inbox", "decisions", "list"] as const;
-const ITEM = ["inbox", "decisions", "item"] as const;
+const LIST = [...DECISIONS_QUERY_KEY, "list"] as const;
+// Apart from the lists: an open item is read again only when it is opened.
+const ITEM = ["inbox", "decision"] as const;
 const POLL_MS = 30_000;
 
 export const decisionKey = (d: { kind: string; id: string }) => `${d.kind}:${d.id}`;
@@ -44,12 +45,18 @@ export function useDecisions(filters: DecisionFilters, active: boolean) {
     return [...seen.values()];
   }, [query.data]);
 
-  /** Something was settled: read the list again (a read already on its way is
-   * dropped, so it cannot bring the item back) and tell the badge. */
-  const changed = useCallback(async () => {
-    window.dispatchEvent(new Event(DECISIONS_CHANGED));
-    await client.invalidateQueries({ queryKey: LIST });
-  }, [client]);
+  // The badge says what the list says, without waiting for its own next read.
+  const waiting = query.data?.pages.at(-1)?.counts?.open;
+  useEffect(() => {
+    if (waiting === undefined) return;
+    client.setQueryData<{ count: number }>(WAITING_QUERY_KEY, (old) =>
+      old && old.count !== waiting ? { ...old, count: waiting } : old,
+    );
+  }, [client, waiting]);
+
+  /** Something was settled: read the list and the badge again (a read already
+   * on its way is dropped, so it cannot bring the item back). */
+  const changed = useCallback(() => client.invalidateQueries({ queryKey: DECISIONS_QUERY_KEY }), [client]);
 
   return { ...query, decisions, latest: query.data?.pages.at(-1), changed };
 }

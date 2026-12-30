@@ -35,18 +35,18 @@ describe("places", () => {
   it("shows an owner and an admin everything", () => {
     for (const role of ["owner", "admin"]) {
       expect(ids(role)).toEqual(["chat", "inbox", "work", "records", "agents", "admin"]);
-      expect(tabs("work", role)).toEqual(["workspaces", "tasks", "goals", "sales"]);
-      expect(tabs("records", role)).toEqual(["knowledge"]);
+      expect(tabs("work", role)).toEqual(["workspaces", "tasks", "goals", "sales", "views"]);
+      expect(tabs("records", role)).toEqual(["people", "companies", "knowledge"]);
       expect(tabs("agents", role)).toEqual(["team", "automations", "marketplace"]);
       expect(tabs("admin", role)).toEqual(["runs", "fleet", "memory", "audit", "logs", "health", "settings"]);
     }
   });
 
-  it("keeps what a member, a viewer and an unknown role could already open, and nothing else", () => {
+  it("gives a member, a viewer and an unknown role the shared screens and no operator one", () => {
     for (const role of ["member", "viewer", undefined]) {
-      // Records holds only operator screens today, so it is not offered.
-      expect(ids(role)).toEqual(["chat", "inbox", "work", "agents", "admin"]);
-      expect(tabs("work", role)).toEqual(["workspaces", "tasks"]);
+      expect(ids(role)).toEqual(["chat", "inbox", "work", "records", "agents", "admin"]);
+      expect(tabs("work", role)).toEqual(["workspaces", "tasks", "views"]);
+      expect(tabs("records", role)).toEqual(["people", "companies"]);
       expect(tabs("agents", role)).toEqual(["team", "automations", "marketplace"]);
       expect(tabs("admin", role)).toEqual(["runs", "fleet", "health"]);
     }
@@ -73,7 +73,7 @@ describe("places", () => {
   });
 
   it("drops the Workspaces tab where nothing serves workspaces", () => {
-    expect(tabs("work", "owner", { workspacesServed: false })).toEqual(["tasks", "goals", "sales"]);
+    expect(tabs("work", "owner", { workspacesServed: false })).toEqual(["tasks", "goals", "sales", "views"]);
   });
 });
 
@@ -82,7 +82,7 @@ describe("defaultTab", () => {
     expect(defaultTab("work", "member")).toBe("workspaces");
     expect(defaultTab("work", "member", { workspacesServed: false })).toBe("tasks");
     expect(defaultTab("agents", "viewer")).toBe("team");
-    expect(defaultTab("records", "member")).toBeUndefined();
+    expect(defaultTab("records", "member")).toBe("people");
     expect(defaultTab("chat", "owner")).toBeUndefined();
   });
 

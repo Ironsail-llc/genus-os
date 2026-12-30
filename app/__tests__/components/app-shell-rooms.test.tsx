@@ -79,11 +79,9 @@ describe("workspaces in the shell", () => {
   it("lists the workspaces in Work, and not beside the chat", async () => {
     window.history.replaceState(null, "", "/?v=chat");
     render(<AppShell />);
-    expect(screen.queryByRole("navigation", { name: "Workspaces" })).toBeNull();
+    expect(screen.queryByTestId(`workspace-${REPORT_ID}`)).toBeNull();
     fireEvent.click(screen.getByTestId("nav-work"));
-    const nav = await screen.findByRole("navigation", { name: "Workspaces" }, WAIT);
-    expect(await within(nav).findByText("Weekly sales")).toBeInTheDocument();
-    expect(within(nav).getByTestId("room-rail-main")).not.toHaveAttribute("aria-current");
+    expect(await screen.findByTestId(`workspace-${REPORT_ID}`, {}, WAIT)).toHaveTextContent("Weekly sales");
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "dock");
   });
 
@@ -100,20 +98,20 @@ describe("workspaces in the shell", () => {
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(`/api/bridge/api/rooms/${REPORT_ID}/read`, expect.objectContaining({ method: "POST" })),
     );
-    await screen.findByTestId(`room-rail-item-${REPORT_ID}`);
-    expect(screen.queryByTestId(`room-unread-${REPORT_ID}`)).toBeNull();
+    const row = await screen.findByTestId(`workspace-${REPORT_ID}`);
+    expect(within(row).queryByLabelText(/unread/)).toBeNull();
     expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
   });
 
   it("moves between workspaces, back to the list, and to the main conversation", async () => {
     window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${AGENT_ID}`, {}, WAIT));
+    fireEvent.click(await screen.findByTestId(`workspace-${AGENT_ID}`, {}, WAIT));
     expect(window.location.search).toBe(`?v=work&room=${AGENT_ID}`);
     expect(await screen.findByTestId("room-view", {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("tab-workspaces"));
+    fireEvent.click(screen.getByRole("button", { name: "Back to workspaces" }));
     expect(screen.queryByTestId("room-view")).toBeNull();
-    fireEvent.click(screen.getByTestId("room-rail-main"));
+    fireEvent.click(screen.getByTestId("nav-chat"));
     expect(window.location.search).toBe("?v=chat");
     expect(screen.getByTestId("chat-panel")).toBeVisible();
   });
@@ -121,7 +119,7 @@ describe("workspaces in the shell", () => {
   it("follows the back button out of a workspace", async () => {
     window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${AGENT_ID}`, {}, WAIT));
+    fireEvent.click(await screen.findByTestId(`workspace-${AGENT_ID}`, {}, WAIT));
     await screen.findByTestId("room-view", {}, WAIT);
     await act(async () => {
       window.history.replaceState(null, "", "/?v=work");
@@ -135,18 +133,18 @@ describe("workspaces in the shell", () => {
     window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
     await waitFor(() => expect(screen.queryByTestId("tab-workspaces")).toBeNull());
-    // One tab is no choice, so there is no strip: the page itself says Tasks.
-    expect(await screen.findByTestId("tasks-view", {}, WAIT)).toBeVisible();
+    expect(await screen.findByTestId("work-tasks", {}, WAIT)).toBeVisible();
     expect(screen.queryByText(/Workspaces unavailable/)).toBeNull();
   });
 
-  it("on a phone, lists the workspaces and folds the list to a button inside one", async () => {
+  it("on a phone, a workspace covers the list and Back returns to it", async () => {
     mockScreenSize.mockReturnValue("mobile");
     window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${REPORT_ID}`, {}, WAIT));
+    fireEvent.click(await screen.findByTestId(`workspace-${REPORT_ID}`, {}, WAIT));
     expect(await screen.findByTestId("room-view", {}, WAIT)).toBeInTheDocument();
-    expect(screen.queryByRole("navigation", { name: "Workspaces" })).toBeNull();
-    expect(screen.getByTestId("room-rail-toggle")).toBeInTheDocument();
+    expect(screen.getByTestId("work-list")).toHaveAttribute("inert");
+    fireEvent.click(screen.getByRole("button", { name: "Back to workspaces" }));
+    expect(screen.getByTestId("work-list")).not.toHaveAttribute("inert");
   });
 });

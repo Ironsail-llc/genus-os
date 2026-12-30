@@ -83,10 +83,10 @@ vi.mock("next-auth/react", () => ({
   SessionProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-vi.mock("@/components/business/task-board", () => ({
-  TaskBoard: ({ tasks }: { tasks: unknown[] }) => {
-    if (tasksThrow) throw new Error("task board render failed");
-    return <div data-testid="task-board">{tasks.length} tasks</div>;
+vi.mock("@/components/work/tasks-tab", () => ({
+  TasksTab: () => {
+    if (tasksThrow) throw new Error("tasks render failed");
+    return <div data-testid="tasks-tab" />;
   },
 }));
 
@@ -181,7 +181,7 @@ describe("AppShell surface boundaries", () => {
     expect(notice).toHaveTextContent(/Chat/);
     await openTasks();
     // A view may load on first visit, so wait for it rather than expect it now.
-    expect(await screen.findByTestId("task-board")).toBeInTheDocument();
+    expect(await screen.findByTestId("tasks-tab")).toBeInTheDocument();
   });
 
   it("keeps the chat panel and other views when one view throws", async () => {

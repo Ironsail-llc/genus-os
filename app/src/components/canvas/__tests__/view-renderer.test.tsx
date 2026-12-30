@@ -217,14 +217,14 @@ describe("the detail panel", () => {
     expect(screen.getByRole("button", { name: "Remove filter: Status is To do" })).toBeInTheDocument();
   });
 
-  it("reads the one record by id, and offers no page where there is none", async () => {
+  it("reads the one record by id, and links to its page", async () => {
     const api = mockViews({ "POST /query": tasks({ rows: [taskRow(1)] }) });
     withClient(<ViewRenderer spec={TASK_SPEC} />);
     await openFirst();
     const panel = screen.getByTestId("record-panel");
     expect(await within(panel).findByRole("heading", { name: "Task 1" })).toBeInTheDocument();
     expect(api.calls("POST /query").at(-1)).toMatchObject({ params: { filters: [{ field: "id", op: "eq", value: "t1" }], limit: 1 } });
-    expect(within(panel).queryByRole("link", { name: "Open page" })).toBeNull();
+    expect(within(panel).getByRole("link", { name: "Open page" })).toHaveAttribute("href", "/?v=work&tab=tasks&task=t1");
     fireEvent.keyDown(panel, { key: "Escape" });
     expect(screen.queryByTestId("record-panel")).toBeNull();
   });

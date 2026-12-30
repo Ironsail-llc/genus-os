@@ -26,6 +26,8 @@ interface ViewPaneProps extends ShownView {
   onClose: () => void;
   /** Offer to close it here, where nothing around the view does. */
   closeButton?: boolean;
+  /** False while it is kept but another place is on screen. */
+  active?: boolean;
 }
 
 /**
@@ -33,7 +35,7 @@ interface ViewPaneProps extends ShownView {
  * A new `rev` for the same id is the assistant changing it: the new version
  * takes over in place, without the screen going blank in between.
  */
-export function ViewPane({ viewId, rev, onShow, onClose, closeButton }: ViewPaneProps) {
+export function ViewPane({ viewId, rev, onShow, onClose, closeButton, active }: ViewPaneProps) {
   const query = useQuery<SavedView>({
     queryKey: ["saved-view", viewId, rev],
     queryFn: ({ signal }) => getView(viewId, signal),
@@ -55,7 +57,7 @@ export function ViewPane({ viewId, rev, onShow, onClose, closeButton }: ViewPane
       </div>
     );
   }
-  return <Shown key={viewId} view={query.data} onShow={onShow} onClose={onClose} closeButton={closeButton} />;
+  return <Shown key={viewId} view={query.data} onShow={onShow} onClose={onClose} closeButton={closeButton} active={active} />;
 }
 
 const shownOf = (view: { id: string; rev: number; title: string }): ShownView => ({
@@ -64,7 +66,7 @@ const shownOf = (view: { id: string; rev: number; title: string }): ShownView =>
   title: view.title,
 });
 
-function Shown({ view, onShow, onClose, closeButton }: { view: SavedView } & Pick<ViewPaneProps, "onShow" | "onClose" | "closeButton">) {
+function Shown({ view, onShow, onClose, closeButton, active }: { view: SavedView } & Pick<ViewPaneProps, "onShow" | "onClose" | "closeButton" | "active">) {
   const client = useQueryClient();
   const { spec, change, reset, dirty, toSave } = useViewEdits(view.spec);
   const [saving, setSaving] = useState(false);
@@ -88,7 +90,7 @@ function Shown({ view, onShow, onClose, closeButton }: { view: SavedView } & Pic
         </div>
       </div>
       <div className="min-h-0 flex-1">
-        <ViewRenderer spec={spec} viewId={view.id} onChange={change} />
+        <ViewRenderer spec={spec} viewId={view.id} onChange={change} active={active} />
       </div>
       {saving && (
         <SaveViewDialog

@@ -24,6 +24,8 @@ interface ViewRendererProps {
   /** Given, the caller keeps the changes; left out, they last while it is open. */
   onChange?: (blockId: string, change: BlockChange) => void;
   className?: string;
+  /** False while it is kept but another place is on screen: it is then not what the person is looking at. */
+  active?: boolean;
 }
 
 /**
@@ -31,7 +33,7 @@ interface ViewRendererProps {
  * It fills its parent and scrolls itself. The layout goes by the width it is
  * given, so it is the same beside a chat as on a small screen.
  */
-export function ViewRenderer({ spec, viewId, onChange, className }: ViewRendererProps) {
+export function ViewRenderer({ spec, viewId, onChange, className, active = true }: ViewRendererProps) {
   const own = useViewEdits(spec);
   const shown = onChange ? spec : own.spec;
   const change = onChange ?? own.change;
@@ -47,10 +49,11 @@ export function ViewRenderer({ spec, viewId, onChange, className }: ViewRenderer
   const blockWidth = Math.max(0, (open && beside ? width - PANEL_WIDTH : width) - 32);
 
   useEffect(() => {
+    if (!active) return leaveScreen(screenKey);
     const here = new Set(shown.blocks.map((b) => b.id));
     const refs = Object.entries(picked).flatMap(([id, chosen]) => (here.has(id) ? chosen : []));
     reportScreen(screenKey, { viewId, selection: open ? [open, ...refs] : refs });
-  }, [screenKey, viewId, open, picked, shown.blocks]);
+  }, [active, screenKey, viewId, open, picked, shown.blocks]);
   useEffect(() => () => leaveScreen(screenKey), [screenKey]);
 
   const show = useCallback((ref: RecordRef) => {

@@ -19,7 +19,10 @@ vi.mock("@/components/business/quick-actions", () => ({
 }));
 
 import { ShellContext, type ShellValue } from "../places/shell-context";
+import { decision, id } from "@/components/views/inbox/__tests__/fixtures";
 import { TodayPanel } from "../today-panel";
+
+const task = (name: string, requiresHuman = false) => ({ id: name, title: name, status: "REVIEW", requiresHuman });
 
 const ROOM = "11111111-1111-4111-8111-111111111111";
 const room = (id: string, title: string, lastActivityAt: string, extra = {}) => ({
@@ -32,8 +35,7 @@ function shell(overrides: Record<string, unknown> = {}): ShellValue {
     openRoom: vi.fn(),
     role: "owner",
     navContext: {},
-    reviewCount: 0,
-    inbox: { items: [], count: 0, isLoading: false, error: null, refusedAsNonOperator: false },
+    inbox: { items: [], count: 0, isLoading: false, error: null },
     rooms: { rooms: [], available: true, isLoading: false, error: null },
     agents: { agents: [{ name: "Main", status: "healthy" }], summary: {}, isLoading: false, error: null },
     ...overrides,
@@ -67,27 +69,34 @@ describe("TodayPanel", () => {
   });
 
   it("lists what is waiting with its deadline, the real total, and the way in", () => {
-    const items = [1, 2, 3, 4].map((n) => ({
-      id: `q${n}`, kind: "question", question: `Question ${n}?`,
-      expires_at: new Date(Date.now() + 2 * 3_600_000 + 60_000).toISOString(),
-    }));
+    const dueAt = new Date(Date.now() + 2 * 3_600_000 + 60_000).toISOString();
+    const items = [1, 2, 3].map((n) => decision(n, { dueAt }));
     const { value } = renderToday(shell({
-      reviewCount: 2,
-      inbox: { items, count: 7, isLoading: false, error: null, refusedAsNonOperator: false },
+      tasks: { error: null, tasks: [task("a"), task("b"), task("c", true), { ...task("d"), status: "TODO" }] },
+      inbox: { items, count: 7, isLoading: false, error: null },
     }));
     const section = within(screen.getByTestId("today-needs-you"));
-    expect(section.getByText("Question 1?")).toBeInTheDocument();
+    expect(section.getByText("Note 1")).toBeInTheDocument();
     expect(section.getAllByText("Due in 2 hours")).toHaveLength(3);
-    expect(section.queryByText("Question 4?")).toBeNull();
+    expect(section.getAllByText("Acme note")).toHaveLength(3);
     fireEvent.click(section.getByText("See all 7 in your inbox"));
     expect(value.navigate).toHaveBeenCalledWith("inbox");
+    // The third task in review needs a person, so the inbox above has it.
     fireEvent.click(section.getByText("2 tasks to review"));
     expect(value.navigate).toHaveBeenCalledWith("work", "tasks");
+    fireEvent.click(section.getByText("Note 2"));
+    expect(window.location.search).toBe(`?v=inbox&item=action:${id(2)}`);
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("counts every task in review for a member, whose inbox has none of them", () => {
+    renderToday(shell({ role: "member", tasks: { error: null, tasks: [task("a"), task("c", true)] } }));
+    expect(screen.getByText("2 tasks to review")).toBeInTheDocument();
   });
 
   it("never calls a queue it could not read empty", () => {
     renderToday(shell({
-      inbox: { items: [], count: 0, isLoading: false, error: "Error 502", refusedAsNonOperator: false },
+      inbox: { items: [], count: 0, isLoading: false, error: "Error 502" },
     }));
     const section = screen.getByTestId("today-needs-you");
     expect(section).not.toHaveTextContent("Nothing is waiting");

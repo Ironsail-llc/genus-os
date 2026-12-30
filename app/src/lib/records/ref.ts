@@ -70,6 +70,12 @@ export function recordHref(ref: RecordRef): string {
   return `?${query.join("&")}`;
 }
 
+/** The same link as a path, for an `href`; null when no link can carry the id. */
+export function recordLink(ref: { type: string; id: string }): string | null {
+  const known = RECORD_TYPES.find((type) => type === ref.type);
+  return known && validId(known, ref.id) ? `/${recordHref({ type: known, id: ref.id })}` : null;
+}
+
 function read(q: URLSearchParams): RecordRef | null {
   const get = (key: string) => q.get(key) ?? "";
   switch (q.get("v")) {

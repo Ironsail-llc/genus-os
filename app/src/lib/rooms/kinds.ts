@@ -14,8 +14,8 @@ const ICONS: Record<string, LucideIcon> = {
   agent: Bot,
   task: ListChecks,
 };
-const GROUPS: Record<string, string> = { review: "Review lists", ...ROOM_GROUP_LABELS };
-const NAMES: Record<string, string> = { review: "Review list", ...ROOM_KIND_LABELS };
+const GROUPS: Record<string, string> = ROOM_GROUP_LABELS;
+const NAMES: Record<string, string> = ROOM_KIND_LABELS;
 
 /** The kinds present, known ones first in their usual order. */
 export function kindsOf(rooms: ReadonlyArray<{ kind: string }>): string[] {

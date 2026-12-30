@@ -1,21 +1,22 @@
 "use client";
 
 import { useState, useSyncExternalStore } from "react";
-import { navigateTo } from "@/lib/rooms/navigate";
+import { followHref, recordHref, type RecordRef } from "@/lib/records/ref";
 import { isRoomId } from "@/lib/rooms/room-id";
 
 /**
  * Where Work is, as its URL says it:
  *
- *   /?v=work&tab=workspaces|tasks|goals|sales
+ *   /?v=work&tab=workspaces|tasks|goals|sales|views
  *   /?v=work&room=<id>[&item=<id>]     a workspace, and an item in it
  *   /?v=work&tab=tasks&task=<id>       a task
+ *   /?v=work&tab=views&view=<id>       a saved view
  *
  * The URL is the only copy: Work reads it whenever it is on screen, so a
  * link, Back and the shell's own navigation all land in the same place.
  */
 
-export const WORK_TABS = ["workspaces", "tasks", "goals", "sales"] as const;
+export const WORK_TABS = ["workspaces", "tasks", "goals", "sales", "views"] as const;
 export type WorkTab = (typeof WORK_TABS)[number];
 
 export interface WorkRoute {
@@ -23,6 +24,7 @@ export interface WorkRoute {
   room?: string;
   item?: string;
   task?: string;
+  view?: string;
 }
 
 const HOME: WorkRoute = { tab: "workspaces" };
@@ -40,7 +42,7 @@ export function parseWorkRoute(search: string): WorkRoute | null {
   // Links from before Work existed: a workspace on the chat view, and the
   // tasks, goals and sales views.
   const oldRoomLink = view === "chat" && isRoomId(room);
-  const oldView = WORK_TABS.some((tab) => tab === view);
+  const oldView = view === "tasks" || view === "goals" || view === "sales";
   if (view !== "work" && !oldRoomLink && !oldView) return null;
 
   if (isRoomId(room)) {
@@ -49,24 +51,22 @@ export function parseWorkRoute(search: string): WorkRoute | null {
   }
   const tab = tabOf(oldView ? view : params.get("tab"));
   const task = params.get("task");
-  return tab === "tasks" && task && RECORD_ID.test(task) ? { tab, task } : { tab };
+  if (tab === "tasks" && task && RECORD_ID.test(task)) return { tab, task };
+  const saved = params.get("view");
+  return tab === "views" && saved && RECORD_ID.test(saved) ? { tab, view: saved } : { tab };
 }
 
 export function workLink(route: WorkRoute): string {
-  const params = new URLSearchParams({ v: "work" });
-  if (route.room) {
-    params.set("room", route.room);
-    if (route.item) params.set("item", route.item);
-  } else {
-    params.set("tab", route.tab);
-    if (route.tab === "tasks" && route.task) params.set("task", route.task);
-  }
-  return `/?${params.toString()}`;
-}
-
-/** A workspace's link inside Work, for `RoomLinkContext`. */
-export function workRoomLink(roomId: string): string {
-  return workLink({ tab: "workspaces", room: roomId });
+  const { tab, room, item, task, view } = route;
+  const record: RecordRef | null = room
+    ? item
+      ? { type: "review_item", id: `${room}:${item}` }
+      : { type: "workspace", id: room }
+    : tab === "tasks" && task
+      ? { type: "task", id: task }
+      : null;
+  if (record) return `/${recordHref(record)}`;
+  return `/?v=work&tab=${tab}${tab === "views" && view ? `&view=${encodeURIComponent(view)}` : ""}`;
 }
 
 function subscribe(onChange: () => void): () => void {
@@ -95,5 +95,5 @@ export function useWorkRoute(visible: boolean): WorkRoute {
 
 /** Goes somewhere in Work, without a page load. */
 export function goToWork(route: WorkRoute): void {
-  navigateTo(workLink(route));
+  followHref(workLink(route).slice(1));
 }

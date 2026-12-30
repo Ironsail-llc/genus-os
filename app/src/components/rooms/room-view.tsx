@@ -6,6 +6,7 @@ import { BarChart3, Bot, ClipboardCheck, ListChecks, PauseCircle, Archive, UserR
 import { ChatPanel } from "@/components/chat-panel";
 import { EditionCard } from "@/components/rooms/edition-card";
 import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
+import { RoomCanvas } from "@/components/rooms/room-canvas";
 import { DEFAULT_ROOM_SLOTS, type RoomSlotContext, type RoomViewSlots } from "@/components/rooms/room-slots";
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { can, type RoomAction } from "@/lib/rooms/access";
@@ -25,7 +26,7 @@ export interface RoomViewProps {
   onLeave: () => void;
   /**
    * Record that this user has read the room. The shell passes `useRooms`'
-   * `markRead`, which also clears the rail's badge; on its own the view posts
+   * `markRead`, which also clears the list's badge; on its own the view posts
    * `POST /api/rooms/{id}/read` itself.
    */
   markRead?: (roomId: string) => Promise<void> | void;
@@ -180,6 +181,7 @@ export function RoomView({
   return (
     <section className="flex h-full min-h-0 w-full flex-col bg-background" data-testid="room-view" aria-label={room.title}>
       <RoomHeader room={room} actions={slots.headerActions?.(ctx)} />
+      <RoomCanvas alone={isReview}>
       {isReview ? (
         <ReviewWorkspace
           room={room}
@@ -250,6 +252,7 @@ export function RoomView({
         </div>
       </div>
       )}
+      </RoomCanvas>
     </section>
   );
 }

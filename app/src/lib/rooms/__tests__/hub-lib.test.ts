@@ -64,7 +64,7 @@ describe("splitRoomTasks", () => {
 
 describe("in-app links (H1)", () => {
   it("recognises a workspace link and any other dashboard route", () => {
-    expect(appRouteOf(roomLink(REPORT_ID))).toBe(`/?v=chat&room=${REPORT_ID}`);
+    expect(appRouteOf(roomLink(REPORT_ID))).toBe(`/?v=work&room=${REPORT_ID}`);
     expect(appRouteOf("/?v=tasks")).toBe("/?v=tasks");
     expect(appRouteOf(`${window.location.origin}/?v=chat&room=${REPORT_ID}`)).toBe(`/?v=chat&room=${REPORT_ID}`);
   });
@@ -82,8 +82,8 @@ describe("in-app links (H1)", () => {
     const heard = vi.fn();
     window.addEventListener("popstate", heard);
     navigateTo(roomLink(REPORT_ID));
-    expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${REPORT_ID}`);
-    expect(window.location.search).toBe(`?v=chat&room=${REPORT_ID}`);
+    expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${REPORT_ID}`);
+    expect(window.location.search).toBe(`?v=work&room=${REPORT_ID}`);
     expect(heard).toHaveBeenCalledTimes(1);
     window.removeEventListener("popstate", heard);
     push.mockRestore();

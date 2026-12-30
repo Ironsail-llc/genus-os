@@ -1,87 +1,88 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import { useSession } from "next-auth/react";
 import { Lock } from "lucide-react";
 import { EmptyState } from "@/components/business/empty-state";
-import { ListSkeleton } from "@/components/business/list-skeleton";
-import { PageHeader } from "@/components/business/page-header";
-import { isOperatorRole } from "@/components/layout/nav-config";
+import { isOperatorRole, visiblePlaces, type PlaceTab } from "@/components/layout/nav-config";
+import { ViewBoundary, ViewLoading } from "@/components/layout/places/lazy-view";
+import { PlaceTabs } from "@/components/layout/places/place-tabs";
+import { ShellContext } from "@/components/layout/places/shell-context";
 import { ROOM_SLOTS_WITH_CONTROLS } from "@/components/rooms/room-controls-lazy";
-import { RoomLinkContext } from "@/components/rooms/room-link-context";
 import { HUB_ROOM_SLOTS } from "@/components/rooms/room-sections";
 import { SurfaceBoundary } from "@/components/surface-boundary";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { WorkSplit } from "@/components/work/work-split";
-import { goToWork, useWorkRoute, workLink, workRoomLink, type WorkTab } from "@/components/work/work-route";
+import { goToWork, useWorkRoute, workLink, WORK_TABS, type WorkTab } from "@/components/work/work-route";
 import { WorkspacesTab } from "@/components/work/workspaces-tab";
 import { useRooms } from "@/hooks/use-rooms";
 
-const Loading = () => <ListSkeleton testId="work-loading" label="Loading" className="p-4" />;
 const RoomView = dynamic(() => import("@/components/rooms/room-view").then((m) => m.RoomView), {
   ssr: false,
-  loading: Loading,
+  loading: ViewLoading,
 });
 const TasksTab = dynamic(() => import("@/components/work/tasks-tab").then((m) => m.TasksTab), {
   ssr: false,
-  loading: Loading,
+  loading: ViewLoading,
 });
 const GoalsView = dynamic(() => import("@/components/views/goals-view").then((m) => m.GoalsView), {
   ssr: false,
-  loading: Loading,
+  loading: ViewLoading,
+});
+const SavedViewsTab = dynamic(() => import("@/components/work/saved-views-tab").then((m) => m.SavedViewsTab), {
+  ssr: false,
+  loading: ViewLoading,
+});
+const SavedViewPane = dynamic(() => import("@/components/work/saved-views-tab").then((m) => m.SavedViewPane), {
+  ssr: false,
+  loading: ViewLoading,
 });
 const SalesView = dynamic(() => import("@/components/views/sales-view").then((m) => m.SalesView), {
   ssr: false,
-  loading: Loading,
+  loading: ViewLoading,
 });
 
-/** Goals and Sales are the operator's, as they were; the bridge checks again. */
-const TABS: Array<{ id: WorkTab; label: string; operator?: boolean }> = [
-  { id: "workspaces", label: "Workspaces" },
-  { id: "tasks", label: "Tasks" },
-  { id: "goals", label: "Goals", operator: true },
-  { id: "sales", label: "Sales", operator: true },
-];
-
 const ROOM_SLOTS = { ...ROOM_SLOTS_WITH_CONTROLS, ...HUB_ROOM_SLOTS };
-const LIST_ROUTE = { tab: "workspaces" } as const;
-const LEAVE_TO = { label: "Back to workspaces", href: workLink(LIST_ROUTE) };
-
-export interface WorkViewProps {
-  visible: boolean;
-  /** Saved views, drawn under the workspaces. */
-  savedViews?: ReactNode;
-}
+const LEAVE_TO = { label: "Back to workspaces", href: workLink({ tab: "workspaces" }) };
+const LABELS: Record<WorkTab, string> = {
+  workspaces: "Workspaces",
+  tasks: "Tasks",
+  goals: "Goals",
+  sales: "Sales",
+  views: "Saved views",
+};
 
 /**
- * Work: workspaces, tasks, goals and sales in one place. Where it is comes
- * from the URL (`work-route.ts`); a workspace opens over the list, which
- * keeps its filters and scroll for the way back.
+ * Work: workspaces, tasks, goals, sales and saved views in one place. Where it
+ * is comes from the URL (`work-route.ts`); a workspace or a saved view opens
+ * over the list, which keeps its filters and scroll for the way back.
  */
-export function WorkView({ visible, savedViews }: WorkViewProps) {
+export function WorkView({ visible }: { visible: boolean }) {
   const route = useWorkRoute(visible);
   const { data: session, status } = useSession();
   const operator = isOperatorRole(session?.role);
   const rooms = useRooms({ live: visible });
 
+  const place = visiblePlaces(session?.role, { workspacesServed: rooms.available }).find((p) => p.id === "work")!;
+  const badges = useContext(ShellContext)?.tabBadges;
+  // Nothing serves workspaces here: Work opens on the tasks.
+  const shown: WorkTab = route.tab === "workspaces" && !route.room && !rooms.available ? "tasks" : route.tab;
+
   // A tab mounts when first opened and then stays, so its filters survive.
-  const [opened, setOpened] = useState<ReadonlySet<WorkTab>>(() => new Set([route.tab]));
-  if (!opened.has(route.tab)) setOpened(new Set(opened).add(route.tab));
+  const [opened, setOpened] = useState<ReadonlySet<WorkTab>>(() => new Set([shown]));
+  if (!opened.has(shown)) setOpened(new Set(opened).add(shown));
 
   const content = (tab: WorkTab): ReactNode => {
-    const active = visible && route.tab === tab;
+    const active = visible && shown === tab;
     if (tab === "workspaces")
       return (
         <WorkspacesTab
           rooms={rooms.rooms}
-          available={rooms.available}
           isLoading={rooms.isLoading}
           error={rooms.error}
           onRetry={() => void rooms.refresh()}
           operator={operator}
           onOpen={(room) => goToWork({ tab, room })}
-          savedViews={savedViews}
         />
       );
     if (tab === "tasks")
@@ -92,7 +93,9 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
           onSelect={(task) => goToWork(task ? { tab, task } : { tab })}
         />
       );
-    if (status === "loading") return <Loading />;
+    if (tab === "views")
+      return <SavedViewsTab active={active} onOpen={(view) => goToWork({ tab, view })} />;
+    if (status === "loading") return <ViewLoading />;
     if (!operator)
       return (
         <EmptyState
@@ -109,61 +112,54 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
     );
   };
 
-  return (
-    <RoomLinkContext.Provider value={workRoomLink}>
-      <div className="h-full w-full min-w-0" style={{ display: visible ? undefined : "none" }} data-testid="work-view">
-        <WorkSplit
-          full
-          label="Workspace"
-          backLabel="Back to workspaces"
-          onClose={() => goToWork(LIST_ROUTE)}
-          // Closed while another place shows: a hidden workspace would go on
-          // marking messages read that nobody has seen.
-          detail={
-            route.room && visible ? (
-              <SurfaceBoundary name="Workspace" key={route.room}>
-                <RoomView
-                  roomId={route.room}
-                  itemId={route.item}
-                  onLeave={() => goToWork(LIST_ROUTE)}
-                  leaveTo={LEAVE_TO}
-                  markRead={rooms.markRead}
-                  slots={ROOM_SLOTS}
-                />
-              </SurfaceBoundary>
-            ) : null
-          }
-        >
-          <PageHeader
-            title="Work"
-            description="Workspaces, tasks and goals, yours and shared"
-            className="shrink-0 px-4 pt-4"
+  const back = (tab: WorkTab) => () => goToWork({ tab });
+  // A workspace closes while another place shows: hidden, it would go on
+  // marking messages read that nobody has seen. A saved view keeps its filters.
+  const detail = route.room
+    ? visible && (
+        <SurfaceBoundary name="Workspace" key={route.room}>
+          <RoomView
+            roomId={route.room}
+            itemId={route.item}
+            onLeave={back("workspaces")}
+            leaveTo={LEAVE_TO}
+            markRead={rooms.markRead}
+            slots={ROOM_SLOTS}
           />
-          <Tabs
-            value={route.tab}
-            onValueChange={(tab) => goToWork({ tab: tab as WorkTab })}
-            className="min-h-0 flex-1 gap-0"
-          >
-            <TabsList variant="line" className="mx-4 mt-2 max-w-full justify-start overflow-x-auto overflow-y-hidden">
-              {TABS.filter((tab) => !tab.operator || operator).map((tab) => (
-                <TabsTrigger key={tab.id} value={tab.id} className="flex-none">
-                  {tab.label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            {TABS.filter((tab) => opened.has(tab.id)).map((tab) => (
-              <TabsContent
-                key={tab.id}
-                value={tab.id}
-                forceMount
-                className="flex min-h-0 min-w-0 flex-col border-t border-border data-[state=inactive]:hidden"
-              >
-                <SurfaceBoundary name={tab.label}>{content(tab.id)}</SurfaceBoundary>
-              </TabsContent>
-            ))}
-          </Tabs>
-        </WorkSplit>
-      </div>
-    </RoomLinkContext.Provider>
+        </SurfaceBoundary>
+      )
+    : route.view && (
+        <SurfaceBoundary name="Saved view" key="view">
+          <SavedViewPane active={visible} viewId={route.view} onView={(view) => goToWork({ tab: "views", view })} onClose={back("views")} />
+        </SurfaceBoundary>
+      );
+
+  return (
+    <div className="h-full w-full min-w-0" style={{ display: visible ? undefined : "none" }} data-testid="work-view">
+      <WorkSplit
+        full
+        label={route.view ? "Saved view" : "Workspace"}
+        backLabel={route.view ? "Back to saved views" : "Back to workspaces"}
+        onClose={back(route.tab)}
+        detail={detail || null}
+      >
+        <PlaceTabs
+          label="Work"
+          tabs={place.tabs as Array<PlaceTab & { id: WorkTab }>}
+          active={shown}
+          onSelect={(tab) => goToWork({ tab })}
+          badges={badges}
+        />
+        {WORK_TABS.filter((tab) => opened.has(tab)).map((tab) => (
+          <div key={tab} className="flex min-h-0 min-w-0 flex-1 flex-col" hidden={tab !== shown} data-testid={`work-${tab}`}>
+            <ViewBoundary visible={visible && tab === shown}>
+              <SurfaceBoundary name={LABELS[tab]} visible={visible && tab === shown}>
+                {content(tab)}
+              </SurfaceBoundary>
+            </ViewBoundary>
+          </div>
+        ))}
+      </WorkSplit>
+    </div>
   );
 }

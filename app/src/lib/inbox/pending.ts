@@ -26,12 +26,10 @@
  * is shared with the agents and providers pages.
  */
 
-/**
- * Said on `window` after anything was decided, so the badge reads again. Here,
- * not in `decisions.ts`: the shell loads this file on every page, that one only
- * with the Inbox.
- */
-export const DECISIONS_CHANGED = "genus:decisions-changed";
+/** Every read of the Inbox. Invalidate it after anything that waits was settled. */
+export const DECISIONS_QUERY_KEY = ["inbox", "decisions"] as const;
+/** The badge's own entry, which the Inbox's list keeps in step. */
+export const WAITING_QUERY_KEY = [...DECISIONS_QUERY_KEY, "waiting"] as const;
 
 /** The kinds this screen may render and answer. */
 export type PendingKind = "workflow" | "question" | "action" | "review_summary";
@@ -225,28 +223,4 @@ export function normalizePending(body: unknown): PendingItem[] {
     });
   }
   return out;
-}
-
-/**
- * The badge: everything the Inbox shows, tasks that wait on a person included
- * (`waiting`). An older bridge, or one that could not count, sends `count` alone.
- */
-export function waitingCount(body: unknown, fallback: number): number {
-  const waiting = (body as { waiting?: unknown } | null)?.waiting;
-  return routeCount({ count: waiting }, routeCount(body, fallback));
-}
-
-/**
- * How many people the ROUTE says are waiting, which is the number the badge owes.
- *
- * Deliberately not `normalizePending(body).length`. The route counts rows this
- * screen may have had to drop — an id-less row today, a third `kind` tomorrow —
- * and a badge derived from what rendered would make every such row vanish
- * twice: once from the list and once from the number that is supposed to admit
- * the list is incomplete.
- */
-export function routeCount(body: unknown, fallback: number): number {
-  const raw = (body as { count?: unknown } | null)?.count;
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return fallback;
-  return Math.floor(raw);
 }

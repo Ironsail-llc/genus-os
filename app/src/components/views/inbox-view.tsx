@@ -12,11 +12,11 @@ import { NativeSelect } from "@/components/ui/native-select";
 import {
   DecisionRefused,
   itemOf,
-  refLink,
   type Decision,
   type DecisionFilters,
   type OwnerFilter,
 } from "@/lib/inbox/decisions";
+import { openRecord } from "@/lib/records/ref";
 import { navigateTo } from "@/lib/rooms/navigate";
 import { cn } from "@/lib/utils";
 
@@ -37,28 +37,6 @@ const OWNERS: Array<{ value: OwnerFilter; label: string; count: "open" | "mine" 
 ];
 const NONE: { group: string; ids: string[] } = { group: "", ids: [] };
 
-/** What the shell handed the old, presentational Inbox. Accepted and not read. */
-type FormerProps = Partial<
-  Record<
-    | "items"
-    | "isLoading"
-    | "error"
-    | "unrenderable"
-    | "refusedAsNonOperator"
-    | "onRefresh"
-    | "onAnswer"
-    | "role"
-    | "roleLoading",
-    unknown
-  >
->;
-
-export interface InboxViewProps extends FormerProps {
-  visible: boolean;
-  /** Opens the runs page. Without it the run's own link is followed. */
-  onOpenRuns?: () => void;
-}
-
 /**
  * The Inbox: everything waiting on a person, in one list, decided in place.
  *
@@ -70,7 +48,7 @@ export interface InboxViewProps extends FormerProps {
  * The list stays mounted under the panel, so closing the panel finds the same
  * scroll, filters and selection.
  */
-export function InboxView({ visible, onOpenRuns }: InboxViewProps) {
+export function InboxView({ visible }: { visible: boolean }) {
   const [filters, setFilters] = useState(ALL);
   const [typed, setTyped] = useState("");
   const [open, setOpen] = useState<{ kind: string; id: string } | null>(null);
@@ -354,9 +332,7 @@ export function InboxView({ visible, onOpenRuns }: InboxViewProps) {
               void changed();
             }}
             onReload={() => void item.refetch()}
-            onOpenRuns={(run) =>
-              onOpenRuns ? onOpenRuns() : navigateTo(refLink({ type: "run", id: run })!.href)
-            }
+            onOpenRuns={(id) => openRecord({ type: "run", id })}
           />
         </div>
       )}

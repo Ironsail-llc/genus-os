@@ -192,17 +192,33 @@ describe("RecordsView list", () => {
     expect(await screen.findByText("You do not have access to people")).toBeInTheDocument();
   });
 
-  it("gives the saved-view menu the current list and takes one back", async () => {
-    render(
-      <RecordsView
-        visible
-        viewMenu={({ query, apply }) => (
-          <button onClick={() => apply({ ...query, search: "", role: "owner" })}>{`Views for ${query.kind}`}</button>
-        )}
-      />,
-    );
-    await userEvent.click(await screen.findByRole("button", { name: "Views for people" }));
-    await waitFor(() => expect(last("/people/page")?.query.get("role")).toBe("owner"));
+  it("keeps the list as a saved view and opens it in Work", async () => {
+    const made = "33333333-2222-4333-8444-555555555555";
+    replies["POST /views"] = { status: 201, body: { id: made } };
+    render(<RecordsView visible />);
+    await userEvent.click(await screen.findByRole("button", { name: "Save as view" }));
+    await waitFor(() => expect(window.location.search).toBe(`?v=work&tab=views&view=${made}`));
+    const [block] = (last("/views", "POST")!.body!.spec as { blocks: { source: unknown }[] }).blocks;
+    expect(block.source).toEqual({ name: "people", params: { sort: [{ field: "updated_at", dir: "desc" }] } });
+  });
+
+  it("offers no view of a list a view would show differently, and none to a reader", async () => {
+    const { unmount } = render(<RecordsView visible />);
+    await userEvent.type(await screen.findByRole("searchbox"), "ali");
+    expect(screen.queryByRole("button", { name: "Save as view" })).toBeNull();
+    unmount();
+    session.role = "viewer";
+    render(<RecordsView visible />);
+    await screen.findByRole("button", { name: "Alice Example" });
+    expect(screen.queryByRole("button", { name: "Save as view" })).toBeNull();
+  });
+
+  it("draws the place's own tab bar, once, with the open tab marked", async () => {
+    render(<RecordsView visible />);
+    const bar = await screen.findByRole("navigation", { name: "Records" });
+    expect(within(bar).getAllByRole("button").map((b) => b.textContent)).toEqual(["People", "Companies"]);
+    expect(within(bar).getByTestId("tab-people")).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByTestId("page-header")).toBeNull();
   });
 });
 
@@ -219,7 +235,7 @@ describe("RecordsView record", () => {
     act(() => window.history.replaceState(null, "", `/?v=records&type=company&id=${ACME}`));
     act(() => void window.dispatchEvent(new PopStateEvent("popstate")));
     expect(await screen.findByRole("complementary", { name: "Acme Clinic" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Companies" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("tab-companies")).toHaveAttribute("aria-current", "page");
   });
 
   it("shows facts, companies, tasks, notes, history and messages", async () => {
@@ -272,11 +288,10 @@ describe("RecordsView record", () => {
     measure(390);
     render(<RecordsView visible />);
     const panel = await openAlice();
-    // jsdom loads no stylesheet, so the class is what says it is hidden.
-    const header = screen.getByText("People, companies and what we know").closest(".border-b")!;
-    expect(header).toHaveClass("hidden");
+    const tabs = () => screen.queryByRole("navigation", { name: "Records" });
+    expect(tabs()).toBeNull();
     await userEvent.click(within(panel).getByRole("button", { name: "Back" }));
-    expect(header).not.toHaveClass("hidden");
+    expect(tabs()).toBeInTheDocument();
   });
 
   it("keeps the list in view when there is room", async () => {
@@ -406,13 +421,13 @@ describe("RecordsView by role", () => {
     session.role = role;
     render(<RecordsView visible />);
     await screen.findByRole("button", { name: "Alice Example" });
-    expect(screen.queryByRole("tab", { name: "Knowledge" })).toBeNull();
+    expect(screen.queryByTestId("tab-knowledge")).toBeNull();
   });
 
   it("an admin opens Knowledge, which keeps its own gate", async () => {
     session.role = "admin";
     render(<RecordsView visible />);
-    await userEvent.click(screen.getByRole("tab", { name: "Knowledge" }));
+    await userEvent.click(screen.getByTestId("tab-knowledge"));
     expect(await screen.findByText("knowledge for admin")).toBeInTheDocument();
     expect(window.location.search).toBe("?v=records&tab=knowledge");
   });

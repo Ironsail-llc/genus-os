@@ -43,6 +43,9 @@ vi.mock("next/dynamic", async () => {
 });
 
 import { WorkView } from "@/components/views/work-view";
+import { savedView } from "@/lib/views/__tests__/fixtures";
+import { screenContext } from "@/lib/views/screen";
+import type { SavedView } from "@/lib/views/types";
 
 const REVIEW_ID = "66666666-6666-4666-8666-666666666666";
 const COMPANY_ID = "77777777-7777-4777-8777-777777777777";
@@ -64,6 +67,8 @@ let rooms: RoomSummary[];
 let roomsStatus: number;
 let access: Access;
 let tasksStatus: number;
+let saved: SavedView[];
+let savedStatus: number;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -72,6 +77,11 @@ beforeEach(() => {
   rooms = LIST;
   roomsStatus = 200;
   tasksStatus = 200;
+  savedStatus = 200;
+  saved = [
+    savedView({ id: "v1", title: "Open tasks", state: "saved" }),
+    savedView({ id: "v2", title: "New companies", state: "saved", mine: false, visibility: "shared", ownerName: "Bob" }),
+  ];
   access = "shared";
   window.history.replaceState(null, "", "/?v=work");
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -110,6 +120,8 @@ beforeEach(() => {
     }
     if (url === "/api/bridge/api/tasks/t-far") return reply({ ...TASKS[0], id: "t-far", title: "From long ago" });
     if (url.startsWith("/api/bridge/api/tasks/")) return reply({ error: "task not found" }, 404);
+    if (url === "/api/bridge/api/views") return reply({ views: saved }, savedStatus);
+    if (url === "/api/bridge/api/views/v1") return reply(saved[0]);
     if (url === "/api/bridge/api/goals") return reply({ goals: [], enabled: true });
     if (url === "/api/bridge/api/sales")
       return reply({ prospects: [], actions: [], jobs: [], budgets: [], settings: {} });
@@ -133,19 +145,16 @@ function view(props: Partial<React.ComponentProps<typeof WorkView>> = {}) {
   return { ...utils, update: (extra: object) => utils.rerender(ui(extra)) };
 }
 const asked = (url: string) => fetchMock.mock.calls.filter(([u]) => String(u) === url).length;
-const tabs = () => screen.getAllByRole("tab").map((t) => t.textContent);
+const tabs = () => within(screen.getByRole("navigation", { name: "Work" })).getAllByRole("button").map((t) => t.textContent);
 const go = (route: string) => navigateTo(route);
-const openTab = (name: string) => {
-  const tab = screen.getByRole("tab", { name });
-  fireEvent.mouseDown(tab, { button: 0 });
-};
+const openTab = (id: string) => fireEvent.click(screen.getByTestId(`tab-${id}`));
 
 describe("WorkView: who sees what", () => {
-  it.each(["member", "user", "viewer", "auditor"])("gives a %s workspaces and tasks only", async (role) => {
+  it.each(["member", "user", "viewer", "auditor"])("gives a %s no goals, sales or company list", async (role) => {
     session.role = role;
     view();
     await screen.findByTestId(`workspace-${REPORT_ID}`);
-    expect(tabs()).toEqual(["Workspaces", "Tasks"]);
+    expect(tabs()).toEqual(["Workspaces", "Tasks", ...(role === "auditor" ? [] : ["Saved views"])]);
     expect(screen.queryByTestId("rooms-admin-entry")).toBeNull();
     expect(asked("/api/bridge/api/rooms?scope=all")).toBe(0);
   });
@@ -154,7 +163,7 @@ describe("WorkView: who sees what", () => {
     session.role = role;
     view();
     await screen.findByTestId(`workspace-${REPORT_ID}`);
-    expect(tabs()).toEqual(["Workspaces", "Tasks", "Goals", "Sales"]);
+    expect(tabs()).toEqual(["Workspaces", "Tasks", "Goals", "Sales", "Saved views"]);
     fireEvent.click(await screen.findByTestId("rooms-admin-entry"));
     expect(await screen.findByText("Someone else's")).toBeInTheDocument();
   });
@@ -298,27 +307,25 @@ describe("WorkView: workspaces", () => {
     expect(screen.queryByTestId("room-view")).toBeNull();
   });
 
-  it("says what to do when there are none, when the list fails and when none are served", async () => {
+  it("says what to do when there are none, and when the list fails", async () => {
     rooms = [];
     const first = view();
     expect(await screen.findByText("No workspaces yet")).toBeInTheDocument();
     first.unmount();
     roomsStatus = 503;
-    const second = view();
+    view();
     const error = await screen.findByTestId("work-error");
     roomsStatus = 200;
     rooms = LIST;
     fireEvent.click(within(error).getByRole("button", { name: "Try again" }));
     expect(await screen.findByTestId(`workspace-${REPORT_ID}`)).toBeInTheDocument();
-    second.unmount();
-    roomsStatus = 404;
-    view();
-    expect(await screen.findByText("Workspaces are not set up here")).toBeInTheDocument();
   });
 
-  it("keeps a place for saved views", async () => {
-    view({ savedViews: <p>Saved views go here</p> });
-    expect(await screen.findByText("Saved views go here")).toBeInTheDocument();
+  it("opens on the tasks where nothing serves workspaces", async () => {
+    roomsStatus = 404;
+    view();
+    await waitFor(() => expect(tabs()).toEqual(["Tasks", "Saved views"]));
+    expect(await screen.findByLabelText("Search tasks")).toBeInTheDocument();
   });
 
   it("opens a new workspace in Work, not in Chat", async () => {
@@ -406,20 +413,70 @@ describe("WorkView: tasks", () => {
   });
 });
 
+describe("WorkView: saved views", () => {
+  beforeEach(() => window.history.replaceState(null, "", "/?v=work&tab=views"));
+
+  it("lists the person's own and the shared ones, and finds one by name", async () => {
+    view();
+    expect(await screen.findByTestId("saved-view-v1")).toHaveTextContent("Only you");
+    expect(within(screen.getByRole("region", { name: "Shared with you" })).getByTestId("saved-view-v2")).toHaveTextContent(
+      "From Bob",
+    );
+    fireEvent.change(screen.getByLabelText("Search saved views"), { target: { value: "new" } });
+    expect(screen.queryByTestId("saved-view-v1")).toBeNull();
+    expect(screen.getByTestId("saved-view-v2")).toBeInTheDocument();
+  });
+
+  it("opens one at its own address, and comes back to the list as it was", async () => {
+    view();
+    fireEvent.change(await screen.findByLabelText("Search saved views"), { target: { value: "open" } });
+    fireEvent.click(await screen.findByTestId("saved-view-v1"));
+    expect(window.location.search).toBe("?v=work&tab=views&view=v1");
+    expect(await screen.findByTestId("view-pane")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to saved views" }));
+    expect(window.location.search).toBe("?v=work&tab=views");
+    expect(screen.queryByTestId("view-pane")).toBeNull();
+    expect(screen.getByLabelText("Search saved views")).toHaveValue("open");
+  });
+
+  it("is what the assistant is told is on screen only while Work is", async () => {
+    window.history.replaceState(null, "", "/?v=work&tab=views&view=v1");
+    const { update } = view();
+    await screen.findByTestId("view-pane");
+    await waitFor(() => expect(screenContext()?.viewId).toBe("v1"));
+    update({ visible: false });
+    expect(screenContext()).toBeUndefined();
+  });
+
+  it("says what to do when there are none, when they fail and when the role may not", async () => {
+    saved = [];
+    const none = view();
+    expect(await screen.findByText("No saved views yet")).toBeInTheDocument();
+    none.unmount();
+    savedStatus = 500;
+    const failed = view();
+    expect(await screen.findByTestId("work-error")).toHaveTextContent("Saved views could not be loaded");
+    failed.unmount();
+    savedStatus = 403;
+    view();
+    expect(await screen.findByText("Your role cannot use saved views")).toBeInTheDocument();
+  });
+});
+
 describe("WorkView: goals and sales", () => {
   beforeEach(() => {
     session.role = "admin";
   });
 
-  it("hosts them under Work's own header", async () => {
+  it("hosts them under the one tab bar, with no second title", async () => {
     view();
     await screen.findByTestId(`workspace-${REPORT_ID}`);
-    openTab("Goals");
+    openTab("goals");
     expect(await screen.findByLabelText("Search goals")).toBeInTheDocument();
     expect(window.location.search).toBe("?v=work&tab=goals");
-    openTab("Sales");
+    openTab("sales");
     expect(await screen.findByLabelText("Search prospects")).toBeInTheDocument();
-    expect(screen.getAllByTestId("page-header")).toHaveLength(1);
+    expect(screen.queryByTestId("page-header")).toBeNull();
   });
 
   it("keeps the new-goal form out of the way until asked", async () => {

@@ -1,3 +1,4 @@
+import { bridge, decision, id } from "@/components/views/inbox/__tests__/fixtures";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 
@@ -5,6 +6,7 @@ import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
 const mockVisual = vi.hoisted(() => ({
   viewStack: [] as Array<{ toolName: string; props: Record<string, unknown>; title: string }>,
   pendingAgentData: null as Record<string, unknown> | null,
+  showView: vi.fn(),
 }));
 // The shell's live readers (tasks, workspaces) share one event stream; jsdom
 // has no EventSource, so it is stood in for here as in app-shell.test.tsx.
@@ -18,6 +20,7 @@ vi.mock("@/hooks/use-visual-state", () => ({
     currentView: mockVisual.viewStack.at(-1) ?? null,
     viewStack: mockVisual.viewStack,
     pendingAgentData: mockVisual.pendingAgentData,
+    showView: mockVisual.showView,
     popView: vi.fn(),
     clearViews: vi.fn(),
     canvasMode: "idle",
@@ -119,6 +122,7 @@ describe("AppShell — URL-synced views", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.history.replaceState(null, "", "/");
   });
@@ -237,14 +241,29 @@ describe("AppShell — URL-synced views", () => {
     expect(await screen.findByTestId("tab-health")).toBeInTheDocument();
   });
 
-  it("tells a member a place is not theirs when a link opens one with nothing for them", async () => {
+  it("opens a linked view on the canvas beside Chat, and leaves a saved view's link to Work", async () => {
+    window.history.replaceState(null, "", `/?v=chat&view=${id(7)}`);
+    const { unmount } = await renderShell();
+    await waitFor(() => expect(mockVisual.showView).toHaveBeenCalledWith({ viewId: id(7), rev: 0, title: "View" }));
+    unmount();
+    mockVisual.showView.mockClear();
+    window.history.replaceState(null, "", `/?v=work&tab=views&view=${id(7)}`);
+    await renderShell();
+    expect(await screen.findByRole("button", { name: "Back to saved views" }, CHUNK_WAIT)).toBeInTheDocument();
+    expect(window.location.search).toBe(`?v=work&tab=views&view=${id(7)}`);
+    expect(mockVisual.showView).not.toHaveBeenCalled();
+  });
+
+  it("opens Records for a member, on people, without the operator's tab", async () => {
     mockSession.role = "member";
     window.history.replaceState(null, "", "/?v=records");
     await renderShell();
-    expect(await screen.findByTestId("place-no-access")).toBeInTheDocument();
+    expect(await screen.findByTestId("tab-people", {}, CHUNK_WAIT)).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByTestId("tab-knowledge")).toBeNull();
   });
 
   it("shows the real Inbox at ?v=inbox", async () => {
+    vi.stubGlobal("fetch", bridge([decision(1)]).fetchMock);
     window.history.replaceState(null, "", "/?v=inbox");
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Inbox");
@@ -336,27 +355,17 @@ describe("AppShell — URL-synced views", () => {
     });
   });
 
-  it("badges the sidebar Inbox from the same poll the view reads", async () => {
-    // One hook in the shell feeds both, so a single GET has to serve them.
-    const pending = {
-      count: 1,
-      pending: [
-        {
-          kind: "question",
-          id: "11111111-1111-4111-8111-111111111111",
-          run_id: "abcdef12-3456-4789-8abc-def012345678",
-          agent_id: "invoice-chaser",
-          question: "Which vendor should I chase first?",
-          detail: "",
-          options: [],
-          expires_at: "2026-06-15T13:00:00Z",
-          created_at: "2026-06-15T11:30:00Z",
-        },
-      ],
+  it("badges the sidebar Inbox and lists the same decisions on Today, from one read", async () => {
+    const open = {
+      decisions: [decision(1, { title: "Send the vendor note" })],
+      total: 1,
+      groups: [],
+      counts: { open: 1, mine: 0, unassigned: 1, expired: 0, practice: 0 },
+      scope: "tenant",
     };
     global.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : String(input);
-      const body = url.includes("/api/approvals") ? pending : { messages: [], active: false };
+      const body = url.includes("/api/decisions") ? open : { messages: [], active: false };
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -369,9 +378,10 @@ describe("AppShell — URL-synced views", () => {
 
     await waitFor(() => expect(screen.getByTestId("badge-inbox").textContent).toBe("1"));
 
-    const approvalCalls = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
-      ([input]) => String(input).includes("/api/approvals")
+    expect(await screen.findByText("Send the vendor note")).toBeInTheDocument();
+    const reads = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      ([input]) => String(input).includes("/api/decisions")
     );
-    expect(approvalCalls).toHaveLength(1);
+    expect(reads).toHaveLength(1);
   });
 });

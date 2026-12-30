@@ -1,7 +1,6 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import { useState, useRef, useEffect, useEffectEvent, useCallback, useMemo, useSyncExternalStore } from "react";
+import { useContext, useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from "react";
 import { useRuntimeConfig } from "@/components/runtime-config";
 import { reloadPage } from "@/lib/reload-page";
 import { Button } from "@/components/ui/button";
@@ -13,7 +12,8 @@ import {
   TooltipProvider,
 } from "@/components/ui/tooltip";
 import { useVisualState } from "@/hooks/use-visual-state";
-import { STORED_VIEW, onScreen, takeLinkedView } from "@/lib/views/on-screen";
+import { STORED_VIEW, onScreen } from "@/lib/views/on-screen";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
 import type { ShownView } from "@/components/canvas/view-pane";
 import { useThrottle } from "@/hooks/use-throttle";
 import { MarkerInterceptor, stripMarkers } from "@/lib/engine/marker-interceptor";
@@ -49,8 +49,6 @@ import type { OutboxState, SendResult } from "@/lib/chat/room-outbox";
 type RoomKit = typeof import("@/lib/chat/room-outbox");
 
 import { OUTCOME_UNKNOWN, requestFailure, terminalOutcome } from "@/lib/chat/terminal-outcome";
-
-const ShownViewDialog = dynamic(() => import("@/components/chat/shown-view").then((m) => m.ShownViewDialog), { ssr: false });
 
 interface ChatMessage {
   id: string;
@@ -221,22 +219,10 @@ export function ChatPanel({
   const visualState = useVisualState();
   const notifyCanvas = visualState.notifyConversationUpdate;
   const renderOnCanvas = visualState.setRender;
-  const showOnCanvas = visualState.showView;
+  // A workspace has a canvas of its own; the main conversation has the shell's.
+  const showInRoom = useContext(ShowViewContext);
+  const showOnCanvas = roomId ? showInRoom : visualState.showView;
   const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
-  // A link to a view, from the assistant or a colleague. The shell may draw its
-  // other layout first; the link waits for the panel that matches the window.
-  const [linkedView, setLinkedView] = useState<ShownView | null>(null);
-  const openLinkedView = useEffectEvent(() => {
-    if (roomId || mobile !== window.innerWidth < 768) return;
-    const view = takeLinkedView();
-    if (view) (mobile ? setLinkedView : showOnCanvas)(view);
-  });
-  useEffect(() => {
-    openLinkedView();
-    const follow = () => openLinkedView();
-    window.addEventListener("popstate", follow);
-    return () => window.removeEventListener("popstate", follow);
-  }, []);
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -255,7 +241,7 @@ export function ChatPanel({
     if (sent) {
       void import("@/lib/views/api").then((m) => m.draftSince(sent)).then((view) => {
         if (!view) return;
-        if (!roomId) showOnCanvas(view);
+        showOnCanvas?.(view);
         setMessages((prev) => prev.map((item) => (item.id === id ? { ...item, view } : item)));
       }).catch(() => {}); // The reply stands without it; the view is in the Views menu once saved.
     }
@@ -574,7 +560,7 @@ export function ChatPanel({
         if (typeof parsed.view_id === "string" && typeof parsed.rev === "number") {
           const view = { viewId: parsed.view_id, rev: parsed.rev, title: String(parsed.title ?? "View") };
           turnView.current = view;
-          if (!roomId) showOnCanvas(view);
+          showOnCanvas?.(view);
         }
         return true;
       }
@@ -591,7 +577,7 @@ export function ChatPanel({
       }
       return false;
     },
-    [handleApprovalRequired, roomId, showOnCanvas],
+    [handleApprovalRequired, showOnCanvas],
   );
 
   /** Which agents this appliance will let the chat address, and which one is
@@ -1631,7 +1617,6 @@ export function ChatPanel({
 
   return (
     <div className="h-full w-full flex flex-col bg-background" data-testid="chat-panel">
-      {linkedView && <ShownViewDialog view={linkedView} onShow={setLinkedView} />}
       {/* Header — richer on mobile since there's no app header above. A room
           view draws its own header above the panel. */}
       {!roomId && (

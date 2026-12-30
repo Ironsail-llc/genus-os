@@ -1,17 +1,12 @@
 /**
- * C1: "New in your workspaces", on the chat landing and at the top of the
- * rail. Workspaces with unread activity, newest first; an honest empty state;
- * choosing one opens it. The rail's header also offers "New workspace".
+ * C1: "New in your workspaces", on the chat landing. Workspaces with unread
+ * activity, newest first; an honest empty state; choosing one opens it.
  */
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { NewInWorkspaces, RoomRailHeader } from "@/components/rooms/new-in-workspaces";
-import { AGENT_ID, REPORT_ID, TASK_ID, reply, summary } from "@/lib/rooms/__tests__/fixtures";
-
-vi.mock("@/hooks/use-agents", () => ({
-  useAgents: () => ({ agents: [{ name: "Main", agentId: "main", status: "healthy", schedule: "" }] }),
-}));
+import { NewInWorkspaces } from "@/components/rooms/new-in-workspaces";
+import { AGENT_ID, REPORT_ID, TASK_ID, summary } from "@/lib/rooms/__tests__/fixtures";
 
 const ROOMS = [
   summary({
@@ -67,41 +62,5 @@ describe("NewInWorkspaces", () => {
   it("is a labelled region so it can be found by its name", () => {
     render(<NewInWorkspaces rooms={ROOMS} onOpen={vi.fn()} />);
     expect(screen.getByRole("region", { name: "New in your workspaces" })).toBeInTheDocument();
-  });
-});
-
-describe("RoomRailHeader", () => {
-  it("folds to one line with the count, since the rail's groups already carry the badges", () => {
-    const onSelect = vi.fn();
-    render(<RoomRailHeader rooms={ROOMS} activeRoomId={null} onSelect={onSelect} />);
-    const toggle = screen.getByTestId("new-in-workspaces-toggle");
-    expect(toggle).toHaveTextContent("2 workspaces updated");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByTestId(`new-in-workspaces-item-${REPORT_ID}`)).toBeNull();
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(screen.getByTestId(`new-in-workspaces-item-${REPORT_ID}`));
-    expect(onSelect).toHaveBeenCalledWith(REPORT_ID);
-  });
-
-  it("says nothing is new on the rail too", () => {
-    render(<RoomRailHeader rooms={[ROOMS[2]]} activeRoomId={null} onSelect={vi.fn()} />);
-    expect(screen.getByTestId("new-in-workspaces-empty")).toBeInTheDocument();
-    expect(screen.queryByTestId("new-in-workspaces-toggle")).toBeNull();
-  });
-
-  it("shows what is new, without the room that is open", () => {
-    render(<RoomRailHeader rooms={ROOMS} activeRoomId={REPORT_ID} onSelect={vi.fn()} />);
-    fireEvent.click(screen.getByTestId("new-in-workspaces-toggle"));
-    const list = screen.getByTestId("new-in-workspaces");
-    expect(within(list).queryByText("Weekly sales")).toBeNull();
-    expect(within(list).getByText("Research desk")).toBeInTheDocument();
-  });
-
-  it("offers a new workspace once the rooms list has answered", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => reply({ rooms: ROOMS })));
-    render(<RoomRailHeader rooms={ROOMS} activeRoomId={null} onSelect={vi.fn()} />);
-    expect(await screen.findByTestId("new-workspace-button")).toHaveTextContent(/New workspace/);
-    vi.unstubAllGlobals();
   });
 });

@@ -6,7 +6,9 @@ import { EmptyState } from "@/components/business/empty-state";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 import { Button } from "@/components/ui/button";
 import { formatCell } from "@/lib/views/format";
-import { SOURCE_OF, recordLink, refKey } from "@/lib/views/record";
+import { recordLink } from "@/lib/records/ref";
+import { isPlainClick, navigateTo } from "@/lib/rooms/navigate";
+import { SOURCE_OF, refKey } from "@/lib/views/record";
 import type { QueryParams, RecordRef, ViewAction, ViewBlock, ViewColumn } from "@/lib/views/types";
 import { ActionDialog, ActionForm, fits, needsForm, useRunAction, type RecordRow } from "./action-form";
 import { BlockError, BlockHeading } from "./block-state";
@@ -159,7 +161,14 @@ export function RecordPanel({ target, covering, onClose }: { target: RecordRef; 
         )}
         {link && (
           <Button asChild variant="ghost" size="sm" className="ml-auto">
-            <a href={link}>
+            <a
+              href={link}
+              onClick={(event) => {
+                if (!isPlainClick(event)) return;
+                event.preventDefault();
+                navigateTo(link);
+              }}
+            >
               <ExternalLink aria-hidden /> Open page
             </a>
           </Button>

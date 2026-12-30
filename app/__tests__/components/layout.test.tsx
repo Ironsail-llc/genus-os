@@ -105,10 +105,10 @@ describe("Layout (AppShell)", () => {
     render(<AppShell />);
     fireEvent.click(screen.getByTestId("nav-work"));
     fireEvent.click(await screen.findByTestId("tab-tasks"));
-    await screen.findByTestId("tasks-view", {}, CHUNK_WAIT);
+    await screen.findByTestId("work-tasks", {}, CHUNK_WAIT);
     fireEvent.click(screen.getByTestId("nav-agents"));
     await screen.findByTestId("agents-view", {}, CHUNK_WAIT);
-    expect(screen.getByTestId("tasks-view")).toBeInTheDocument();
+    expect(screen.getByTestId("work-tasks")).toBeInTheDocument();
     expect(screen.getByTestId("agents-view")).toBeInTheDocument();
   });
 });

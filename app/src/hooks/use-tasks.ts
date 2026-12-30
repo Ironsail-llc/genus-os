@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { DECISIONS_QUERY_KEY } from "@/lib/inbox/pending";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { executeTool, refusalOf } from "@/lib/query/fetch-refused";
 import { useEventStream } from "@/lib/event-bus/use-event-stream";
@@ -159,6 +160,8 @@ export function useTasks(options: UseTasksOptions = {}) {
         });
         if (res.ok) {
           void client.invalidateQueries(ALL_TASKS);
+          // The Inbox lists the tasks that need a person.
+          void client.invalidateQueries({ queryKey: DECISIONS_QUERY_KEY });
           return true;
         }
       } catch {

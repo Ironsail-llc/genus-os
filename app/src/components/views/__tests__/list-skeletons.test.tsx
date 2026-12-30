@@ -57,20 +57,7 @@ describe("list view skeletons", () => {
   });
 
   it("Inbox", async () => {
-    render(
-      <InboxView
-        visible
-        items={[]}
-        isLoading
-        error={null}
-        unrenderable={0}
-        refusedAsNonOperator={false}
-        onRefresh={noop}
-        onAnswer={vi.fn()}
-        onOpenRuns={noop}
-        role="owner"
-      />,
-    );
+    render(<InboxView visible />);
     await expectSkeleton("inbox-loading");
   });
 

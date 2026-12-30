@@ -6,10 +6,12 @@ import {
   Database,
   FileText,
   Flag,
+  Handshake,
   HeartPulse,
   Inbox,
   KeyRound,
   Layers,
+  LayoutList,
   ListTodo,
   MessageSquare,
   Palette,
@@ -42,6 +44,9 @@ export type TabId =
   | "tasks"
   | "goals"
   | "sales"
+  | "views"
+  | "people"
+  | "companies"
   | "knowledge"
   | "team"
   | "automations"
@@ -222,21 +227,26 @@ export const places: Place[] = [
   {
     id: "work",
     label: "Work",
-    description: "Shared workspaces, tasks and goals",
+    description: "Workspaces, tasks and goals, yours and shared",
     icon: Layers,
     tabs: [
       { id: "workspaces", label: "Workspaces", icon: Layers },
       { id: "tasks", label: "Tasks", icon: ListTodo },
       { id: "goals", label: "Goals", icon: Target, requires: "operator" },
-      { id: "sales", label: "Sales", icon: Users, requires: "operator" },
+      { id: "sales", label: "Sales", icon: Handshake, requires: "operator" },
+      { id: "views", label: "Saved views", icon: LayoutList },
     ],
   },
   {
     id: "records",
     label: "Records",
-    description: "What your team knows",
+    description: "People, companies and what your team knows",
     icon: Database,
-    tabs: [{ id: "knowledge", label: "Knowledge", icon: FileText, requires: "operator" }],
+    tabs: [
+      { id: "people", label: "People", icon: Users },
+      { id: "companies", label: "Companies", icon: Building2 },
+      { id: "knowledge", label: "Knowledge", icon: FileText, requires: "operator" },
+    ],
   },
   {
     id: "agents",
@@ -270,6 +280,8 @@ export const places: Place[] = [
 
 function isTabVisible(tab: PlaceTab, role: string | null | undefined, context: NavContext): boolean {
   if (tab.id === "workspaces") return context.workspacesServed !== false;
+  // An auditor reads the record of what was done; saved views are not for them.
+  if (tab.id === "views") return role !== "auditor";
   if (tab.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
   if (tab.requires === "operator") return isOperatorRole(role);
   if (tab.requires === "audit") return isAuditReaderRole(role);
