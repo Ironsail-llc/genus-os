@@ -355,14 +355,36 @@ def list_pending_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalR
     return _list("status = 'pending'", "expires_at ASC", tenant_id)
 
 
-def list_decided_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalRequest]:
-    """Answered questions whose runs may now be resumable.
+def list_decided_approvals(
+    *, tenant_id: str = DEFAULT_TENANT, loaded_workflows: tuple[str, ...] | None = None
+) -> list[ApprovalRequest]:
+    """List settled decisions, or the current gates for an engine sweep.
 
-    Includes ``expired`` so the resume driver applies the timeout policy
-    through the same path as a human decision — one resume mechanism, not
-    two.
+    Apply the page limit after matching the waiting run and its current
+    step. An unavailable definition may still be reported, but it cannot
+    displace a decision this engine can act on.
     """
-    return _list("status IN ('approved', 'rejected', 'expired')", "decided_at ASC", tenant_id)
+    settled = "status IN ('approved', 'rejected', 'expired')"
+    if loaded_workflows is None:
+        return _list(settled, "decided_at ASC", tenant_id)
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT {_COLUMNS} FROM workflow_approvals AS a
+                 WHERE a.tenant_id = %s AND {settled}
+                   AND EXISTS (
+                     SELECT 1 FROM workflow_runs AS r
+                      WHERE r.id = a.run_id AND r.tenant_id = a.tenant_id
+                        AND r.workflow_id = a.workflow_id
+                        AND r.status = 'awaiting_approval'
+                        AND r.context->>'_resume_step' = a.step_id
+                   )
+                 ORDER BY (a.workflow_id = ANY(%s::text[])) DESC, a.decided_at, a.id
+                 LIMIT %s""",
+            (tenant_id or DEFAULT_TENANT, list(loaded_workflows), _DRIVER_BATCH),
+        )
+        return [_row(r) for r in cur.fetchall()]
 
 
 def _list(where: str, order: str, tenant_id: str) -> list[ApprovalRequest]:

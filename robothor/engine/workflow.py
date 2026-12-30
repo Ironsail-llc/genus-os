@@ -2355,9 +2355,7 @@ class WorkflowEngine:
 
         This is the half that makes the feature real. Without a driver the
         decision lands in a table nobody reads, and the run stays suspended
-        forever — the "built, merged, and not running" failure this platform
-        keeps finding. Cheap enough to run on every watchdog tick: two
-        indexed scans that return nothing on a quiet box.
+        forever. A page of earlier decisions must never hide a current one.
         """
         from robothor.engine.approvals import expire_overdue_approvals, list_decided_approvals
 
@@ -2372,7 +2370,9 @@ class WorkflowEngine:
 
         try:
             decided = await asyncio.to_thread(
-                list_decided_approvals, tenant_id=self.config.tenant_id
+                list_decided_approvals,
+                tenant_id=self.config.tenant_id,
+                loaded_workflows=tuple(self._workflows),
             )
         except Exception as e:
             logger.warning("Approval resume sweep failed: %s", e)
@@ -2380,9 +2380,7 @@ class WorkflowEngine:
 
         for req in decided:
             try:
-                # A settled approval whose run is already terminal is the
-                # normal steady state — resume_run returns None and says so
-                # at debug. Only genuine failures are logged loudly.
+                # Another driver can finish the run after selection.
                 resumed = await self.resume_run(req.run_id)
                 if resumed is not None:
                     counts["resumed"] += 1
