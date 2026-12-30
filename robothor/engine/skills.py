@@ -228,6 +228,19 @@ _SKILL_INVOCATION_TOOLS: frozenset[str] = frozenset({"invoke_skill", "skill_view
 # the skill tools answer for the agent that calls them. None: the agent has no
 # ``skills:`` list and sees every skill, exactly as before.
 _agent_skills_var: ContextVar[frozenset[str] | None] = ContextVar("_agent_skills_var", default=None)
+_skill_visibility_tools_var: ContextVar[frozenset[str] | None] = ContextVar(
+    "_skill_visibility_tools_var", default=None
+)
+
+
+def set_skill_visibility_tools(names: frozenset[str]) -> Token[frozenset[str] | None]:
+    """Publish the configured grant used to decide which procedures can be read."""
+    return _skill_visibility_tools_var.set(names)
+
+
+def clear_skill_visibility_tools(token: Token[frozenset[str] | None]) -> None:
+    """Restore the previous run's skill visibility grant."""
+    _skill_visibility_tools_var.reset(token)
 
 
 def set_agent_skills(names: Collection[str] | None) -> Token[frozenset[str] | None]:
@@ -253,6 +266,39 @@ def visible_skills(
     if names is None:
         return skills
     return {n: d for n, d in skills.items() if n in names}
+
+
+def _skills_with_required_tools(
+    catalog: dict[str, SkillDefinition], granted: frozenset[str]
+) -> dict[str, SkillDefinition]:
+    """Check tools for every skill body included by an invocation."""
+    eligible = {
+        name: skill for name, skill in catalog.items() if granted.issuperset(skill.tools_required)
+    }
+    # Invocation prepends direct prerequisites, even when they are not
+    # individually assigned. An unknown prerequisite contributes no body.
+    return {
+        name: skill
+        for name, skill in eligible.items()
+        if all(dep not in catalog or dep in eligible for dep in skill.depends_on)
+    }
+
+
+def runtime_visible_skills(
+    catalog: dict[str, SkillDefinition] | None = None,
+) -> dict[str, SkillDefinition]:
+    """Apply the run's skill list and configured grant to skill reads."""
+    from robothor.engine.tools.dispatch import get_agent_toolset
+
+    if catalog is None:
+        catalog = load_skills()
+    granted = _skill_visibility_tools_var.get()
+    if granted is None:
+        # Direct callers outside a published run retain their prior behavior.
+        granted = get_agent_toolset()
+    if granted is not None:
+        catalog = _skills_with_required_tools(catalog, granted)
+    return visible_skills(catalog)
 
 
 def _lean_skill_catalog_enabled() -> bool:
@@ -285,8 +331,7 @@ def build_skill_catalog(
 
     When ``granted_tools`` is provided:
     * If neither ``invoke_skill`` nor ``skill_view`` is granted, emits ``""``.
-    * Filters skills to those whose ``tools_required`` are a subset of
-      ``granted_tools``.
+    * Requires the tools of the skill and each included prerequisite.
 
     Two modes:
 
@@ -306,6 +351,8 @@ def build_skill_catalog(
 
     if skills is None:
         skills = load_skills()
+    if granted is not None:
+        skills = _skills_with_required_tools(skills, granted)
     if allowed_skills is not None:
         skills = visible_skills(skills, allowed_skills)
 
@@ -314,9 +361,6 @@ def build_skill_catalog(
     # has run. Pinned / operator-authored skills are never archived.
     _now = datetime.now(UTC)
     skills = {n: d for n, d in skills.items() if not _skill_is_archived(n, _now)}
-
-    if granted is not None:
-        skills = {n: d for n, d in skills.items() if set(d.tools_required).issubset(granted)}
 
     if not skills:
         return ""

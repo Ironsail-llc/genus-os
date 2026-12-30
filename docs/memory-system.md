@@ -1184,7 +1184,7 @@ stats = await run_lifecycle_maintenance()
 
 Similar facts (cosine similarity >= 0.8) are grouped and merged into a single summary fact. The originals are deactivated when the summary is stored.
 
-If the local model reports `done_reason: length`, consolidation discards the incomplete summary and leaves the original facts active. This applies even if the last sentence looks complete. A response without a stop reason is handled as before.
+If the local model reports `done_reason: length`, consolidation discards the incomplete summary and leaves the original facts active. This applies even if the last sentence looks complete. A response without a stop reason is handled as before. If generating the summary raises an exception, both daytime and nightly maintenance skip that group and keep the original facts active. Neither treats the first fact as a summary of the others.
 
 ```python
 from robothor.memory.lifecycle import find_consolidation_candidates, consolidate_facts
