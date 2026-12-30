@@ -3543,3 +3543,83 @@ async def test_a_consolidation_cannot_reconfirm_its_own_preference(
     result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
     assert not result["reinforced"] and not result["new"]
     assert _stored_preferences(world) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["own", "legacy", "independent", "mixed", "nested"])
+@pytest.mark.parametrize("already_saved", [False, True])
+async def test_drift_requires_evidence_outside_the_cited_summary(
+    world: World, monkeypatch: pytest.MonkeyPatch, source: str, already_saved: bool
+) -> None:
+    from datetime import UTC, datetime
+
+    from robothor.memory import lifecycle, preferences
+
+    anchor = "The reader prefers paper."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(world, "The reader likes paper for drafts.", origin="user_stated", anchor=anchor)
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    words = "The reader prefers paper for drafts."
+    summary = await lifecycle.store_consolidated(group, words)
+    assert summary
+    evidence = [first, second]
+    if source == "legacy":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata-'source_fact_ids' WHERE id=%s", (summary,)
+        )
+    elif source == "nested":
+        other = _seed(world, "The reader uses paper.", origin="user_stated")
+        evidence.append(other)
+        combined = _seed(world, words, origin="user_stated")
+        world.db.q(
+            "UPDATE memory_facts SET source_type='consolidation', "
+            "source_content='[consolidated from similar facts]', "
+            "metadata=jsonb_build_object('source_fact_ids',%s::int[]) WHERE id=%s",
+            ([summary, other], combined),
+        )
+        world.db.q(
+            "UPDATE memory_facts SET is_active=false,superseded_by=%s WHERE id=ANY(%s)",
+            (combined, [summary, other]),
+        )
+        summary = combined
+    candidates = [(summary, words)]
+    expected = []
+    if source == "mixed":
+        evidence = [first]
+        expected = [summary]
+    if source == "independent":
+        change = "The reader now prefers electronic drafts."
+        newer = _seed(world, change, origin="user_stated")
+        candidates.append((newer, change))
+        expected = [newer]
+
+    entry = {"preference": "Prefers paper", "evidence_fact_ids": evidence}
+    if already_saved:
+        entry.update(stale=True, stale_evidence_fact_ids=[fid for fid, _ in candidates])
+    original = _preference_record(world, entry)
+    if not already_saved:
+
+        async def search(query: str, **kwargs: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": fid,
+                    "created_at": datetime.now(UTC),
+                    "kind": "fact",
+                    "similarity": 0.9,
+                    "fact_text": text,
+                }
+                for fid, text in candidates
+            ]
+
+        monkeypatch.setattr("robothor.memory.facts.search_facts", search)
+        result = await preferences.detect_drift(tenant_id=TENANT)
+        assert result == {"checked": 1, "marked_stale": int(bool(expected))}
+    (visible,) = preferences._load_preferences(TENANT)
+    assert visible["evidence_fact_ids"] == evidence
+    assert bool(visible.get("stale")) == bool(expected)
+    assert visible.get("stale_evidence_fact_ids", []) == expected
+    if already_saved or not expected:
+        assert _stored_preferences(world) == original
+    else:
+        (saved,) = json.loads(_stored_preferences(world))["preferences"]
+        assert saved["stale_evidence_fact_ids"] == expected
