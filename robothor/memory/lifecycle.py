@@ -730,9 +730,11 @@ class _ConsolidationPass:
                 unmatched=unmatched,
                 versions_out=self.versions,
             )
-        except Exception:
+        except Exception as exc:
             self.failed += 1
-            logger.warning("Could not load consolidation candidates")
+            logger.warning(
+                "Could not load consolidation candidates for %s (%s)", tenant_id, type(exc).__name__
+            )
             return
         for group in groups:
             try:
@@ -755,10 +757,10 @@ class _ConsolidationPass:
                 # A duplicate or a change in evidence can prevent publication.
                 self.deferred += 1
                 self.record_attempt(group, self.deferred_groups)
-        except Exception:
+        except Exception as exc:
             self.failed += 1
             self.record_attempt(group, self.failed_groups)
-            logger.warning("Could not store a consolidation draft")
+            logger.warning("Could not store a consolidation draft (%s)", type(exc).__name__)
 
     def counts(self) -> dict[str, int]:
         return {
@@ -768,7 +770,9 @@ class _ConsolidationPass:
         }
 
 
-async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "") -> dict[str, Any]:
+async def run_intraday_consolidation(
+    threshold: int = 5, *, tenant_id: str = "", previous: list[ConsolidationHint] | None = None
+) -> dict[str, Any]:
     """Run lightweight consolidation if enough unconsolidated facts exist.
 
     Called after each continuous_ingest run. Only merges similar facts —
@@ -776,6 +780,7 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
 
     Args:
         threshold: Minimum unconsolidated facts required to trigger.
+        previous: Previously failed groups to account for during normal discovery.
         tenant_id: The tenant consolidated; the merged fact is written to it.
 
     Returns:
@@ -813,13 +818,18 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
     }
     if summaries.failed_groups:
         result["failed_group_hints"] = summaries.failed_groups[:MAX_RETRY_GROUPS]
+    if previous:
+        # The nightly sweep may have examined a pair without summarizing it.
+        # New, unrelated seeds do not cancel that pair's scheduled retry.
+        result["unattempted_hints"] = [
+            hint
+            for hint in previous[:MAX_RETRY_GROUPS]
+            if (members := _hint_members(hint)) and members.keys().isdisjoint(summaries.versions)
+        ]
     return result
 
 
-def _load_retry_group(
-    hint: ConsolidationHint, tenant_id: str, *, examined: dict[int, str] | None = None
-) -> list[dict[str, Any]] | None:
-    """Load the eligible sources of a failed attempt if the evidence still matches."""
+def _hint_members(hint: ConsolidationHint) -> dict[int, str] | None:
     # Discovery includes the seed in addition to its nearest neighbors.
     if not isinstance(hint, list) or not 2 <= len(hint) <= 1 + _MAX_CONSOLIDATION_NEIGHBORS:
         return None
@@ -831,6 +841,16 @@ def _load_retry_group(
         if type(fid) is not int or fid <= 0 or fid in expected or not isinstance(version, str):
             return None
         expected[fid] = version
+    return expected
+
+
+def _load_retry_group(
+    hint: ConsolidationHint, tenant_id: str, *, examined: dict[int, str] | None = None
+) -> list[dict[str, Any]] | None:
+    """Load the eligible sources of a failed attempt if the evidence still matches."""
+    expected = _hint_members(hint)
+    if not expected:
+        return None
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1944,9 +1964,9 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         try:
             with tenant_scope(tid):
                 stats = await _run_tenant_core_steps(tid, share, step_timings)
-        except Exception:  # One failed pass must not cost later tenants their turn.
+        except Exception as exc:  # One failed pass must not cost later tenants their turn.
             core["core_failures"] += 1
-            logger.warning("Lifecycle steps 1-7 failed for a tenant")
+            logger.warning("Lifecycle steps 1-7 failed for %s (%s)", tid, type(exc).__name__)
             continue
         finally:
             scoring_left -= step_timings.get("importance_scoring", 0.0) - scored_before

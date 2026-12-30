@@ -698,6 +698,11 @@ class TestAutodreamTenancy:
         if cause == "failure":
             assert "consolidation" in recorded.lower()
         assert "private exception details" not in str((result, event, recorded, caplog.text))
+        if cause == "raised":
+            assert "RuntimeError" in caplog.text
+            if mode == "idle":
+                assert self.TENANTS[0] in caplog.text
+            assert "RuntimeError" not in str((event, recorded))
         for name in self.TENANTS:
             assert name not in str((event, recorded))
         autodream.release_lock.assert_called_once_with(result["run_id"])

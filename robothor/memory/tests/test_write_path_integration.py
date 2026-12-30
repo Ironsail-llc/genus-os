@@ -1867,6 +1867,8 @@ async def test_maintenance_reports_unpublished_work_and_keeps_the_next_group(
     ) == [(i,) for i in ids[:3]]
     assert "private generator details" not in caplog.text
     assert "private writer details" not in caplog.text
+    if cause == "write":
+        assert "RuntimeError" in caplog.text
     assert result["consolidation_failures"] == int(cause != "changed")
     assert result["consolidation_deferred"] == int(cause == "changed")
 
@@ -1950,8 +1952,9 @@ def _use_in_memory_hints(monkeypatch: pytest.MonkeyPatch, pending: dict[str, Any
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("new_seeds", [0, 3])
 async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_retries(
-    world: World, monkeypatch: pytest.MonkeyPatch, edit: bool
+    world: World, monkeypatch: pytest.MonkeyPatch, edit: bool, new_seeds: int
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -1983,6 +1986,8 @@ async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_ret
             "UPDATE memory_facts SET fact_text = 'The review is on Friday.' WHERE id = %s",
             (group[0]["id"],),
         )
+    for index in range(new_seeds):
+        _seed(world, f"Unrelated project number {index} is active.", origin="external")
     await autodream._run_light_maintenance(TENANT, results)
     await autodream._run_light_maintenance(TENANT, results)
     assert not pending

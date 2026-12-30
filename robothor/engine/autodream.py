@@ -378,13 +378,18 @@ async def _run_light_maintenance(tid: str, results: dict[str, Any]) -> None:
     """Consolidate, prune and save insights within the current tenant scope."""
     # Step 1: Consolidate similar facts
     hint = await asyncio.to_thread(_take_failed_group_hints, tid)
-    consol = await run_intraday_consolidation(threshold=3, tenant_id=tid)
-    finished: list[ConsolidationHint] = []
-    if consol.get("skipped") and hint:
-        consol = await retry_failed_consolidation(hint, tenant_id=tid)
-        if consol.get("consolidation_failures") or consol.get("consolidation_deferred"):
-            finished = hint
+    if hint:
+        consol = await run_intraday_consolidation(threshold=3, tenant_id=tid, previous=hint)
     else:
+        consol = await run_intraday_consolidation(threshold=3, tenant_id=tid)
+    due = hint if consol.get("skipped") else consol.get("unattempted_hints", [])
+    if due:
+        retried = await retry_failed_consolidation(due, tenant_id=tid)
+        _sum_into(consol, retried)
+        if retried.get("consolidation_failures") or retried.get("consolidation_deferred"):
+            await asyncio.to_thread(finish_consolidation_attempts, due, tenant_id=tid)
+    finished: list[ConsolidationHint] = []
+    if not consol.get("skipped"):
         # At or above threshold, normal discovery can itself be the retry.
         # Compare members, not their order. An edit is a fresh attempt.
         pending: list[ConsolidationHint] = []
@@ -418,8 +423,8 @@ async def _run_light_maintenance(tid: str, results: dict[str, Any]) -> None:
     for insight in insights:
         try:
             await store_insight(insight, tenant_id=tid)
-        except Exception:  # noqa: BLE001 - one insight must not sink the pass
-            logger.warning("autoDream insight store failed")
+        except Exception as exc:  # noqa: BLE001 - one insight must not sink the pass
+            logger.warning("autoDream insight store failed for %s (%s)", tid, type(exc).__name__)
 
 
 async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, Any]:
@@ -495,9 +500,11 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
                 try:
                     with tenant_scope(tid):
                         await _run_light_maintenance(tid, results)
-                except Exception:
+                except Exception as exc:
                     results["core_failures"] += 1
-                    logger.warning("autoDream light pass failed for a tenant")
+                    logger.warning(
+                        "autoDream light pass failed for %s (%s)", tid, type(exc).__name__
+                    )
 
         # Near-duplicate collapse. Runs here rather than on its own timer so it
         # inherits autoDream's Redis lock, cooldown and quiet hours — a second
@@ -557,10 +564,12 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
                 except Exception as e:  # noqa: BLE001 — best-effort hygiene
                     logger.warning("autoDream preference extraction failed for %s: %s", tid, e)
 
-    except Exception:
+    except Exception as exc:
         status = "failed"
         error_msg = "Memory maintenance failed"
-        logger.error("autoDream failed (mode=%s, run_id=%s)", mode, run_id)
+        logger.error(
+            "autoDream failed (mode=%s, run_id=%s, error=%s)", mode, run_id, type(exc).__name__
+        )
 
     # The event and history can be read outside the originating scope.
     # Keep per-step counts internal and never copy an exception or tenant ID.
