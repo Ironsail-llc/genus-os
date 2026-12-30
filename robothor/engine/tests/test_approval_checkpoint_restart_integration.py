@@ -195,3 +195,28 @@ async def test_interrupted_admission_cannot_strand_or_replay_a_decision(
     assert _status(run_id) == ("awaiting_approval", "gate")
     assert bool(approvals.get_held_approval(run_id, "gate", tenant_id=TENANT)) == dispatch_committed
     assert (await owner.drive_approvals())["resumed"] == int(not dispatch_committed)
+
+
+async def test_normal_completion_hook_receives_only_the_run_on_its_own_loop():
+    import uuid
+
+    data = _wf()
+    data["steps"] = data["steps"][:1]
+    engine = _engine(data)
+    loop = asyncio.get_running_loop()
+    calls = []
+    persist = engine._persist_run_end
+
+    def completed(run):
+        calls.append((run.id, asyncio.get_running_loop()))
+        return persist(run)
+
+    run_id = str(uuid.uuid4())
+    try:
+        with patch.object(engine, "_persist_run_end", side_effect=completed):
+            run = await engine.execute(data["id"], trigger_type="cron", run_id=run_id)
+        assert calls == [(run_id, loop)]
+        assert run.status.value == "completed"
+        assert _status(run_id) == ("completed", None)
+    finally:
+        _cleanup(run_id)
