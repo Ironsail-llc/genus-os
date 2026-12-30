@@ -172,6 +172,13 @@ def _schedule_access_recording(results: list[dict[str, Any]], tenant_id: str) ->
         logger.warning("search_memory: could not schedule fact access recording: %s", exc)
 
 
+class KnowledgeUnavailableError(RuntimeError):
+    """An explicit document search could not consult the collection."""
+
+    def response(self) -> dict[str, Any]:
+        return {"error": str(self), "results": []}
+
+
 def _with_team_guidance(
     tenant_id: str,
     args: dict[str, Any],
@@ -195,16 +202,30 @@ def _with_team_guidance(
         return results
     limit = _recall_limit(args)
     try:
-        if services.get_service("team_knowledge_v1") is not team.team_knowledge:
-            return results
+        provider = services.get_service("team_knowledge_v1")
+        if provider is not team.team_knowledge:
+            if not references:
+                return results
+            if provider is not None:
+                raise KnowledgeUnavailableError(
+                    "A plugin manages team knowledge. Use that plugin's document search "
+                    "if available."
+                )
+            raise KnowledgeUnavailableError("Team knowledge is unavailable. Try again later.")
         items = team.search_team_knowledge(
             tenant_id=tenant_id,
             query=query,
             limit=min(limit, 3) if references else 1,
             purpose="references" if references else "guidance",
         )
+    except KnowledgeUnavailableError:
+        raise
     except Exception as exc:
         logger.warning("Team knowledge lookup unavailable (%s)", type(exc).__name__)
+        if references:
+            raise KnowledgeUnavailableError(
+                "Team knowledge is unavailable. Try again later."
+            ) from None
         return results
 
     label = (
@@ -255,7 +276,10 @@ async def _search_memory(
     code enforce the invariant rather than a reviewer's memory.
     """
     if args.get("source") is not None:
-        articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
+        try:
+            articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
+        except KnowledgeUnavailableError as exc:
+            return exc.response()
         return _format_results(articles, "team_knowledge")
 
     from robothor.engine.feature_flags import data_scoping_mode, is_rip_enabled

@@ -1047,7 +1047,10 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             return {"error": str(refused)}
 
     if name == "search_memory":
-        from robothor.engine.tools.handlers.memory import _with_team_guidance
+        from robothor.engine.tools.handlers.memory import (
+            KnowledgeUnavailableError,
+            _with_team_guidance,
+        )
         from robothor.memory.facts import search_facts
         from robothor.memory.recall import (
             recall_limit,
@@ -1067,7 +1070,10 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
                     tenant_id=tenant,
                 )
             )
-        results = await asyncio.to_thread(_with_team_guidance, tenant, arguments, results)
+        try:
+            results = await asyncio.to_thread(_with_team_guidance, tenant, arguments, results)
+        except KnowledgeUnavailableError as exc:
+            return exc.response()
         return {
             "results": [
                 {

@@ -128,9 +128,13 @@ def _make_search_memory_fn(*, tenant_id: str) -> Callable[..., str]:
 
     def search_memory(query: str, limit: int = 10, source: str | None = None) -> str:
         """Search remembered facts and built-in shared guidance. Returns JSON results."""
+        from robothor.engine.tools.handlers.memory import KnowledgeUnavailableError
         from robothor.memory.recall import row_text
 
-        results = _search_memory_rows(query, limit, tenant_id=tenant_id, source=source)
+        try:
+            results = _search_memory_rows(query, limit, tenant_id=tenant_id, source=source)
+        except KnowledgeUnavailableError as exc:
+            return json.dumps(exc.response())
         return json.dumps(
             [
                 {
@@ -222,9 +226,15 @@ def _load_context_source(src: dict[str, Any], workspace: str, *, tenant_id: str)
         limit = src.get("limit", 10)
         if not query:
             return None
+        from robothor.engine.tools.handlers.memory import KnowledgeUnavailableError
         from robothor.memory.recall import row_text
 
-        results = _search_memory_rows(query, limit, tenant_id=tenant_id, source=src.get("source"))
+        try:
+            results = _search_memory_rows(
+                query, limit, tenant_id=tenant_id, source=src.get("source")
+            )
+        except KnowledgeUnavailableError as exc:
+            return str(exc)
         if not results:
             return None
         lines = [f"## Memory search: {query}"]

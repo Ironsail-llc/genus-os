@@ -2192,7 +2192,9 @@ similarity. It falls back to words and titles if embeddings are unavailable.
 It returns up to three whole references within the recall budget. Verify
 the text supports the answer before using it. References include
 `knowledge_id` and `version`. Neither form searches removed or staff-only
-documents. When a plugin owns the collection, use its own document tools.
+documents. An explicit search returns an error if the collection is unavailable
+or owned by a plugin. In the latter case use the plugin's document tools.
+An empty list without an error means the search returned no matching text.
 
 ### What plugins contribute: `plugins_overview`
 
