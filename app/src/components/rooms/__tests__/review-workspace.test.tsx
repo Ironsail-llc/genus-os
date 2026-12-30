@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -19,8 +20,18 @@ vi.mock("@/lib/event-bus/use-event-stream", () => ({
   useEventStream: () => ({ events: [], connected: true, synced: true }),
 }));
 
+vi.mock("next-auth/react", () => ({
+  useSession: () => ({ data: { user: { id: "user-1" } } }),
+}));
+
+let chatMountCount = 0;
 vi.mock("@/components/chat-panel", () => ({
-  ChatPanel: () => <div data-testid="mock-chat-panel" />,
+  ChatPanel: function MockChatPanel() {
+    useEffect(() => {
+      chatMountCount += 1;
+    }, []);
+    return <div data-testid="mock-chat-panel" />;
+  },
 }));
 
 afterEach(() => {
@@ -832,12 +843,115 @@ describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
     ).toBe(true);
 
     // Toggle to Board view -> groups items by status, clicking a card opens ReviewItemPane with fixed buttons.
+    const mountsBeforeToggle = chatMountCount;
     fireEvent.click(screen.getByTestId("review-mode-board"));
     expect(screen.getByTestId("review-board-pane")).toBeTruthy();
+    // ChatPanel stays mounted across List <-> Board transitions (zero remounts!).
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+    fireEvent.click(screen.getByTestId("review-mode-list"));
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+    fireEvent.click(screen.getByTestId("review-mode-board"));
+    expect(chatMountCount).toBe(mountsBeforeToggle);
+
     fireEvent.click(screen.getByTestId("review-board-open-item-1"));
     expect(screen.getByTestId("review-item-pane")).toBeTruthy();
     expect(screen.getByTestId("review-action-approve")).toBeTruthy();
     expect(screen.getByTestId("review-action-hold")).toBeTruthy();
     expect(screen.getByTestId("review-action-reject")).toBeTruthy();
+  });
+
+  it("sends the rev captured at checkbox tick time even after background list refresh bumps rev", async () => {
+    let listFetches = 0;
+    const postedBodies: Array<{ items: Array<{ itemId: string; expectedRev: number }> }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/review/views")) {
+        return new Response(JSON.stringify({ views: VIEWS }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items/bulk-decide") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        postedBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            decided: [],
+            conflicts: [{ itemId: "item-1", expectedRev: 1, currentRev: 2 }],
+            errors: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.match(/\/review\/items\/item-\d+$/)) {
+        return new Response(JSON.stringify({ item: ITEMS[0], decisions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items")) {
+        listFetches += 1;
+        // Second fetch bumps item-1 rev from 1 -> 2 in the background!
+        const list = listFetches === 1 ? [ITEMS[0]] : [{ ...ITEMS[0], rev: 2 }];
+        return new Response(JSON.stringify({ items: list }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ReviewWorkspace
+          room={reviewRoom()}
+          canPost={true}
+          canDecide={true}
+          archived={false}
+          chatRefresh={0}
+          onActivityRead={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Tick item-1 while it is at rev 1.
+    await screen.findByTestId("review-row-item-1");
+    fireEvent.click(screen.getByTestId("review-check-item-1"));
+
+    // Simulate background refetch bumping item-1 to rev 2.
+    await client.invalidateQueries({ queryKey: ["rooms", "room-1", "review-items"] });
+    await waitFor(() => expect(listFetches).toBeGreaterThanOrEqual(2));
+
+    // Bulk Hold must still send expectedRev: 1 (captured when ticked!), NOT 2.
+    fireEvent.click(screen.getByTestId("review-bulk-action-hold"));
+    fireEvent.change(screen.getByTestId("review-bulk-reason-input"), {
+      target: { value: "Hold check" },
+    });
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+
+    await screen.findByTestId("review-bulk-result");
+    expect(postedBodies).toHaveLength(1);
+    expect(postedBodies[0].items).toEqual([{ itemId: "item-1", expectedRev: 1 }]);
+    expect(screen.getByTestId("review-bulk-result")).toHaveTextContent(/changed since selected/i);
+    // Conflicted item was unticked so retrying requires a fresh review.
+    expect((screen.getByTestId("review-check-item-1") as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("renders an Other column in ReviewBoardPane for items with statuses not in schema", () => {
+    render(
+      <ReviewBoardPane
+        schema={SCHEMA}
+        items={[{ ...ITEMS[0], id: "item-unknown", title: "Mystery", status: "legacy_stage" }]}
+        selectedItemId={null}
+        checkedIds={new Set()}
+        onSelectItem={vi.fn()}
+        onToggleCheck={vi.fn()}
+      />,
+    );
+    const otherCol = screen.getByTestId("review-board-col-__other__");
+    expect(within(otherCol).getByText("Other")).toBeTruthy();
+    expect(within(otherCol).getByText("Mystery")).toBeTruthy();
   });
 });
