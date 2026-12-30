@@ -1,3 +1,9 @@
+## [1.163.1](https://github.com/Ironsail-llc/genus-os/compare/v1.163.0...v1.163.1) (2026-12-30)
+
+### Bug Fixes
+
+* **core:** guard corrected facts and queued starts (GEN-1469) ([12f6354](https://github.com/Ironsail-llc/genus-os/commit/12f6354f85d8c58bb42fa6fa46d373a8762d9da9))
+
 ## [1.163.0](https://github.com/Ironsail-llc/genus-os/compare/v1.162.1...v1.163.0) (2026-12-30)
 
 ### Features
