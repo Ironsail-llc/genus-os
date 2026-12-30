@@ -607,6 +607,12 @@ whose task is assigned to them, and may decide only those (recorded as
 `member:<user>`); everything else stays operator-only (see "Answering from
 the Helm" in [System architecture](SYSTEM_ARCHITECTURE.md)).
 
+The Inbox itself reads `GET /api/decisions`, which pages the same items, adds
+tasks marked `requires_human`, and gives each one an owner, a backup and a due
+date. See [Decisions in the Inbox](DECISIONS.md). An answer to a workflow
+approval that arrives after `expires_at` is refused, even before the sweep has
+marked it expired.
+
 A **tool-permission escalation** is the third kind and is deliberately not in
 that list: it lives in the engine's memory with a coroutine blocked on it, so a
 listing would be stale the moment it rendered. It is announced over the run's
