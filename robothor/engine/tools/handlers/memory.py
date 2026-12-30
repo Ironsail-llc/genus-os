@@ -179,6 +179,11 @@ class KnowledgeUnavailableError(RuntimeError):
         return {"error": str(self), "results": []}
 
 
+def has_memory_source(value: Any) -> bool:
+    """An omitted or blank source searches ordinary memory. Validate all other values."""
+    return value is not None and not (isinstance(value, str) and not value.strip())
+
+
 def _with_team_guidance(
     tenant_id: str,
     args: dict[str, Any],
@@ -193,8 +198,10 @@ def _with_team_guidance(
 
     query = args.get("query")
     source = args.get("source")
-    if source is not None and source != "team_knowledge":
-        return []
+    if has_memory_source(source) and source != "team_knowledge":
+        raise KnowledgeUnavailableError(
+            "Unknown source. Use team_knowledge for shared documents or omit source for facts."
+        )
     references = source == "team_knowledge"
     if references:
         results = []
@@ -275,7 +282,7 @@ async def _search_memory(
     through the primary memory read tool. Hoisting it makes the shape of the
     code enforce the invariant rather than a reviewer's memory.
     """
-    if args.get("source") is not None:
+    if has_memory_source(args.get("source")):
         try:
             articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
         except KnowledgeUnavailableError as exc:

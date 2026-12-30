@@ -108,13 +108,13 @@ def _search_memory_rows(
     query: str, limit: int, *, tenant_id: str, source: str | None = None
 ) -> list[dict[str, Any]]:
     """Search and add current shared guidance inside the host-bound tenant scope."""
-    from robothor.engine.tools.handlers.memory import _with_team_guidance
+    from robothor.engine.tools.handlers.memory import _with_team_guidance, has_memory_source
     from robothor.memory.facts import search_facts
 
     def read() -> list[dict[str, Any]]:
         rows = (
             asyncio.run(search_facts(query, limit=limit, tenant_id=tenant_id))
-            if source is None
+            if not has_memory_source(source)
             else []
         )
         args = {"query": query, "limit": limit, "source": source}

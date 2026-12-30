@@ -1050,6 +1050,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         from robothor.engine.tools.handlers.memory import (
             KnowledgeUnavailableError,
             _with_team_guidance,
+            has_memory_source,
         )
         from robothor.memory.facts import search_facts
         from robothor.memory.recall import (
@@ -1062,7 +1063,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         # The tool's rule (recall.py): fill the recall context cap unless the
         # client names a limit.
         results = []
-        if arguments.get("source") is None:
+        if not has_memory_source(arguments.get("source")):
             results = within_context_cap(
                 await search_facts(
                     arguments.get("query", ""),
