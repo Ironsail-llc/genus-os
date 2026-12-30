@@ -467,11 +467,10 @@ Return ONLY the consolidated statement, nothing else."""
             "consolidated_text": consolidated.strip(),
             "source_ids": [f["id"] for f in fact_group],
         }
-    except Exception:
-        return {
-            "consolidated_text": fact_group[0]["fact_text"],
-            "source_ids": [f["id"] for f in fact_group],
-        }
+    except Exception as exc:
+        # Publishing a single member as the summary would retire its siblings.
+        logger.warning("Skipping failed consolidation draft (%s)", type(exc).__name__)
+        return {"consolidated_text": "", "source_ids": [f["id"] for f in fact_group]}
 
 
 async def prune_low_quality_facts(*, tenant_id: str = "") -> dict[str, Any]:
