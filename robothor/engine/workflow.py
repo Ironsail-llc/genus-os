@@ -894,12 +894,18 @@ class WorkflowEngine:
                             async with asyncio.timeout(wf.timeout_seconds):
                                 await self._execute_steps(run, wf)
             except TimeoutError:
+                if run.status == RunStatus.AWAITING_APPROVAL:
+                    return run
                 run.status = RunStatus.TIMEOUT
                 run.error_message = self._timeout_message(run, wf)
                 self._close_orphan_steps(run, run.error_message)
                 logger.warning("Workflow %s timed out", _sanitize(workflow_id))
             except asyncio.CancelledError:
-                self._cancel_running_workflow(run)
+                if (
+                    run.status != RunStatus.AWAITING_APPROVAL
+                    and not run.approval_checkpoint_unverified
+                ):
+                    self._cancel_running_workflow(run)
                 raise
             except _UncertainApprovalCheckpointError as e:
                 uncertain_wait = e
@@ -929,9 +935,11 @@ class WorkflowEngine:
                 return run
 
             self._finalize_status(run, wf)
-            persisted = self._persist_run_end(run, uncertain_wait=uncertain_wait)
+            persisted = await asyncio.to_thread(
+                self._persist_run_end, run, uncertain_wait=uncertain_wait
+            )
             if uncertain_wait is not None and not persisted:
-                self._reconcile_uncertain_wait(run, uncertain_wait.step_id)
+                await asyncio.to_thread(self._reconcile_uncertain_wait, run, uncertain_wait.step_id)
                 return run
 
             logger.info(
@@ -1517,45 +1525,14 @@ class WorkflowEngine:
                 "mode": result.mode,
             }
 
-            # A waiting step and its resume point must be one durable checkpoint.
-            # A lost final run write must not strand a decided approval.
-            if result.status == WorkflowStepStatus.WAITING:
-                run.status = RunStatus.AWAITING_APPROVAL
+            if approval is not None:
                 run.context["_resume_step"] = step.id
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
-
-            # Persist step result and any new question with the resume point.
-            approval_req = (
-                self._persist_step(run, result, approval=approval)
-                if approval is not None
-                else self._persist_step(run, result)
-            )
-
-            # Suspend: the run stops occupying a worker and a deadline, and
-            # the resume point goes into the persisted context. Returning
-            # here (rather than sleeping in place) is the whole feature — an
-            # engine restart during an overnight wait must be survivable.
-            if result.status == WorkflowStepStatus.WAITING:
-                if approval_req is not None and approval_req.newly_created:
-                    from robothor.engine.approvals import get_approval
-
-                    try:
-                        current = await asyncio.to_thread(
-                            get_approval, run.id, step.id, tenant_id=run.tenant_id
-                        )
-                    except Exception as e:
-                        logger.warning("Could not confirm pending approval notice: %s", e)
-                    else:
-                        if current is not None and current.is_pending:
-                            self._notify_approval_request(run, step, current)
-                logger.info(
-                    "Workflow %s suspended at step %s awaiting approval (run=%s)",
-                    _sanitize(run.workflow_id),
-                    step.id,
-                    run.id,
-                )
+                await self._commit_approval_wait(run, result, approval)
                 return
+
+            self._persist_step(run, result)
 
             # A rejection is not a failure. The operator was asked, answered
             # no, and the run stopped doing what they declined — that is the
@@ -2165,6 +2142,8 @@ class WorkflowEngine:
                 async with asyncio.timeout(wf.timeout_seconds):
                     await self._execute_steps(run, wf, start_step_id=resume_step_id)
         except TimeoutError:
+            if run.status == RunStatus.AWAITING_APPROVAL:
+                return run
             run.status = RunStatus.TIMEOUT
             run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
             self._close_orphan_steps(run, run.error_message)
@@ -2193,9 +2172,11 @@ class WorkflowEngine:
             _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
-        persisted = self._persist_run_end(run, uncertain_wait=uncertain_wait)
+        persisted = await asyncio.to_thread(
+            self._persist_run_end, run, uncertain_wait=uncertain_wait
+        )
         if uncertain_wait is not None and not persisted:
-            self._reconcile_uncertain_wait(run, uncertain_wait.step_id)
+            await asyncio.to_thread(self._reconcile_uncertain_wait, run, uncertain_wait.step_id)
             return run
         logger.info(
             "Resumed workflow complete: %s status=%s",
@@ -2467,7 +2448,51 @@ class WorkflowEngine:
             )
         return counts
 
-    def _notify_approval_request(self, run: WorkflowRun, step: WorkflowStepDef, req: Any) -> None:
+    async def _commit_approval_wait(
+        self,
+        run: WorkflowRun,
+        result: WorkflowStepResult,
+        approval: tuple[WorkflowStepDef, str, str, int],
+    ) -> None:
+        """Settle the write before a deadline or shutdown can finalize the run."""
+        from robothor.engine.approvals import get_approval
+
+        step = approval[0]
+        write = asyncio.create_task(
+            asyncio.to_thread(self._persist_step, run, result, approval=approval)
+        )
+        try:
+            req = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Cancelling the await does not stop the database transaction.
+            # A committed wait must outlive this worker, even if no page went out.
+            try:
+                await write
+            except _UncertainApprovalCheckpointError:
+                await asyncio.to_thread(self._reconcile_uncertain_wait, run, step.id)
+            except Exception:
+                logger.warning("Approval write failed during cancellation for %s", run.id)
+            else:
+                run.status = RunStatus.AWAITING_APPROVAL
+            raise
+
+        run.status = RunStatus.AWAITING_APPROVAL
+        logger.info("Workflow suspended at step %s (run=%s)", _sanitize(step.id), run.id)
+        if req is None or not req.newly_created:
+            return
+        try:
+            current = await asyncio.to_thread(
+                get_approval, run.id, step.id, tenant_id=run.tenant_id
+            )
+        except Exception as e:
+            logger.warning("Could not confirm pending approval notice: %s", e)
+            return
+        if current is not None and current.is_pending:
+            await self._notify_approval_request(run, step, current)
+
+    async def _notify_approval_request(
+        self, run: WorkflowRun, step: WorkflowStepDef, req: Any
+    ) -> None:
         """Tell the operator a decision is waiting — two channels, both best-effort.
 
         Same two-channel shape as ``_notify_run_failure``: an immediate page
@@ -2500,7 +2525,9 @@ class WorkflowEngine:
         try:
             from robothor.crm import dal
 
-            dal.send_notification(
+            await asyncio.to_thread(
+                dal.send_notification,
+                tenant_id=run.tenant_id,
                 from_agent="engine",
                 to_agent="main",
                 notification_type="escalation",
