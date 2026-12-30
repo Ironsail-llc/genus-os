@@ -3375,3 +3375,38 @@ async def test_preference_scan_rejects_a_label_without_a_claim(
     result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
     assert result == {"candidates": 1, "skipped": 1, "new": 0, "reinforced": 0}
     assert _stored_preferences(world) == before
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_can_replace_a_cited_empty_label(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import blocks, preferences
+
+    source = _seed(world, "Prefers daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    manual = {"preference": "Always"}
+    old = {"preference": "Prefers", "evidence_fact_ids": [source]}
+    _preference_record(world, old)
+    before = json.dumps({"preferences": [manual, old], "summary": "Prefers"})
+    world.db.q(
+        "UPDATE agent_memory_blocks SET content=%s WHERE tenant_id=%s AND block_name='preferences'",
+        (before, TENANT),
+    )
+
+    async def proposal(**kwargs: Any) -> str:
+        return json.dumps({"preference": "Prefers daylight", "applies": True})
+
+    visible = json.loads(blocks.read_block("preferences", tenant_id=TENANT)["content"])
+    assert visible["preferences"] == [manual] and "Prefers" not in visible["summary"]
+    assert _stored_preferences(world) == before
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result["new"] == 1
+    note, learned = json.loads(_stored_preferences(world))["preferences"]
+    assert note == manual
+    assert learned["preference"] == "Prefers daylight"
+    assert learned["evidence_fact_ids"] == [source]
