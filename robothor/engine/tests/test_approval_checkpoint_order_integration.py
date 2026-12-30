@@ -123,10 +123,8 @@ async def test_two_gates_commit_distinct_resume_points_without_reasking():
             assert step_counts[("send", "completed")] == 1
             assert step_counts[("gate", "waiting")] == 1
             assert step_counts[("gate", "completed")] == 1
-            # Explicitly re-entering an undecided gate writes a second
-            # diagnostic waiting row, as on the unpatched base. It does not
-            # create another question or run the following step.
-            assert step_counts[("second_gate", "waiting")] == 2
+            # Rechecking an undecided gate must leave the same checkpoint.
+            assert step_counts[("second_gate", "waiting")] == 1
             assert step_counts[("second_gate", "completed")] == 1
             assert question_count == 2
         finally:
