@@ -198,9 +198,13 @@ def write_block(block_name: str, content: str, tenant_id: str = DEFAULT_TENANT) 
                 "ON CONFLICT (tenant_id, block_name) DO UPDATE "
                 "SET content = EXCLUDED.content, last_written_at = NOW(), "
                 "    write_count = agent_memory_blocks.write_count + 1 "
+                "WHERE agent_memory_blocks.block_name <> 'working_context' "
+                "OR agent_memory_blocks.pruned_at IS NULL "
                 "RETURNING id",
                 (tenant_id, block_name, content),
             )
+            if block_name == "working_context" and cur.rowcount == 0:
+                return {"error": "The working context is retired.", "block_name": block_name}
             result: dict[str, Any] = {"success": True, "block_name": block_name}
             # Observe must produce evidence, not silence: a soak whose finding
             # is "no events" cannot tell a working control from an inert one.

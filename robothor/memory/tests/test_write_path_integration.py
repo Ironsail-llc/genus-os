@@ -2378,6 +2378,18 @@ async def test_withdrawing_a_real_summary_leaves_other_inputs_archived(world: Wo
     assert summary
     with world.db.conn.cursor() as cur:
         linked, _, _ = withdrawal.recall_impact(cur, tenant_id=TENANT, fact_id=day)
+        assert (
+            withdrawal.archived_sibling_impact(
+                cur, tenant_id=TENANT, fact_id=day, active_summaries=linked
+            )
+            == 1
+        )
+        assert (
+            withdrawal.archived_sibling_impact(
+                cur, tenant_id=TENANT, fact_id=summary, active_summaries=[]
+            )
+            == 2
+        )
     assert linked == [summary]
     assert withdrawal.invalidate_fact_evidence(world.db.conn, tenant_id=TENANT, fact_id=day) == [
         summary
@@ -2472,14 +2484,13 @@ def test_context_refresh_preserves_manual_block_and_does_not_create_one(
                 "UPDATE memory_facts SET fact_text = 'The meeting is on Friday.' WHERE id = %s",
                 (source,),
             )
-        assert not working_context.refresh_after_fact_change(conn, TENANT)["refreshed"]
-    assert (
-        world.db.one(
-            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
-            (TENANT,),
-        )
-        == "Manually maintained checklist"
+        assert working_context.refresh_after_fact_change(conn, TENANT)["refreshed"]
+    content = world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
     )
+    assert content.startswith("# Working context")
+    assert content.endswith(working_context._GENERATED_END + "\nManually maintained checklist")
 
 
 def test_context_refresh_withholds_oversize_snapshot_after_fact_change(
@@ -2554,7 +2565,7 @@ def test_failed_context_write_rolls_back_fact_edit(world: World) -> None:
         world.db.q("ALTER TABLE agent_memory_blocks DROP CONSTRAINT qa_context_reject_friday")
 
 
-def test_generated_context_keeps_marked_manual_suffix_and_hides_ambiguous_legacy(
+def test_generated_context_keeps_marked_notes_and_archives_only_ambiguous_lines(
     world: World,
 ) -> None:
     from robothor.memory import working_context
@@ -2583,9 +2594,10 @@ def test_generated_context_keeps_marked_manual_suffix_and_hides_ambiguous_legacy
     assert updated.endswith(manual)
     assert "Friday" in updated and "Wednesday" not in updated
 
-    # Before the generated end marker existed, an appended note could be
-    # indistinguishable from an intent. Retain the bytes but stop delivery.
-    old = updated.split(working_context._GENERATED_END)[0] + manual
+    # Old intent lines can look identical to appended notes. Retain only
+    # that ambiguous tail for review and keep refreshing the live snapshot.
+    ambiguous = "- Previous goal" + manual
+    old = updated.split(working_context._GENERATED_END)[0] + "\n\n## Standing intents\n" + ambiguous
     world.db.q(
         "UPDATE agent_memory_blocks SET content = %s "
         "WHERE tenant_id = %s AND block_name = 'working_context'",
@@ -2595,51 +2607,43 @@ def test_generated_context_keeps_marked_manual_suffix_and_hides_ambiguous_legacy
         with conn.cursor() as cur:
             cur.execute("UPDATE memory_facts SET is_active = false WHERE id = %s", (source,))
         result = working_context.refresh_after_fact_change(conn, TENANT)
-        assert result["withheld"] and not result["refreshed"]
-    assert (
-        world.db.one(
-            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
-            (TENANT,),
-        )
-        == old
-    )
-    assert world.db.one(
-        "SELECT pruned_at IS NOT NULL FROM agent_memory_blocks "
-        "WHERE tenant_id = %s AND block_name = 'working_context'",
+        assert result["refreshed"] and not result["withheld"]
+    assert working_context.append_remembered_context("- A new item", TENANT)
+    assert working_context.refresh_working_context(TENANT)["refreshed"]
+    fresh = world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s "
+        "AND block_name = 'working_context' AND pruned_at IS NULL",
         (TENANT,),
     )
-    # Only the block and reason are recorded. The original stays in its row.
+    assert "Friday" not in fresh and manual not in fresh and "Previous goal" not in fresh
+    assert fresh.startswith("# Working context") and fresh.endswith("- A new item")
     assert world.db.q(
-        "SELECT p.reason, p.content_snapshot FROM memory_block_prune_log p "
+        "SELECT p.reason, p.content_snapshot, p.content_chars FROM memory_block_prune_log p "
         "JOIN agent_memory_blocks b ON b.id = p.block_id AND b.tenant_id = p.tenant_id "
         "WHERE p.tenant_id = %s AND p.block_name = 'working_context'",
         (TENANT,),
-    ) == [("ambiguous_context_after_fact_change", None)]
-    assert not working_context.refresh_working_context(TENANT)["refreshed"]
-    assert (
-        world.db.one(
-            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
-            (TENANT,),
-        )
-        == old
-    )
+    ) == [("ambiguous_context_notes", ambiguous, len(ambiguous))]
 
 
-def test_background_refresh_alone_does_not_retire_legacy_notes(world: World) -> None:
+def test_background_refresh_upgrades_legacy_notes_and_removes_old_facts(world: World) -> None:
     from robothor.memory import working_context
 
     world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
-    old = working_context._render([], [], []).removesuffix(working_context._GENERATED_END)
-    mixed = old + "\n- Staff reminder"
+    old = working_context._render([], [{"category": "event", "fact_text": "Obsolete time"}], [])
+    mixed = old.removesuffix(working_context._GENERATED_END) + "\n- Staff reminder"
     world.db.q(
         "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
         "VALUES (%s, 'working_context', %s)",
         (TENANT, mixed),
     )
-    assert not working_context.refresh_working_context(TENANT)["refreshed"]
-    assert world.db.q(
-        "SELECT content, pruned_at FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,)
-    ) == [(mixed, None)]
+    for _ in range(2):
+        assert working_context.refresh_working_context(TENANT)["refreshed"]
+        content, pruned = world.db.q(
+            "SELECT content, pruned_at FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,)
+        )[0]
+        assert "Obsolete time" not in content and pruned is None
+        assert content.endswith("- Staff reminder") and content.count("Staff reminder") == 1
+        assert working_context._GENERATED_END in content
 
 
 def test_delayed_background_refresh_cannot_replace_post_edit_context(

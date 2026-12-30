@@ -2,7 +2,7 @@
 
 Scheduled refreshes and edits serialize with note appends. A corrected or
 forgotten fact refreshes an existing generated snapshot in the same
-transaction. A manual block stays under the author's control.
+transaction. Authored notes stay separate from the generated snapshot.
 """
 
 from __future__ import annotations
@@ -30,6 +30,9 @@ _MAX_TASKS = 12
 _MAX_FACTS = 8
 _FACT_WINDOW_DAYS = 3
 _MAX_INTENTS = 5
+_MAX_NOTES = 20
+_NOTES_HEADER = "<!-- recent working notes -->"
+_FACTS_HEADER = f"## Recent context (last {_FACT_WINDOW_DAYS}d, high-signal)"
 
 # Scheduler run-artifact titles (runner.py mints one crm_task per run) — never
 # operational signal, always noise. Excluded from the live snapshot.
@@ -112,7 +115,7 @@ def _render(
         lines.append("- (none open)")
 
     lines.append("")
-    lines.append(f"## Recent context (last {_FACT_WINDOW_DAYS}d, high-signal)")
+    lines.append(_FACTS_HEADER)
     if facts:
         lines.extend(f"- ({f['category']}) {f['fact_text']}" for f in facts)
     else:
@@ -127,47 +130,86 @@ def _render(
     rendered = "\n".join(lines).replace(
         _GENERATED_END, "\n&lt;!-- end generated working context -->"
     )
-    return rendered + _GENERATED_END
+    return rendered.replace(_NOTES_HEADER, "&lt;!-- recent working notes -->") + _GENERATED_END
 
 
-def _legacy_generated_only(content: str, *, intents: list[dict[str, Any]] | None = None) -> bool:
-    """Recognize an old generated snapshot only when no note suffix is ambiguous."""
-    lines = content.splitlines()
-    if len(lines) < 6 or not lines[0].startswith(_GENERATED_PREFIX) or lines[1] != "":
-        return False
-    match = re.fullmatch(r"## Open tasks \((\d+)\)", lines[2])
-    if match is None:
-        return False
-    task_count = int(match[1])
-    cursor = 3
-    if task_count:
-        task_lines = lines[cursor : cursor + task_count]
-        if len(task_lines) != task_count or any(
-            re.match(r"^- \[(?:TODO|IN_PROGRESS|REVIEW)\] .+", line) is None for line in task_lines
-        ):
-            return False
-        cursor += task_count
-    elif cursor < len(lines) and lines[cursor] == "- (none open)":
-        cursor += 1
-    else:
-        return False
-    if lines[cursor : cursor + 2] != [
-        "",
-        f"## Recent context (last {_FACT_WINDOW_DAYS}d, high-signal)",
-    ]:
-        return False
-    context_lines = lines[cursor + 2 :]
-    # Older refreshes could end with live standing intents. An arbitrary
-    # bulleted suffix is indistinguishable from an appended note.
-    if intents:
-        tail = ["", "## Standing intents", *(f"- {i['title']}" for i in intents)]
-        if context_lines[-len(tail) :] == tail:
-            context_lines = context_lines[: -len(tail)]
-    if context_lines == ["- (no recent high-importance facts)"]:
-        return True
-    return bool(context_lines) and all(
-        re.match(r"^- \([^)]+\) .+", line) is not None for line in context_lines
-    )
+_TIMED = re.compile(r"^\[\d\d:\d\d\] ")
+_LEGACY_FACT = re.compile(r"^- \([^)]+\) .+")
+_EMPTY_FACTS = "- (no recent high-importance facts)"
+
+
+def _split_context(content: str, intents: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return a suffix safe to keep and any ambiguous text to retain off prompt."""
+    if not content:
+        return "", ""
+    if _GENERATED_END in content:
+        # Works even after older append_to_block versions dropped the header.
+        return content.partition(_GENERATED_END)[2], ""
+    if content.startswith(_GENERATED_END.lstrip()):
+        return content.removeprefix(_GENERATED_END.lstrip()), ""
+    # A new hook can append to an old block before the first scheduled pass.
+    # Separate that stream before examining the unknown legacy boundary.
+    base, marker, recent = content.partition("\n" + _NOTES_HEADER + "\n")
+    if marker:
+        safe, pending = _split_legacy(base, intents)
+        return safe + marker + recent, pending
+    return _split_legacy(content, intents)
+
+
+def _split_legacy(content: str, intents: list[dict[str, Any]]) -> tuple[str, str]:
+    # Before the delimiter, the renderer wrote tasks, then facts and sometimes
+    # intents. A DAL line trim may have removed part or all of the task list.
+    _, heading, tail = ("\n" + content).partition("\n" + _FACTS_HEADER + "\n")
+    if not heading:
+        if content.startswith(_GENERATED_PREFIX):
+            return "", content
+        # A long run of older tool appends could even trim the facts heading.
+        # Keep uncertain text off prompt but recoverable from the same ledger.
+        first_tool = re.search(r"\n\[\d\d:\d\d\] ", content)
+        if _LEGACY_FACT.match(content) and first_tool:
+            return content[first_tool.start() :], content[: first_tool.start()]
+        # Freeform writes have no generated section. Wrap the original bytes
+        # on this pass rather than opting this block out of future refreshes.
+        return "\n" + content, ""
+
+    lines = tail.split("\n")
+    start = 0
+    while start < len(lines) and (lines[start] == _EMPTY_FACTS or _LEGACY_FACT.match(lines[start])):
+        start += 1
+    lines = lines[start:]
+
+    # A trailing timestamp is a DAL entry, even after a changed intent list.
+    timed: list[str] = []
+    while lines and _TIMED.match(lines[-1]):
+        timed.append(lines.pop())
+    suffix = "".join("\n" + line for line in reversed(timed))
+    if lines[:2] == ["", "## Standing intents"]:
+        lines = lines[2:]
+        if lines == [f"- {intent['title']}" for intent in intents]:
+            return suffix, ""
+        # Legacy intent bullets and hook bullets share the same format.
+        # Never turn a removed intent into a standing note.
+        return suffix, "\n".join(lines)
+    if all(line.startswith("- ") for line in lines):
+        return "".join("\n" + line for line in lines) + suffix, ""
+    return suffix, "\n".join(lines)
+
+
+def _with_recent_notes(content: str, note: str, max_entries: int) -> str:
+    """Bound the hook and tool stream without pruning handwritten lists."""
+    prefix, marker, appended = ("\n" + content).rpartition("\n" + _NOTES_HEADER + "\n")
+    base = prefix[1:] if marker else content
+    prior = appended.splitlines() if marker else []
+    # A compaction can read the same tagged messages more than once.
+    seen = set(base.splitlines()) | set(prior)
+    for line in note.splitlines():
+        if line and line not in seen:
+            prior.append(line)
+            seen.add(line)
+    if not prior:
+        return content
+    latest = prior[-max(1, min(max_entries, _MAX_NOTES)) :]
+    return (base + "\n" if base else "") + _NOTES_HEADER + "\n" + "\n".join(latest)
 
 
 def _locked_block(cur: Any, tenant_id: str) -> dict[str, Any] | None:
@@ -197,21 +239,19 @@ def _insert_if_missing(cur: Any, tenant_id: str, content: str) -> bool:
     return cur.fetchone() is not None
 
 
-def _withhold(cur: Any, tenant_id: str, reason: str) -> None:
-    """Retain the original block and record the decision without copying its text."""
+def _archive_notes(cur: Any, tenant_id: str, reason: str, notes: str) -> None:
+    """Keep uncertain notes in the existing restore ledger, never in logs."""
     cur.execute(
         """
-        WITH held AS (
-            UPDATE agent_memory_blocks SET pruned_at = NOW()
-            WHERE tenant_id = %s AND block_name = %s AND pruned_at IS NULL
-            RETURNING tenant_id, id, block_name, block_type, length(content) AS chars, write_count
-        )
         INSERT INTO memory_block_prune_log
-            (tenant_id, block_id, block_name, block_type, content_chars, write_count, reason)
-        SELECT tenant_id, id, block_name, block_type, chars, write_count, %s FROM held
+            (tenant_id, block_id, block_name, block_type, content_chars, write_count,
+             reason, content_snapshot)
+        SELECT tenant_id, id, block_name, block_type, %s, write_count, %s, %s
+        FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = %s
         """,
-        (tenant_id, _BLOCK, reason),
+        (len(notes), reason, notes, tenant_id, _BLOCK),
     )
+    logger.warning("Working context notes saved for review: %s (%d chars)", reason, len(notes))
 
 
 def _refresh(cur: Any, tenant_id: str, *, existing_only: bool) -> dict[str, Any]:
@@ -221,46 +261,32 @@ def _refresh(cur: Any, tenant_id: str, *, existing_only: bool) -> dict[str, Any]
         return {"tasks": 0, "facts": 0, "intents": 0, "refreshed": False, "withheld": True}
     if existing_only and block is None:
         return {"tasks": 0, "facts": 0, "intents": 0, "refreshed": False}
-    old_content = block["content"] if block else ""
-    if old_content and not old_content.startswith(_GENERATED_PREFIX):
-        return {"tasks": 0, "facts": 0, "intents": 0, "refreshed": False}
     tasks = _open_tasks(cur, tenant_id)
     facts = _recent_facts(cur, tenant_id)
     intents = _active_intents(cur, tenant_id)
-    suffix = ""
-    if old_content:
-        if old_content.count(_GENERATED_END) == 1:
-            suffix = old_content.split(_GENERATED_END, 1)[1]
-        elif not _legacy_generated_only(old_content, intents=intents):
-            # A background refresh alone must not retire a mixed staff block.
-            # A fact change must prevent delivery of its stale snapshot.
-            if not existing_only:
-                return {"tasks": 0, "facts": 0, "intents": 0, "refreshed": False}
-            _withhold(cur, tenant_id, "ambiguous_context_after_fact_change")
-            logger.warning("Ambiguous legacy working context withheld")
-            return {"tasks": 0, "facts": 0, "intents": 0, "refreshed": False, "withheld": True}
-
-    content = _render(tasks, facts, intents) + suffix
+    suffix, ambiguous = _split_context((block["content"] or "") if block else "", intents)
+    if ambiguous:
+        _archive_notes(cur, tenant_id, "ambiguous_context_notes", ambiguous)
+    generated = _render(tasks, facts, intents)
+    content = generated + suffix
     withheld = False
     mode = budget_mode()
     if mode != "off":
-        verdict = check_budget(content, max_chars=block["max_chars"] if block else None)
+        limit = block["max_chars"] if block else None
+        verdict = check_budget(content, max_chars=limit)
         if verdict.over:
             logger.warning("working_context over budget: %s", verdict.reason)
             if mode == "enforce":
-                if not existing_only:
-                    raise ValueError("working_context refresh exceeds its block budget")
-                if suffix:
-                    _withhold(cur, tenant_id, "context_over_budget_after_fact_change")
-                    return {
-                        "tasks": len(tasks),
-                        "facts": len(facts),
-                        "intents": len(intents),
-                        "refreshed": False,
-                        "withheld": True,
-                    }
-                content = ""
-                withheld = True
+                # A fitting snapshot must not get stuck behind the same
+                # oversized suffix forever. Retain displaced notes for review.
+                notes = suffix.removeprefix("\n")
+                withheld = check_budget(generated, max_chars=limit).over
+                if withheld and not check_budget(notes, max_chars=limit).over:
+                    content = notes
+                else:
+                    if notes:
+                        _archive_notes(cur, tenant_id, "context_notes_over_budget", notes)
+                    content = "" if withheld else generated
 
     if block:
         cur.execute(
@@ -306,7 +332,9 @@ def refresh_working_context(tenant_id: str = "") -> dict[str, Any]:
     return stats
 
 
-def append_remembered_context(note: str, tenant_id: str = DEFAULT_TENANT) -> bool:
+def append_remembered_context(
+    note: str, tenant_id: str = DEFAULT_TENANT, *, max_entries: int = _MAX_NOTES
+) -> bool:
     """Append a compression note after any concurrent generated refresh settles."""
     if benchmark_write_refused(tenant_id, what="write_block"):
         return False
@@ -320,7 +348,9 @@ def append_remembered_context(note: str, tenant_id: str = DEFAULT_TENANT) -> boo
             if block and block["pruned_at"] is not None:
                 return False
             old_content = (block["content"] or "") if block else ""
-            content = f"{old_content}\n{note}" if old_content else note
+            content = _with_recent_notes(old_content, note, max_entries)
+            if content == old_content:
+                return True
             if mode != "off":
                 verdict = check_budget(content, max_chars=block["max_chars"] if block else None)
                 if verdict.over:

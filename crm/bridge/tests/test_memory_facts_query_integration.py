@@ -952,6 +952,7 @@ def test_forget_retires_only_proven_linked_summary_and_derived_rows(
 ):
     platform, _ = tenants
     original = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    sibling = make_fact("The review needs a printed agenda.", tenant=platform, active=False)
     summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
     independent = make_fact("The checklist is in the cabinet.", tenant=platform)
     with db_conn.cursor() as cur:
@@ -959,9 +960,12 @@ def test_forget_retires_only_proven_linked_summary_and_derived_rows(
             "UPDATE memory_facts SET source_type = 'consolidation', "
             "source_content = '[consolidated from similar facts]', "
             "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
-            ([original], summary),
+            ([original, sibling], summary),
         )
-        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (summary, original))
+        cur.execute(
+            "UPDATE memory_facts SET superseded_by = %s WHERE id = ANY(%s)",
+            (summary, [original, sibling]),
+        )
         for source, label in ((summary, "linked"), (independent, "independent")):
             cur.execute(
                 "INSERT INTO memory_episodes (tenant_id, start_time, end_time, title, summary, fact_ids) "
@@ -978,6 +982,8 @@ def test_forget_retires_only_proven_linked_summary_and_derived_rows(
         preview = controls_client_as_operator.post(f"{FACTS}/{original}/forget/preview")
         assert preview.status_code == 200, preview.text
         assert preview.json()["would_deactivate"] == [original, summary]
+        assert preview.json()["references"]["archived_inputs"] == 1
+        assert "printed agenda" not in preview.text
         assert preview.json()["references"]["episodes"] == 1
         assert preview.json()["references"]["insights"] == 1
         assert _row(db_conn, summary)["is_active"] is True
@@ -987,6 +993,7 @@ def test_forget_retires_only_proven_linked_summary_and_derived_rows(
         assert result.status_code == 200, result.text
         assert result.json()["withdrawn_summary_ids"] == [summary]
         assert _row(db_conn, summary)["is_active"] is False
+        assert _row(db_conn, sibling)["is_active"] is False
         assert _row(db_conn, independent)["is_active"] is True
         with db_conn.cursor() as cur:
             cur.execute(

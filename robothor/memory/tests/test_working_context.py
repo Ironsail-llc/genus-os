@@ -27,14 +27,33 @@ def test_render_empty_state() -> None:
     assert "Standing intents" not in text  # omitted when empty
 
 
-def test_legacy_snapshot_recognizes_only_unambiguous_generated_lines() -> None:
+def test_recognize_legacy_notes_separately_from_uncertain_intents() -> None:
     old = wc._render(
         tasks=[], facts=[{"category": "event", "fact_text": "A day changed."}], intents=[]
     )
     old = old.split(wc._GENERATED_END)[0]
-    assert wc._legacy_generated_only(old)
-    assert not wc._legacy_generated_only(old + "\n- Manually maintained reminder")
-    assert not wc._legacy_generated_only(old + "\n\n## Standing intents\n- A separate note")
+    assert wc._split_context(old, []) == ("", "")
+    assert wc._split_context(old + "\n- Manually maintained reminder", []) == (
+        "\n- Manually maintained reminder",
+        "",
+    )
+    assert wc._split_context(old + "\n\n## Standing intents\n- A separate note", []) == (
+        "",
+        "- A separate note",
+    )
+
+
+def test_legacy_multiline_fact_is_never_promoted_to_a_note() -> None:
+    old = wc._render(
+        [{"title": "Two\nlines", "status": "TODO"}],
+        [{"category": "event", "fact_text": "First line\nContinuation"}],
+        [],
+    ).removesuffix(wc._GENERATED_END)
+    assert wc._split_context(old, []) == ("", "Continuation")
+    assert wc._split_context(old + "\n[12:00] Keep this", []) == (
+        "\n[12:00] Keep this",
+        "Continuation",
+    )
 
 
 def test_open_tasks_excludes_run_artifacts() -> None:
@@ -98,7 +117,7 @@ def test_upgrade_refreshes_empty_legacy_context_and_known_intents() -> None:
             assert current[0]["title"] in params[0]
 
 
-def test_upgrade_requires_an_exact_match_before_replacing_a_legacy_intent_list() -> None:
+def test_upgrade_archives_ambiguous_intents_without_retiring_the_block() -> None:
     current = [{"title": "Schedule the review"}]
     old = wc._render([], [{"category": "event", "fact_text": "Friday."}], current)
     old = old.removesuffix(wc._GENERATED_END)
@@ -110,9 +129,14 @@ def test_upgrade_requires_an_exact_match_before_replacing_a_legacy_intent_list()
         patch.object(wc, "_recent_facts", return_value=[]),
     ):
         result = wc._refresh(cur, "example", existing_only=True)
-    assert result["withheld"] and not result["refreshed"]
-    assert "SET pruned_at" in cur.execute.call_args.args[0]
-    assert not any("SET content" in call.args[0] for call in cur.execute.call_args_list)
+    assert result["refreshed"] and not result["withheld"]
+    assert not any("SET pruned_at" in call.args[0] for call in cur.execute.call_args_list)
+    saved = next(c for c in cur.execute.call_args_list if "content_snapshot" in c.args[0])
+    assert "- Schedule the review" in saved.args[1]
+    assert "Friday" not in str(saved.args[1])
+    content = cur.execute.call_args.args[1][0]
+    assert "Different instruction" in content and "Schedule the review" not in content
+    assert "Friday" not in content
 
 
 def test_a_fact_cannot_add_an_early_boundary_to_generated_context() -> None:

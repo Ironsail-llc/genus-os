@@ -2766,12 +2766,28 @@ The renderer reads current tasks, facts and intents without calling a model.
 A background refresh and a note appended before compression use the same
 block lock. A staff member can still write a manual block.
 
-Wholly manual blocks stay unchanged. New generated sections end with a
-marker. Notes after the marker survive a refresh. A background refresh leaves
-an older block with an ambiguous ending alone. After a fact change, the
-engine withholds that mixed block if it cannot separate generated text from
-notes. It also withholds a mixed block that would exceed an enforced budget.
-The block retains the original text, and `memory_block_prune_log` records
-its ID and reason without another copy of the text. A withheld block requires
-operator review before it can return. An oversize generated section with
-no appended notes can be cleared and rebuilt on a later pass.
+Genus puts the snapshot above freeform text on the next refresh. A marker
+separates the generated section from notes. A note saved before the first
+scheduled run leaves future refreshes enabled. The append tool and the
+compression hook keep up to 20 recent entries together. They skip duplicate
+lines and preserve the snapshot and any separately written list. The tool
+can request a smaller limit. A full block write still replaces the content.
+A write to a previously pruned working context reports an error.
+
+On upgrade, Genus replaces recognizable old tasks, facts and intents.
+It keeps ordinary notes after the last fact. Some older intent lists have
+no clear boundary between an intent and a note. Genus saves uncertain lines
+for review and continues refreshing the live block. With an enforced character
+limit, Genus keeps a complete snapshot if it fits. Otherwise it keeps any
+notes that fit together and tries again on the next refresh. It saves
+displaced notes in the same review log without truncating them.
+
+**Recover a note.** An authorized operator can find the affected block in
+the tenant's existing `memory_block_prune_log`. Match the tenant, block ID,
+`working_context` name and the reason `ambiguous_context_notes` or
+`context_notes_over_budget`. Inspect the matching row's `content_snapshot`
+in place. Check each line against current facts and standing instructions.
+Use `append_to_block` on that tenant's `working_context` to add only a
+verified note. Read the block again to check the new note and the current
+snapshot. Restoring an entire old block could bring back a withdrawn fact.
+The application logs only the reason and character count.

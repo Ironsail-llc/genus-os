@@ -1304,9 +1304,9 @@ that have nothing to do with how many facts match).
 a reason. The page flags memory blocks that still quote the text or says
 when the text was too short to check. A change to shared evidence refreshes
 the generated part of [working context](memory-system.md#memory-blocks).
-If the engine cannot separate older generated text from notes, it retains
-the block for review and withholds it from prompts. Check manual notes and
-other blocks separately. A fact may still appear in the original history.
+The engine saves ambiguous older notes for operator review while continuing
+to refresh the block. Check manual notes and other blocks separately.
+A fact may still appear in the original history.
 
 **Edit** corrects a fact that the pipeline got wrong. It opens an editor under
 the fact with its text, its entities as a comma-separated list (shown back as

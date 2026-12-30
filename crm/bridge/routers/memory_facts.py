@@ -83,7 +83,11 @@ from pydantic import BaseModel
 from robothor.db.connection import get_connection
 from robothor.llm import ollama as llm_client
 from robothor.memory.importance import edit_assignments
-from robothor.memory.withdrawal import invalidate_fact_evidence, recall_impact
+from robothor.memory.withdrawal import (
+    archived_sibling_impact,
+    invalidate_fact_evidence,
+    recall_impact,
+)
 from robothor.sanitize import sanitize_log
 from routers._audit import audited
 from routers._operator import check_editor_assignment_sync, require_tenant_admin
@@ -452,10 +456,10 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     * ``entities``  — which names this claim is filed under;
     * ``episodes`` and ``insights`` — active generated rows linked to the
       evidence by citation or recorded draft input;
-    * ``blocks``    — which always-in-context memory blocks QUOTE the text, and
-      therefore keep telling agents the thing after it is forgotten. That is
-      the one an operator cannot discover any other way, and the one that makes
-      a forget look like it did not work.
+    * archived_inputs counts other direct inputs that stay archived
+      when a linked summary is withdrawn.
+    * blocks lists blocks quoting the text. Generated working context can
+      refresh automatically. Manual notes may still repeat the old wording.
 
     ``blocks_scanned`` says whether that last question was asked at all. Below
     :data:`MIN_BLOCK_SCAN_CHARS` the substring test stops meaning anything —
@@ -496,10 +500,20 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
         marked = cur.fetchone()
         forgotten = bool(marked and marked[0])
 
+        # A replaced original remains actionable once. Count only other
+        # archived direct inputs of summaries this action would retire.
+        replaced = not fact["is_active"] and fact["superseded_by"] is not None and not forgotten
+        already_inactive = not fact["is_active"] and not replaced
+        archived_inputs = (
+            0
+            if already_inactive
+            else archived_sibling_impact(
+                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=summaries
+            )
+        )
+
     # A value since replaced is inactive but still shown after its current
     # value, so a forget still acts on it (once): the preview says so.
-    replaced = not fact["is_active"] and fact["superseded_by"] is not None and not forgotten
-    already_inactive = not fact["is_active"] and not replaced
     return {
         "fact": fact,
         # The named row and only active, proven consolidation descendants.
@@ -509,6 +523,7 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
             "entities": fact["entities"],
             "episodes": episodes,
             "insights": insights,
+            "archived_inputs": archived_inputs,
             "blocks": blocks,
             "blocks_scanned": blocks_scanned,
         },

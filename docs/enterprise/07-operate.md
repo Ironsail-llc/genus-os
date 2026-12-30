@@ -112,9 +112,10 @@ how many linked summaries became inactive. Separately active facts and
 original history remain. Earlier inputs folded into a withdrawn summary may
 stop appearing in current recall. Genus rebuilds the generated part of
 working context for shared facts. Manual notes and other blocks may still
-quote the old text. Check them separately. An older mixed block that cannot
-be refreshed safely is kept out of the agent's context until an operator
-reviews it. The reason you enter goes into the audit record.
+quote the old text. Check them separately. Genus sets aside older notes with an
+unclear source for [operator review](../memory-system.md#memory-blocks)
+and keeps the current snapshot available. The audit record includes your
+reason for the change.
 
 **Edit corrects a fact and keeps the original.** Change the text, the entities
 or both, and give a reason. The original goes into the fact's history before

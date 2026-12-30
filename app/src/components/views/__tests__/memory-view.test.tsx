@@ -14,9 +14,8 @@
  *   without meaning anything. Nothing here counts.
  * * **forget shows its consequences before it happens.** The preview is
  *   read-only and says which entities the fact is filed under, how many
- *   episodes cite it, and which always-in-context blocks QUOTE its text. That
- *   last one is the warning that matters: bounding the fact does not edit a
- *   block, so an agent carrying the text in context will keep repeating it.
+ *   episodes cite it and which blocks quote the text. Working context can
+ *   refresh automatically while manual copies may remain.
  * * **`blocks_scanned: false` is not "no blocks".** Under twelve characters
  *   the scan is skipped, because `strpos(content, '')` is 1 in Postgres and a
  *   stub fact reported every block on the instance. It must say "too short to
@@ -294,13 +293,36 @@ describe("Observe › Memory", () => {
     expect(card.textContent).toContain("Linked generated summaries");
     expect(card.textContent).toContain("Separately active facts stay available");
     expect(card.textContent).toContain("Earlier inputs folded into a withdrawn summary");
+    expect(within(card).queryByTestId("memory-archived-inputs-4711")).toBeNull();
     expect(card.textContent).toContain("3");
     const warning = within(card).getByTestId("memory-blocks-warning-4711");
     expect(warning.textContent).toContain("working_context");
-    // Bounding the fact does not edit a block, and the warning has to say so.
-    expect(warning.textContent?.toLowerCase()).toMatch(/repeat|keep|context/);
+    expect(warning.textContent).toContain("refreshes generated working context");
+    expect(warning.textContent).toContain("Check manual notes");
+    expect(warning.textContent).not.toContain("does not edit a block");
     // Read-only: showing the preview must not have written anything.
     expect(requests.filter((u) => /\/forget$/.test(u))).toHaveLength(0);
+  });
+
+  it("shows the count of other archived inputs without their IDs or text", async () => {
+    respond([
+      [/forget\/preview/, () => ({
+        body: {
+          ...PREVIEW_WITH_BLOCKS,
+          would_deactivate: [4711, 4710],
+          references: { ...PREVIEW_WITH_BLOCKS.references, archived_inputs: 2 },
+        },
+      })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    const card = await screen.findByTestId("memory-confirm-4711");
+    const note = within(card).getByTestId("memory-archived-inputs-4711");
+    expect(note.textContent).toContain("At least 2 other archived inputs");
+    expect(note.textContent).toContain("remain archived");
+    expect(note.textContent).not.toContain("4710");
   });
 
   /**

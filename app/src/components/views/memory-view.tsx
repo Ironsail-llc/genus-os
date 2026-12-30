@@ -122,6 +122,7 @@ interface References {
   entities: string[];
   episodes: number;
   insights: number | null;
+  archivedInputs: number | null;
   blocks: string[];
   blocksScanned: boolean;
 }
@@ -190,6 +191,9 @@ function normalizePreview(body: unknown): Preview {
       episodes: typeof refs.episodes === "number" ? refs.episodes : 0,
       insights: Number.isSafeInteger(refs.insights) && (refs.insights as number) >= 0
         ? (refs.insights as number)
+        : null,
+      archivedInputs: Number.isSafeInteger(refs.archived_inputs) && (refs.archived_inputs as number) >= 0
+        ? (refs.archived_inputs as number)
         : null,
       blocks: strings(refs.blocks),
       // Absent reads as NOT scanned, so an older bridge warns about nothing
@@ -839,16 +843,28 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                       : ""}
                   </p>
 
+                  {preview.references.archivedInputs !== null && preview.references.archivedInputs > 0 ? (
+                    <p
+                      data-testid={`memory-archived-inputs-${fact.id}`}
+                      className="min-w-0 break-words text-[11px] text-muted-foreground"
+                    >
+                      At least {preview.references.archivedInputs} other archived input
+                      {preview.references.archivedInputs === 1 ? "" : "s"} contributed to the summaries
+                      affected by this change.{" "}
+                      {preview.references.archivedInputs === 1 ? "It" : "They"} will remain archived.
+                    </p>
+                  ) : null}
+
                   {preview.references.blocksScanned && preview.references.blocks.length > 0 ? (
                     <p
                       data-testid={`memory-blocks-warning-${fact.id}`}
                       className="rounded-md border border-warning/30 bg-warning/10 p-2 text-[11px] text-warning"
                     >
-                      Still quoted in {preview.references.blocks.length} always-in-context memory
-                      block{preview.references.blocks.length === 1 ? "" : "s"} (
-                      {preview.references.blocks.join(", ")}). Forgetting the fact does not edit a
-                      block, so an agent carrying one will keep repeating this until the block is
-                      rewritten.
+                      This wording appears in {preview.references.blocks.length} memory block
+                      {preview.references.blocks.length === 1 ? "" : "s"} (
+                      {preview.references.blocks.join(", ")}). A change to shared evidence
+                      refreshes generated working context.
+                      Check manual notes and other blocks for copies.
                     </p>
                   ) : null}
 

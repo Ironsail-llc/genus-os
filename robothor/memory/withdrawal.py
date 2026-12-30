@@ -101,6 +101,38 @@ def recall_impact(cur: Any, *, tenant_id: str, fact_id: int) -> tuple[list[int],
     return active, episodes, insights
 
 
+def archived_sibling_impact(
+    cur: Any, *, tenant_id: str, fact_id: int, active_summaries: list[int]
+) -> int:
+    """Count other direct archived inputs of summaries this withdrawal retires.
+
+    The selected row may itself be an active summary. Count only rows whose
+    supersession pointer and recorded source link agree, in the same scope.
+    This intentionally returns neither their IDs nor their content, and does
+    not decide whether their claims remain true or appear elsewhere.
+    """
+    candidates = [fact_id, *active_summaries]
+    cur.execute(
+        """
+        SELECT count(DISTINCT f.id)
+        FROM memory_facts AS f
+        JOIN memory_facts AS summary
+          ON summary.id = f.superseded_by AND summary.tenant_id = f.tenant_id
+        WHERE summary.tenant_id = %s AND summary.id = ANY(%s)
+          AND f.id <> ALL(%s)
+          AND summary.source_type = 'consolidation' AND summary.source_content = %s
+          AND summary.is_active AND NOT f.is_active
+          AND f.scope_kind = summary.scope_kind
+          AND f.scope_id IS NOT DISTINCT FROM summary.scope_id
+          AND (summary.metadata->'source_fact_ids' IS NULL
+               OR summary.metadata->'source_fact_ids' @> jsonb_build_array(f.id))
+          AND COALESCE(f.metadata->'forgotten', 'null'::jsonb) = 'null'::jsonb
+        """,
+        (tenant_id, candidates, candidates, _SUMMARY_SOURCE),
+    )
+    return int(cur.fetchone()[0])
+
+
 def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list[int]:
     """Retire only exact generated descendants in the caller's transaction."""
     cur = conn.cursor()
