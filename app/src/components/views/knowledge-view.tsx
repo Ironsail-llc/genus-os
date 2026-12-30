@@ -14,7 +14,100 @@ const BASE = "/api/bridge/api/knowledge";
 const TITLE_MAX = 80;
 const BODY_MAX = 3000;
 const REASON_MAX = 200;
+const PREVIEW_MAX = 200;
 const UNCONFIGURED = "Team knowledge is not configured for this workspace.";
+const PREVIEW_UNAVAILABLE = "Search check is unavailable. Try again.";
+
+interface PreviewMatch { title: string; version: number; fits: boolean }
+interface PreviewReply {
+  match: PreviewMatch | null;
+  suggestions: PreviewMatch[];
+  related_only: boolean;
+}
+
+function previewMatch(value: unknown): value is PreviewMatch {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return Object.keys(row).length === 3 && typeof row.title === "string" && row.title.trim().length > 0 &&
+    typeof row.version === "number" && Number.isSafeInteger(row.version) && row.version > 0 &&
+    typeof row.fits === "boolean";
+}
+
+function previewReply(value: unknown): value is PreviewReply {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const reply = value as Record<string, unknown>;
+  return Object.keys(reply).length === 3 &&
+    (reply.match === null || previewMatch(reply.match)) &&
+    Array.isArray(reply.suggestions) && reply.suggestions.length <= 3 && reply.suggestions.every(previewMatch) &&
+    typeof reply.related_only === "boolean" &&
+    reply.related_only === (reply.match === null && reply.suggestions.length > 0) &&
+    (reply.match === null || reply.suggestions.length === 0);
+}
+
+function KnowledgeSearchPreview() {
+  const [terms, setTerms] = useState("");
+  const [result, setResult] = useState<PreviewReply | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const request = useRef(0);
+  useEffect(() => () => { request.current++; }, []);
+  const query = terms.trim();
+
+  async function check(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!query || query.length > PREVIEW_MAX) return;
+    const current = ++request.current;
+    setBusy(true);
+    setResult(null);
+    setError("");
+    try {
+      const res = await fetch(`${BASE}/search-preview`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query }), cache: "no-store",
+      });
+      if (res.status !== 200) throw new Error(PREVIEW_UNAVAILABLE);
+      const reply: unknown = await res.json();
+      if (!previewReply(reply)) throw new Error(PREVIEW_UNAVAILABLE);
+      if (current === request.current) setResult(reply);
+    } catch {
+      if (current === request.current) setError(PREVIEW_UNAVAILABLE);
+    } finally {
+      if (current === request.current) setBusy(false);
+    }
+  }
+
+  return <section role="region" aria-label="Check agent search" className="space-y-2 rounded-md border border-border bg-card/50 p-3">
+    <h2 className="text-sm font-semibold">Check agent search</h2>
+    <p className="text-xs text-muted-foreground">Check saved shared guidance using search terms. Unsaved drafts and private memory are excluded. An agent may use other terms or skip search.</p>
+    <form onSubmit={(event) => void check(event)} className="flex flex-wrap items-end gap-2">
+      <label className="flex min-w-0 basis-48 grow flex-col gap-1 text-sm">Agent search terms
+        <Input type="search" maxLength={PREVIEW_MAX} value={terms} onChange={(event) => {
+          request.current++;
+          setTerms(event.target.value);
+          setResult(null);
+          setError("");
+          setBusy(false);
+        }} />
+      </label>
+      <Button size="sm" type="submit" variant="outline" disabled={!query || query.length > PREVIEW_MAX || busy}>Check</Button>
+    </form>
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    {result?.match && <div role="status" className="space-y-1 text-xs">
+      <p className="font-medium [overflow-wrap:anywhere]">{result.match.title} · Version {result.match.version}</p>
+      <p>{result.match.fits ? "Full saved article fits the current search result budget." :
+        "Full saved article exceeds the current search result budget, so the agent skips it."}</p>
+    </div>}
+    {result?.related_only && <div role="status" className="space-y-1 text-xs">
+      <p>Related suggestions only. This check shows up to three related articles. A search for one result is stricter and may skip weak or close matches. Check whether each article answers your question.</p>
+      {new Set(result.suggestions.map((item) => item.title.trim().toLowerCase())).size < result.suggestions.length &&
+        <p>An agent asking for one result may receive none when titles repeat. Give these articles distinct titles and check again.</p>}
+      {result.suggestions.map((item, index) => <p key={`${item.title}:${item.version}:${index}`} className="[overflow-wrap:anywhere]">
+        {item.title} · Version {item.version} · {item.fits ? "fits" : "over budget"}
+      </p>)}
+    </div>}
+    {result && !result.match && !result.related_only && <p role="status" className="text-xs text-muted-foreground">No current shared article matched these terms.</p>}
+  </section>;
+}
 
 interface KnowledgeSummary {
   id: string;
@@ -98,6 +191,7 @@ export function KnowledgeView({
   const [rows, setRows] = useState<KnowledgeSummary[]>([]);
   const [warnings, setWarnings] = useState<KnowledgeWarning[]>([]);
   const [consumerAgents, setConsumerAgents] = useState<string[] | null>(null);
+  const [builtInRecall, setBuiltInRecall] = useState(false);
   const [providerMissing, setProviderMissing] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
   const [queryDraft, setQueryDraft] = useState("");
@@ -146,13 +240,16 @@ export function KnowledgeView({
         }
         throw new Error(message);
       }
-      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null; warnings?: unknown; consumer_agents?: unknown };
+      const reply = (await res.json()) as { items: KnowledgeSummary[]; next_cursor: string | null; warnings?: unknown; consumer_agents?: unknown; built_in_recall?: unknown };
       if (request !== listRequest.current) return;
       if (!Array.isArray(reply.items) || !(reply.next_cursor === null || typeof reply.next_cursor === "string")) {
         throw new Error("The knowledge list did not answer correctly.");
       }
       setWarnings(Array.isArray(reply.warnings) ? reply.warnings.filter(isKnowledgeWarning) : []);
-      if (!next) setConsumerAgents(Array.isArray(reply.consumer_agents) && reply.consumer_agents.every((id) => typeof id === "string") ? reply.consumer_agents : null);
+      if (!next) {
+        setConsumerAgents(Array.isArray(reply.consumer_agents) && reply.consumer_agents.every((id) => typeof id === "string") ? reply.consumer_agents : null);
+        setBuiltInRecall(reply.built_in_recall === true);
+      }
       setRows((previous) => next ? [...previous, ...reply.items] : reply.items);
       setCursor(reply.next_cursor);
       setProviderMissing(false);
@@ -160,6 +257,7 @@ export function KnowledgeView({
     } catch (cause) {
       if (request === listRequest.current) {
         setProviderMissing(false);
+        setBuiltInRecall(false);
         setError(cause instanceof Error ? cause.message : "Knowledge is unavailable.");
       }
     } finally {
@@ -413,6 +511,7 @@ export function KnowledgeView({
           consumerAgents.length === 0 ? "No agents are listed as consumers of this collection." :
             <>Agents searching this collection: {consumerAgents.join(", ")}.</>}
       </p>
+      {builtInRecall && !busy && <KnowledgeSearchPreview key={`${revision}:${selected?.id ?? ""}:${selected?.version ?? ""}:${query}:${showRemoved}`} />}
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex min-w-48 flex-1 flex-col gap-1 text-sm">
           Search knowledge

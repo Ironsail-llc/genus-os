@@ -308,7 +308,7 @@ def team_knowledge(
     if (
         not isinstance(params, dict)
         or not isinstance(action, str)
-        or action not in _WRITES | {"list", "read", "history"}
+        or action not in _WRITES | {"list", "read", "history", "preview"}
     ):
         return _result(400, detail="Unknown knowledge action.")
     if action in _WRITES:
@@ -342,10 +342,17 @@ def team_knowledge(
                 response = _write(
                     cur, tenant_id, actor.strip(), action, params, embedding=embedding_lit
                 )
-            else:
+            elif action != "preview":
                 return _read(cur, tenant_id, action, params)
     except psycopg2.Error:
         return _result(503, detail="Knowledge store is unavailable.")
+
+    # Search only after returning the connection used for the active-workspace check.
+    if action == "preview":
+        try:
+            return preview_search(tenant_id=tenant_id, params=params)
+        except psycopg2.Error:
+            return _result(503, detail="Knowledge search is unavailable.")
 
     if action == "restore" and response.get("status") == 200:
         restored = (response.get("body") or {}).get("item")
@@ -399,3 +406,45 @@ def search_team_knowledge(
         if purpose == "guidance":
             return direct_match(cur, tenant_id, query)
         return related_articles(cur, tenant_id, query, count, query_vec)
+
+
+def format_search_result(item: dict[str, Any], *, related: bool) -> str:
+    """Use the same complete article text for delivery and preview budgeting."""
+    label = (
+        "Related staff reference (check that it answers the question)"
+        if related
+        else "Current staff guidance"
+    )
+    return f"{label} — {item['title']} (v{item['version']})\n{item['body']}"
+
+
+def preview_search(*, tenant_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Describe saved shared results without returning document text or IDs."""
+    query = _text(params.get("query"), 200)
+    if query is None or set(params) != {"query"}:
+        return _result(422, detail="Enter search terms of up to 200 characters.")
+    from robothor.memory.recall import recall_context_chars
+
+    budget = recall_context_chars()
+    direct = search_team_knowledge(tenant_id=tenant_id, query=query, limit=1, purpose="guidance")
+    if direct:
+        item = direct[0]
+        return _result(
+            200,
+            match={
+                "title": item["title"],
+                "version": item["version"],
+                "fits": len(format_search_result(item, related=False)) <= budget,
+            },
+            suggestions=[],
+            related_only=False,
+        )
+    related = search_team_knowledge(tenant_id=tenant_id, query=query, limit=3, purpose="references")
+    suggestions = []
+    for item in related:
+        size = len(format_search_result(item, related=True))
+        fits = size <= budget
+        suggestions.append({"title": item["title"], "version": item["version"], "fits": fits})
+        if fits:
+            budget -= size
+    return _result(200, match=None, suggestions=suggestions, related_only=bool(suggestions))

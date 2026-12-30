@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 class KnowledgeCall(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    action: Literal["list", "read", "history", "create", "update", "remove", "restore"]
+    action: Literal["list", "read", "history", "preview", "create", "update", "remove", "restore"]
     actor: str = Field(min_length=1)
     params: dict[str, Any]
 
@@ -63,6 +63,12 @@ def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
     provider = services.get_service("team_knowledge_v1")
     if not callable(provider):
         raise HTTPException(503, "Team knowledge is not configured for this workspace.")
+    from robothor.knowledge.team import team_knowledge
+
+    if call.action == "preview" and provider is not team_knowledge:
+        raise HTTPException(
+            503, "This knowledge service does not support the built-in search check."
+        )
     try:
         result = provider(
             tenant_id=tenant, actor=call.actor, action=call.action, params=call.params
@@ -101,6 +107,10 @@ def _invoke(tenant: str, call: KnowledgeCall) -> JSONResponse:
                 raise ValueError("Wrong entry in knowledge receipt")
         if status in (200, 201):
             body = _show_authors(body)
+        if status == 200 and call.action == "list":
+            body = {key: value for key, value in body.items() if key != "built_in_recall"}
+            if provider is team_knowledge:
+                body["built_in_recall"] = True
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         # A provider exception can carry the document text.
