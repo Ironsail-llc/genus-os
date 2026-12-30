@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -26,10 +27,19 @@ def test_it_applies_twice(scratch_db) -> None:
             "WHERE tenant_id = '__default__' AND tool_pattern LIKE 'view\\_%' ORDER BY 1, 2"
         )
         assert cur.fetchall() == [
-            ("member", "view_*", "allow"),
-            ("user", "view_*", "allow"),
+            ("member", "view_list", "allow"),
+            ("member", "view_read", "allow"),
+            ("member", "view_save", "allow"),
+            ("member", "view_show", "allow"),
+            ("member", "view_update", "allow"),
             ("viewer", "view_list", "allow"),
             ("viewer", "view_read", "allow"),
             ("viewer", "view_show", "allow"),
             ("viewer", "view_update", "allow"),
         ]
+        # A pattern would also have opened the older ``view_image`` to a member.
+        cur.execute(
+            "SELECT tool_pattern FROM role_permissions "
+            "WHERE tenant_id = '__default__' AND role = 'member' AND access = 'allow'"
+        )
+        assert not [p for (p,) in cur.fetchall() if fnmatch("view_image", p)]

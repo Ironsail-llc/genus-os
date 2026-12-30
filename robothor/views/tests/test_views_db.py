@@ -241,7 +241,128 @@ def test_approve_and_send_back(ours):
     assert rev_of(admin, "tasks", task["id"])[1]["status"] == "DONE"
 
 
+def inbox(cur, tenant):
+    cur.execute(
+        "SELECT notification_type, to_agent FROM crm_agent_notifications WHERE tenant_id = %s",
+        (tenant,),
+    )
+    return {tuple(row) for row in cur.fetchall()}
+
+
+def test_the_agents_hear_what_they_hear_from_the_task_routes(ours, db_conn, monkeypatch):
+    from robothor.events import bus
+
+    heard = []
+    monkeypatch.setattr(bus, "publish", lambda **event: heard.append(event))
+    member, admin = ours.actor("member"), ours.actor("admin")
+    ref = lambda status: {"type": "task", "id": ours.tasks[status]}  # noqa: E731
+    run_action(member, "task.complete", ref("TODO"), {"note": "Sent"})
+    resolved = [e for e in heard if (e["stream"], e["event_type"]) == ("crm", "task.resolved")]
+    assert [e["payload"]["task_id"] for e in resolved] == [ours.tasks["TODO"]]
+    with db_conn.cursor() as cur:
+        assert inbox(cur, ours.tenant) == set()
+        run_action(member, "task.update", ref("IN_PROGRESS"), {"status": "REVIEW"})
+        assert inbox(cur, ours.tenant) == {("review_requested", "main")}
+        # Finishing a task in review is approving it, by either button.
+        _, outcome = run_action(admin, "task.complete", ref("REVIEW"), {})
+        assert outcome.event == "task.approved"
+        assert ("review_approved", "helper") in inbox(cur, ours.tenant)
+
+
+def test_a_question_asked_while_a_task_is_being_finished_stays_open(ours, db_conn, monkeypatch):
+    from robothor.crm import dal
+
+    task, real = ours.tasks["TODO"], dal.update_task
+
+    def asks_meanwhile(*args, **kwargs):
+        saved = real(*args, **kwargs)
+        if kwargs.get("status") == "IN_PROGRESS":
+            with db_conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE crm_tasks SET status = 'REVIEW', requires_human = TRUE WHERE id = %s",
+                    (task,),
+                )
+        return saved
+
+    monkeypatch.setattr(dal, "update_task", asks_meanwhile)
+    with pytest.raises(ViewForbidden):
+        run_action(ours.actor("member"), "task.complete", {"type": "task", "id": task}, {})
+    assert rev_of(ours.actor("member"), "tasks", task)[1]["status"] == "REVIEW"
+
+
+@pytest.mark.parametrize(
+    ("name", "given"),
+    [
+        ("task.update", {"status": "TODO"}),
+        ("task.approve", {}),
+        ("task.reject", {"reason": "x"}),
+    ],
+)
+def test_without_a_rev_the_write_still_lands_only_on_what_was_checked(
+    ours, monkeypatch, name, given
+):
+    from robothor.views import actions
+
+    admin, task = ours.actor("admin"), {"type": "task", "id": ours.tasks["REVIEW"]}
+    real, first = actions._current, []
+
+    def older(*args):
+        row = real(*args)
+        if not first:
+            first.append(1)
+            row["rev"] -= 5  # what was checked is not what is there at the write
+        return row
+
+    monkeypatch.setattr(actions, "_current", older)
+    with pytest.raises(StaleRevision):
+        run_action(admin, name, task, given)
+    assert rev_of(admin, "tasks", task["id"])[1]["status"] == "REVIEW"
+
+
+def test_an_agent_without_a_schedule_has_its_runs_counted(ours, firms, db_conn):
+    with db_conn.cursor() as cur:
+        for tenant, status in (
+            (ours.tenant, "failed"), (ours.tenant, "completed"), (firms.theirs.tenant, "failed"),
+        ):  # fmt: skip
+            cur.execute(
+                "INSERT INTO agent_runs (id, tenant_id, agent_id, trigger_type, status, started_at) "
+                "VALUES (%s, %s, 'helper', 'hook', %s, now())",
+                (str(uuid.uuid4()), tenant, status),
+            )
+        cells = run_query(ours.actor("admin"), "agents", {}, AGENTS)["rows"][0]["cells"]
+    assert (cells["runs_7d"], cells["failures_7d"]) == (2, 1)
+
+
+def test_a_date_is_sent_in_utc_whatever_the_database_is_set_to(ours, db_conn):
+    who, task = ours.actor("member"), ours.tasks["TODO"]
+    run_action(who, "task.update", {"type": "task", "id": task}, {"due_at": "2030-01-31"})
+    with db_conn.cursor() as cur:
+        cur.execute("SET LOCAL TIME ZONE 'America/New_York'")
+    assert rev_of(who, "tasks", task)[1]["due_at"] == "2030-01-31T00:00:00+00:00"
+
+
 # ─── keeping views ───────────────────────────────────────────────────────
+
+
+def test_fixed_figures_are_not_shared(ours):
+    """They were read as one person; sharing would show them to every role."""
+    member = ours.actor("member")
+    spec = view()
+    spec["blocks"].append(
+        {"id": "m", "component": "render_metric_card", "props": {"title": "Cost", "value": 12}}
+    )
+    with pytest.raises(InvalidView, match="block m"):
+        store.create_view(member, spec, saved=True, visibility="shared")
+    kept = store.create_view(member, spec, saved=True)
+    with pytest.raises(InvalidView, match="block m"):
+        store.update_view(member, kept["id"], kept["rev"], visibility="shared")
+    noted = view()
+    noted["blocks"].append(
+        {"id": "t", "component": "render_markdown", "props": {"content": "Look here first"}}
+    )
+    shared = store.create_view(member, noted, saved=True, visibility="shared")
+    with pytest.raises(InvalidView, match="block m"):
+        store.update_view(member, shared["id"], shared["rev"], spec=spec)
 
 
 def test_a_draft_is_private_until_it_is_saved_and_shared(ours):
