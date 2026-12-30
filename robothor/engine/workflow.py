@@ -2103,6 +2103,15 @@ class WorkflowEngine:
     # ── Approval ───────────────────────────────────────────────────────
 
     async def resume_run(self, run_id: str) -> WorkflowRun | None:
+        """Acquire the execution lane before claiming a decided approval."""
+        # A stale sweep or direct request can name a finished run.
+        # Recheck after the lane opens before claiming its current step.
+        if await asyncio.to_thread(self._load_suspended_run, run_id) is None:
+            return None
+        async with run_slot(Lane.BACKGROUND):
+            return await self._resume_run_with_slot(run_id)
+
+    async def _resume_run_with_slot(self, run_id: str) -> WorkflowRun | None:
         """Re-enter a suspended run at the step that asked for approval.
 
         Returns None when the run is not resumable — already terminal, its
@@ -2124,6 +2133,16 @@ class WorkflowEngine:
             )
             return None
 
+        try:
+            claim = await asyncio.to_thread(self._claim_decided_run, run, resume_step_id)
+        except Exception as e:
+            logger.warning("Could not claim decided workflow %s: %s", run_id, type(e).__name__)
+            return None
+        if claim == "pending":
+            return run
+        if claim != "claimed":
+            return None
+
         logger.info(
             "Resuming workflow %s at step %s (run=%s)",
             _sanitize(run.workflow_id),
@@ -2142,10 +2161,9 @@ class WorkflowEngine:
             run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
-            async with run_slot(Lane.BACKGROUND):
-                with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
-                    async with asyncio.timeout(wf.timeout_seconds):
-                        await self._execute_steps(run, wf, start_step_id=resume_step_id)
+            with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
+                async with asyncio.timeout(wf.timeout_seconds):
+                    await self._execute_steps(run, wf, start_step_id=resume_step_id)
         except TimeoutError:
             run.status = RunStatus.TIMEOUT
             run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
@@ -2255,6 +2273,52 @@ class WorkflowEngine:
             for s in prior
         ]
         return run, resume_step_id
+
+    @staticmethod
+    def _claim_decided_run(run: WorkflowRun, step_id: str) -> str:
+        """Atomically claim a decided wait, or report a still-pending question."""
+        from robothor.db.connection import get_connection
+
+        expected_context = json.dumps(run.context, default=str)
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE workflow_runs AS r
+                   SET status = 'running', resume_claimed_at = NOW()
+                   WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s
+                     AND r.status = 'awaiting_approval'
+                     AND r.context = %s::jsonb
+                     AND r.context->>'_resume_step' = %s
+                     AND EXISTS (
+                       SELECT 1 FROM workflow_approvals AS a
+                       WHERE a.run_id = r.id AND a.tenant_id = r.tenant_id
+                         AND a.workflow_id = r.workflow_id AND a.step_id = %s
+                         AND a.status IN ('approved', 'rejected', 'expired')
+                     )
+                   RETURNING r.id""",
+                (run.id, run.tenant_id, run.workflow_id, expected_context, step_id, step_id),
+            )
+            if cur.fetchone():
+                conn.commit()
+                return "claimed"
+            cur.execute(
+                """SELECT r.status, r.context, a.status
+                   FROM workflow_runs AS r
+                   LEFT JOIN workflow_approvals AS a
+                     ON a.run_id = r.id AND a.tenant_id = r.tenant_id
+                    AND a.workflow_id = r.workflow_id AND a.step_id = %s
+                   WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s""",
+                (step_id, run.id, run.tenant_id, run.workflow_id),
+            )
+            row = cur.fetchone()
+        if (
+            row
+            and row[0] == RunStatus.AWAITING_APPROVAL.value
+            and row[1] == run.context
+            and row[2] == "pending"
+        ):
+            return "pending"
+        return "unavailable"
 
     async def _run_approval_step(
         self, step: WorkflowStepDef, run: WorkflowRun, result: WorkflowStepResult

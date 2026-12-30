@@ -181,9 +181,15 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
         result.status = next(answers)
 
     with patch("robothor.engine.workflow.WorkflowEngine._run_approval_step", ask):
+        b.engine._persist_step.return_value = None
         await b.publish(1)
         await vt.run_until()
-        [(suspended,)] = [call.args for call in b.engine._persist_run_end.call_args_list]
+        # The resume point is part of the waiting step transaction now.
+        [waiting] = b.engine._persist_step.call_args_list
+        suspended, step = waiting.args
+        assert step.status == WorkflowStepStatus.WAITING
+        assert waiting.kwargs["approval"][0].id == step.step_id
+        b.engine._persist_run_end.assert_not_called()
         assert suspended.status == RunStatus.AWAITING_APPROVAL
         stored = json.loads(json.dumps(suspended.context, default=str))
 
@@ -196,8 +202,12 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
             id=suspended.id, workflow_id=WF, status=suspended.status, context=stored
         )
         found = (loaded, stored["_resume_step"])
-        with patch.object(b.engine, "_load_suspended_run", return_value=found):
+        with (
+            patch.object(b.engine, "_load_suspended_run", return_value=found),
+            patch.object(b.engine, "_claim_decided_run", return_value="claimed") as claim,
+        ):
             finished = await b.engine.resume_run(suspended.id)
+        claim.assert_called_once_with(loaded, "ask")
 
     assert finished.status == RunStatus.COMPLETED, finished.error_message
     assert b.handled() == ["evt-0"]
@@ -213,8 +223,12 @@ async def test_a_run_suspended_by_an_earlier_release_goes_on(instance, vt):
         status=RunStatus.AWAITING_APPROVAL,
         context={"steps": {}, "event": {"id": "evt-0"}},
     )
-    with patch.object(b.engine, "_load_suspended_run", return_value=(before, "claim")):
+    with (
+        patch.object(b.engine, "_load_suspended_run", return_value=(before, "claim")),
+        patch.object(b.engine, "_claim_decided_run", return_value="claimed") as claim,
+    ):
         finished = await b.engine.resume_run(before.id)
+    claim.assert_called_once_with(before, "claim")
     assert finished.status == RunStatus.COMPLETED
     assert b.handled() == ["evt-0"]
 

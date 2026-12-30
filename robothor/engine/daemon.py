@@ -519,7 +519,10 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
                 "THEN 'Reaped: engine restarted while queued' "
                 "ELSE 'Reaped: engine restarted mid-run' END "
                 "WHERE tenant_id=%s AND ("
-                "(status='running' AND started_at < NOW() - INTERVAL '2 hours') "
+                # Keep the original start for elapsed time. A long wait for
+                # a decision must not age a fresh pickup past the cutoff.
+                "(status='running' AND started_at < NOW() - INTERVAL '2 hours' "
+                "AND (resume_claimed_at IS NULL OR resume_claimed_at < NOW() - INTERVAL '2 hours')) "
                 "OR (status='pending' AND started_at IS NULL "
                 "AND created_at < NOW() - INTERVAL '2 hours'))",
                 (tenant_id,),
