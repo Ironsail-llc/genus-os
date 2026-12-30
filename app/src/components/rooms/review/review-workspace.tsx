@@ -3,14 +3,21 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
+import { LayoutGrid, List, Search, X } from "lucide-react";
 
 import { ChatPanel } from "@/components/chat-panel";
+import { ReviewBoardPane } from "@/components/rooms/review/review-board-pane";
+import { ReviewBulkBar } from "@/components/rooms/review/review-bulk-bar";
+import { ReviewComparePane } from "@/components/rooms/review/review-compare-pane";
 import { ReviewItemPane } from "@/components/rooms/review/review-item-pane";
 import { ReviewListPane } from "@/components/rooms/review/review-list-pane";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { RoomRequestError } from "@/lib/rooms/api";
 import {
+  bulkDecideReviewItems,
   clearSuggestedReviewView,
   createReviewView,
   decideReviewItem,
@@ -35,6 +42,8 @@ export interface ReviewWorkspaceProps {
   currentUserId?: string;
 }
 
+type ViewMode = "list" | "board";
+
 const FALLBACK_SCHEMA: ReviewSchema = {
   item_kind: "generic.item",
   columns: [{ key: "score", label: "Score", type: "number", sortable: true, filterable: true }],
@@ -46,7 +55,8 @@ const FALLBACK_SCHEMA: ReviewSchema = {
 };
 
 /**
- * 3-pane Review List workspace: [List | Item Detail + Fixed Decisions | Docked Chat].
+ * 3-pane Review List workspace supporting List and Board views, bulk human
+ * decisions, and 2–3 item side-by-side comparison alongside docked Chat.
  */
 export function ReviewWorkspace({
   room,
@@ -65,12 +75,18 @@ export function ReviewWorkspace({
     return raw && typeof raw === "object" ? (raw as ReviewSchema) : FALLBACK_SCHEMA;
   }, [room.settings]);
 
+  const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [aiFilters, setAiFilters] = useState<ReviewFilter[] | null>(null);
   const [aiSort, setAiSort] = useState<ReviewSort[] | null>(null);
   const [aiLabel, setAiLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [boardDetailOpen, setBoardDetailOpen] = useState(false);
+  const [checkedIdList, setCheckedIdList] = useState<string[]>([]);
+  const [compareMode, setCompareMode] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkResultBanner, setBulkResultBanner] = useState<string | null>(null);
 
   const viewsKey = useMemo(() => ["rooms", room.id, "review-views"] as const, [room.id]);
   const viewsQuery = useQuery(
@@ -109,12 +125,24 @@ export function ReviewWorkspace({
   );
   const items = useMemo(() => itemsQuery.data ?? [], [itemsQuery.data]);
 
-  // Derive the active selection cleanly without cascading setState in an effect.
+  // Derive active selection and visible checked items cleanly without effects.
   const effectiveSelectedId = useMemo(() => {
     if (items.length === 0) return null;
     if (selectedItemId && items.some((i) => i.id === selectedItemId)) return selectedItemId;
     return items[0].id;
   }, [items, selectedItemId]);
+
+  const checkedIds = useMemo(() => {
+    const visible = new Set(items.map((i) => i.id));
+    return new Set(checkedIdList.filter((id) => visible.has(id)));
+  }, [checkedIdList, items]);
+
+  const checkedItems = useMemo(
+    () => items.filter((item) => checkedIds.has(item.id)),
+    [checkedIds, items],
+  );
+
+  const compareOpen = compareMode && checkedItems.length >= 2 && checkedItems.length <= 3;
 
   const detailKey = useMemo(
     () => ["rooms", room.id, "review-item", effectiveSelectedId] as const,
@@ -156,6 +184,26 @@ export function ReviewWorkspace({
     }
   });
 
+  const handleToggleCheck = useCallback((itemId: string) => {
+    setBulkResultBanner(null);
+    setCheckedIdList((prev) =>
+      prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId],
+    );
+  }, []);
+
+  const handleToggleCheckAll = useCallback((itemIds: string[], checked: boolean) => {
+    setBulkResultBanner(null);
+    setCheckedIdList((prev) => {
+      if (!checked) {
+        const drop = new Set(itemIds);
+        return prev.filter((id) => !drop.has(id));
+      }
+      const next = new Set(prev);
+      for (const id of itemIds) next.add(id);
+      return Array.from(next);
+    });
+  }, []);
+
   const handleDecide = useCallback(
     async (payload: DecidePayload) => {
       if (!effectiveSelectedId) return { ok: false, error: "No item selected." };
@@ -176,6 +224,45 @@ export function ReviewWorkspace({
       }
     },
     [client, detailKey, effectiveSelectedId, room.id],
+  );
+
+  const handleBulkDecide = useCallback(
+    async (actionId: string, reason: string) => {
+      if (!canDecide || checkedItems.length === 0) return;
+      setBulkBusy(true);
+      setBulkResultBanner(null);
+      try {
+        const result = await bulkDecideReviewItems(room.id, {
+          items: checkedItems.map((item) => ({ itemId: item.id, expectedRev: item.rev })),
+          actionId,
+          reason,
+        });
+        const decidedSet = new Set(result.decided.map((d) => d.itemId));
+        setCheckedIdList((prev) => prev.filter((id) => !decidedSet.has(id)));
+        const parts: string[] = [];
+        if (result.decided.length > 0) parts.push(`${result.decided.length} updated`);
+        if (result.conflicts.length > 0) {
+          parts.push(
+            `${result.conflicts.length} ${result.conflicts.length === 1 ? "conflict" : "conflicts"}`,
+          );
+        }
+        if (result.errors.length > 0) {
+          parts.push(`${result.errors.length} ${result.errors.length === 1 ? "error" : "errors"}`);
+        }
+        setBulkResultBanner(parts.join(" · ") || "No items updated");
+        void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+        if (effectiveSelectedId) void client.invalidateQueries({ queryKey: detailKey });
+      } catch (err) {
+        if (err instanceof RoomRequestError) {
+          setBulkResultBanner(err.serverMessage || err.message);
+        } else {
+          setBulkResultBanner("Bulk decision could not be recorded.");
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [canDecide, checkedItems, client, detailKey, effectiveSelectedId, room.id],
   );
 
   const handleSaveView = useCallback(
@@ -199,75 +286,304 @@ export function ReviewWorkspace({
     [client, effectiveFilters, effectiveSort, room.id, schema.columns, viewsKey],
   );
 
+  const handleOpenItemFromCompare = useCallback((itemId: string) => {
+    setSelectedItemId(itemId);
+    setCompareMode(false);
+    setBoardDetailOpen(true);
+  }, []);
+
+  const handleOpenItemFromBoard = useCallback((itemId: string) => {
+    setSelectedItemId(itemId);
+    setCompareMode(false);
+    setBoardDetailOpen(true);
+  }, []);
+
   const uiContext = useMemo(
     () => ({
       workspace_kind: "review",
+      view_mode: viewMode,
       selected_item_id: effectiveSelectedId,
       view_id: activeViewId,
       filters: effectiveFilters,
       sort: effectiveSort,
       search,
     }),
-    [activeViewId, effectiveFilters, effectiveSelectedId, effectiveSort, search],
+    [activeViewId, effectiveFilters, effectiveSelectedId, effectiveSort, search, viewMode],
   );
 
+  const activeItem = detailQuery.data?.item ?? items.find((i) => i.id === effectiveSelectedId) ?? null;
+  const activeLinkedAction = detailQuery.data?.linkedAction ?? null;
+
   return (
-    <div
-      className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[300px_1fr_360px]"
-      data-testid="review-workspace"
-    >
-      <ReviewListPane
-        schema={schema}
-        items={items}
-        views={views}
-        activeViewId={activeViewId}
-        selectedItemId={effectiveSelectedId}
-        search={search}
-        aiViewLabel={aiLabel}
-        onResetAiView={() => {
-          setAiFilters(null);
-          setAiSort(null);
-          setAiLabel(null);
-          setSearch("");
-          void clearSuggestedReviewView(room.id).catch(() => {});
-        }}
-        onSearchChange={setSearch}
-        onSelectView={(vid) => {
-          setActiveViewId(vid);
-          setAiFilters(null);
-          setAiSort(null);
-          setAiLabel(null);
-          void clearSuggestedReviewView(room.id).catch(() => {});
-        }}
-        onSelectItem={setSelectedItemId}
-        onSaveView={canDecide ? (name) => void handleSaveView(name) : undefined}
-      />
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="review-workspace">
+      <div
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-3 py-1.5"
+        data-testid="review-workspace-toolbar"
+      >
+        <div
+          className="inline-flex items-center rounded-md border border-border bg-background p-0.5"
+          role="group"
+          aria-label="Workspace view mode"
+        >
+          <button
+            type="button"
+            aria-pressed={viewMode === "list"}
+            data-testid="review-mode-list"
+            onClick={() => setViewMode("list")}
+            className={`inline-flex items-center gap-1 rounded-xs px-2 py-0.5 text-xs transition-colors ${
+              viewMode === "list"
+                ? "bg-primary text-primary-foreground font-medium"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <List className="size-3.5" aria-hidden />
+            List
+          </button>
+          <button
+            type="button"
+            aria-pressed={viewMode === "board"}
+            data-testid="review-mode-board"
+            onClick={() => setViewMode("board")}
+            className={`inline-flex items-center gap-1 rounded-xs px-2 py-0.5 text-xs transition-colors ${
+              viewMode === "board"
+                ? "bg-primary text-primary-foreground font-medium"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <LayoutGrid className="size-3.5" aria-hidden />
+            Board
+          </button>
+        </div>
 
-      <ReviewItemPane
-        schema={schema}
-        item={detailQuery.data?.item ?? items.find((i) => i.id === effectiveSelectedId) ?? null}
-        decisions={detailQuery.data?.decisions ?? []}
-        linkedAction={detailQuery.data?.linkedAction ?? null}
-        canDecide={canDecide}
-        onDecide={handleDecide}
-        onReload={() => {
-          void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
-          void client.invalidateQueries({ queryKey: detailKey });
-        }}
-      />
-
-      <div className="min-h-0 border-l border-border">
-        <ChatPanel
-          variant="dock"
-          room={{
-            id: room.id,
-            readOnly: !canPost,
-            ...(!canPost ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) } : {}),
-            refreshKey: chatRefresh,
-            uiContext,
-          }}
-        />
+        {viewMode === "board" && (
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveViewId(null);
+                  setAiFilters(null);
+                  setAiSort(null);
+                  setAiLabel(null);
+                  void clearSuggestedReviewView(room.id).catch(() => {});
+                }}
+                className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
+                  activeViewId === null
+                    ? "bg-primary/15 font-medium text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                }`}
+              >
+                All ({items.length})
+              </button>
+              {views.map((view) => (
+                <button
+                  key={view.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveViewId(view.id);
+                    setAiFilters(null);
+                    setAiSort(null);
+                    setAiLabel(null);
+                    void clearSuggestedReviewView(room.id).catch(() => {});
+                  }}
+                  className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
+                    activeViewId === view.id
+                      ? "bg-primary/15 font-medium text-primary"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                  }`}
+                >
+                  {view.name}
+                </button>
+              ))}
+            </div>
+            <div className="relative w-44">
+              <Search
+                className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted-foreground"
+                aria-hidden
+              />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter items…"
+                className="h-7 pl-7 text-xs"
+                data-testid="review-board-search"
+              />
+            </div>
+          </div>
+        )}
       </div>
+
+      {checkedItems.length > 0 ? (
+        <ReviewBulkBar
+          schema={schema}
+          selectedItems={checkedItems}
+          canDecide={canDecide}
+          busy={bulkBusy}
+          resultBanner={bulkResultBanner}
+          compareOpen={compareOpen}
+          onClear={() => {
+            setCheckedIdList([]);
+            setCompareMode(false);
+          }}
+          onCompare={() => setCompareMode((prev) => !prev)}
+          onBulkDecide={handleBulkDecide}
+        />
+      ) : bulkResultBanner ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-primary/5 px-3 py-1.5 text-xs text-foreground"
+          data-testid="review-bulk-result"
+        >
+          <span>{bulkResultBanner}</span>
+          <Button size="xs" variant="ghost" onClick={() => setBulkResultBanner(null)}>
+            <X className="size-3" aria-hidden />
+          </Button>
+        </div>
+      ) : null}
+
+      {viewMode === "list" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[300px_1fr_360px]">
+          <ReviewListPane
+            schema={schema}
+            items={items}
+            views={views}
+            activeViewId={activeViewId}
+            selectedItemId={effectiveSelectedId}
+            search={search}
+            aiViewLabel={aiLabel}
+            checkedIds={checkedIds}
+            onToggleCheck={handleToggleCheck}
+            onToggleCheckAll={handleToggleCheckAll}
+            onResetAiView={() => {
+              setAiFilters(null);
+              setAiSort(null);
+              setAiLabel(null);
+              setSearch("");
+            }}
+            onSearchChange={setSearch}
+            onSelectView={(vid) => {
+              setActiveViewId(vid);
+              setAiFilters(null);
+              setAiSort(null);
+              setAiLabel(null);
+            }}
+            onSelectItem={(id) => {
+              setSelectedItemId(id);
+              setCompareMode(false);
+            }}
+            onSaveView={canDecide ? (name) => void handleSaveView(name) : undefined}
+          />
+
+          {compareOpen ? (
+            <ReviewComparePane
+              schema={schema}
+              items={checkedItems}
+              onOpenItem={handleOpenItemFromCompare}
+              onClose={() => setCompareMode(false)}
+            />
+          ) : (
+            <ReviewItemPane
+              schema={schema}
+              item={activeItem}
+              decisions={detailQuery.data?.decisions ?? []}
+              linkedAction={activeLinkedAction}
+              canDecide={canDecide}
+              onDecide={handleDecide}
+              onReload={() => {
+                void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+                void client.invalidateQueries({ queryKey: detailKey });
+              }}
+            />
+          )}
+
+          <div className="min-h-0 border-l border-border">
+            <ChatPanel
+              variant="dock"
+              room={{
+                id: room.id,
+                readOnly: !canPost,
+                ...(!canPost
+                  ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) }
+                  : {}),
+                refreshKey: chatRefresh,
+                uiContext,
+              }}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_360px]">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {compareOpen ? (
+              <ReviewComparePane
+                schema={schema}
+                items={checkedItems}
+                onOpenItem={handleOpenItemFromCompare}
+                onClose={() => setCompareMode(false)}
+              />
+            ) : (
+              <div
+                className={`grid min-h-0 flex-1 ${
+                  boardDetailOpen && activeItem ? "grid-cols-1 xl:grid-cols-[1fr_420px]" : "grid-cols-1"
+                }`}
+              >
+                <ReviewBoardPane
+                  schema={schema}
+                  items={items}
+                  selectedItemId={boardDetailOpen ? effectiveSelectedId : null}
+                  checkedIds={checkedIds}
+                  onSelectItem={handleOpenItemFromBoard}
+                  onToggleCheck={handleToggleCheck}
+                />
+                {boardDetailOpen && activeItem && (
+                  <div className="flex min-h-0 flex-col border-l border-border">
+                    <div className="flex shrink-0 items-center justify-between border-b border-border bg-card/40 px-3 py-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Item detail</span>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        data-testid="review-board-detail-close"
+                        onClick={() => setBoardDetailOpen(false)}
+                      >
+                        <X className="mr-1 size-3" aria-hidden />
+                        Close
+                      </Button>
+                    </div>
+                    <div className="min-h-0 flex-1">
+                      <ReviewItemPane
+                        schema={schema}
+                        item={activeItem}
+                        decisions={detailQuery.data?.decisions ?? []}
+                        linkedAction={activeLinkedAction}
+                        canDecide={canDecide}
+                        onDecide={handleDecide}
+                        onReload={() => {
+                          void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+                          void client.invalidateQueries({ queryKey: detailKey });
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="min-h-0 border-l border-border">
+            <ChatPanel
+              variant="dock"
+              room={{
+                id: room.id,
+                readOnly: !canPost,
+                ...(!canPost
+                  ? { readOnlyReason: archived ? ("archived" as const) : ("viewer" as const) }
+                  : {}),
+                refreshKey: chatRefresh,
+                uiContext,
+              }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
