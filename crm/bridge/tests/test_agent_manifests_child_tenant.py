@@ -22,6 +22,15 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+@pytest.fixture(autouse=True)
+def _active_child_and_acting_editors(monkeypatch, active_teaching_account):
+    """Default active acting role for child-tenant builder tests; individual tests may override."""
+    from robothor.auth import acting
+
+    monkeypatch.setattr(acting, "acting_role", lambda _user, _home, _tenant: "admin")
+
+
 KEY = "test-signing-key-at-least-32-bytes-long-xyz"
 ROOT = "acme-parent"
 CHILD = "acme-child-a"

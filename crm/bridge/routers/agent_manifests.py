@@ -59,7 +59,7 @@ from robothor.engine.manifest_store import (
 )
 from routers._audit import audited
 from routers._engine_client import engine_request
-from routers._operator import require_tenant_admin
+from routers._operator import check_editor_assignment, require_tenant_admin
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +192,7 @@ async def reconcile_engine_schedules() -> dict[str, Any]:
 async def list_manifests(request: Request) -> dict[str, Any]:
     """Every agent the ACTING tenant has, including the ones that will not load."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     result: dict[str, Any] = await _forward(request, "GET", _ENGINE)
     return result
 
@@ -200,6 +201,7 @@ async def list_manifests(request: Request) -> dict[str, Any]:
 async def get_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """One agent: its document, its raw YAML, its instructions, its verdict."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     result: dict[str, Any] = await _forward(request, "GET", _engine_path(_safe_id(agent_id)))
     return result
 
@@ -208,6 +210,7 @@ async def get_manifest(agent_id: str, request: Request) -> dict[str, Any]:
 async def validate_manifest(body: ValidateRequest, request: Request) -> dict[str, Any]:
     """Always 200 when the engine answers. The verdict is the payload."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     result: dict[str, Any] = await _forward(
         request, "POST", f"{_ENGINE}/validate", body.model_dump()
     )
@@ -218,6 +221,7 @@ async def validate_manifest(body: ValidateRequest, request: Request) -> dict[str
 async def create_manifest(body: CreateRequest, request: Request) -> dict[str, Any]:
     """Scaffold an agent, validate it, write it, and make it fire — in the engine."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     # The id the engine will derive, for an audit event whose answer is lost.
     # An id the engine would refuse is not a slug, so it is not the action.
     try:
@@ -235,6 +239,7 @@ async def create_manifest(body: CreateRequest, request: Request) -> dict[str, An
 async def patch_manifest(agent_id: str, body: PatchRequest, request: Request) -> dict[str, Any]:
     """Edit the paths the form owns, and nothing else."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = _safe_id(agent_id)
     changes = body.owned_paths()
     result = await _forward_edit(request, agent_id, changes, "PATCH", "", body.model_dump())
@@ -245,6 +250,7 @@ async def patch_manifest(agent_id: str, body: PatchRequest, request: Request) ->
 async def enable_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """Put the agent back on its schedule. Never a no-op."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = _safe_id(agent_id)
     changes = {"schedule.enabled": True}
     result = await _forward_edit(request, agent_id, changes, "POST", "enable")
@@ -255,6 +261,7 @@ async def enable_manifest(agent_id: str, request: Request) -> dict[str, Any]:
 async def disable_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """Silence the agent without retiring it — cron, heartbeat and worker."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = _safe_id(agent_id)
     changes = {"schedule.enabled": False}
     result = await _forward_edit(request, agent_id, changes, "POST", "disable")
@@ -300,6 +307,7 @@ def _audited_edit(
 async def retire_manifest(agent_id: str, body: DeleteRequest, request: Request) -> dict[str, Any]:
     """Move the manifest to ``retired/``; the confirmation is the id, typed."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = _safe_id(agent_id)
     event = "helm.agent_manifest.retire"
     path = _engine_path(agent_id)
@@ -312,6 +320,7 @@ async def retire_manifest(agent_id: str, body: DeleteRequest, request: Request) 
 async def run_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """Fire the agent once, now. The engine owns the runner."""
     require_tenant_admin(request)
+    await check_editor_assignment(request)
     agent_id = _safe_id(agent_id)
     path = f"{_ENGINE}/{quote(agent_id, safe='')}/run"
     status, body = await engine_request("POST", path, tenant=get_tenant_id(request))

@@ -20,6 +20,8 @@ from robothor.auth import accounts, acting
 from robothor.auth.deps import AuthContext
 
 PROMPT = "/api/agent-manifests/demo-agent/operator-instructions"
+MANIFESTS = "/api/agent-manifests"
+MANIFEST = MANIFESTS + "/demo-agent"
 SKILLS = "/api/agent-manifests/demo-agent/skills"
 SKILL = SKILLS + "/guide"
 BOOK = "/api/knowledge"
@@ -50,6 +52,15 @@ ACTIONS = [
     ("POST", MEMORY + "/1/forget/preview", None),
     ("POST", MEMORY + "/1/forget", {"reason": "Obsolete fact"}),
     ("PATCH", MEMORY + "/1", {"fact_text": "Updated fact", "reason": "Correction"}),
+    ("GET", MANIFESTS, None),
+    ("GET", MANIFEST, None),
+    ("POST", MANIFESTS + "/validate", {"yaml": "id: demo-agent\nname: Demo\n"}),
+    ("POST", MANIFESTS, {"name": "Demo", "instructions": "Prompt"}),
+    ("PATCH", MANIFEST, {"name": "Demo"}),
+    ("POST", MANIFEST + "/enable", None),
+    ("POST", MANIFEST + "/disable", None),
+    ("DELETE", MANIFEST, {"confirm_id": "demo-agent"}),
+    ("POST", MANIFEST + "/run", None),
 ]
 
 
@@ -83,10 +94,9 @@ def editor(monkeypatch, request):
     monkeypatch.setattr(memory_facts, "get_connection", _no_memory_db)
     for module in (agent_manifests, agent_skills, team_knowledge):
         monkeypatch.setattr(module, "engine_request", engine)
-    for module in (agent_operator_instructions, agent_skills, team_knowledge, memory_facts):
+    for module in (agent_manifests, agent_operator_instructions, agent_skills, team_knowledge, memory_facts):
         app.include_router(module.router)
         monkeypatch.setattr(module, "audited", lambda *_a, **_kw: None)
-    monkeypatch.setattr(agent_manifests, "audited", lambda *_a, **_kw: None)
     return TestClient(app), assignment, engine, lookups
 
 
