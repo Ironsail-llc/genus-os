@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS team_knowledge_items (
     source TEXT NOT NULL CHECK (source IN ('knowledge_page', 'chat')),
     search_tsv tsvector GENERATED ALWAYS AS
         (to_tsvector('english', title || ' ' || body)) STORED,
+    embedding vector(1024),
     PRIMARY KEY (tenant_id, id)
 );
 
@@ -35,6 +36,10 @@ CREATE TABLE IF NOT EXISTS team_knowledge_versions (
 CREATE INDEX IF NOT EXISTS idx_team_knowledge_search
     ON team_knowledge_items USING GIN (search_tsv)
     WHERE NOT removed AND NOT staff_only;
+
+CREATE INDEX IF NOT EXISTS idx_team_knowledge_embedding
+    ON team_knowledge_items USING hnsw (embedding vector_cosine_ops)
+    WHERE NOT removed AND NOT staff_only AND embedding IS NOT NULL;
 
 ALTER TABLE team_knowledge_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE team_knowledge_items FORCE ROW LEVEL SECURITY;

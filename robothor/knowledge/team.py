@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from typing import Any
 
@@ -9,10 +11,46 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from robothor.db.connection import get_connection, tenant_scope
+from robothor.llm import ollama as llm_client
+from robothor.memory.fusion import rrf_fuse
+
+logger = logging.getLogger(__name__)
 
 _MAX_VERSION = 2**53 - 1
 _ITEM_COLUMNS = "id, version, title, body, staff_only, removed, updated_by, updated_at, source"
 _WRITES = frozenset({"create", "update", "remove", "restore"})
+_EMBED_TIMEOUT_S = 5.0
+_MIN_VECTOR_SIMILARITY = 0.45
+
+
+def _embed_text(text: str) -> list[float] | None:
+    """Best-effort 1024-dim embedding for hybrid recall; degrades cleanly to None."""
+    clean = text.strip()
+    if not clean:
+        return None
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return None
+    try:
+        vec = asyncio.run(
+            asyncio.wait_for(
+                llm_client.get_embedding_async(clean, max_retries=1),
+                timeout=_EMBED_TIMEOUT_S,
+            )
+        )
+        return list(vec) if vec else None
+    except Exception as exc:  # noqa: BLE001 -- degrade to keyword search on any provider error
+        logger.debug("team knowledge embedding unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _embedding_literal(vector: list[float] | None) -> str | None:
+    if not vector:
+        return None
+    return "[" + ",".join(str(float(x)) for x in vector) + "]"
 
 
 def _result(status: int, **body: Any) -> dict[str, Any]:
@@ -80,7 +118,13 @@ def _save_version(cur: Any, tenant_id: str, row: dict[str, Any], reason: str) ->
 
 
 def _write(
-    cur: Any, tenant_id: str, actor: str, action: str, params: dict[str, Any]
+    cur: Any,
+    tenant_id: str,
+    actor: str,
+    action: str,
+    params: dict[str, Any],
+    *,
+    embedding: str | None = None,
 ) -> dict[str, Any]:
     reason = _text(params.get("reason"), 200)
     source = _source(params)
@@ -95,10 +139,11 @@ def _write(
     if action == "create":
         cur.execute(
             "INSERT INTO team_knowledge_items "
-            "(tenant_id, id, version, title, body, staff_only, removed, updated_by, source) "
-            "VALUES (%s, %s, 1, %s, %s, %s, false, %s, %s) "
+            "(tenant_id, id, version, title, body, staff_only, removed, updated_by, source, "
+            "embedding) "
+            "VALUES (%s, %s, 1, %s, %s, %s, false, %s, %s, %s::vector) "
             f"RETURNING {_ITEM_COLUMNS}",  # noqa: S608 -- fixed column list
-            (tenant_id, str(uuid.uuid4()), title, body, staff_only, actor, source),
+            (tenant_id, str(uuid.uuid4()), title, body, staff_only, actor, source, embedding),
         )
         saved = dict(cur.fetchone())
         _save_version(cur, tenant_id, saved, reason)
@@ -122,6 +167,7 @@ def _write(
         if current["removed"]:
             return _result(409, detail="Restore this entry before editing it.")
         removed = False
+        next_embedding = embedding
     elif action == "remove":
         if current["removed"]:
             return _result(409, detail="Entry is already removed.")
@@ -131,6 +177,7 @@ def _write(
             current["staff_only"],
             True,
         )
+        next_embedding = None
     else:
         old_version = _version(params.get("version"))
         if old_version is None:
@@ -149,12 +196,25 @@ def _write(
             historic["staff_only"],
             False,
         )
+        next_embedding = None
     cur.execute(
         "UPDATE team_knowledge_items SET version = version + 1, title = %s, body = %s, "
-        "staff_only = %s, removed = %s, updated_by = %s, updated_at = NOW(), source = %s "
+        "staff_only = %s, removed = %s, updated_by = %s, updated_at = NOW(), source = %s, "
+        "embedding = %s::vector "
         "WHERE tenant_id = %s AND id = %s AND version = %s "
         f"RETURNING {_ITEM_COLUMNS}",  # noqa: S608 -- fixed column list
-        (title, body, staff_only, removed, actor, source, tenant_id, entry_id, expected),
+        (
+            title,
+            body,
+            staff_only,
+            removed,
+            actor,
+            source,
+            next_embedding,
+            tenant_id,
+            entry_id,
+            expected,
+        ),
     )
     saved = cur.fetchone()
     if saved is None:
@@ -252,6 +312,20 @@ def team_knowledge(
 
         if benchmark_write_refused(tenant_id, what="team_knowledge"):
             return _result(403, detail="Knowledge writes are unavailable.")
+    embedding_lit: str | None = None
+    if action in {"create", "update"}:
+        title = _text(params.get("title"), 80)
+        body = _text(params.get("body"), 3000)
+        staff_only = params.get("staff_only")
+        if (
+            title is not None
+            and body is not None
+            and type(staff_only) is bool
+            and not staff_only
+            and _text(params.get("reason"), 200) is not None
+            and _source(params) is not None
+        ):
+            embedding_lit = _embedding_literal(_embed_text(f"{title}\n\n{body}"))
     try:
         with tenant_scope(tenant_id), get_connection() as conn:
             cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -259,14 +333,45 @@ def team_knowledge(
             if cur.fetchone() is None:
                 return _result(403, detail="Unknown workspace.")
             if action in _WRITES:
-                return _write(cur, tenant_id, actor.strip(), action, params)
-            return _read(cur, tenant_id, action, params)
+                response = _write(
+                    cur, tenant_id, actor.strip(), action, params, embedding=embedding_lit
+                )
+            else:
+                return _read(cur, tenant_id, action, params)
     except psycopg2.Error:
         return _result(503, detail="Knowledge store is unavailable.")
 
+    if action == "restore" and response.get("status") == 200:
+        restored = (response.get("body") or {}).get("item")
+        if isinstance(restored, dict) and not restored.get("staff_only"):
+            restored_vec = _embedding_literal(
+                _embed_text(f"{restored['title']}\n\n{restored['body']}")
+            )
+            if restored_vec is not None:
+                try:
+                    with tenant_scope(tenant_id), get_connection() as conn:
+                        cur = conn.cursor()
+                        cur.execute(
+                            "UPDATE team_knowledge_items SET embedding = %s::vector "
+                            "WHERE tenant_id = %s AND id = %s AND version = %s AND NOT removed",
+                            (restored_vec, tenant_id, restored["id"], restored["version"]),
+                        )
+                except psycopg2.Error:
+                    logger.debug("team knowledge restore embedding backfill skipped")
+    return response
+
+
+def _format_hit(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "version": int(row["version"]),
+        "title": row["title"],
+        "body": row["body"],
+    }
+
 
 def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list[dict[str, Any]]:
-    """Bounded shared recall from current, nonremoved teaching only."""
+    """Bounded shared recall from current, nonremoved teaching using hybrid FTS + vector search."""
     if (
         not isinstance(tenant_id, str)
         or not tenant_id
@@ -275,10 +380,13 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
     ):
         return []
     count = max(1, min(limit, 10)) if type(limit) is int else 3
+    fetch_limit = max(count * 3, 10)
+    query_vec = _embedding_literal(_embed_text(query[:500]))
+
     with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        # Prefer a named document. Conversational wording may include
-        # extra terms, but one shared noun is too little for this fallback.
+        # Prefer a named document. Conversational wording may reorder its
+        # words, but never guess between multiple visible title matches.
         cur.execute(
             """
             WITH q AS (
@@ -291,19 +399,51 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
             WHERE k.tenant_id = %(tenant)s AND NOT k.removed AND NOT k.staff_only
               AND (k.search_tsv @@ q.terms OR
                    (length(to_tsvector('english', k.title)) >= 2
-                    AND q.words @@ phraseto_tsquery('english', k.title)))
+                    AND (q.words @@ phraseto_tsquery('english', k.title)
+                         OR (q.words @@ plainto_tsquery('english', k.title)
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM team_knowledge_items other
+                                 WHERE other.tenant_id = k.tenant_id AND other.id <> k.id
+                                   AND NOT other.removed AND NOT other.staff_only
+                                   AND length(to_tsvector('english', other.title)) >= 2
+                                   AND q.words @@ plainto_tsquery('english', other.title)
+                             )))))
             ORDER BY (q.words @@ phraseto_tsquery('english', k.title)) DESC,
                      ts_rank_cd(k.search_tsv, q.terms) DESC, k.updated_at DESC, k.id
             LIMIT %(limit)s
             """,
-            {"text": query[:200], "tenant": tenant_id, "limit": count},
+            {"text": query[:200], "tenant": tenant_id, "limit": fetch_limit},
         )
-        return [
-            {
-                "id": str(row["id"]),
-                "version": int(row["version"]),
-                "title": row["title"],
-                "body": row["body"],
-            }
-            for row in cur.fetchall()
-        ]
+        keyword_hits = [_format_hit(row) for row in cur.fetchall()]
+
+        vector_hits: list[dict[str, Any]] = []
+        if query_vec is not None:
+            cur.execute(
+                """
+                SELECT k.id, k.version, k.title, k.body,
+                       1 - (k.embedding <=> %(vec)s::vector) AS similarity
+                FROM team_knowledge_items k
+                JOIN crm_tenants t ON t.id = k.tenant_id AND t.active
+                WHERE k.tenant_id = %(tenant)s
+                  AND NOT k.removed
+                  AND NOT k.staff_only
+                  AND k.embedding IS NOT NULL
+                  AND 1 - (k.embedding <=> %(vec)s::vector) >= %(min_sim)s
+                ORDER BY k.embedding <=> %(vec)s::vector, k.updated_at DESC, k.id
+                LIMIT %(limit)s
+                """,
+                {
+                    "vec": query_vec,
+                    "tenant": tenant_id,
+                    "min_sim": _MIN_VECTOR_SIMILARITY,
+                    "limit": fetch_limit,
+                },
+            )
+            vector_hits = [_format_hit(row) for row in cur.fetchall()]
+
+    if not vector_hits:
+        return keyword_hits[:count]
+    if not keyword_hits:
+        return vector_hits[:count]
+    fused = rrf_fuse([keyword_hits, vector_hits], key=lambda row: row["id"])
+    return [_format_hit(row) for row in fused[:count]]
