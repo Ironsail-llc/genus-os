@@ -40,13 +40,14 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
+from robothor.memory.confirmed import is_retirement_protected
 from robothor.memory.drift import (
     audit_snapshot,
     compute_fact_hash,
     evaluate_drift,
 )
 from robothor.memory.importance import edit_assignments
-from robothor.memory.recall import Candidate, apply_reserved, fuse, relevance_from_rank
+from robothor.memory.recall import Candidate, apply_reserved, fuse, graph_only, relevance_from_rank
 from robothor.memory.vector_tuning import apply_hnsw_session
 from robothor.memory.visibility import (
     fact_visibility_sql,
@@ -2197,11 +2198,160 @@ def _fill_from_pool(
 _CURRENT_HOPS = 3
 
 
+def _open_dispute_ids(row: dict[str, Any]) -> list[int]:
+    """Require an exact, unique list of positive integer IDs."""
+    metadata = row.get("metadata")
+    if not isinstance(metadata, dict) or metadata.get("forgotten") is not None:
+        return []
+    values = metadata.get("conflict_open")
+    if (
+        not isinstance(values, list)
+        or any(type(value) is not int or value <= 0 for value in values)
+        or len(values) != len(set(values))
+    ):
+        return []
+    return values
+
+
+def _current_dispute_row(row: dict[str, Any]) -> bool:
+    return bool(
+        row.get("is_active")
+        and row.get("superseded_by") is None
+        and row.get("valid_to") is None
+        and row.get("valid_now")
+        and not (row.get("metadata") or {}).get("forgotten")
+    )
+
+
+def _dispute_source(row: dict[str, Any]) -> str | None:
+    metadata = row.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    if is_retirement_protected(row):
+        return "staff" if metadata.get("operator_confirmed") is not None else "personal"
+    if row.get("source_type") == "conversation" and metadata.get("extraction") == "conversation":
+        return "extraction"
+    return None
+
+
+async def _place_missing_corrections(
+    result: list[dict[str, Any]],
+    live: dict[int, dict[str, Any]],
+    pool: list[dict[str, Any]],
+    query: str,
+    tenant: str,
+    limit: int,
+    excluded: set[tuple[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replace a matched extraction with its current reciprocal human correction."""
+    matches: dict[int, dict[str, Any]] = {}
+    present_rows = {row["id"]: row for row in result if row.get("kind", "fact") == "fact"}
+    pool_rows = {row["id"]: row for row in pool if row.get("kind", "fact") == "fact"}
+    positions = {
+        row["id"]: index for index, row in enumerate(result) if row.get("kind", "fact") == "fact"
+    }
+    for row in result:
+        if row.get("kind", "fact") != "fact" or graph_only(row):
+            continue
+        old = live.get(row.get("id"))
+        if old is not None and _current_dispute_row(old):
+            source = _dispute_source(old)
+            links = _open_dispute_ids(old)
+            if source in {"staff", "personal"} and len(links) == 1:
+                passive = live.get(links[0])
+                if (
+                    passive is not None
+                    and _current_dispute_row(passive)
+                    and _dispute_source(passive) == "extraction"
+                    and _open_dispute_ids(passive) == [old["id"]]
+                    and (old.get("scope_kind"), old.get("scope_id"))
+                    == (passive.get("scope_kind"), passive.get("scope_id"))
+                ):
+                    row["conflict_open"] = True
+                    row["conflict_with"] = passive["id"]
+                    row["dispute_source"] = source
+        if old is None or not _current_dispute_row(old) or _dispute_source(old) != "extraction":
+            continue
+        links = _open_dispute_ids(old)
+        if len(links) != 1:
+            continue
+        new = live.get(links[0])
+        if (
+            new is None
+            or not _current_dispute_row(new)
+            or _dispute_source(new) not in {"staff", "personal"}
+            or _open_dispute_ids(new) != [old["id"]]
+            or (old.get("scope_kind"), old.get("scope_id"))
+            != (new.get("scope_kind"), new.get("scope_id"))
+            or ("fact", new["id"]) in excluded
+            or graph_only(present_rows.get(new["id"], pool_rows.get(new["id"], {})))
+        ):
+            continue
+        matches[old["id"]] = new
+    if not matches:
+        return result
+    missing = [row for row in matches.values() if row["id"] not in present_rows]
+    if missing:
+        projected = [dict(row, kind="fact") for row in missing]
+        excluded |= await _confusable_tail(query, tenant, result, projected, limit)
+    matches = {
+        old_id: row for old_id, row in matches.items() if ("fact", row["id"]) not in excluded
+    }
+    if not matches:
+        return result
+    moved = {
+        correction["id"]
+        for old_id, correction in matches.items()
+        if positions.get(correction["id"], len(result)) > positions[old_id]
+    }
+    room = max(0, limit - len(result))
+    out: list[dict[str, Any]] = []
+    for index, row in enumerate(result):
+        if row.get("kind", "fact") == "fact" and row.get("id") in moved:
+            continue
+        correction = matches.get(row.get("id")) if row.get("kind", "fact") == "fact" else None
+        if correction is not None:
+            original = present_rows.get(correction["id"])
+            present = original is not None
+            if present:
+                original["conflict_open"] = True
+                original["conflict_with"] = row["id"]
+                original["dispute_source"] = _dispute_source(correction)
+            replacement = dict(original or pool_rows.get(correction["id"]) or correction)
+            for field in ("is_active", "valid_now", "valid_to", "scope_kind", "scope_id"):
+                replacement.pop(field, None)
+            replacement["kind"] = "fact"
+            if "relevance" not in replacement:
+                replacement["relevance"] = relevance_from_rank(index)
+            if row.get("budget_tail") and not present:
+                replacement["budget_tail"] = True
+            replacement["conflict_open"] = True
+            replacement["conflict_with"] = row["id"]
+            replacement["dispute_source"] = _dispute_source(correction)
+            row["conflict_open"] = True
+            row["conflict_with"] = correction["id"]
+            row["dispute_source"] = "extraction"
+            if not present or correction["id"] in moved:
+                out.append(replacement)
+            if present or room:
+                out.append(row)
+                if not present:
+                    room -= 1
+        else:
+            out.append(row)
+    return out
+
+
 async def _with_earlier_values(
     result: list[dict[str, Any]],
     tenant: str,
     scope_clause: str,
     scope_params: tuple[Any, ...],
+    *,
+    query: str | None = None,
+    limit: int = 0,
+    excluded: set[tuple[str, Any]] | None = None,
+    pool: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Recall rows with each changed value's earlier row after its current one.
 
@@ -2224,11 +2374,9 @@ async def _with_earlier_values(
     missing = {int(r["id"]): int(r["superseded_by"]) for r in closed}
     missing = {k: v for k, v in missing.items() if v not in present}
     disputed = {
-        int(r["id"]): [int(o) for o in (r.get("metadata") or {}).get("conflict_open", [])]
+        int(r["id"]): links
         for r in facts
-        if r.get("superseded_by") is None
-        and isinstance(r.get("metadata"), dict)
-        and r["metadata"].get("conflict_open")
+        if r.get("superseded_by") is None and (links := _open_dispute_ids(r))
     }
     if not wanted and not closed and not disputed:
         return result
@@ -2240,6 +2388,7 @@ async def _with_earlier_values(
         "AND COALESCE(metadata->'forgotten', 'null'::jsonb) = 'null'::jsonb"
     )
     closed_ids = [int(r["id"]) for r in closed]
+    live: dict[int, dict[str, Any]] = {}
 
     def _fetch() -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
         with get_connection() as conn:
@@ -2257,14 +2406,28 @@ async def _with_earlier_values(
             if wanted:
                 cur.execute(sql, (tenant, wanted, *scope_params))
                 old_rows = [dict(r) for r in cur.fetchall() if r["superseded_by"] is not None]
-            rivals = sorted({o for others in disputed.values() for o in others})
+            rivals = sorted({o for others in disputed.values() for o in others} | set(disputed))
             if rivals:
                 # Which of the other sides of an open conflict are still current
                 # and visible to this reader.
-                cur.execute(sql, (tenant, rivals, *scope_params))
-                live = {int(r["id"]) for r in cur.fetchall() if r["is_active"]}
+                cur.execute(
+                    sql.replace(
+                        "valid_to, is_active FROM",
+                        "valid_to, is_active, valid_from IS NULL OR valid_from <= now() "
+                        "AS valid_now, scope_kind, scope_id FROM",
+                    ),
+                    (tenant, rivals, *scope_params),
+                )
+                live.update((int(r["id"]), dict(r)) for r in cur.fetchall())
                 for r in facts:
-                    others = [o for o in disputed.get(int(r["id"]), []) if o in live]
+                    marked = live.get(int(r["id"]))
+                    if marked is None or not _current_dispute_row(marked):
+                        continue
+                    others = [
+                        o
+                        for o in disputed.get(int(r["id"]), [])
+                        if o in live and _current_dispute_row(live[o])
+                    ]
                     if others:
                         r["conflict_open"] = True
                         r["conflict_with"] = others[0]
@@ -2292,6 +2455,10 @@ async def _with_earlier_values(
     except Exception as e:  # noqa: BLE001 - the ranked rows still return
         logger.warning("search_facts: earlier values not read: %s: %s", type(e).__name__, e)
         return result
+    if query is not None and live:
+        result = await _place_missing_corrections(
+            result, live, pool or [], query, tenant, limit, excluded or set()
+        )
     by_id = {r.get("id"): r for r in result}
     earlier: dict[int, list[dict[str, Any]]] = {}
     for row in old_rows:
@@ -2593,7 +2760,18 @@ async def search_facts(
             _assign_relevance([r])
     # A changed value: the current row first, the one it replaced after it,
     # labelled; a closed row never outranks its current one.
-    result = await _with_earlier_values(result, _tenant, scope_clause, scope_params)
+    result = await _with_earlier_values(
+        result,
+        _tenant,
+        scope_clause,
+        scope_params,
+        query=query
+        if active_only and not admin_erasure_view and not asks_about_a_past_time(query)
+        else None,
+        limit=limit,
+        excluded=confusable,
+        pool=pool,
+    )
     if degraded is not None:
         for r in result:
             r["degraded"] = degraded

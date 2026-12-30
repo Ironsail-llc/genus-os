@@ -168,11 +168,25 @@ def pack_within(
     return [item for _, item in kept]
 
 
+_DISPUTE_LABELS = {
+    "staff": "Staff confirmed",
+    "personal": "Personal correction",
+    "extraction": "Chat extraction",
+}
+
+
+def _dispute_prefix(row: Mapping[str, Any]) -> str:
+    if not row.get("conflict_open") or row.get("superseded"):
+        return ""
+    label = _DISPUTE_LABELS.get(row.get("dispute_source", ""))
+    return "Conflicting value, unresolved: " + (f"{label} — " if label else "")
+
+
 def row_chars(row: Mapping[str, Any]) -> int:
     """Characters of a recall row's text, as the context counts them: with the
     day a conversation row was said (:func:`said_label`)."""
     text = row.get("fact_text") or row.get("insight_text") or row.get("text") or ""
-    return len(said_label(row)) + len(text)
+    return len(_dispute_prefix(row)) + len(said_label(row)) + len(text)
 
 
 def _day(value: Any) -> str | None:
@@ -220,7 +234,7 @@ def truncate_row(row: dict[str, Any], limit: int) -> dict[str, Any]:
     """A copy of ``row`` cut to ``limit`` characters as the context counts
     them (:func:`row_chars`, the said-day label included), marked."""
     out = dict(row)
-    room = max(0, limit - len(said_label(row)))
+    room = max(0, limit - len(said_label(row)) - len(_dispute_prefix(row)))
     for key in ("fact_text", "insight_text", "text"):
         if out.get(key):
             out[key] = truncate_text(str(out[key]), room)
@@ -296,6 +310,34 @@ def superseded_restatements(rows: Sequence[dict[str, Any]]) -> set[tuple[Any, An
     }
 
 
+def _corrections_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A later recency sort must not reverse a verified dispute pair."""
+    edits = {
+        r["id"]: i for i, r in enumerate(rows) if r.get("dispute_source") in ("staff", "personal")
+    }
+    if not edits:
+        return rows
+    ordered = list(rows)
+    for i, row in enumerate(rows):
+        if row.get("dispute_source") == "extraction":
+            other = edits.get(row.get("conflict_with"))
+            if other is not None and i < other:
+                ordered[i], ordered[other] = rows[other], row
+    return ordered
+
+
+def _without_support(rows: Sequence[dict[str, Any]]) -> set[tuple[Any, Any]]:
+    """If a long correction was skipped, do not show its shorter rival alone."""
+    stale = superseded_restatements(rows)
+    edits = {r["id"] for r in rows if r.get("dispute_source") in ("staff", "personal")}
+    stale.update(
+        (r.get("kind"), r.get("id"))
+        for r in rows
+        if r.get("dispute_source") == "extraction" and r.get("conflict_with") not in edits
+    )
+    return stale
+
+
 def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str, Any]]:
     """Recall rows packed into ``cap`` characters, then neighbours joined.
 
@@ -317,12 +359,13 @@ def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str,
     from robothor.memory.turn_windows import merge_neighbours
 
     rows, earlier = split_earlier(rows)
+    rows = _corrections_first(rows)
     packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
-    stale = superseded_restatements(packed)
+    stale = _without_support(packed)
     while stale:
         rows = [r for r in rows if (r.get("kind"), r.get("id")) not in stale]
         packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
-        stale = superseded_restatements(packed)
+        stale = _without_support(packed)
     joined = merge_neighbours(packed)
     if cap is not None and sum(row_chars(r) for r in joined) > cap:
         joined = packed
@@ -458,7 +501,7 @@ def row_text(row: Mapping[str, Any]) -> str:
     if row.get("conflict_open") and not row.get("superseded"):
         # Another current value of the same slot disagrees and nothing has
         # decided between them (conflicts._mark_conflicts): said so.
-        return f"Conflicting value, unresolved: {text}"
+        return _dispute_prefix(row) + text
     if row.get("superseded"):
         # A value since replaced (bitemporal.place_superseded): said so, with
         # when, so it is never read as the current one.

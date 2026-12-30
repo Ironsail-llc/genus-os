@@ -21,14 +21,14 @@ def edit_assignments(*, text_changed: bool) -> str:
     """Keep metadata and priority changes in the same edit statement.
 
     Bind the keys to remove and the metadata to merge. The score and its
-    marker belong to the old wording. Only an active, marked assessment
+    marker and any unresolved conflict refer to the old wording. Only an active, marked assessment
     can be reset. Keep reinforcement and unmarked deliberate priorities.
     """
     merged = "(COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb"
     if not text_changed:
         return f"metadata = {merged}"
     return f"""
-        metadata = ({merged})
+        metadata = ({merged}) - 'conflict_open'
                    - CASE WHEN is_active THEN ARRAY['{_MARKER}'] ELSE ARRAY[]::text[] END,
         importance_score = CASE
             WHEN is_active AND metadata ? '{_MARKER}' THEN {_BASE_SQL}
