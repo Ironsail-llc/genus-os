@@ -181,3 +181,50 @@ def test_do_not_choose_between_two_named_documents_for_one_slot(articles):
         )
         == []
     )
+
+
+def test_an_unanswered_detail_does_not_auto_publish_an_article(articles, monkeypatch):
+    from robothor.engine import services
+    from robothor.engine.tools.handlers.memory import _with_team_guidance
+
+    tenant, add = articles
+    named = add("Parcel handling", "Record packages in the blue ledger.", vector=True)
+    monkeypatch.setattr(services, "get_service", lambda _name: team.team_knowledge)
+    fact = {"id": 5, "fact_text": "The freight quote is pending."}
+    calls = []
+
+    def embed(text):
+        calls.append(text)
+        return [1.0] + [0.0] * 1023
+
+    monkeypatch.setattr(team, "_embed_text", embed)
+    for question in ("What does parcel handling cost?", "Where can I get an estimate?"):
+        assert _with_team_guidance(tenant, {"query": question, "limit": 1}, [fact]) == [fact]
+    assert not calls  # ordinary recall already computed its own query embedding
+    direct = _with_team_guidance(tenant, {"query": "Parcel handling", "limit": 1}, [fact])
+    assert direct[0]["knowledge_id"] == named
+    assert "current staff guidance" in direct[0]["fact_text"].lower()
+    assert not calls
+
+
+def test_a_document_search_formats_the_query_but_does_not_claim_an_answer(articles, monkeypatch):
+    from robothor.engine import services
+    from robothor.engine.tools.handlers.memory import _with_team_guidance
+
+    tenant, add = articles
+    target = add("Parcel handling", "Record packages in the blue ledger.", vector=True)
+    query = "Where do we register deliveries?"
+    calls = []
+
+    def embed(text):
+        calls.append(text)
+        return [1.0] + [0.0] * 1023
+
+    monkeypatch.setattr(team, "_embed_text", embed)
+    monkeypatch.setattr(team.llm_client, "_embedding_model", lambda: "qwen3-embedding:0.6b")
+    monkeypatch.setattr(services, "get_service", lambda _name: team.team_knowledge)
+    rows = _with_team_guidance(tenant, {"source": "team_knowledge", "query": query}, [])
+    assert calls == [team.llm_client.format_embedding_query(query)]
+    assert [r["knowledge_id"] for r in rows] == [target]
+    assert "reference" in rows[0]["fact_text"].lower()
+    assert "current staff guidance" not in rows[0]["fact_text"].lower()
