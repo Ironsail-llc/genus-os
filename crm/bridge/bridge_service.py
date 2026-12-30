@@ -82,6 +82,7 @@ from routers.team_knowledge import router as team_knowledge_router
 from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
+from routers.views import router as views_router
 from routers.workflow_control import router as workflow_control_router
 from routers.workflows import router as workflows_router
 
@@ -312,6 +313,9 @@ app.include_router(setup_router)
 # Workspaces ("rooms"): per-room access, decided in each handler by
 # robothor.rooms.access; the router answers its own refusals in one shape.
 app.include_router(rooms_router)
+# Views: live lists, the actions a signed-in person may take on a record, and
+# saved views. Decided in robothor.views; a service token is refused.
+app.include_router(views_router)
 
 # A 422 on the provider/vault routes must not reflect the request body:
 # on those routes the body is a credential.
