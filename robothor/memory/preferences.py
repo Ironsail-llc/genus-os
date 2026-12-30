@@ -60,6 +60,29 @@ def _cited_ids(pref: Any) -> set[int]:
     return set(_citations(pref, "evidence_fact_ids") + _citations(pref, "stale_evidence_fact_ids"))
 
 
+def _bare_opener(text: Any) -> bool:
+    # A model can echo just the requested opener without its object.
+    return isinstance(text, str) and text.strip().rstrip(" .:!…").casefold() in {
+        "prefers",
+        "avoids",
+        "always",
+    }
+
+
+def _complete_preferences(prefs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # A cited opener from an earlier scan must not block a better extraction.
+    # Handwritten entries have no support IDs and keep their original wording.
+    return [
+        p
+        for p in prefs
+        if not (_citations(p, "evidence_fact_ids") and _bare_opener(p.get("preference")))
+    ]
+
+
+def _credited_ids(prefs: list[dict[str, Any]]) -> set[int]:
+    return {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
+
+
 def _current_ids(cur: Any, tenant_id: str, ids: set[int]) -> set[int]:
     if not ids:
         return set()
@@ -111,7 +134,7 @@ def current_preference_content(content: str, tenant_id: str) -> str:
         return content
     with get_connection() as conn, conn.cursor() as cur:
         current = _current_ids(cur, tenant_id, ids)
-    visible = _filter_evidence(prefs, current)
+    visible = _filter_evidence(_complete_preferences(prefs), current)
     if visible == prefs:
         return content
     return json.dumps(dict(payload, preferences=visible, summary=_format_summary(visible)))
@@ -313,8 +336,8 @@ async def extract_preferences_from_facts(
         )
         block = cur.fetchone()
         payload = _preference_payload(block["content"]) if block else None
-        prefs = payload["preferences"] if payload else []
-        credited = {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
+        prefs = _complete_preferences(payload["preferences"]) if payload else []
+        credited = _credited_ids(prefs)
         cur.execute(
             """
             SELECT id, fact_text, category, confidence, importance_score,
@@ -389,8 +412,7 @@ async def extract_preferences_from_facts(
             continue
 
         text = (data.get("preference") or "").strip()
-        # A model can echo just the requested opener without its object.
-        if len(text) < 5 or text.rstrip(" .:!…").casefold() in {"prefers", "avoids", "always"}:
+        if len(text) < 5 or _bare_opener(text):
             stats["skipped"] += 1
             continue
 
@@ -466,13 +488,13 @@ def _publish_extracted_preferences(
             if parsed is None:
                 return 0, 0, len(proposals)
             payload = parsed
-        prefs = payload["preferences"]
+        prefs = payload["preferences"] = _complete_preferences(payload["preferences"])
         new = reinforced = 0
         now = datetime.now(UTC).isoformat()
         # Reading the same evidence on the next nightly pass cannot
         # confirm itself or clear an outstanding warning, even if the
         # generator restates a preference differently on the second pass.
-        credited = {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
+        credited = _credited_ids(prefs)
         for fact, text in stable:
             if fact["id"] in credited:
                 rejected += 1
