@@ -532,10 +532,12 @@ log.
 #### Asking a human mid-workflow
 
 An `approval` step suspends the run until a person decides. The run stops
-occupying a worker and a deadline; the question becomes a row in
-`workflow_approvals` and the operator is paged once. When they answer, the
-engine resumes at that step — from a different process if the box restarted
-in between, which is the point.
+occupying a worker and a deadline. The question in
+`workflow_approvals`, the waiting step and the saved position commit
+together. Genus attempts to notify the operator after the commit. An
+interruption can prevent the notice, so check pending questions as well.
+Once the operator answers, one worker can claim that gate and continue
+from the saved position. A different process can do this after a restart.
 
 ```yaml
   - id: confirm-send

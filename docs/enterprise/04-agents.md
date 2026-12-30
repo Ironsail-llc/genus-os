@@ -228,6 +228,33 @@ workflow's own file, so it survives a restart and a plugin update. Each change
 is in the audit log, as `workflow.pause`, `workflow.resume`, `workflow.run`,
 `workflow.reschedule` or `workflow.use_shipped_schedule`.
 
+## Checking a workflow after approval
+
+Run `robothor engine workflow pending` to see open questions and, separately,
+decisions held for review. Each list shows up to 100 entries. A recorded
+answer confirms the decision. Check **Runs** to see how far the work got.
+
+Genus saves the question with the waiting step. A worker can continue the
+run from that step, even after a restart. A failed attempt that succeeded
+on retry stays in the history without making the run fail.
+
+If a previous worker might already have acted, or the waiting step is
+missing, Genus can hold the decision. Match the run and step IDs to the
+recorded steps. Check whether the destination actually received any action.
+Do not approve again or restart the whole workflow to clear the hold.
+Escalate uncertain work to the operator responsible for that action.
+
+**Upgrading.** Apply migration 208 before the new engines start. For each
+workspace, stop the old engine and any command-line approval workers
+before allowing a new one to pick up work. Older processes ignore the
+claim. Keep the same separation on rollback. Review held decisions before
+running an older version, which lacks this check.
+
+A worker lost after pickup may leave a running record. The cleanup pass can
+time it out after two hours. Inspect the recorded work before intervening.
+For waits longer than the duration field can represent, use the start and
+finish times.
+
 ## Changing a workflow
 
 A workflow is a text: what starts it, its steps, and what each step tells an
