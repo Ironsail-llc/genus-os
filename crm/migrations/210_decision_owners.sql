@@ -62,6 +62,10 @@ ALTER TABLE operation_actions ADD COLUMN IF NOT EXISTS groupable BOOLEAN NOT NUL
 ALTER TABLE operation_actions ADD COLUMN IF NOT EXISTS renewable BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_operation_actions_review
     ON operation_actions (tenant_id, expires_at) WHERE status = 'review';
+-- Practice activity is listed from every action ever proposed; the condition is
+-- the one robothor/operations/practice.py filters on.
+CREATE INDEX IF NOT EXISTS idx_operation_actions_practice
+    ON operation_actions (tenant_id, created_at) WHERE payload @> '{"mode": "observe"}'::jsonb;
 
 ALTER TABLE decision_owners ENABLE ROW LEVEL SECURITY;
 ALTER TABLE decision_owners FORCE ROW LEVEL SECURITY;

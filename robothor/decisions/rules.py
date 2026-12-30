@@ -22,8 +22,8 @@ __all__ = [
 NEVER_GROUPABLE = frozenset({"sales.email", "room.email"})
 
 #: Core kinds that are safe to propose again unchanged after they expired. A
-#: workspace email is re-checked (mailbox, do-not-contact list, whose task) when
-#: it is decided and again when it is sent. Other kinds declare it per proposal.
+#: workspace email has its mailbox and do-not-contact list checked again when it
+#: is sent (``robothor.rooms.outbound``). Other kinds declare it per proposal.
 RENEWABLE_KINDS = frozenset({"room.email"})
 
 _LABELS = {

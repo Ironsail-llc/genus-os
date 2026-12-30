@@ -31,9 +31,10 @@ ENVELOPE_SQL = (
     "AND jsonb_typeof(a.payload->'plugin') = 'string' AND btrim(a.payload->>'plugin') <> '' "
     "AND a.payload ? 'payload', false)"
 )
-PRACTICE_SQL = (
-    f"({ENVELOPE_SQL} AND COALESCE(a.payload->'mode' = '\"{PRACTICE_MODE}\"'::jsonb, false))"
-)
+#: The containment test stands alone so that the partial index of migration 210
+#: (``idx_operation_actions_practice``) answers it: practice rows are few among
+#: every action a tenant ever proposed.
+PRACTICE_SQL = f"""(a.payload @> '{{"mode": "{PRACTICE_MODE}"}}'::jsonb AND {ENVELOPE_SQL})"""
 
 
 def is_envelope(payload: Any) -> bool:

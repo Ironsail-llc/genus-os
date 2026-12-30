@@ -79,8 +79,8 @@ recorded, not only in the list.
 - **Dismiss** puts it away. The record itself is kept.
 - **Propose again** makes a new proposal with the same content, which needs its
   own decision. It is offered only when the proposer declared that safe
-  (`renewable`), and for emails from workspaces, which are checked again when
-  they are decided and when they are sent.
+  (`renewable`), and for emails from workspaces, whose mailbox and recipients
+  are checked again when they are sent.
 - An expired question can still be answered. The agent reads the answer on its
   next run.
 
