@@ -228,6 +228,19 @@ _SKILL_INVOCATION_TOOLS: frozenset[str] = frozenset({"invoke_skill", "skill_view
 # the skill tools answer for the agent that calls them. None: the agent has no
 # ``skills:`` list and sees every skill, exactly as before.
 _agent_skills_var: ContextVar[frozenset[str] | None] = ContextVar("_agent_skills_var", default=None)
+_skill_visibility_tools_var: ContextVar[frozenset[str] | None] = ContextVar(
+    "_skill_visibility_tools_var", default=None
+)
+
+
+def set_skill_visibility_tools(names: frozenset[str]) -> Token[frozenset[str] | None]:
+    """Publish the configured grant used to decide which procedures can be read."""
+    return _skill_visibility_tools_var.set(names)
+
+
+def clear_skill_visibility_tools(token: Token[frozenset[str] | None]) -> None:
+    """Restore the previous run's skill visibility grant."""
+    _skill_visibility_tools_var.reset(token)
 
 
 def set_agent_skills(names: Collection[str] | None) -> Token[frozenset[str] | None]:
@@ -274,12 +287,15 @@ def _skills_with_required_tools(
 def runtime_visible_skills(
     catalog: dict[str, SkillDefinition] | None = None,
 ) -> dict[str, SkillDefinition]:
-    """Apply the run's skill list and published toolset to skill reads."""
+    """Apply the run's skill list and configured grant to skill reads."""
     from robothor.engine.tools.dispatch import get_agent_toolset
 
     if catalog is None:
         catalog = load_skills()
-    granted = get_agent_toolset()
+    granted = _skill_visibility_tools_var.get()
+    if granted is None:
+        # Direct callers outside a published run retain their prior behavior.
+        granted = get_agent_toolset()
     if granted is not None:
         catalog = _skills_with_required_tools(catalog, granted)
     return visible_skills(catalog)
