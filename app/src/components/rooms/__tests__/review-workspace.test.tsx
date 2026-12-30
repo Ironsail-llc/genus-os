@@ -330,12 +330,14 @@ function reviewRoom(schema: ReviewSchema = SCHEMA): Room {
     kind: "review",
     title: "Candidates to review",
     agentId: "main",
+    instructions: "",
     paused: false,
     archived: false,
-    unread: false,
+    unread: 0,
     lastActivityAt: "2026-12-30T11:00:00Z",
     rev: 1,
     access: "assigned",
+    members: [],
     settings: { review_schema: schema },
   };
 }
@@ -464,14 +466,14 @@ describe("ReviewComparePane", () => {
     const col3 = screen.getByTestId("review-compare-col-item-3");
 
     expect(within(col1).getByText("Alice Smith")).toBeTruthy();
-    expect(within(col1).getByText("Instagram")).toBeTruthy();
-    expect(within(col1).getByText("Recent post")).toBeTruthy();
-    expect(within(col1).getByText(/Suggested: 75/)).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-columns-item-1")).getByText("Instagram")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-evidence-item-1")).getByText("Recent post")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-fields-item-1")).getByText(/Suggested: 75/)).toBeTruthy();
 
     expect(within(col3).getByText("Carol Cruz")).toBeTruthy();
-    expect(within(col3).getByText("YouTube")).toBeTruthy();
-    expect(within(col3).getByText("Channel review")).toBeTruthy();
-    expect(within(col3).getByText(/Confirmed: 100/)).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-columns-item-3")).getByText("YouTube")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-evidence-item-3")).getByText("Channel review")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-fields-item-3")).getAllByText(/Confirmed: 100/)).toHaveLength(2);
 
     fireEvent.click(screen.getByTestId("review-compare-open-item-3"));
     expect(onOpenItem).toHaveBeenCalledWith("item-3");

@@ -137,6 +137,41 @@ export interface DecidePayload {
   fields: Record<string, unknown>;
 }
 
+export interface BulkDecideItemRef {
+  itemId: string;
+  expectedRev: number;
+}
+
+export interface BulkDecidePayload {
+  items: BulkDecideItemRef[];
+  actionId: string;
+  reason?: string;
+  fieldUpdates?: Record<string, unknown>;
+}
+
+export interface BulkDecidedEntry {
+  itemId: string;
+  item: ReviewItem;
+  decision: ReviewDecision;
+}
+
+export interface BulkConflictEntry {
+  itemId: string;
+  expectedRev: number;
+  currentRev: number;
+}
+
+export interface BulkErrorEntry {
+  itemId: string;
+  error: string;
+}
+
+export interface BulkDecideResult {
+  decided: BulkDecidedEntry[];
+  conflicts: BulkConflictEntry[];
+  errors: BulkErrorEntry[];
+}
+
 async function getJson<T>(endpoint: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(endpoint, { signal, cache: "no-store" });
   if (!res.ok) throw new FetchRefused(endpoint, res.status);
@@ -195,6 +230,17 @@ export async function decideReviewItem(
 ): Promise<{ item: ReviewItem; decision: ReviewDecision }> {
   return mutateJson<{ item: ReviewItem; decision: ReviewDecision }>(
     roomEndpoint(roomId, `/review/items/${encodeURIComponent(itemId)}/decide`),
+    "POST",
+    payload,
+  );
+}
+
+export async function bulkDecideReviewItems(
+  roomId: string,
+  payload: BulkDecidePayload,
+): Promise<BulkDecideResult> {
+  return mutateJson<BulkDecideResult>(
+    roomEndpoint(roomId, "/review/items/bulk-decide"),
     "POST",
     payload,
   );
