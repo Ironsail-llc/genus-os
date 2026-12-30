@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -16,11 +16,20 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("commit_mode", ["ack_lost", "rolled_back"])
-@pytest.mark.parametrize("verification_unavailable", [False, True])
+@pytest.mark.parametrize(
+    ("commit_mode", "verification_unavailable", "reconciliation_unavailable"),
+    [
+        ("ack_lost", False, False),
+        ("ack_lost", True, False),
+        ("ack_lost", True, True),
+        ("rolled_back", False, False),
+        ("rolled_back", True, False),
+    ],
+)
 async def test_committed_wait_survives_lost_commit_acknowledgement(
     commit_mode: str,
     verification_unavailable: bool,
+    reconciliation_unavailable: bool,
 ) -> None:
     data = _wf()
     engine = _engine(data)
@@ -62,14 +71,26 @@ async def test_committed_wait_survives_lost_commit_acknowledgement(
         with (
             patch.object(engine, "_persist_step", side_effect=persist_with_lost_ack),
             patch.object(engine, "_notify_approval_request") as notify,
+            (
+                patch.object(
+                    engine,
+                    "_load_suspended_run",
+                    side_effect=RuntimeError("synthetic ledger read outage"),
+                )
+                if reconciliation_unavailable
+                else nullcontext()
+            ),
         ):
             run = await engine.execute(data["id"], trigger_type="cron")
         assert state["raised"]
         assert run.status == (
             RunStatus.FAILED
-            if commit_mode == "rolled_back" or verification_unavailable
+            if commit_mode == "rolled_back" or reconciliation_unavailable
             else RunStatus.AWAITING_APPROVAL
         )
+        if commit_mode == "ack_lost":
+            assert run.completed_at is None
+            assert run.approval_checkpoint_unverified is reconciliation_unavailable
         assert "send" not in run.context["steps"]
         assert notify.call_count == (
             1 if commit_mode == "ack_lost" and not verification_unavailable else 0

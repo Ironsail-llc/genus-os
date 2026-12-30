@@ -14,10 +14,57 @@ import pytest
 
 from robothor.engine import approvals
 from robothor.engine.approvals import ApprovalDecision, decide_approval, get_approval
-from robothor.engine.models import RunStatus
+from robothor.engine.models import RunStatus, WorkflowStepStatus
 from robothor.engine.tests.test_workflow_approval_steps import TENANT, _cleanup, _engine, _wf
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postcommit", ["decided", "unreadable"])
+async def test_new_wait_notifies_only_if_postcommit_question_is_still_pending(postcommit):
+    data = _wf()
+    engine = _engine(data)
+    real_persist = engine._persist_step
+    real_get = approvals.get_approval
+    committed = False
+
+    def persist_then_change(*args, **kwargs):
+        nonlocal committed
+        req = real_persist(*args, **kwargs)
+        if args[1].status == WorkflowStepStatus.WAITING:
+            committed = True
+            if postcommit == "decided":
+                assert decide_approval(
+                    args[0].id,
+                    args[1].step_id,
+                    ApprovalDecision.APPROVED,
+                    decided_by="fictional-operator",
+                    tenant_id=TENANT,
+                )
+        return req
+
+    def current_question(*args, **kwargs):
+        if committed and postcommit == "unreadable":
+            raise RuntimeError("synthetic postcommit read outage")
+        return real_get(*args, **kwargs)
+
+    try:
+        with (
+            patch.object(engine, "_persist_step", side_effect=persist_then_change),
+            patch.object(approvals, "get_approval", side_effect=current_question),
+            patch.object(engine, "_notify_approval_request") as notify,
+        ):
+            run = await engine.execute(data["id"], trigger_type="cron")
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert committed
+        notify.assert_not_called()
+        req = real_get(run.id, "gate", tenant_id=TENANT)
+        assert req is not None
+        assert req.status == ("approved" if postcommit == "decided" else "pending")
+    finally:
+        if "run" in locals():
+            _cleanup(run.id)
 
 
 @pytest.mark.asyncio
