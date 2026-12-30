@@ -11,8 +11,9 @@ take a ranked row's place.
 from __future__ import annotations
 
 import datetime as dt
+import json
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -182,19 +183,30 @@ class TestEveryCallerOfSearchFacts:
         monkeypatch.setattr("robothor.memory.facts.search_facts", AsyncMock(return_value=rows))
         prefs = [{"preference": "Alice lives in Boston", "last_confirmed": "2026-01-01"}]
         monkeypatch.setattr(preferences, "_load_preferences", lambda _t: prefs)
-        saved: list[Any] = []
-        monkeypatch.setattr(preferences, "_save_preferences", lambda p, _t: saved.append(p))
+        cur = MagicMock()
+        cur.fetchall.return_value = [(2, "Alice moved to Denver.")]
+        cur.fetchone.return_value = (json.dumps({"preferences": prefs}), 10000, None)
+        connection = MagicMock()
+        connection.return_value.__enter__.return_value.cursor.return_value = cur
+        monkeypatch.setattr(preferences, "get_connection", connection)
         # The pair uses a fixed UTC fixture. Keep parsing and subtraction real.
         with patch.object(preferences, "datetime", wraps=dt.datetime) as clock:
             clock.now.return_value = _NOW
             out = await preferences.detect_drift("test-tenant")
         assert out == {"checked": 1, "marked_stale": int(stale)}
-        assert saved == [prefs]
-        # Only the current row counts as evidence; the earlier value never does.
+        saved = [
+            json.loads(params[0])["preferences"]
+            for (sql, params), _ in cur.execute.call_args_list
+            if sql.startswith("UPDATE agent_memory_blocks")
+        ]
+        # Only the current row counts as evidence. A check with no new
+        # evidence must leave the stored block untouched.
         if stale:
-            assert prefs[0].get("stale_evidence_fact_ids") == [2]
+            assert saved == [[{**prefs[0], "stale": True, "stale_evidence_fact_ids": [2]}]]
+            assert cur.execute.call_args_list[0].args[1][1] == [2]
         else:
-            assert "stale_evidence_fact_ids" not in prefs[0]
+            assert not saved
+            connection.assert_not_called()
 
 
 class TestPacking:

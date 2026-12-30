@@ -878,7 +878,9 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
                 status_code=409, detail="an active fact with this text already exists"
             ) from None
         withdrawn_summary_ids = (
-            invalidate_fact_evidence(conn, tenant_id=tenant_id, fact_id=identifier)
+            invalidate_fact_evidence(
+                conn, tenant_id=tenant_id, fact_id=identifier, tags_only=not text_changed
+            )
             if text_changed or entities != old_entities
             else []
         )
