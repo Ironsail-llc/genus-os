@@ -28,6 +28,25 @@ def test_a_task_that_does_not_wait_on_a_person_is_not_a_decision(decisions, seed
     assert decisions.page()["total"] == 0
 
 
+def test_a_dismissed_suggestion_is_not_a_decision(db, decisions, seed):
+    """``rooms.dal.dismiss_suggestion`` resolves the task and leaves its status."""
+    task = seed.task(status="TODO")
+    assert ids(decisions.page()) == {task}
+    db.cur.execute(
+        "UPDATE crm_tasks SET resolved_at = now(), resolution = 'dismissed' WHERE id = %s", (task,)
+    )
+    assert decisions.page()["total"] == 0
+    assert one(decisions, "task", task)["state"] == "done"
+
+
+def test_the_expired_list_is_the_last_ninety_days(decisions, seed):
+    recent = seed.action(created="-90 days", expires="-89 days")
+    old = seed.action(created="-100 days", expires="-91 days")
+    assert ids(decisions.page(state="expired")) == {recent}
+    assert decisions.counts()["expired"] == 1
+    assert one(decisions, "action", old)["state"] == "expired", "a link still finds it"
+
+
 def test_more_than_a_hundred_are_counted_and_paged_without_a_gap(decisions, seed):
     made = {seed.action() for _ in range(130)}
     made |= {seed.question() for _ in range(5)}

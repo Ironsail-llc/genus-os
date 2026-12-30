@@ -227,6 +227,32 @@ describe("one item", () => {
   });
 });
 
+describe("two people changing one item", () => {
+  it("keeps saying so after the other person's change is loaded", async () => {
+    const { store } = show([decision(1)], {
+      on: (c) => {
+        if (c.method !== "PUT") return undefined;
+        const now = store.get(id(1))!;
+        store.set(id(1), { ...now, rev: 1, owner: { userId: ALICE, name: "Alice" } });
+        return reply({ message: "Someone else changed this. Look again before you change it." }, 409);
+      },
+    });
+    fireEvent.click(await row(1));
+    fireEvent.click(await screen.findByTestId("decision-edit-owner"));
+    await screen.findAllByRole("option", { name: "Bob" });
+    fireEvent.change(screen.getByLabelText("Owner"), { target: { value: `user:${BOB}` } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByTestId("decision-owner")).toHaveTextContent("Alice"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Someone else changed this.");
+  });
+
+  it("promises no more than the link does", async () => {
+    show([task(3)]);
+    fireEvent.click(await row(3));
+    expect(await screen.findByRole("link", { name: "Go to Tasks" })).toBeInTheDocument();
+  });
+});
+
 describe("expired and practice", () => {
   const gone = decision(6, { state: "expired", reason: "Nobody decided in time.", actions: ["renew", "dismiss"] });
 
