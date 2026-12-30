@@ -310,7 +310,7 @@ def superseded_restatements(rows: Sequence[dict[str, Any]]) -> set[tuple[Any, An
     }
 
 
-def _corrections_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def corrections_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A later recency sort must not reverse a verified dispute pair."""
     edits = {
         r["id"]: i for i, r in enumerate(rows) if r.get("dispute_source") in ("staff", "personal")
@@ -359,7 +359,7 @@ def pack_rows(rows: Sequence[dict[str, Any]], cap: int | None) -> list[dict[str,
     from robothor.memory.turn_windows import merge_neighbours
 
     rows, earlier = split_earlier(rows)
-    rows = _corrections_first(rows)
+    rows = corrections_first(rows)
     packed = pack_within(rows, cap, row_chars, truncate_row, cut_now=is_judged_in)
     stale = _without_support(packed)
     while stale:
