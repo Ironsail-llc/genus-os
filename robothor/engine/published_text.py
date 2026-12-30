@@ -115,8 +115,8 @@ class PublishedTextHistory(history.TextHistory):
         new: Version,
         write: Callable[[], None],
         read: Callable[[], str],
-    ) -> None:
-        """Stage both snapshots. A failed file write leaves recovery to the next read."""
+    ) -> str:
+        """Return the confirmed history stamp. Failed writes leave recovery to the next read."""
 
         def snapshot(version: Version, moment: datetime, *, pending: bool) -> None:
             stamp = history.stamp_of(moment)
@@ -148,3 +148,4 @@ class PublishedTextHistory(history.TextHistory):
             raise ManifestError(
                 409, "The saved text could not be confirmed. Reload before editing."
             )
+        return history.stamp_of(moment)

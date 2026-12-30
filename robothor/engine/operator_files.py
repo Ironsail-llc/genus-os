@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine import manifest_store as store
 from robothor.engine.manifest_store import ManifestError
 from robothor.engine.published_text import HistoryRecoveryError, PublishedTextHistory
-from robothor.engine.text_history import as_read_back, file_time, read_stamp, refuse_if_changed
+from robothor.engine.text_history import as_read_back, file_time, read_stamp
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -75,6 +75,11 @@ HISTORY = InstructionHistory(
 )
 
 
+def instruction_receipt(agent_id: str, revision: str, text: str) -> str:
+    """Distinguish edits even when the operator restores identical text."""
+    return read_stamp(f"{agent_id}\n{revision}\n{text}")
+
+
 @dataclass(frozen=True)
 class InstructionFile:
     """The bytes used for the compare, the undo copy and the read receipt."""
@@ -96,23 +101,29 @@ class InstructionFile:
         except UnicodeDecodeError:
             return cls("", at, raw)
 
-    def receipt(self) -> str:
+    def receipt(self, agent_id: str, current: dict[str, Any]) -> str:
+        revision = current["stamp"]
+        if not revision and not current["nothing_yet"]:
+            # An external restore may preserve the old timestamp or remove
+            # the file altogether. Include the last publication as well.
+            latest = HISTORY.newest(agent_id)
+            revision = f"{latest['stamp'] if latest else ''}/{self.at}"
         if self.invalid is None:
-            return read_stamp(self.text)
-        return REPAIR_PREFIX + hashlib.sha256(self.invalid).hexdigest()
+            return instruction_receipt(agent_id, revision, self.text)
+        context = f"{agent_id}\n{revision}\n".encode()
+        return REPAIR_PREFIX + hashlib.sha256(context + self.invalid).hexdigest()
 
-    def verify(self, written_from: str | None) -> None:
+    def verify(self, agent_id: str, current: dict[str, Any], written_from: str | None) -> None:
+        if written_from is None:
+            return
         changed = (
             "these standing instructions changed since they were read, so nothing was "
             "saved: read them again (read_agent_instructions) before you change them"
         )
-        if self.invalid is None:
-            refuse_if_changed(self.text, written_from, changed)
-        elif written_from is not None:
-            if not written_from.startswith(REPAIR_PREFIX):
-                raise ManifestError(422, "Cannot save instructions that could not be read.")
-            if written_from != self.receipt():
-                raise ManifestError(409, changed)
+        if self.invalid is not None and not written_from.startswith(REPAIR_PREFIX):
+            raise ManifestError(422, "Cannot save instructions that could not be read.")
+        if written_from != self.receipt(agent_id, current):
+            raise ManifestError(409, changed)
 
     def current(self, agent_id: str, *, locked: bool, backup: bool = False) -> dict[str, Any]:
         """Include outside changes. Never credit broken bytes to a pending writer."""
@@ -140,3 +151,36 @@ class InstructionFile:
             # reader exposes the standard text fields exclusively.
             version["original_bytes"] = base64.b64encode(self.invalid).decode("ascii")
         return version
+
+
+@dataclass(frozen=True)
+class InstructionView:
+    """One locked read supplies the text, edit receipt and author shown together."""
+
+    text: str
+    readable: bool
+    reason: str
+    receipt: str = ""
+    updated_at: str | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, agent_id: str) -> InstructionView:
+        with HISTORY.editing(agent_id) as locked:
+            active = InstructionFile.load(agent_id)
+            now = active.current(agent_id, locked=locked)
+            receipt = active.receipt(agent_id, now)
+            versions = list(HISTORY.versions(agent_id))
+        if not (now["stamp"] or now["nothing_yet"]):
+            versions.insert(0, now)
+        # Do not return any earlier text in a history listing.
+        history = [{"chars": len(row.pop("text")), **row} for row in versions]
+        readable = active.invalid is None
+        return cls(
+            active.text,
+            readable,
+            "" if readable else "the file could not be read",
+            receipt,
+            active.at or None,
+            history,
+        )

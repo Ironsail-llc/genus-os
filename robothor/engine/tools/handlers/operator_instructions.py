@@ -15,13 +15,14 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from robothor.engine import operator_access, text_history
+from robothor.engine import operator_access
 from robothor.engine import operator_instructions as instructions
 from robothor.engine.manifest_store import ManifestError, require_manifest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from robothor.engine.operator_files import InstructionView
     from robothor.engine.tools.dispatch import ToolContext
 
     Work = Callable[[dict[str, Any], ToolContext], dict[str, Any]]
@@ -79,8 +80,9 @@ def _answer(work: Work, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 @_tool("read_agent_instructions")
 def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
     agent_id, _ = require_manifest(args.get("agent_id"))
-    text = _whole_text(agent_id)
-    versions = operator_access.named(instructions.operator_history(agent_id))
+    view = _whole_view(agent_id)
+    text = view.text
+    versions = operator_access.named(view.history)
     listed = [
         {
             "version": row["stamp"],
@@ -99,7 +101,7 @@ def _read(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
         "characters": len(text),
         "saved_by": last["saved_by"],
         "saved_at": last["saved_at"],
-        "read_stamp": text_history.read_stamp(text),
+        "read_stamp": view.receipt,
         "earlier_versions": listed[1 : RECENT_VERSIONS + 1],
     }
     if instructions.pinned(None, agent_id):
@@ -138,13 +140,16 @@ def _restore(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return {**saved, "text": text}
 
 
-def _whole_text(agent_id: str) -> str:
+def _whole_view(agent_id: str) -> InstructionView:
     from robothor.engine.guardrails import redact_secrets
     from robothor.secrets.redaction import redact_result_text
 
-    text, readable, reason = instructions.read_operator_state(agent_id)
-    if not readable:
-        raise ManifestError(422, f"This agent's standing instructions cannot be read: {reason}.")
+    view = instructions.read_view(agent_id)
+    if not view.readable:
+        raise ManifestError(
+            422, f"This agent's standing instructions cannot be read: {view.reason}."
+        )
+    text = view.text
     if redact_result_text(text) != text or redact_secrets(text) != text:
         raise ManifestError(
             422,
@@ -152,7 +157,7 @@ def _whole_text(agent_id: str) -> str:
             "which you are never shown, so you cannot rewrite them. An owner or admin can, "
             f"in {_PANEL}.",
         )
-    return text
+    return view
 
 
 def _version_text(agent_id: str, version: object) -> str:
@@ -170,7 +175,7 @@ def _save(
     agent_id, _ = require_manifest(args.get("agent_id"))
     if instructions.pinned(None, agent_id):
         raise ManifestError(409, f"Nothing was saved. {_PINNED}")
-    _whole_text(agent_id)  # A receipt alone cannot authorize writing an unseen text.
+    _whole_view(agent_id)  # A receipt alone cannot authorize writing an unseen text.
     actor = operator_access.actor(ctx)
     read_stamp = str(args.get("read_stamp") or "")
     instructions.save(

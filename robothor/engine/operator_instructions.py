@@ -31,6 +31,8 @@ from robothor.engine.manifest_store import ManifestError
 from robothor.engine.operator_files import (
     HISTORY,
     InstructionFile,
+    InstructionView,
+    instruction_receipt,
 )
 from robothor.engine.operator_files import (
     LINKED as LINKED,
@@ -45,7 +47,6 @@ from robothor.engine.text_history import (
     DEPTH,
     as_read_back,
     file_time,
-    read_stamp,
 )
 
 if TYPE_CHECKING:
@@ -83,24 +84,21 @@ def read_operator(agent_id: object) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def _read(agent_id: object) -> tuple[str, bool, str, str]:
-    """Only a readable text or an exact repair can supply a write receipt."""
+def read_view(agent_id: object) -> InstructionView:
+    """Only readable text or an exact repair can supply a write receipt."""
     try:
-        active = InstructionFile.load(agent_id)
+        return InstructionView.load(store.safe_id(agent_id))
     except ManifestError as error:
-        return "", False, str(error.detail), ""
+        return InstructionView("", False, str(error.detail))
     except OSError as error:
         logger.warning("Standing instructions unreadable: %s", type(error).__name__)
-        return "", False, "the file could not be read", ""
-    if active.invalid is not None:
-        return "", False, "the file could not be read", active.receipt()
-    return active.text, True, "", active.receipt()
+        return InstructionView("", False, "the file could not be read")
 
 
 def read_operator_state(agent_id: object) -> tuple[str, bool, str]:
     """The text, whether it is readable and the reason if it is not."""
-    text, readable, reason, _ = _read(agent_id)
-    return text, readable, reason
+    view = read_view(agent_id)
+    return view.text, view.readable, view.reason
 
 
 def updated_at(agent_id: object) -> str | None:
@@ -112,20 +110,8 @@ def updated_at(agent_id: object) -> str | None:
 
 
 def operator_history(agent_id: object) -> list[dict[str, Any]]:
-    """Every kept version, newest first: stamp, who saved it, when, why, its size.
-
-    A text in force that nobody saved here comes first, without a stamp.
-    """
-    agent_id = store.safe_id(agent_id)
-    try:
-        with HISTORY.editing(agent_id) as locked:
-            now = InstructionFile.load(agent_id).current(agent_id, locked=locked)
-            versions = list(HISTORY.versions(agent_id))
-    except (ManifestError, OSError):
-        return []
-    if not (now["stamp"] or now["nothing_yet"]):
-        versions.insert(0, now)
-    return [{"chars": len(version.pop("text")), **version} for version in versions]
+    """Newest first, with any outside change listed before the saved versions."""
+    return read_view(store.safe_id(agent_id)).history
 
 
 def read_operator_version(agent_id: object, stamp: object) -> dict[str, Any]:
@@ -147,9 +133,9 @@ def write_operator(
     """Save the standing instructions, keeping what they replace.
 
     Clearing writes an empty file rather than deleting it, so the mtime the
-    prompt cache reads moves and the next run drops the section. A save that says
-    which text it was ``written_from`` (:func:`read_stamp`) is refused when a
-    reader sees a different revision. A direct repair requires the exact bytes.
+    prompt cache reads moves and the next run drops the section. If a caller
+    supplies ``written_from``, require the revision it read even if somebody
+    restored the same text. A direct repair requires the exact bytes.
     """
     agent_id = store.safe_id(agent_id)
     if len(text) > OPERATOR_MAX_CHARS:
@@ -162,11 +148,11 @@ def write_operator(
     try:
         with HISTORY.editing(agent_id, create=True):
             active = InstructionFile.load(agent_id)
-            active.verify(written_from)
             current = active.current(agent_id, locked=True, backup=True)
+            active.verify(agent_id, current, written_from)
             if restored_from is not None and HISTORY.read(agent_id, restored_from)["text"] != text:
                 raise ManifestError(422, "These instructions do not match the selected version.")
-            HISTORY.publish(
+            revision = HISTORY.publish(
                 agent_id,
                 current,
                 HISTORY.version(text, {"actor": actor, "reason": reason}),
@@ -178,7 +164,7 @@ def write_operator(
     return {
         "id": agent_id,
         "text": text,
-        "read_stamp": read_stamp(text),
+        "read_stamp": instruction_receipt(agent_id, revision, text),
         "updated_at": updated_at(agent_id),
     }
 
@@ -255,17 +241,16 @@ async def _save(agent_id: str, body: OperatorWriteRequest, scheduler: Any) -> di
 
 async def _current(agent_id: str, scheduler: Any) -> dict[str, Any]:
     agent_id, _ = await asyncio.to_thread(store.require_manifest, agent_id)
-    text, readable, reason, receipt = await asyncio.to_thread(_read, agent_id)
-    newest = (await asyncio.to_thread(operator_history, agent_id))[:1]
-    last_change = next(iter(await asyncio.to_thread(operator_access.named, newest)), None)
+    view = await asyncio.to_thread(read_view, agent_id)
+    last_change = next(iter(await asyncio.to_thread(operator_access.named, view.history[:1])), None)
     return {
         "id": agent_id,
-        "text": text,
-        "read_stamp": receipt,
+        "text": view.text,
+        "read_stamp": view.receipt,
         "last_change": last_change,
-        "updated_at": await asyncio.to_thread(updated_at, agent_id),
-        "readable": readable,
-        "reason": reason,
+        "updated_at": view.updated_at,
+        "readable": view.readable,
+        "reason": view.reason,
         "pinned": pinned(scheduler, agent_id),
     }
 

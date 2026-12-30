@@ -185,7 +185,10 @@ def _available(agent_id: str, selected: str | None = None) -> dict[str, Entry]:
         for p in record["files"]
         if Path(p).name == "SKILL.md"
     }
-    allowed = skills.visible_skills(skills.load_skills(), config.skills)
+    every_skill = skills.load_skills()
+    allowed = skills.visible_skills(
+        skills._skills_with_required_tools(every_skill, grants), config.skills
+    )
     result = {}
     for name, definition in sorted(allowed.items()):
         if (selected is not None and name != selected) or skills.validate_skill_name(name):
@@ -206,8 +209,10 @@ def _available(agent_id: str, selected: str | None = None) -> dict[str, Entry]:
                 if not fresh or fresh.name != name:
                     continue
                 definition = fresh
-            if not set(definition.tools_required).issubset(grants):
-                continue
+                if name not in skills._skills_with_required_tools(
+                    {**every_skill, name: definition}, grants
+                ):
+                    continue
             source = _source(definition, files, bool(warnings))
             if not skills._skill_is_archived(name, datetime.now(UTC)):
                 result[name] = Entry(definition, source, original)

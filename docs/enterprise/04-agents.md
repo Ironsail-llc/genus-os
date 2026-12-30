@@ -65,9 +65,10 @@ earlier text back or press Restore in the panel's History.
 - Every save is kept, fifty deep, with who saved it and when. History shows the
   person's name and compares any version with the current text, and Restore
   saves it again. The first save can be undone too.
-- If somebody changed the text while you had it open, your save is refused. The
-  panel says who changed it and when, keeps what you typed and shows you the new
-  text when you ask for it.
+- If somebody saves while you have a draft open, the panel keeps your draft
+  and refuses to overwrite the newer revision. This also applies if the other
+  editor clears the text or restores the wording you started with. Check who
+  saved it and when, then reread the latest revision before saving again.
 - A text that was edited on the server or by a script is shown as changed
   outside Genus, with the time and without a name, and Restore undoes it.
 - Plugin installs, updates and removals never touch them: a plugin that

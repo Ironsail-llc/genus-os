@@ -165,7 +165,8 @@ def get_promoted_tools() -> frozenset[str]:
 # it worked on the last run. A search over the tools the agent DOES have,
 # ranked by the query, is an answer; a refusal is not.
 #
-# Read-only: unlike _thread_tool_whitelist it gates nothing and denies nothing.
+# This record does not authorize execution. Skill readers use it as a fallback
+# only when no separate configured visibility grant was published for the run.
 _agent_toolset_var: ContextVar[frozenset[str] | None] = ContextVar(
     "_agent_toolset_var", default=None
 )

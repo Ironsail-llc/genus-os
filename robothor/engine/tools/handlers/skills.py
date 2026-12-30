@@ -34,12 +34,12 @@ def _resolve_content(
 
     Returns the final content string on success, or an error dict on failure.
     """
-    from robothor.engine.skills import load_skills, visible_skills
+    from robothor.engine.skills import load_skills, runtime_visible_skills
 
     # Only the skills the calling agent may use: one outside its manifest's
     # `skills:` list answers as not found, and is never named.
     every_skill = load_skills()
-    skills = visible_skills(every_skill)
+    skills = runtime_visible_skills(every_skill)
     defn = skills.get(skill_name)
     if defn is None:
         available = sorted(skills.keys())
@@ -155,14 +155,13 @@ async def _list_skills(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     """
     from robothor.engine.skills import (
         INSTANCE_ORIGIN,
-        load_skills,
         read_skill_view,
+        runtime_visible_skills,
         shadows_bundled,
         skill_origin,
-        visible_skills,
     )
 
-    skills = visible_skills(load_skills())
+    skills = runtime_visible_skills()
     rows: list[dict[str, Any]] = []
     for s in skills.values():
         view = read_skill_view(s.name)
@@ -209,18 +208,17 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         INSTANCE_ORIGIN,
         get_skill_content,
         increment_usage,
-        load_skills,
         read_skill_view,
+        runtime_visible_skills,
         shadows_bundled,
         skill_origin,
-        visible_skills,
     )
 
     name = (args.get("name") or "").strip()
     if not name:
         return {"error": "name is required"}
 
-    skills = visible_skills(load_skills())
+    skills = runtime_visible_skills()
     content = get_skill_content(name) if name in skills else None
     if content is None:
         return {"error": f"Skill '{name}' not found"}
