@@ -1161,17 +1161,25 @@ first, filtered by `q` (which goes through the same search path as
 compose: `q` with `entity` still filters by entity. `cursor` is keyset
 pagination over the browse order only — combined with `q` it is a `422`, because
 a relevance ranking has no keyset.
-`POST /api/memory/facts/{id}/forget/preview` answers what a forget would do —
-which entities the fact is filed under, how many nightly episodes cite it, and
-which always-in-context memory blocks quote its text — and writes nothing. For
-a fact under twelve characters the block scan is skipped and
-`references.blocks_scanned` is `false`: a substring that short matches
-everything, and a warning that cries wolf is the one that gets ignored.
-`POST /api/memory/facts/{id}/forget` takes a reason (3–500 characters) and
-**bounds** the fact: `is_active=false`, `valid_to=now()`. Nothing is deleted,
-and only the named row changes — supersession chains are not followed. A second
-forget is a `409`; a fact in another tenant is a `404`. The audit row carries
-the fact id and the reason, never the text.
+
+`POST /api/memory/facts/{id}/forget/preview` writes nothing. It lists
+the named fact and linked active summaries in `would_deactivate`. The
+`references` object includes the fact's entities, counts of active
+episodes and insights tied to the evidence, and memory blocks that
+quote the text. For text shorter than twelve characters, the preview
+skips the block scan and returns `references.blocks_scanned = false`.
+
+`POST /api/memory/facts/{id}/forget` requires a reason of 3–500 characters.
+Genus makes the fact inactive and records an end date if it lacks one.
+A replaced value can be forgotten once and keeps its original end date.
+A second forget returns `409`. A fact in another tenant returns `404`.
+The audit row records the fact ID and reason without the fact text.
+
+Forgetting or changing the text or entities retires generated summaries
+with recorded links to the fact. It also retires episodes and insights
+that used the evidence. Both responses include `withdrawn_summary_ids`
+for summaries actually retired in the transaction. The original records
+and independently active facts remain.
 
 `PATCH /api/memory/facts/{id}` corrects one **active** fact: a body of
 `fact_text`, `entities` (a list of names) or both, and a `reason` under the
@@ -1292,15 +1300,13 @@ from, so the page offers a wider ranking instead of a next page, and never
 reports "N of M" (a search filtered by entity returns a short page for reasons
 that have nothing to do with how many facts match).
 
-**Forget** shows its consequences first. The confirmation names how many
-episodes cite the fact and which always-in-context memory blocks quote its
-text, and it asks for a reason of 3–500 characters that goes into the audit
-record. What it does **not** do is the part worth reading: it bounds one row
-(`is_active=false`, `valid_to=now()`) and nothing else. Nothing is deleted, no
-supersession chain is followed, and **a memory block that quotes the text still
-quotes it** — an agent carrying that block keeps repeating the fact until the
-block is rewritten. For a fact under twelve characters the page says the text
-is too short to check against the blocks rather than claiming there are none.
+**Forget** previews the linked summaries, episodes and insights and asks for
+a reason. The page flags memory blocks that still quote the text or says
+when the text was too short to check. A change to shared evidence refreshes
+the generated part of [working context](memory-system.md#memory-blocks).
+The engine saves ambiguous older notes for operator review while continuing
+to refresh the block. Check manual notes and other blocks separately.
+A fact may still appear in the original history.
 
 **Edit** corrects a fact that the pipeline got wrong. It opens an editor under
 the fact with its text, its entities as a comma-separated list (shown back as
@@ -1313,6 +1319,20 @@ refused for most facts, because the nightly quality prune would retire it.
 Changing the text refreshes the fact's search vector when the bridge can reach
 the embedding provider. When it cannot, the card says **search index pending**:
 search ranks the fact by its previous wording until it is re-indexed.
+
+**Updating the Memory page.** Update the Bridge and dashboard together.
+When the rollout finishes, refresh open pages. A new dashboard requires a
+revision from the Bridge to submit an edit or Forget. Older clients that
+omit the revision can still write without a comparison. An older Bridge
+can ignore a revision even when the page sends one. During an upgrade or
+rollback, wait for all replicas to match before relying on conflict checks.
+
+The Memory page keeps the draft if the server reports a changed fact.
+Review the current text and names before retrying. A stale Forget needs
+a new preview. Use **Inactive** or **All** to find an original that has
+already been replaced. It can be forgotten once. The preview shows a lower
+bound on other archived inputs to a withdrawn summary. Those inputs stay
+archived. The actual change uses current links at confirmation time.
 
 **Observe › Audit** has two tabs: the audit log itself, and the guardrail
 change log (every `PATCH /api/controls`, with the reason its operator typed).

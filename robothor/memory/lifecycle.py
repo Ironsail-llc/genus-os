@@ -23,10 +23,10 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection, tenant_scope
@@ -1009,6 +1009,9 @@ async def discover_cross_domain_insights(
             SELECT id, fact_text, category, entities
             FROM memory_facts
             WHERE is_active = TRUE AND created_at >= %s AND tenant_id = %s
+              AND superseded_by IS NULL
+              AND (valid_from IS NULL OR valid_from <= now())
+              AND (valid_to IS NULL OR valid_to > now())
               AND scope_kind = 'shared'  -- derived for every reader: shared facts only (memory/visibility.py)
             ORDER BY created_at DESC
             LIMIT %s
@@ -1074,7 +1077,9 @@ Return up to 3 insights. Each insight must:
             continue
 
         # Filter to only valid fact IDs
-        valid_source_ids = [fid for fid in source_ids if fid in valid_ids]
+        valid_source_ids = sorted(
+            {fid for fid in source_ids if type(fid) is int and fid in valid_ids}
+        )
         if len(valid_source_ids) < 2:
             logger.debug("Rejected insight (< 2 valid fact IDs): %s", text[:50])
             continue
@@ -1089,6 +1094,9 @@ Return up to 3 insights. Each insight must:
             {
                 "insight_text": text,
                 "source_fact_ids": valid_source_ids,
+                # The draft can use uncited prompt rows. Retain their snapshots
+                # for the publication recheck, separate from the citations.
+                "_sources": sorted(facts, key=lambda f: f["id"]),
             }
         )
 
@@ -1134,8 +1142,16 @@ async def store_insight(insight: dict[str, Any], *, tenant_id: str = "") -> int 
             written to it, never left to the column default.
 
     Returns:
-        The database ID of the stored insight, or None if deduped.
+        The database ID, or None for a duplicate or a changed source.
     """
+    insight_id, _ = await _publish_insight(insight, tenant_id=tenant_id)
+    return insight_id
+
+
+async def _publish_insight(
+    insight: dict[str, Any], *, tenant_id: str
+) -> tuple[int | None, Literal["stored", "deduped", "skipped_stale"]]:
+    """Report a changed draft separately from a genuine duplicate."""
     text = insight["insight_text"]
     source_ids = insight["source_fact_ids"]
     _tenant = tenant_id or DEFAULT_TENANT
@@ -1143,40 +1159,57 @@ async def store_insight(insight: dict[str, Any], *, tenant_id: str = "") -> int 
     # Dedup check
     if await _find_similar_insight(text, tenant_id=_tenant):
         logger.debug("Insight deduped (similar exists): %s", text[:60])
-        return None
+        return None, "deduped"
 
     embedding = await llm_client.get_embedding_async(text)
+    inputs = insight.get("_sources")
+    input_ids = [row["id"] for row in inputs] if inputs is not None else source_ids
 
-    # Gather categories and entities from source facts
+    # Hold source locks through publication so a correction either wins first
+    # or follows this insert and withdraws the new row in its transaction.
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
-            SELECT category, entities FROM memory_facts
-            WHERE id = ANY(%s) AND is_active = TRUE AND tenant_id = %s
+            SELECT id, fact_text, category, entities FROM memory_facts
+            WHERE id = ANY(%s) AND is_active AND tenant_id = %s
+              AND superseded_by IS NULL AND scope_kind = 'shared' AND scope_id IS NULL
+              AND (valid_from IS NULL OR valid_from <= now())
+              AND (valid_to IS NULL OR valid_to > now())
+            ORDER BY id FOR SHARE
             """,
-            (source_ids, _tenant),
+            (input_ids, _tenant),
         )
-        source_facts = cur.fetchall()
-
-    categories = list({r["category"] for r in source_facts})
-    entities = list({e for r in source_facts for e in (r["entities"] or [])})
-
-    with get_connection() as conn:
+        source_facts = [dict(r) for r in cur.fetchall()]
+        if inputs is not None:
+            if source_facts != inputs:
+                return None, "skipped_stale"
+            cited = set(source_ids)
+            source_facts = [row for row in source_facts if row["id"] in cited]
+        if len(source_facts) != len(source_ids) or len(source_facts) < 2:
+            return None, "skipped_stale"
+        extra = [str(fid) for fid in sorted(set(input_ids).difference(source_ids))]
+        metadata = Json({"draft_input_ids": extra} if extra else {})
+        categories = sorted({r["category"] for r in source_facts})
+        entities = sorted({e for r in source_facts for e in (r["entities"] or [])})
         cur = conn.cursor()
         cur.execute(
             """
             INSERT INTO memory_insights
-            (insight_text, source_fact_ids, categories, entities, embedding, tenant_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            (insight_text, source_fact_ids, categories, entities, embedding, tenant_id, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (text, source_ids, categories, entities, embedding, _tenant),
+            (text, source_ids, categories, entities, embedding, _tenant, metadata),
         )
         insight_id: int = cur.fetchone()[0]
 
     logger.info("Stored insight %d: %s", insight_id, text[:80])
-    return insight_id
+    return insight_id, "stored"
+
+
+def _insight_counts(discovered: int = 0) -> dict[str, int]:
+    return {"discovered": discovered, "stored": 0, "deduped": 0, "skipped_stale": 0}
 
 
 async def run_insight_discovery(hours_back: int = 24, *, tenant_id: str = "") -> dict[str, Any]:
@@ -1191,22 +1224,12 @@ async def run_insight_discovery(hours_back: int = 24, *, tenant_id: str = "") ->
     """
     _tenant = tenant_id or DEFAULT_TENANT
     insights = await discover_cross_domain_insights(hours_back=hours_back, tenant_id=_tenant)
-    if not insights:
-        return {"discovered": 0, "stored": 0, "deduped": 0}
-
-    stored = 0
-    deduped = 0
+    counts = _insight_counts(len(insights))
     for insight in insights:
-        insight_id = await store_insight(insight, tenant_id=_tenant)
-        if insight_id is not None:
-            stored += 1
-        else:
-            deduped += 1
-
-    logger.info(
-        "Insight discovery: %d discovered, %d stored, %d deduped", len(insights), stored, deduped
-    )
-    return {"discovered": len(insights), "stored": stored, "deduped": deduped}
+        _, outcome = await _publish_insight(insight, tenant_id=_tenant)
+        counts[outcome] += 1
+    logger.info("Insight discovery: %s", counts)
+    return counts
 
 
 # ── Full Lifecycle Maintenance (Nightly) ──────────────────────────────────────
@@ -1730,18 +1753,11 @@ async def _run_tenant_core_steps(
 
     # Step 6: Store discovered insights (needs embeddings; generation model was
     # unloaded above only if memory pressure warranted it)
-    insight_result: dict[str, Any] = {
-        "discovered": len(discovered_insights),
-        "stored": 0,
-        "deduped": 0,
-    }
+    insight_result = _insight_counts(len(discovered_insights))
     for insight in discovered_insights:
         try:
-            insight_id = await store_insight(insight, tenant_id=tenant_id)
-            if insight_id is not None:
-                insight_result["stored"] += 1
-            else:
-                insight_result["deduped"] += 1
+            _, outcome = await _publish_insight(insight, tenant_id=tenant_id)
+            insight_result[outcome] += 1
         except Exception as e:
             logger.warning("Failed to store insight: %s", e)
     insight_time = time.monotonic() - t4
@@ -1937,7 +1953,7 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         "unconsolidated_swept": 0,
         "relations_inferred": 0,
     }
-    insight_result: dict[str, int] = {"discovered": 0, "stored": 0, "deduped": 0}
+    insight_result = _insight_counts()
     for i, tid in enumerate(tenant_ids):
         share = max(scoring_left, 0.0) / (len(tenant_ids) - i)
         scored_before = step_timings.get("importance_scoring", 0.0)

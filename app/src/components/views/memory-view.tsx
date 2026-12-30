@@ -17,8 +17,8 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
  * Observe › Memory — what this tenant believes, and the one way to stop
  * believing it.
  *
- * Three routes, and a shape to each of them that this page has to respect
- * rather than paper over:
+ * The Memory page reads facts, previews a withdrawal, and edits or
+ * forgets the exact revision its operator reviewed.
  *
  * * `GET /api/memory/facts` has **two orders**, not one. Without `q` it is
  *   `id DESC` with keyset pagination; with `q` it is a relevance ranking, and
@@ -29,12 +29,10 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
  * * `q` and `entity` **compose**, which means a searched page can come back
  *   shorter than `limit` for a reason that has nothing to do with how many
  *   facts match. Nothing on this page counts results or says "N of M".
- * * `POST …/forget` **bounds** a fact — `is_active=false`, `valid_to=now()` —
- *   on that row and no other. Nothing is deleted and supersession chains are
- *   not followed, so the confirmation says what it does and, more importantly,
- *   what it does NOT do: an always-in-context memory block that QUOTES the
- *   text still quotes it afterwards, and an agent carrying that block will keep
- *   repeating the fact. That warning is the reason the preview exists.
+ * * `POST …/forget` **bounds** the named fact — `is_active=false`,
+ *   `valid_to=now()` — and retires exact linked consolidation summaries.
+ *   Separately active facts and original history remain. Generated working
+ *   context can refresh while independent notes may still quote the text.
  *
  * `references.blocks_scanned: false` is not "no blocks". Below twelve
  * characters the bridge skips the scan, because `strpos(content, '')` is 1 in
@@ -78,6 +76,7 @@ const ACTIVE_FILTERS: Array<{ id: ActiveFilter; label: string }> = [
 
 export interface Fact {
   id: number;
+  readStamp: string | null;
   factText: string;
   entities: string[];
   isActive: boolean;
@@ -87,6 +86,8 @@ export interface Fact {
   source: string | null;
   createdAt: string | null;
   supersededBy: number | null;
+  /** Explicitly eligible previously replaced original, as decided by the bridge. */
+  canForgetReplaced: boolean;
   /** Set by an operator's edit: when, and by whom. */
   operatorConfirmed: { at: string | null; by: string | null } | null;
   /** An edit the embedding provider could not embed: ranked by the old wording. */
@@ -96,9 +97,42 @@ export interface Fact {
 /** What the operator is typing into one fact's editor. */
 interface EditDraft {
   text: string;
-  /** Comma-separated, as typed; {@link entityList} is what is saved. */
-  entities: string;
+  /** null keeps the stored names intact, even if one contains a comma. */
+  entities: string | null;
   reason: string;
+  /** The version opened for this draft, independent of later list refreshes. */
+  opened: Fact;
+  reviewRequired: boolean;
+  saving: boolean;
+}
+
+function editDraft(fact: Fact): EditDraft {
+  return {
+    opened: fact,
+    text: fact.factText,
+    entities: null,
+    reason: "",
+    reviewRequired: false,
+    saving: false,
+  };
+}
+
+function draftEntities(draft: EditDraft): string[] {
+  return draft.entities === null ? draft.opened.entities : entityList(draft.entities);
+}
+
+/** Keep only the person's changes when they choose to review a newer version. */
+function reviewedDraft(draft: EditDraft, current: Fact): EditDraft {
+  const next = editDraft(current);
+  if (draft.text.trim() !== draft.opened.factText.trim()) next.text = draft.text;
+  // One name with a comma and two distinct names can look identical in the input.
+  const names = draftEntities(draft);
+  const original = draft.opened.entities;
+  if (names.length !== original.length || names.some((name, i) => name !== original[i])) {
+    next.entities = draft.entities;
+  }
+  next.reason = draft.reason;
+  return next;
 }
 
 /**
@@ -122,6 +156,8 @@ export function entityList(raw: string): string[] {
 interface References {
   entities: string[];
   episodes: number;
+  insights: number | null;
+  archivedInputs: number | null;
   blocks: string[];
   blocksScanned: boolean;
 }
@@ -130,6 +166,7 @@ interface Preview {
   fact: Fact | null;
   wouldDeactivate: number[];
   references: References;
+  replaced: boolean;
   alreadyInactive: boolean;
 }
 
@@ -144,6 +181,10 @@ function str(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
+function readStamp(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
+}
+
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
@@ -155,6 +196,7 @@ export function normalizeFact(entry: unknown): Fact | null {
   if (typeof row.id !== "number") return null;
   return {
     id: row.id,
+    readStamp: readStamp(row.read_stamp),
     factText: typeof row.fact_text === "string" ? row.fact_text : "",
     entities: strings(row.entities),
     // Absent is not active: a row whose state cannot be read must not be
@@ -166,6 +208,7 @@ export function normalizeFact(entry: unknown): Fact | null {
     source: str(row.source),
     createdAt: str(row.created_at),
     supersededBy: typeof row.superseded_by === "number" ? row.superseded_by : null,
+    canForgetReplaced: row.can_forget_replaced === true,
     operatorConfirmed: confirmation(row.operator_confirmed),
     embeddingStale: row.embedding_stale === true,
   };
@@ -188,13 +231,30 @@ function normalizePreview(body: unknown): Preview {
     references: {
       entities: strings(refs.entities),
       episodes: typeof refs.episodes === "number" ? refs.episodes : 0,
+      insights: Number.isSafeInteger(refs.insights) && (refs.insights as number) >= 0
+        ? (refs.insights as number)
+        : null,
+      archivedInputs: Number.isSafeInteger(refs.archived_inputs) && (refs.archived_inputs as number) >= 0
+        ? (refs.archived_inputs as number)
+        : null,
       blocks: strings(refs.blocks),
       // Absent reads as NOT scanned, so an older bridge warns about nothing
       // rather than warning about everything.
       blocksScanned: refs.blocks_scanned === true,
     },
+    replaced: root.replaced === true,
     alreadyInactive: root.already_inactive === true,
   };
+}
+
+/** Absent or malformed fields in older replies do not prove a withdrawal. */
+function withdrawnIds(body: unknown): number[] | null {
+  if (!body || typeof body !== "object") return null;
+  const value = (body as Record<string, unknown>).withdrawn_summary_ids;
+  if (!Array.isArray(value) || !value.every((id) => Number.isSafeInteger(id) && id > 0)) {
+    return null;
+  }
+  return [...new Set<number>(value)];
 }
 
 function when(value: string | null): string {
@@ -275,13 +335,14 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
   const [limit, setLimit] = useState(PAGE_LIMIT);
 
   const [previews, setPreviews] = useState<Record<number, Preview>>({});
+  const [withdrawnReceipts, setWithdrawnReceipts] = useState<Record<number, number>>({});
   const [reasons, setReasons] = useState<Record<number, string>>({});
   const reasonRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const [drafts, setDrafts] = useState<Record<number, EditDraft>>({});
   const editReasonRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const editTextRefs = useRef<Record<number, HTMLTextAreaElement | null>>({});
 
-  const { busyRow, rowErrors, act, clearRow } = useRowActions();
+  const { busyRow, rowErrors, act, clearRow, setRowError } = useRowActions();
 
   const operator = isOperatorRole(role);
   const mayRead = operator || roleLoading;
@@ -322,6 +383,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           ? body.facts.map(normalizeFact).filter((f): f is Fact => f !== null)
           : [];
         setFacts((previous) => (cursor ? [...previous, ...page] : page));
+        if (!cursor) setWithdrawnReceipts({});
         setNextCursor(typeof body.next_cursor === "string" ? body.next_cursor : null);
         setError(null);
       } catch {
@@ -344,6 +406,22 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
     setFacts((previous) => previous.map((row) => (row.id === fact.id ? fact : row)));
   }, []);
 
+  /** Only a successful committed response can retire loaded rows. */
+  const applyWithdrawalReceipt = useCallback((id: number, body: unknown) => {
+    const ids = withdrawnIds(body);
+    if (ids === null) return;
+    const retired = new Set(ids);
+    setFacts((previous) =>
+      previous.map((row) => (retired.has(row.id) ? { ...row, isActive: false } : row))
+    );
+    setPreviews((previous) => {
+      const next = { ...previous };
+      for (const retiredId of ids) delete next[retiredId];
+      return next;
+    });
+    setWithdrawnReceipts((previous) => ({ ...previous, [id]: ids.length }));
+  }, []);
+
   const openPreview = useCallback(
     (fact: Fact) => {
       void act(
@@ -351,12 +429,14 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         `${BRIDGE}/api/memory/facts/${fact.id}/forget/preview`,
         { method: "POST" },
         (body) => {
-          setPreviews((previous) => ({ ...previous, [fact.id]: normalizePreview(body) }));
+          const preview = normalizePreview(body);
+          setPreviews((previous) => ({ ...previous, [fact.id]: preview }));
+          if (preview.fact?.id === fact.id) replaceFact(preview.fact);
           setReasons((previous) => ({ ...previous, [fact.id]: previous[fact.id] ?? "" }));
         }
       );
     },
-    [act]
+    [act, replaceFact]
   );
 
   const closePreview = useCallback(
@@ -369,47 +449,56 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
 
   const confirmForget = useCallback(
     (id: number) => {
+      const preview = previews[id];
+      const previewFact = preview?.fact;
+      if (preview?.alreadyInactive || !previewFact?.readStamp || previewFact.id !== id ||
+        (!previewFact.isActive && !preview.replaced)) return;
       const reason = reasons[id] ?? "";
       void act(
         String(id),
         `${BRIDGE}/api/memory/facts/${id}/forget`,
-        { method: "POST", body: JSON.stringify({ reason }) },
+        { method: "POST", body: JSON.stringify({ reason, read_stamp: previewFact.readStamp }) },
         (body) => {
-          const fact = normalizeFact((body as Record<string, unknown>)?.fact);
-          if (fact) replaceFact(fact);
+          const reply = (body ?? {}) as Record<string, unknown>;
+          const saved = reply.fact;
+          const fact = normalizeFact(saved);
+          const inactive = saved !== null && typeof saved === "object" &&
+            (saved as Record<string, unknown>).is_active === false;
+          if (fact?.id !== id || !fact.readStamp || !inactive || reply.forgotten !== true) {
+            setRowError(String(id), "The saved fact could not be verified. Refresh before another change.");
+            setPreviews((previous) => without(previous, id));
+            return;
+          }
+          replaceFact({ ...fact, canForgetReplaced: false });
+          applyWithdrawalReceipt(id, body);
           setPreviews((previous) => without(previous, id));
           setReasons((previous) => ({ ...previous, [id]: "" }));
         },
         (res) => {
-          // 409 is not a failure to understand — it is the server saying this
-          // row is already bounded, which makes the list, not the server, the
-          // thing that is wrong. The sentence is already on the row; the list
-          // catches up, and the card closes with it. Leaving the card open
-          // under a fresh `inactive` pill would put "this fact is bounded" and
-          // "Forget this fact" on the screen together, and the only thing a
-          // second click could produce is a second 409.
+          if (res.status === 412) {
+            if (!previewFact.isActive) {
+              setRowError(String(id), "This archived fact changed. Refresh and open a new Forget preview.");
+            }
+            setPreviews((previous) => without(previous, id));
+            return;
+          }
           if (res.status === 409) {
             setFacts((previous) =>
-              previous.map((row) => (row.id === id ? { ...row, isActive: false } : row))
+              previous.map((row) => (row.id === id ? { ...row, isActive: false, canForgetReplaced: false } : row))
             );
             setPreviews((previous) => without(previous, id));
           }
-          // Anything the server refused about the request itself belongs beside
-          // the only field the operator can change.
           if (res.status === 422) reasonRefs.current[id]?.focus();
         }
       );
     },
-    [act, reasons, replaceFact]
+    [act, previews, reasons, replaceFact, applyWithdrawalReceipt, setRowError]
   );
 
   const openEditor = useCallback(
     (fact: Fact) => {
       clearRow(String(fact.id));
-      setDrafts((previous) => ({
-        ...previous,
-        [fact.id]: { text: fact.factText, entities: fact.entities.join(", "), reason: "" },
-      }));
+      setDrafts((previous) => ({ ...previous, [fact.id]: editDraft(fact) }));
     },
     [clearRow]
   );
@@ -432,7 +521,8 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
   const saveEdit = useCallback(
     (id: number) => {
       const draft = drafts[id];
-      if (!draft) return;
+      if (!draft?.opened.readStamp || draft.reviewRequired || draft.saving) return;
+      updateDraft(id, { saving: true });
       void act(
         String(id),
         `${BRIDGE}/api/memory/facts/${id}`,
@@ -440,20 +530,27 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           method: "PATCH",
           body: JSON.stringify({
             fact_text: draft.text,
-            entities: entityList(draft.entities),
+            entities: draftEntities(draft),
             reason: draft.reason,
+            read_stamp: draft.opened.readStamp,
           }),
         },
         (body) => {
           const fact = normalizeFact((body as Record<string, unknown>)?.fact);
-          if (fact) replaceFact(fact);
+          if (fact?.id !== id || !fact.readStamp) {
+            setRowError(String(id), "The saved fact could not be verified. Refresh before another change.");
+            updateDraft(id, { reviewRequired: true });
+            return;
+          }
+          replaceFact(fact);
+          applyWithdrawalReceipt(id, body);
           setDrafts((previous) => without(previous, id));
         },
         (res, message) => {
-          // A 409 that says the fact is inactive is Forget's 409: the page's
-          // row is stale. The row catches up and the editor closes with it —
-          // the sentence stays on the row — because nothing can be done to a
-          // fact that is no longer believed.
+          if (res.status === 412) {
+            updateDraft(id, { reviewRequired: true });
+            return;
+          }
           if (res.status === 409 && /inactive/i.test(message)) {
             setFacts((previous) =>
               previous.map((row) => (row.id === id ? { ...row, isActive: false } : row))
@@ -461,19 +558,19 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
             setDrafts((previous) => without(previous, id));
             return;
           }
-          // Otherwise the draft stays, and the operator is put back in the
-          // field the refusal is about: the reason when it names the reason,
-          // the text for everything else (a duplicate, a text the prune would
-          // retire).
           if (res.status === 422 && /reason/i.test(message)) {
             editReasonRefs.current[id]?.focus();
           } else {
             editTextRefs.current[id]?.focus();
           }
         }
-      );
+      ).finally(() => {
+        // A dropped connection or unreadable reply skips both callbacks.
+        // Keep the original revision on retry. A completed save removed the draft.
+        updateDraft(id, { saving: false });
+      });
     },
-    [act, drafts, replaceFact]
+    [act, drafts, replaceFact, applyWithdrawalReceipt, setRowError, updateDraft]
   );
 
   const searching = query.length > 0;
@@ -624,6 +721,12 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
 
       {body}
 
+      {Object.keys(drafts).some((id) => !facts.some((fact) => fact.id === Number(id))) ? (
+        <p className="text-xs text-muted-foreground">
+          An unsaved draft is outside this list. Clear the filter or refresh to find its current fact.
+        </p>
+      ) : null}
+
       <div className="flex min-w-0 flex-col gap-2">
         {facts.map((fact) => {
           const id = String(fact.id);
@@ -632,6 +735,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           const trimmed = reason.trim().length;
           const reasonOk = trimmed >= REASON_MIN && reason.length <= REASON_MAX;
           const draft = drafts[fact.id];
+          const withdrawnCount = withdrawnReceipts[fact.id];
+          const canForgetReplaced = !fact.isActive && fact.canForgetReplaced &&
+            fact.supersededBy !== null && fact.readStamp !== null;
 
           return (
             <div
@@ -719,23 +825,33 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                 </button>
               ) : null}
 
+              {withdrawnCount !== undefined ? (
+                <p data-testid={`memory-withdrawn-${fact.id}`} className="text-[11px] text-muted-foreground">
+                  {withdrawnCount === 0
+                    ? "No linked summaries were marked inactive."
+                    : `${withdrawnCount} linked ${withdrawnCount === 1 ? "summary" : "summaries"} marked inactive.`}
+                </p>
+              ) : null}
+
               {rowErrors[id] ? (
                 <p data-testid={`memory-error-${fact.id}`} className="text-[11px] text-destructive">
                   {rowErrors[id]}
                 </p>
               ) : null}
 
-              {fact.isActive && !preview && !draft ? (
+              {(fact.isActive || canForgetReplaced) && !preview && !draft ? (
                 <div className="flex items-center gap-2 pt-0.5">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    data-testid={`memory-edit-${fact.id}`}
-                    disabled={busyRow === id}
-                    onClick={() => openEditor(fact)}
-                  >
-                    Edit
-                  </Button>
+                  {fact.isActive ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid={`memory-edit-${fact.id}`}
+                      disabled={busyRow === id}
+                      onClick={() => openEditor(fact)}
+                    >
+                      Edit
+                    </Button>
+                  ) : null}
                   <Button
                     variant="outline"
                     size="sm"
@@ -752,9 +868,15 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                 <FactEditor
                   id={fact.id}
                   draft={draft}
-                  busy={busyRow === id}
+                  current={fact}
+                  inactive={!fact.isActive}
                   onChange={(change) => updateDraft(fact.id, change)}
                   onSave={() => saveEdit(fact.id)}
+                  onReview={() => {
+                    if (!fact.isActive || !fact.readStamp || fact.readStamp === draft.opened.readStamp) return;
+                    updateDraft(fact.id, reviewedDraft(draft, fact));
+                    clearRow(id);
+                  }}
                   onCancel={() => closeEditor(fact.id)}
                   reasonRef={(element) => {
                     editReasonRefs.current[fact.id] = element;
@@ -774,29 +896,48 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                     Forget “{preview.fact?.factText ?? fact.factText}”?
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    This bounds the fact — it is marked inactive and given an end date. Nothing is
-                    deleted, and no other fact changes:{" "}
+                    {preview.replaced
+                      ? "This records a forget for the previously replaced input. Its existing end date stays the same."
+                      : "This marks the fact inactive and gives it an end date."} Nothing is deleted.
+                    Linked generated summaries and episodes may also become inactive. Insights can be
+                    withdrawn if the model saw this fact, even if they did not cite it.
+                    Separately active facts stay available. Earlier inputs folded into a
+                    withdrawn summary may stop appearing in current recall. The change would affect{" "}
                     {preview.wouldDeactivate.length === 1
-                      ? "one row"
-                      : `${preview.wouldDeactivate.length} rows`}{" "}
-                    would be deactivated.
+                      ? "one fact row"
+                      : `${preview.wouldDeactivate.length} fact rows`}.
                   </p>
                   <p className="text-[11px] text-muted-foreground">
                     Filed under {preview.references.entities.join(", ") || "no entity"} ·{" "}
                     {preview.references.episodes} episode
-                    {preview.references.episodes === 1 ? "" : "s"} cite it
+                    {preview.references.episodes === 1 ? "" : "s"} linked to this evidence
+                    {preview.references.insights !== null
+                      ? ` · ${preview.references.insights} active insight${preview.references.insights === 1 ? "" : "s"} linked to this evidence`
+                      : ""}
                   </p>
+
+                  {preview.references.archivedInputs !== null && preview.references.archivedInputs > 0 ? (
+                    <p
+                      data-testid={`memory-archived-inputs-${fact.id}`}
+                      className="min-w-0 break-words text-[11px] text-muted-foreground"
+                    >
+                      At least {preview.references.archivedInputs} other archived input
+                      {preview.references.archivedInputs === 1 ? "" : "s"} contributed to the summaries
+                      affected by this change.{" "}
+                      {preview.references.archivedInputs === 1 ? "It" : "They"} will remain archived.
+                    </p>
+                  ) : null}
 
                   {preview.references.blocksScanned && preview.references.blocks.length > 0 ? (
                     <p
                       data-testid={`memory-blocks-warning-${fact.id}`}
                       className="rounded-md border border-warning/30 bg-warning/10 p-2 text-[11px] text-warning"
                     >
-                      Still quoted in {preview.references.blocks.length} always-in-context memory
-                      block{preview.references.blocks.length === 1 ? "" : "s"} (
-                      {preview.references.blocks.join(", ")}). Forgetting the fact does not edit a
-                      block, so an agent carrying one will keep repeating this until the block is
-                      rewritten.
+                      This wording appears in {preview.references.blocks.length} memory block
+                      {preview.references.blocks.length === 1 ? "" : "s"} (
+                      {preview.references.blocks.join(", ")}). A change to shared evidence
+                      refreshes generated working context.
+                      Check manual notes and other blocks for copies.
                     </p>
                   ) : null}
 
@@ -816,6 +957,12 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                       className="text-[11px] text-muted-foreground"
                     >
                       This fact is already inactive; there is nothing left to forget.
+                    </p>
+                  ) : null}
+
+                  {!preview.fact?.readStamp || preview.fact.id !== fact.id ? (
+                    <p className="text-[11px] text-destructive">
+                      This preview cannot confirm the current fact. Refresh before forgetting it.
                     </p>
                   ) : null}
 
@@ -847,7 +994,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                     <Button
                       size="sm"
                       data-testid={`memory-confirm-go-${fact.id}`}
-                      disabled={!reasonOk || busyRow === id}
+                      disabled={!reasonOk || busyRow === id || !preview.fact?.readStamp ||
+                        preview.fact.id !== fact.id || preview.alreadyInactive ||
+                        (!preview.fact.isActive && !preview.replaced)}
                       onClick={() => confirmForget(fact.id)}
                     >
                       {busyRow === id ? "Forgetting…" : "Forget this fact"}
@@ -883,8 +1032,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
       ) : null}
 
       <p className="max-w-3xl pb-2 text-[11px] text-muted-foreground">
-        Forgetting bounds a fact; it never deletes one. The row keeps its text and its provenance,
-        gains an end date, and stops being retrieved. Editing keeps the original text in the
+        Forgetting an active fact gives it an end date. Forgetting a replaced original keeps its
+        existing end date and can withdraw linked generated statements. Neither deletes the row.
+        Editing keeps the original text in the
         fact&rsquo;s history and marks the fact operator-confirmed. Either way the audit record
         carries the fact id and the reason — never the text.
       </p>
@@ -895,9 +1045,11 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
 interface FactEditorProps {
   id: number;
   draft: EditDraft;
-  busy: boolean;
+  current: Fact;
+  inactive: boolean;
   onChange: (change: Partial<EditDraft>) => void;
   onSave: () => void;
+  onReview: () => void;
   onCancel: () => void;
   reasonRef: (element: HTMLInputElement | null) => void;
   textRef: (element: HTMLTextAreaElement | null) => void;
@@ -907,14 +1059,17 @@ interface FactEditorProps {
 function FactEditor({
   id,
   draft,
-  busy,
+  current,
+  inactive,
   onChange,
   onSave,
+  onReview,
   onCancel,
   reasonRef,
   textRef,
 }: FactEditorProps) {
-  const chips = entityList(draft.entities);
+  const busy = draft.saving;
+  const chips = draftEntities(draft);
   // Counted trimmed, as the bridge counts it.
   const text = draft.text.trim();
   const textOk = text.length > 0 && text.length <= FACT_TEXT_MAX;
@@ -936,10 +1091,54 @@ function FactEditor({
         The current text is kept in the fact&rsquo;s history before it changes, and the fact is
         marked operator-confirmed.
       </p>
+      {draft.reviewRequired ? (
+        <div className="space-y-1.5 border-l-2 border-primary/40 pl-2 text-xs text-foreground">
+          {current.readStamp && current.readStamp !== draft.opened.readStamp && current.isActive ? (
+            <>
+              <p className="font-medium text-foreground">Current saved fact</p>
+              <p className="break-words">{current.factText}</p>
+              {current.entities.length > 0 ? (
+                <ul aria-label="Current linked names" className="list-disc break-words pl-4">
+                  {current.entities.map((name) => (
+                    <li key={name}>{name}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No linked names</p>
+              )}
+              <p>
+                Keep your edits and use the latest values for fields you left unchanged. Check both
+                fields before saving.
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-auto max-w-full whitespace-normal py-1.5"
+                onClick={onReview}
+              >
+                Review current fact
+              </Button>
+            </>
+          ) : (
+            <p>Refresh to see the latest version. Your draft and reason are still here.</p>
+          )}
+        </div>
+      ) : null}
+      {!draft.opened.readStamp ? (
+        <p className="text-[11px] text-destructive">
+          This fact has no verified version. Refresh before editing it.
+        </p>
+      ) : null}
+      {inactive ? (
+        <p data-testid={`memory-edit-inactive-${id}`} className="text-[11px] text-muted-foreground">
+          This fact became inactive. Your unsent draft remains for comparison.
+        </p>
+      ) : null}
       <textarea
         data-testid={`memory-edit-text-${id}`}
         aria-label="Fact text"
         value={draft.text}
+        readOnly={busy}
         ref={textRef}
         rows={3}
         onChange={(event) => onChange({ text: event.target.value })}
@@ -958,8 +1157,12 @@ function FactEditor({
           data-testid={`memory-edit-entities-${id}`}
           aria-label="Entities, separated by commas"
           placeholder="Entities, separated by commas"
-          value={draft.entities}
-          onChange={(event) => onChange({ entities: event.target.value })}
+          value={draft.entities ?? draft.opened.entities.join(", ")}
+          readOnly={busy}
+          onChange={(event) => {
+            const raw = event.target.value;
+            onChange({ entities: raw === draft.opened.entities.join(", ") ? null : raw });
+          }}
           className="h-8 w-full text-sm"
         />
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -993,6 +1196,7 @@ function FactEditor({
           aria-label="Reason for the edit"
           placeholder="Why is this being corrected? (recorded in the audit log)"
           value={draft.reason}
+          readOnly={busy}
           ref={reasonRef}
           onChange={(event) => onChange({ reason: event.target.value })}
           className="h-8 w-full text-sm"
@@ -1011,7 +1215,15 @@ function FactEditor({
         <Button
           size="sm"
           data-testid={`memory-edit-save-${id}`}
-          disabled={!textOk || entitiesNote !== null || !reasonOk || busy}
+          disabled={
+            !textOk ||
+            entitiesNote !== null ||
+            !reasonOk ||
+            busy ||
+            !draft.opened.readStamp ||
+            draft.reviewRequired ||
+            inactive
+          }
           onClick={onSave}
         >
           {busy ? "Saving…" : "Save"}
@@ -1020,6 +1232,7 @@ function FactEditor({
           variant="ghost"
           size="sm"
           data-testid={`memory-edit-cancel-${id}`}
+          disabled={busy}
           onClick={onCancel}
         >
           Cancel

@@ -262,7 +262,23 @@ class _ScriptedCursor:
             patch = next(p for p in params if isinstance(p, str) and p.startswith("{"))
             self.stale = json.loads(patch).get("embedding_stale") is True
 
+    def fetchall(self):
+        # One plain shared fact, no generated summaries or archived inputs.
+        if "WITH RECURSIVE inputs" in self._last:
+            return [(1,)]
+        if "SELECT id, metadata FROM memory_facts" in self._last:
+            return []
+        raise AssertionError(f"Unexpected list read: {self._last}")
+
     def fetchone(self):
+        if "FROM agent_memory_blocks" in self._last:
+            return None
+        if self._last.startswith("SELECT scope_kind, scope_id FROM memory_facts"):
+            return ("shared", None)
+        if self._last.startswith("SELECT superseded_by FROM memory_facts"):
+            return (None,)
+        if self._last.startswith("SELECT 1 FROM memory_facts"):
+            return (1,)
         if "FOR UPDATE" in self._last:
             return self.locked
         if self._last.lstrip().startswith("SELECT fact_text, is_active, category"):
@@ -284,6 +300,8 @@ class _ScriptedCursor:
                 None,
                 {"at": "2026-10-30T12:00:00+00:00", "by": "operator:alice"},
                 self.stale,
+                False,
+                ["fact", "shared", None, None],
             )
         return None
 
@@ -328,7 +346,7 @@ def scripted_db(monkeypatch, embeddings):
         holder["cursor"] = cursor
 
         class _Conn:
-            def cursor(self):
+            def cursor(self, *, cursor_factory=None):
                 return cursor
 
         @contextmanager
@@ -423,6 +441,7 @@ def test_an_edit_returns_the_fact_in_the_list_shape(
 ):
     scripted_db()
     body = controls_client_as_operator.patch(EDIT, json=GOOD_EDIT).json()
+    assert body["withdrawn_summary_ids"] == []
     fact = body["fact"]
     assert fact["id"] == 1
     assert fact["fact_text"] == "Alice prefers green tea"

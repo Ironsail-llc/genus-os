@@ -24,6 +24,7 @@ from robothor.db.connection import get_connection
 from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
+from robothor.memory.source_guard import SourceChangedError, lock_sources
 from robothor.memory.vector_tuning import apply_hnsw_session
 
 logger = logging.getLogger(__name__)
@@ -169,6 +170,7 @@ async def _store_episode(
     try:
         with get_connection() as conn:
             cur = conn.cursor()
+            lock_sources(cur, tenant_id, cluster)
             cur.execute(
                 """
                 INSERT INTO memory_episodes
@@ -192,6 +194,9 @@ async def _store_episode(
             )
             episode_id: int = cur.fetchone()[0]
             return episode_id
+    except SourceChangedError:
+        logger.info("Skipped episode because its supporting facts changed")
+        return None
     except Exception as e:
         logger.warning("Episode insert failed: %s", e)
         return None
@@ -220,7 +225,9 @@ async def build_episodes_from_facts(
             SELECT f.id, f.fact_text, f.category, f.entities, f.source_type,
                    f.created_at
             FROM memory_facts f
-            WHERE f.is_active = TRUE
+            WHERE f.is_active = TRUE AND f.superseded_by IS NULL
+              AND (f.valid_from IS NULL OR f.valid_from <= now())
+              AND (f.valid_to IS NULL OR f.valid_to > now())
               AND f.tenant_id = %s
               AND f.scope_kind = 'shared'  -- derived for every reader: shared facts only (memory/visibility.py)
               AND f.created_at >= %s

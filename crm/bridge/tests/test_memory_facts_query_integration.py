@@ -444,8 +444,21 @@ def test_a_replaced_value_can_still_be_forgotten_once(
     db_conn.commit()
     before = _row(db_conn, earlier)["valid_to"]
 
-    resp = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget", json={"reason": "wrong"})
+    previous = controls_client_as_operator.get(FACTS, params={"active": "false"}).json()
+    prior = next(row for row in previous["facts"] if row["id"] == earlier)
+    assert prior["can_forget_replaced"] is True
+    assert "decision_context" not in prior and "forgotten" not in prior
+    preview = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget/preview").json()
+    assert preview["fact"]["read_stamp"] == prior["read_stamp"]
+    resp = controls_client_as_operator.post(
+        f"{FACTS}/{earlier}/forget",
+        json={"reason": "wrong", "read_stamp": preview["fact"]["read_stamp"]},
+    )
     assert resp.status_code == 200
+    assert resp.json()["fact"]["can_forget_replaced"] is False
+    assert resp.json()["fact"]["read_stamp"] != prior["read_stamp"]
+    checked = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget/preview").json()
+    assert checked["already_inactive"] is True and checked["would_deactivate"] == []
     with db_conn.cursor() as cur:
         cur.execute("SELECT metadata, valid_to FROM memory_facts WHERE id = %s", (earlier,))
         metadata, valid_to = cur.fetchone()
@@ -945,3 +958,337 @@ def test_live_role_demotion_and_disable_immediately_block_memory_facts(
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM user_accounts WHERE id = %s", (user_id,))
         db_conn.commit()
+
+
+def test_forget_retires_only_proven_linked_summary_and_derived_rows(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    original = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    sibling = make_fact("The review needs a printed agenda.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([original, sibling], summary),
+        )
+        cur.execute(
+            "UPDATE memory_facts SET superseded_by = %s WHERE id = ANY(%s)",
+            (summary, [original, sibling]),
+        )
+        for source, label in ((summary, "linked"), (independent, "independent")):
+            cur.execute(
+                "INSERT INTO memory_episodes (tenant_id, start_time, end_time, title, summary, fact_ids) "
+                "VALUES (%s, now(), now(), %s, %s, %s)",
+                (platform, label, label, [source]),
+            )
+            cur.execute(
+                "INSERT INTO memory_insights (tenant_id, insight_text, source_fact_ids) "
+                "VALUES (%s, %s, %s)",
+                (platform, label, [source]),
+            )
+    db_conn.commit()
+    try:
+        preview = controls_client_as_operator.post(f"{FACTS}/{original}/forget/preview")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["would_deactivate"] == [original, summary]
+        assert preview.json()["references"]["archived_inputs"] == 1
+        assert "printed agenda" not in preview.text
+        assert preview.json()["references"]["episodes"] == 1
+        assert preview.json()["references"]["insights"] == 1
+        assert _row(db_conn, summary)["is_active"] is True
+        result = controls_client_as_operator.post(
+            f"{FACTS}/{original}/forget", json={"reason": "corrected source"}
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["withdrawn_summary_ids"] == [summary]
+        assert _row(db_conn, summary)["is_active"] is False
+        assert _row(db_conn, sibling)["is_active"] is False
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT title, is_active FROM memory_episodes WHERE fact_ids && %s ORDER BY title",
+                ([summary, independent],),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+            cur.execute(
+                "SELECT insight_text, is_active FROM memory_insights WHERE tenant_id = %s "
+                "AND source_fact_ids && %s::int[] ORDER BY insight_text",
+                (platform, [summary, independent]),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_insights WHERE tenant_id = %s AND source_fact_ids && %s::int[]",
+                (platform, [summary, independent]),
+            )
+        db_conn.commit()
+
+
+def test_edit_current_summary_retires_derived_citations_but_keeps_independent_fact(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, embeddings
+):
+    platform, _ = tenants
+    original = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([original], summary),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (summary, original))
+        for source, label in ((original, "linked"), (independent, "independent")):
+            cur.execute(
+                "INSERT INTO memory_insights (tenant_id, insight_text, source_fact_ids) "
+                "VALUES (%s, %s, %s)",
+                (platform, label, [source]),
+            )
+    db_conn.commit()
+    try:
+        result = controls_client_as_operator.patch(
+            f"{FACTS}/{summary}",
+            json={
+                "fact_text": "The review is on Friday with an agenda.",
+                "reason": "reviewed date",
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert _row(db_conn, summary)["fact_text"] == "The review is on Friday with an agenda."
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT insight_text, is_active FROM memory_insights WHERE tenant_id = %s "
+                "AND source_fact_ids && %s::int[] ORDER BY insight_text",
+                (platform, [original, independent]),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_insights WHERE tenant_id = %s AND source_fact_ids && %s::int[]",
+                (platform, [original, independent]),
+            )
+        db_conn.commit()
+
+
+def test_legacy_pointer_withdraws_only_its_generated_successor(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    legacy = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The review is on Wednesday in another room.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', metadata = '{}'::jsonb "
+            "WHERE id = %s",
+            (legacy,),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (legacy, source))
+    db_conn.commit()
+    preview = controls_client_as_operator.post(f"{FACTS}/{source}/forget/preview")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["would_deactivate"] == [source, legacy]
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    assert _row(db_conn, legacy)["is_active"] is False
+    assert _row(db_conn, independent)["is_active"] is True
+
+
+def test_a_separately_confirmed_summary_is_not_automatically_retired(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    confirmed = make_fact("The review remains on Wednesday.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[], "
+            "'operator_confirmed', jsonb_build_object('at', now())) WHERE id = %s",
+            ([source], confirmed),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (confirmed, source))
+    db_conn.commit()
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    assert _row(db_conn, confirmed)["is_active"] is True
+
+
+def test_fresh_ordinary_lexical_reader_skips_withdrawn_summary(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, monkeypatch
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from robothor.memory import facts
+
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([source], summary),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (summary, source))
+    db_conn.commit()
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    db_conn.commit()
+    monkeypatch.setattr(facts, "_embed_query", AsyncMock(return_value=None))
+
+    def read(query):
+        return asyncio.run(
+            facts.search_facts(
+                query,
+                limit=10,
+                tenant_id=platform,
+                use_reranker=False,
+                include_segments=False,
+                include_graph=False,
+            )
+        )
+
+    assert summary not in {row["id"] for row in read("review Wednesday")}
+    assert independent in {row["id"] for row in read("checklist cabinet")}
+
+
+def test_a_stale_edit_and_forget_cannot_replace_a_newer_decision(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    from routers import memory_facts
+
+    platform, _ = tenants
+    edit_id = make_fact("The project review is on Wednesday.", tenant=platform)
+    forget_id = make_fact("The packing checklist has twelve steps.", tenant=platform)
+
+    def stamp(identifier: int) -> str:
+        with db_conn.cursor() as cur:
+            return memory_facts._load(cur, identifier, platform).get("read_stamp") or ""
+
+    before_edit = stamp(edit_id)
+    first = controls_client_as_operator.patch(
+        f"{FACTS}/{edit_id}",
+        json={
+            "entities": ["Project", "Review"],
+            "reason": "Staff corrected the names",
+            "read_stamp": before_edit,
+        },
+    )
+    assert first.status_code == 200, first.text
+    stale_edit = controls_client_as_operator.patch(
+        f"{FACTS}/{edit_id}",
+        json={
+            "entities": ["Project", "Archive"],
+            "reason": "Earlier draft arrived late",
+            "read_stamp": before_edit,
+        },
+    )
+    assert stale_edit.status_code == 412, stale_edit.text
+    with db_conn.cursor() as cur:
+        assert memory_facts._load(cur, edit_id, platform)["entities"] == ["Project", "Review"]
+
+    before_forget = stamp(forget_id)
+    newer = controls_client_as_operator.patch(
+        f"{FACTS}/{forget_id}",
+        json={
+            "entities": ["Checklist", "Current"],
+            "reason": "Staff revised the source",
+            "read_stamp": before_forget,
+        },
+    )
+    assert newer.status_code == 200, newer.text
+    stale_forget = controls_client_as_operator.post(
+        f"{FACTS}/{forget_id}/forget",
+        json={"reason": "Earlier preview arrived late", "read_stamp": before_forget},
+    )
+    assert stale_forget.status_code == 412, stale_forget.text
+    with db_conn.cursor() as cur:
+        row = memory_facts._load(cur, forget_id, platform)
+        assert row["is_active"] is True
+        assert row["entities"] == ["Checklist", "Current"]
+
+
+def test_older_direct_client_without_a_stamp_keeps_its_existing_write_contract(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    from routers import memory_facts
+
+    platform, _ = tenants
+    identifier = make_fact("The project review has an agenda.", tenant=platform)
+    result = controls_client_as_operator.patch(
+        f"{FACTS}/{identifier}", json={"entities": ["Project"], "reason": "Ordinary older client"}
+    )
+    assert result.status_code == 200, result.text
+    with db_conn.cursor() as cur:
+        assert memory_facts._load(cur, identifier, platform)["entities"] == ["Project"]
+
+
+def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, audit_rows
+):
+    platform, _ = tenants
+    fact = make_fact("Use the printed workshop schedule.", tenant=platform, entities=["Workshop"])
+    client = controls_client_as_operator
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO memory_episodes (tenant_id, start_time, end_time, title, summary, fact_ids) "
+            "VALUES (%s, now(), now(), 'Workshop', 'Use the printed schedule', %s) RETURNING id",
+            (platform, [fact]),
+        )
+        episode = cur.fetchone()[0]
+
+    def still_current():
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT is_active FROM memory_episodes WHERE tenant_id = %s AND id = %s",
+                (platform, episode),
+            )
+            return cur.fetchone()[0]
+
+    preview = client.post(f"{FACTS}/{fact}/forget/preview").json()
+    assert preview["references"]["episodes"] == 1
+    opened = preview["fact"]["read_stamp"]
+    same = client.patch(
+        f"{FACTS}/{fact}",
+        json={"entities": ["Workshop"], "reason": "Rechecked the schedule", "read_stamp": opened},
+    )
+    assert same.status_code == 200 and still_current()
+    current = same.json()["fact"]["read_stamp"]
+    assert current != opened
+    stale = {"reason": "Old draft", "read_stamp": opened}
+    edit = client.patch(f"{FACTS}/{fact}", json={**stale, "entities": ["Former team"]})
+    forget = client.post(f"{FACTS}/{fact}/forget", json=stale)
+    assert edit.status_code == forget.status_code == 412
+    assert still_current() and _row(db_conn, fact)["is_active"]
+    assert [event["event_type"] for event in audit_rows] == ["memory.edit"]
+    reviewed = client.patch(
+        f"{FACTS}/{fact}",
+        json={
+            "entities": ["New team"],
+            "reason": "Reviewed the current row",
+            "read_stamp": current,
+        },
+    )
+    assert reviewed.status_code == 200
+    assert not still_current()
+    assert [event["event_type"] for event in audit_rows] == ["memory.edit", "memory.edit"]

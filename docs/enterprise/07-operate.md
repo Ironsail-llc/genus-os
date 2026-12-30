@@ -100,15 +100,33 @@ request regardless of what the page shows.
 Browsing pages with a cursor; searching does not, because a relevance ranking
 has no place to resume from.
 
-**Forget shows its consequences first**, and the part worth reading is what it
-does *not* do. It bounds one row — inactive, valid-to now — and nothing else.
-Nothing is deleted, no supersession chain is followed, and **a memory block
-that quotes the text still quotes it**, so an agent carrying that block keeps
-repeating the fact until the block is rewritten. The preview names how many
-episodes cite the fact and which always-in-context blocks quote it, and the
-reason you type goes into the audit record. A fact under twelve characters is
-too short to check against the blocks, and the page says so rather than
-claiming there are none.
+**Forget shows its consequences first.** The preview counts the named fact,
+linked summaries, active episodes and insights. It shows how many other
+archived inputs it can trace directly to the affected summaries. A nested
+summary may have more inputs. The preview also lists memory blocks that
+quote the text. A fact under twelve characters is too short for that
+check. The page tells you when the check was skipped.
+
+To withdraw an earlier value, choose **Inactive** or **All**. A replaced
+fact can still have a **Forget** action. Check the preview before confirming.
+The original keeps its end date. An independent replacement stays active.
+Once the earlier value has been forgotten, the action disappears.
+
+The counts describe the time of the preview. If a new summary appears
+before confirmation, Genus also withdraws it when it depends on the same
+fact. A change to the fact itself requires a new preview.
+
+Forgetting sets an end date and retires linked generated content. A recorded
+input to an insight counts even if the model left it out of the citations.
+This can withdraw an insight that other facts still support. The page reports
+how many linked summaries became inactive. Separately active facts and
+original history remain. Earlier inputs folded into a withdrawn summary may
+stop appearing in current recall. Genus rebuilds the generated part of
+working context for shared facts. Manual notes and other blocks may still
+quote the old text. Check them separately. Genus sets aside older notes with an
+unclear source for [operator review](../memory-system.md#memory-blocks)
+and keeps the current snapshot available. The audit record includes your
+reason for the change.
 
 **Edit corrects a fact and keeps the original.** Change the text, the entities
 or both, and give a reason. The original goes into the fact's history before
@@ -116,6 +134,15 @@ the change, the audit record carries the fact id and your reason (never the
 text), and the fact shows **Operator-confirmed** afterwards. An edit that would
 duplicate another active fact is refused, and so is a text under 15
 characters for most facts, because the nightly quality prune would retire it.
+Changing the text or entities also retires linked generated content under
+the same rules as forgetting.
+
+The Memory page checks the version shown when you opened an edit or a Forget
+preview. If someone changes that decision, refresh the list, compare the
+current fact with your draft and select **Review current fact** before
+retrying. Forget requires a new preview. Older clients that omit the version
+can still make unconditional changes.
+
 Changing the text refreshes the fact's search vector when the bridge can reach
 the embedding provider; when it cannot, the card says **search index pending**
 and search ranks the fact by its previous wording until it is re-indexed.

@@ -5284,6 +5284,14 @@ def append_to_block(
     """Append a timestamped line to a memory block, trimming oldest entries."""
     timestamp = datetime.now(UTC).strftime("%H:%M")
     line = f"[{timestamp}] {entry}"
+    if block_name == "working_context":
+        # Count only appends against the line limit. A raw tail slice could
+        # keep stale fact text while losing the generated section's header.
+        try:
+            return hooks.append_working_context(tenant_id, " ".join(line.splitlines()), max_entries)
+        except Exception as exc:
+            logger.error("Working context append failed: %s", type(exc).__name__)
+            return False
     with get_connection() as conn:
         cur = conn.cursor()
         try:

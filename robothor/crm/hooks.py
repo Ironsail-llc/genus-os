@@ -92,3 +92,10 @@ def record_crm_merge(tenant_id: str, kind: str, keeper_id: str, loser_id: str) -
     from robothor.memory.identity import record_crm_merge as _impl
 
     return _impl(tenant_id, kind, keeper_id, loser_id)
+
+
+def append_working_context(tenant_id: str, entry: str, max_entries: int) -> bool:
+    """Append a note using the same writer as generated context refreshes."""
+    from robothor.memory.working_context import append_remembered_context
+
+    return append_remembered_context(entry, tenant_id, max_entries=max_entries)

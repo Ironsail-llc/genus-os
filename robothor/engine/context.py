@@ -501,15 +501,18 @@ def _default_pre_compress_hook(messages: list[dict[str, Any]]) -> None:
         return
 
     try:
-        from robothor.memory.blocks import read_block, write_block
+        from robothor.constants import DEFAULT_TENANT
+        from robothor.db.connection import current_tenant_scope
+        from robothor.memory.blocks import read_block
+        from robothor.memory.working_context import append_remembered_context
 
-        # Append to working_context block
         new_content = "\n".join(f"- {item}" for item in remember_items)
-        existing = read_block("working_context")
-        old_content = existing.get("content", "") if existing else ""
-        combined = f"{old_content}\n{new_content}".strip() if old_content else new_content
-        write_block("working_context", combined)
-        logger.info("Pre-compress hook: saved %d [REMEMBER] items", len(remember_items))
+        # Preserve the read side effect. The locked writer rereads the current
+        # value after any concurrent generated refresh or fact edit settles.
+        tenant_id = current_tenant_scope() or DEFAULT_TENANT
+        read_block("working_context", tenant_id)
+        if append_remembered_context(new_content, tenant_id):
+            logger.info("Pre-compress hook: saved %d [REMEMBER] items", len(remember_items))
     except Exception as e:
         logger.debug("Failed to save [REMEMBER] items: %s", e)
 

@@ -14,9 +14,8 @@
  *   without meaning anything. Nothing here counts.
  * * **forget shows its consequences before it happens.** The preview is
  *   read-only and says which entities the fact is filed under, how many
- *   episodes cite it, and which always-in-context blocks QUOTE its text. That
- *   last one is the warning that matters: bounding the fact does not edit a
- *   block, so an agent carrying the text in context will keep repeating it.
+ *   episodes cite it and which blocks quote the text. Working context can
+ *   refresh automatically while manual copies may remain.
  * * **`blocks_scanned: false` is not "no blocks".** Under twelve characters
  *   the scan is skipped, because `strpos(content, '')` is 1 in Postgres and a
  *   stub fact reported every block on the instance. It must say "too short to
@@ -34,6 +33,7 @@ import { MemoryView, factsUrl } from "../memory-view";
 
 interface Fact {
   id: number;
+  read_stamp?: string;
   fact_text: string;
   entities: string[];
   is_active: boolean;
@@ -45,10 +45,12 @@ interface Fact {
   superseded_by: number | null;
   operator_confirmed?: { at: string; by: string } | null;
   embedding_stale?: boolean;
+  can_forget_replaced?: boolean;
 }
 
 function fact(overrides: Partial<Fact> & { id: number }): Fact {
   return {
+    read_stamp: "a".repeat(64),
     fact_text: "Alice prefers tea",
     entities: ["Alice"],
     is_active: true,
@@ -291,13 +293,39 @@ describe("Observe › Memory", () => {
 
     const card = await screen.findByTestId("memory-confirm-4711");
     expect(card.textContent).toContain("Alice prefers tea");
+    expect(card.textContent).toContain("Linked generated summaries");
+    expect(card.textContent).toContain("Separately active facts stay available");
+    expect(card.textContent).toContain("Earlier inputs folded into a withdrawn summary");
+    expect(within(card).queryByTestId("memory-archived-inputs-4711")).toBeNull();
     expect(card.textContent).toContain("3");
     const warning = within(card).getByTestId("memory-blocks-warning-4711");
     expect(warning.textContent).toContain("working_context");
-    // Bounding the fact does not edit a block, and the warning has to say so.
-    expect(warning.textContent?.toLowerCase()).toMatch(/repeat|keep|context/);
+    expect(warning.textContent).toContain("refreshes generated working context");
+    expect(warning.textContent).toContain("Check manual notes");
+    expect(warning.textContent).not.toContain("does not edit a block");
     // Read-only: showing the preview must not have written anything.
     expect(requests.filter((u) => /\/forget$/.test(u))).toHaveLength(0);
+  });
+
+  it("shows the count of other archived inputs without their IDs or text", async () => {
+    respond([
+      [/forget\/preview/, () => ({
+        body: {
+          ...PREVIEW_WITH_BLOCKS,
+          would_deactivate: [4711, 4710],
+          references: { ...PREVIEW_WITH_BLOCKS.references, archived_inputs: 2 },
+        },
+      })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    const card = await screen.findByTestId("memory-confirm-4711");
+    const note = within(card).getByTestId("memory-archived-inputs-4711");
+    expect(note.textContent).toContain("At least 2 other archived inputs");
+    expect(note.textContent).toContain("remain archived");
+    expect(note.textContent).not.toContain("4710");
   });
 
   /**
@@ -411,7 +439,7 @@ describe("Observe › Memory", () => {
     fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
 
     await waitFor(() => expect(screen.getByTestId("memory-inactive-4711")).toBeTruthy());
-    expect(posted).toEqual([{ reason: "she asked for it to be dropped" }]);
+    expect(posted).toEqual([{ reason: "she asked for it to be dropped", read_stamp: "a".repeat(64) }]);
     expect(screen.queryByTestId("memory-confirm-4711")).toBeNull();
     // The bound the SERVER set, which only the response carries.
     const row = screen.getByTestId("memory-fact-4711");
@@ -678,6 +706,7 @@ describe("Observe › Memory › edit", () => {
           fact_text: "Alice prefers green tea",
           entities: ["Alice", "Tea"],
           reason: "the extraction dropped a word",
+          read_stamp: "a".repeat(64),
         },
       },
     ]);
@@ -927,5 +956,454 @@ describe("Observe › Memory › edit", () => {
     fireEvent.click(within(editor).getByTestId("memory-edit-save-4711"));
     expect(await screen.findByTestId("memory-index-pending-4711")).toBeTruthy();
     expect(screen.getByTestId("memory-confirmed-4711")).toBeTruthy();
+  });
+});
+
+describe("linked summary receipts", () => {
+  it("shows active insight count in preview without claiming a committed withdrawal", async () => {
+    respond([
+      [
+        /forget\/preview/,
+        () => ({
+          body: {
+            ...PREVIEW_WITH_BLOCKS,
+            references: { ...PREVIEW_WITH_BLOCKS.references, insights: 2 },
+          },
+        }),
+      ],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    const card = await screen.findByTestId("memory-confirm-4711");
+    expect(card.textContent).toContain("2 active insights");
+    expect(card.textContent).toContain("even if they did not cite it");
+    expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull();
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+  });
+
+  it("uses a successful edit receipt to retire only loaded summaries and keeps their drafts", async () => {
+    respond([
+      [
+        /\/api\/memory\/facts\/4711$/,
+        () => ({
+          body: {
+            fact: fact({ id: 4711, fact_text: "Alice prefers green tea" }),
+            withdrawn_summary_ids: [4710],
+          },
+        }),
+      ],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-edit-4710"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4710"), {
+      target: { value: "Unsaved unrelated draft" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4710"), {
+      target: { value: "Unsent independent correction" },
+    });
+    expect(screen.getByTestId("memory-edit-save-4710")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Corrected from staff review" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await screen.findByTestId("memory-withdrawn-4711");
+    expect(screen.getByTestId("memory-withdrawn-4711").textContent).toContain(
+      "1 linked summary marked inactive"
+    );
+    expect(screen.getByTestId("memory-inactive-4710")).toBeTruthy();
+    expect((screen.getByTestId("memory-edit-text-4710") as HTMLTextAreaElement).value).toBe(
+      "Unsaved unrelated draft"
+    );
+    expect(screen.getByTestId("memory-edit-save-4710")).toBeDisabled();
+    expect(screen.queryByTestId("memory-editor-4711")).toBeNull();
+  });
+
+  it("uses only a successful forget receipt and distinguishes zero from older responses", async () => {
+    let outcome: Record<string, unknown> = {
+      fact: fact({ id: 4711, is_active: false }),
+      withdrawn_summary_ids: [],
+      forgotten: true,
+    };
+    respond([
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/forget$/, () => ({ body: outcome })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), {
+      target: { value: "No longer current" },
+    });
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await screen.findByTestId("memory-withdrawn-4711");
+    expect(screen.getByTestId("memory-withdrawn-4711").textContent).toContain(
+      "No linked summaries were marked inactive"
+    );
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+
+    // A fresh list clears the committed receipt. An old response has no count.
+    outcome = { fact: fact({ id: 4711, is_active: false }), forgotten: true };
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    await waitFor(() => expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull());
+  });
+
+  it("does not infer summary retirement from an older successful forget response", async () => {
+    respond([
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/forget$/, () => ({ body: { fact: fact({ id: 4711, is_active: false }), forgotten: true } })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), {
+      target: { value: "No longer current" },
+    });
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await screen.findByTestId("memory-inactive-4711");
+    expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull();
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+  });
+});
+
+describe("linked summary receipt with an open card", () => {
+  it("closes a loaded summary's stale Forget preview after a successful edit", async () => {
+    respond([
+      [
+        /\/api\/memory\/facts\/4711$/,
+        () => ({
+          body: { fact: fact({ id: 4711, fact_text: "Alice prefers green tea" }), withdrawn_summary_ids: [4710] },
+        }),
+      ],
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4710"));
+    await screen.findByTestId("memory-confirm-4710");
+    fireEvent.click(screen.getByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Corrected from staff review" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await screen.findByTestId("memory-inactive-4710");
+    expect(screen.queryByTestId("memory-confirm-4710")).toBeNull();
+    expect(screen.queryByTestId("memory-confirm-go-4710")).toBeNull();
+  });
+});
+
+describe("Memory revision decisions", () => {
+  const OLD = "a".repeat(64);
+  const NEW = "b".repeat(64);
+  const reply = (status: number, body: unknown) =>
+    ({ ok: status >= 200 && status < 300, status, json: async () => body }) as Response;
+
+  it("keeps an edit draft after 412 until the newer saved fact is shown and reviewed", async () => {
+    let current = fact({ id: 4711 });
+    const sent: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return sent.length === 1
+          ? reply(412, { detail: "This fact changed after you read it. Review the current fact before trying again." })
+          : reply(200, { fact: fact({ id: 4711, fact_text: "Alice prefers green tea", read_stamp: "c".repeat(64) }) });
+      }
+      if (/\/api\/memory\/facts\?/.test(url))
+        return reply(200, { facts: [current], next_cursor: null });
+      throw new Error(`Unexpected ${url}`);
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Reviewed current wording" },
+    });
+    current = fact({ id: 4711, fact_text: "Alice prefers herbal tea", entities: ["Alice", "Tea"], read_stamp: NEW });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await waitFor(() => expect(screen.getByTestId("memory-error-4711")).toBeTruthy());
+    expect(sent[0]).toEqual({
+      fact_text: "Alice prefers green tea", entities: ["Alice"],
+      reason: "Reviewed current wording", read_stamp: OLD,
+    });
+    expect((screen.getByTestId("memory-edit-text-4711") as HTMLTextAreaElement).value).toBe("Alice prefers green tea");
+    expect((screen.getByTestId("memory-edit-reason-4711") as HTMLInputElement).value).toBe("Reviewed current wording");
+    expect(screen.getByTestId("memory-edit-save-4711")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /review current fact/i })).toBeNull();
+    fireEvent.click(screen.getByTestId("memory-refresh"));
+    await waitFor(() => expect(screen.getByTestId("memory-fact-4711").textContent).toContain("herbal tea"));
+    expect(screen.getByTestId("memory-editor-4711").textContent).toContain("Current saved fact");
+    expect(screen.getByTestId("memory-editor-4711").textContent).toContain("herbal tea");
+    fireEvent.click(screen.getByRole("button", { name: /review current fact/i }));
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({
+      fact_text: "Alice prefers green tea", entities: ["Alice", "Tea"],
+      reason: "Reviewed current wording", read_stamp: NEW,
+    });
+  });
+
+  it.each(["connection lost", "unreadable reply"])(
+    "unlocks a draft after %s and retries only with the original revision",
+    async (failure) => {
+      const attempts: Record<string, unknown>[] = [];
+      fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return reply(200, PAGE_ONE);
+        attempts.push(JSON.parse(String(init.body)));
+        if (attempts.length > 1) return reply(412, { detail: "Review the saved fact first" });
+        if (failure === "connection lost") throw new TypeError("Disconnected");
+        return { ok: true, status: 200, json: async () => JSON.parse("{") } as Response;
+      });
+      render(<MemoryView role="owner" />);
+      fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+      fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+        target: { value: "Alice prefers green tea" },
+      });
+      fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+        target: { value: "Confirmed current choice" },
+      });
+      const save = screen.getByTestId("memory-edit-save-4711");
+      fireEvent.click(save);
+      await screen.findByTestId("memory-error-4711");
+      expect(save).toBeEnabled();
+      expect(screen.getByTestId("memory-edit-cancel-4711")).toBeEnabled();
+      for (const field of ["text", "entities", "reason"]) {
+        expect(screen.getByTestId(`memory-edit-${field}-4711`)).not.toHaveAttribute("readonly");
+      }
+      expect(screen.getByTestId("memory-edit-text-4711")).toHaveValue("Alice prefers green tea");
+      expect(screen.getByTestId("memory-edit-reason-4711")).toHaveValue("Confirmed current choice");
+      expect(attempts).toHaveLength(1);
+
+      fireEvent.click(save);
+      await screen.findByText("Review the saved fact first");
+      expect(attempts[0].read_stamp).toBe(OLD);
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(save).toBeDisabled();
+      expect(screen.getByTestId("memory-edit-cancel-4711")).toBeEnabled();
+      expect(screen.getByTestId("memory-edit-text-4711")).toHaveValue("Alice prefers green tea");
+    }
+  );
+
+  it("uses the previewed stamp for Forget and retains the reason across a 412", async () => {
+    let current = fact({ id: 4711 });
+    const sent: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (/forget\/preview/.test(url)) return reply(200, { ...PREVIEW_WITH_BLOCKS, fact: current });
+      if (/\/forget$/.test(url)) {
+        sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return sent.length === 1
+          ? reply(412, { detail: "This fact changed after you read it. Review the current fact before trying again." })
+          : reply(200, { fact: fact({ id: 4711, is_active: false, read_stamp: "c".repeat(64) }), forgotten: true });
+      }
+      if (/\/api\/memory\/facts\?/.test(url)) return reply(200, { facts: [current], next_cursor: null });
+      throw new Error(`Unexpected ${url}`);
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(await screen.findByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), { target: { value: "No longer current" } });
+    current = fact({ id: 4711, fact_text: "Alice prefers herbal tea", read_stamp: NEW });
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await waitFor(() => expect(screen.getByTestId("memory-error-4711")).toBeTruthy());
+    expect(sent).toEqual([{ reason: "No longer current", read_stamp: OLD }]);
+    expect(screen.queryByTestId("memory-inactive-4711")).toBeNull();
+    expect(screen.queryByTestId("memory-confirm-4711")).toBeNull();
+    fireEvent.click(screen.getByTestId("memory-refresh"));
+    await waitFor(() => expect(screen.getByTestId("memory-fact-4711").textContent).toContain("herbal tea"));
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    expect((screen.getByTestId("memory-reason-4711") as HTMLInputElement).value).toBe("No longer current");
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({ reason: "No longer current", read_stamp: NEW });
+  });
+
+  it.each([undefined, "invalid"])("never writes an unverified fact revision (%s)", async (stamp) => {
+    const sent: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH" || /\/forget$/.test(url)) sent.push(url);
+      if (/forget\/preview/.test(url))
+        return reply(200, { ...PREVIEW_WITH_BLOCKS, fact: fact({ id: 4711, read_stamp: stamp }) });
+      return reply(200, { facts: [fact({ id: 4711, read_stamp: stamp })], next_cursor: null });
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), { target: { value: "Corrected wording" } });
+    expect(screen.getByTestId("memory-edit-save-4711")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("memory-edit-cancel-4711"));
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), { target: { value: "Withdraw old wording" } });
+    expect(screen.getByTestId("memory-confirm-go-4711")).toBeDisabled();
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("Memory draft across a filtered reload", () => {
+  it("keeps and points to an unsent revision draft outside the current list", async () => {
+    let reads = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (!/\/api\/memory\/facts\?/.test(url)) throw new Error(`Unexpected ${url}`);
+      reads += 1;
+      const body = reads === 2 ? { facts: [], next_cursor: null } : PAGE_ONE;
+      return { ok: true, status: 200, json: async () => body } as Response;
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Reviewed correction" },
+    });
+    fireEvent.change(screen.getByTestId("memory-query"), { target: { value: "different topic" } });
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.queryByTestId("memory-editor-4711")).toBeNull();
+    expect(screen.getByText(/unsaved draft is outside this list/i)).toBeTruthy();
+    fireEvent.change(screen.getByTestId("memory-query"), { target: { value: "" } });
+    await waitFor(() => expect(reads).toBe(3));
+    expect((await screen.findByTestId("memory-edit-text-4711") as HTMLTextAreaElement).value).toBe(
+      "Alice prefers green tea"
+    );
+  });
+});
+
+describe("Memory pending revision write", () => {
+  it("freezes only the submitted editor until its reply and keeps its draft on refusal", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let attempts = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH" && url.endsWith("/4711")) {
+        attempts += 1;
+        await pending;
+        return { ok: false, status: 422, json: async () => ({ detail: "Revise the reason" }) } as Response;
+      }
+      return { ok: true, status: 200, json: async () => PAGE_ONE } as Response;
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Review before saving" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    expect(screen.getByTestId("memory-edit-save-4711")).toBeDisabled();
+    expect(screen.getByTestId("memory-edit-cancel-4711")).toBeDisabled();
+    for (const field of ["text", "entities", "reason"]) {
+      expect((screen.getByTestId(`memory-edit-${field}-4711`) as HTMLInputElement).readOnly).toBe(true);
+    }
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    expect(attempts).toBe(1);
+    fireEvent.click(screen.getByTestId("memory-edit-4710"));
+    expect(screen.getByTestId("memory-editor-4710")).toBeTruthy();
+    release();
+    await waitFor(() => expect(screen.getByTestId("memory-error-4711")).toBeTruthy());
+    expect((screen.getByTestId("memory-edit-reason-4711") as HTMLInputElement).value).toBe("Review before saving");
+    expect(screen.getByTestId("memory-edit-cancel-4711")).not.toBeDisabled();
+    expect(screen.getByTestId("memory-editor-4710")).toBeTruthy();
+  });
+});
+
+
+describe("Superseded original one-time Forget", () => {
+  const oldStamp = "a".repeat(64);
+  const nextStamp = "b".repeat(64);
+  const archived = fact({ id: 4709, fact_text: "Copper workshop crates were stored in bay four",
+    is_active: false, superseded_by: 4711, valid_to: "2026-01-02T12:00:00Z",
+    read_stamp: oldStamp, can_forget_replaced: true });
+  const summary = fact({ id: 4711, fact_text: "Copper workshop crate location summary" });
+  const preview = { fact: archived, replaced: true, already_inactive: false,
+    would_deactivate: [4709, 4711], references: { entities: [], episodes: 1, insights: 1,
+      archived_inputs: 2, blocks: [], blocks_scanned: true } };
+
+  it("offers Forget alone for an explicitly eligible stamped original", async () => {
+    respond([[/\/api\/memory\/facts\?/, () => ({ body: { facts: /active=all/.test(requests[requests.length - 1] ?? "") ? [archived] : [], next_cursor: null } })]]);
+    render(<MemoryView role="owner" />);
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    const row = await screen.findByTestId("memory-fact-4709");
+    expect(within(row).getByTestId("memory-forget-4709")).toBeTruthy();
+    expect(within(row).queryByTestId("memory-edit-4709")).toBeNull();
+  });
+
+  it.each([
+    ["omitted", { can_forget_replaced: undefined }],
+    ["false", { can_forget_replaced: false }],
+    ["without successor", { superseded_by: null }],
+    ["without verified stamp", { read_stamp: undefined }],
+  ])("keeps an inactive original unchanged when the flag is %s", async (_name, change) => {
+    respond([[/\/api\/memory\/facts\?/, () => ({ body: { facts: /active=all/.test(requests[requests.length - 1] ?? "") ? [{ ...archived, ...change }] : [], next_cursor: null } })]]);
+    render(<MemoryView role="owner" />);
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    const row = await screen.findByTestId("memory-fact-4709");
+    expect(within(row).queryByTestId("memory-forget-4709")).toBeNull();
+    expect(within(row).queryByTestId("memory-edit-4709")).toBeNull();
+  });
+
+  it("previews archived siblings accurately, then removes the action on a verified receipt", async () => {
+    const posts: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (/forget\/preview/.test(url)) return { ok: true, status: 200, json: async () => preview } as Response;
+      if (/\/forget$/.test(url)) {
+        posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ fact: { ...archived, read_stamp: nextStamp,
+          can_forget_replaced: false }, forgotten: true, withdrawn_summary_ids: [4711] }) } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({ facts: /active=all/.test(url) ? [summary, archived] : [summary], next_cursor: null }) } as Response;
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    fireEvent.click((await screen.findByTestId("memory-forget-4709")));
+    const card = await screen.findByTestId("memory-confirm-4709");
+    expect(card.textContent).toContain("2 other archived inputs");
+    expect(card.textContent).toContain("existing end date");
+    expect(card.textContent).not.toContain("gives it an end date");
+    expect(card.textContent).not.toContain("4708");
+    fireEvent.change(within(card).getByTestId("memory-reason-4709"), { target: { value: "Superseded source was wrong" } });
+    fireEvent.click(within(card).getByTestId("memory-confirm-go-4709"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ reason: "Superseded source was wrong", read_stamp: oldStamp });
+    await waitFor(() => expect(screen.queryByTestId("memory-confirm-4709")).toBeNull());
+    expect(screen.queryByTestId("memory-forget-4709")).toBeNull();
+    expect(screen.queryByTestId("memory-edit-4709")).toBeNull();
+    expect(screen.getByTestId("memory-inactive-4711")).toBeTruthy();
+    expect(screen.getByTestId("memory-withdrawn-4709").textContent).toContain("1 linked summary");
+  });
+
+  it.each([
+    [412, true, "changed after you read"],
+    [409, false, "already inactive"],
+  ])("preserves the one-time action only after a %s conflict", async (status, remains, detail) => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (/forget\/preview/.test(url)) return { ok: true, status: 200, json: async () => preview } as Response;
+      if (/\/forget$/.test(url)) return { ok: false, status, json: async () => ({ detail }) } as Response;
+      return { ok: true, status: 200, json: async () => ({ facts: /active=all/.test(url) ? [archived] : [], next_cursor: null }) } as Response;
+    });
+    render(<MemoryView role="owner" />);
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    fireEvent.click(await screen.findByTestId("memory-forget-4709"));
+    const card = await screen.findByTestId("memory-confirm-4709");
+    fireEvent.change(within(card).getByTestId("memory-reason-4709"), { target: { value: "This archived source was wrong" } });
+    fireEvent.click(within(card).getByTestId("memory-confirm-go-4709"));
+    await waitFor(() => expect(screen.getByTestId("memory-error-4709").textContent).toContain(
+      status === 412 ? "Refresh and open a new Forget preview" : detail
+    ));
+    expect(screen.queryByTestId("memory-confirm-4709")).toBeNull();
+    expect(Boolean(screen.queryByTestId("memory-forget-4709"))).toBe(remains);
   });
 });
