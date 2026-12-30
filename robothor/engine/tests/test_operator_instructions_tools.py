@@ -268,11 +268,11 @@ def test_anybody_else_is_told_why_and_changes_nothing(
     ask,
 ):
     operator_instructions.write_operator(AGENT, "First.", ALICE)
-    operator_instructions.write_operator(AGENT, "Second.", ALICE)
+    saved = operator_instructions.write_operator(AGENT, "Second.", ALICE)
     valid = {
         "text": RULE,
         "reason": WHY,
-        "read_stamp": operator_instructions.read_stamp("Second."),
+        "read_stamp": saved["read_stamp"],
         "version": operator_instructions.operator_history(AGENT)[1]["stamp"],
     }
     ctx = ask(records, call)
@@ -613,15 +613,15 @@ def test_a_pinned_agent_is_refused_with_the_pages_reason(alice, workspace, monke
 
 
 def test_a_text_the_engine_cannot_read_is_said_to_be(alice, workspace, tmp_path_factory):  # noqa: F811
+    from robothor.engine.text_history import read_stamp
+
     outside = tmp_path_factory.mktemp("outside")
     (outside / "example-agent.d").mkdir()
     (outside / "example-agent.d" / "operator.md").write_text("Outside the workspace.")
     (workspace / "brain" / "agents").symlink_to(outside, target_is_directory=True)
 
     read = _use(alice, READ)
-    saved = _use(
-        alice, UPDATE, text=RULE, reason=WHY, read_stamp=operator_instructions.read_stamp("")
-    )
+    saved = _use(alice, UPDATE, text=RULE, reason=WHY, read_stamp=read_stamp(""))
 
     for refused in (read, saved):
         assert "symbolic link" in refused["error"]
@@ -692,12 +692,12 @@ def test_the_page_and_the_chat_write_the_same_event():
 async def test_the_work_is_done_off_the_event_loop(alice, monkeypatch, tool):
     """It reads the database and the workspace (rule 10)."""
     operator_instructions.write_operator(AGENT, "First.", ALICE)
-    operator_instructions.write_operator(AGENT, "Second.", ALICE)
+    saved = operator_instructions.write_operator(AGENT, "Second.", ALICE)
     valid = {
         "agent_id": AGENT,
         "text": RULE,
         "reason": WHY,
-        "read_stamp": operator_instructions.read_stamp("Second."),
+        "read_stamp": saved["read_stamp"],
         "version": operator_instructions.operator_history(AGENT)[1]["stamp"],
     }
     seen: list[str] = []
@@ -820,8 +820,6 @@ def test_only_the_main_agent_is_told_it_can(registry):
 
 
 def test_chat_cannot_use_a_direct_engine_repair_receipt(alice, audit):
-    from hashlib import sha256
-
     _save(alice, "Original.")
     path = operator_instructions.operator_path(AGENT)
     original = b"\xffUnreadable"
@@ -832,7 +830,7 @@ def test_chat_cannot_use_a_direct_engine_repair_receipt(alice, audit):
         UPDATE,
         text="Unseen.",
         reason=WHY,
-        read_stamp="repair-" + sha256(original).hexdigest(),
+        read_stamp=_page()["read_stamp"],
     )
     assert "read" in answer["error"]
     assert path.read_bytes() == original
