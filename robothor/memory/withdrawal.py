@@ -129,4 +129,13 @@ def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list
         "OR (metadata->'draft_input_ids') ?| %s::text[])",
         (tenant_id, evidence, [str(fid) for fid in evidence]),
     )
+    cur.execute(
+        "SELECT 1 FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s) "
+        "AND scope_kind = 'shared' AND scope_id IS NULL LIMIT 1",
+        (tenant_id, evidence),
+    )
+    if cur.fetchone():
+        from robothor.memory.working_context import refresh_after_fact_change
+
+        refresh_after_fact_change(conn, tenant_id)
     return retired

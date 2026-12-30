@@ -2758,3 +2758,20 @@ if not is_already_ingested("email", "msg-123", h):
 ## Memory Blocks
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
+
+A correction or forget affecting shared evidence rebuilds an existing
+generated `working_context` in the same transaction. A fresh engine read sees
+the new snapshot. This can delay the edit while another refresh finishes.
+The renderer reads current tasks, facts and intents without calling a model.
+A background refresh and a note appended before compression use the same
+block lock. A staff member can still write a manual block.
+
+Wholly manual blocks stay unchanged. New generated sections end with a
+marker. Notes after the marker survive a refresh. A background refresh leaves
+an older block with an ambiguous ending alone. After a fact change, the
+engine withholds that mixed block if it cannot separate generated text from
+notes. It also withholds a mixed block that would exceed an enforced budget.
+The block retains the original text, and `memory_block_prune_log` records
+its ID and reason without another copy of the text. A withheld block requires
+operator review before it can return. An oversize generated section with
+no appended notes can be cleared and rebuilt on a later pass.

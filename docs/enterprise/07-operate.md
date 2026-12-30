@@ -110,9 +110,11 @@ input to an insight counts even if the model left it out of the citations.
 This can withdraw an insight that other facts still support. The page reports
 how many linked summaries became inactive. Separately active facts and
 original history remain. Earlier inputs folded into a withdrawn summary may
-stop appearing in current recall. A memory block that quotes the old text may
-keep repeating it until the block is rewritten. The reason you enter goes
-into the audit record.
+stop appearing in current recall. Genus rebuilds the generated part of
+working context for shared facts. Manual notes and other blocks may still
+quote the old text. Check them separately. An older mixed block that cannot
+be refreshed safely is kept out of the agent's context until an operator
+reviews it. The reason you enter goes into the audit record.
 
 **Edit corrects a fact and keeps the original.** Change the text, the entities
 or both, and give a reason. The original goes into the fact's history before

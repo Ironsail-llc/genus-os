@@ -387,6 +387,8 @@ def world(database: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         "robothor.memory.bitemporal",
         "robothor.memory.ingestion",
         "robothor.memory.lifecycle",
+        "robothor.memory.working_context",
+        "robothor.memory.blocks",
         "robothor.memory.episodes",
         "robothor.memory.breadcrumbs",
         "robothor.memory.resolution",
@@ -2385,3 +2387,409 @@ async def test_withdrawing_a_real_summary_leaves_other_inputs_archived(world: Wo
         "SELECT id, is_active FROM memory_facts WHERE id = ANY(%s) ORDER BY id",
         ([day, minutes, summary],),
     ) == [(day, False), (minutes, False), (summary, False)]
+
+
+def test_changed_fact_refreshes_generated_context_for_next_engine_read(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.engine import warmup
+    from robothor.memory import working_context
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The review is on Wednesday.", origin="user_stated")
+    independent = _seed(world, "The checklist is in the cabinet.", origin="user_stated")
+    private = _seed(
+        world, "A private plan uses Tuesday.", origin="user_stated", scope=("user", ALICE_P)
+    )
+    other = _seed(world, "Another tenant uses Monday.", origin="user_stated", tenant=OTHER)
+    world.db.q(
+        "UPDATE memory_facts SET importance_score = 0.9 WHERE id = ANY(%s)",
+        ([source, independent, private, other],),
+    )
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
+        "VALUES (%s, 'staff_note', 'Manual Wednesday note')",
+        (TENANT,),
+    )
+    assert working_context.refresh_working_context(TENANT)["facts"] == 2
+    monkeypatch.setattr(warmup, "_defer_write", lambda *_args, **_kwargs: None)
+
+    def delivered() -> str:
+        return warmup._build_memory_blocks_section(["working_context"], TENANT)
+
+    assert "Wednesday" in delivered() and "cabinet" in delivered()
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The review is on Friday.' WHERE id = %s",
+                (source,),
+            )
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    after_edit = delivered()
+    assert "Wednesday" not in after_edit
+    assert "Friday" in after_edit and "cabinet" in after_edit
+    assert "Tuesday" not in after_edit and "Monday" not in after_edit
+
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active = false WHERE id = %s", (source,))
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    after_forget = delivered()
+    assert "Wednesday" not in after_forget and "Friday" not in after_forget
+    assert "cabinet" in after_forget
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'staff_note'",
+            (TENANT,),
+        )
+        == "Manual Wednesday note"
+    )
+
+
+def test_context_refresh_preserves_manual_block_and_does_not_create_one(
+    world: World,
+) -> None:
+    from robothor.memory import working_context
+
+    source = _seed(world, "The meeting is on Wednesday.", origin="user_stated")
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    with psycopg2.connect(world.db.dsn) as conn:
+        assert not working_context.refresh_after_fact_change(conn, TENANT)["refreshed"]
+    assert (
+        world.db.one("SELECT count(*) FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+        == 0
+    )
+
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
+        "VALUES (%s, 'working_context', 'Manually maintained checklist')",
+        (TENANT,),
+    )
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The meeting is on Friday.' WHERE id = %s",
+                (source,),
+            )
+        assert not working_context.refresh_after_fact_change(conn, TENANT)["refreshed"]
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+            (TENANT,),
+        )
+        == "Manually maintained checklist"
+    )
+
+
+def test_context_refresh_withholds_oversize_snapshot_after_fact_change(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import working_context
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The briefing is on Wednesday.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET importance_score = 0.9 WHERE id = %s", (source,))
+    working_context.refresh_working_context(TENANT)
+    world.db.q(
+        "UPDATE agent_memory_blocks SET max_chars = 20 "
+        "WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    monkeypatch.setenv("MEMORY_BLOCK_BUDGET", "enforce")
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The briefing is on Friday.' WHERE id = %s",
+                (source,),
+            )
+        result = working_context.refresh_after_fact_change(conn, TENANT)
+        assert result["withheld"]
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+            (TENANT,),
+        )
+        == ""
+    )
+
+
+def test_failed_context_write_rolls_back_fact_edit(world: World) -> None:
+    from robothor.memory import working_context
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The review is on Wednesday.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET importance_score = 0.9 WHERE id = %s", (source,))
+    working_context.refresh_working_context(TENANT)
+    before = world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE agent_memory_blocks ADD CONSTRAINT qa_context_reject_friday "
+                "CHECK (block_name <> 'working_context' OR content NOT LIKE '%%Friday%%')"
+            )
+    try:
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            with psycopg2.connect(world.db.dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE memory_facts SET fact_text = 'The review is on Friday.' WHERE id = %s",
+                        (source,),
+                    )
+                working_context.refresh_after_fact_change(conn, TENANT)
+        assert world.db.one("SELECT fact_text FROM memory_facts WHERE id = %s", (source,)) == (
+            "The review is on Wednesday."
+        )
+        assert (
+            world.db.one(
+                "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+                (TENANT,),
+            )
+            == before
+        )
+    finally:
+        world.db.q("ALTER TABLE agent_memory_blocks DROP CONSTRAINT qa_context_reject_friday")
+
+
+def test_generated_context_keeps_marked_manual_suffix_and_hides_ambiguous_legacy(
+    world: World,
+) -> None:
+    from robothor.memory import working_context
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The workshop is on Wednesday.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET importance_score = 0.9 WHERE id = %s", (source,))
+    working_context.refresh_working_context(TENANT)
+    manual = "\n- Bring the paper agenda"
+    world.db.q(
+        "UPDATE agent_memory_blocks SET content = content || %s "
+        "WHERE tenant_id = %s AND block_name = 'working_context'",
+        (manual, TENANT),
+    )
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The workshop is on Friday.' WHERE id = %s",
+                (source,),
+            )
+        assert working_context.refresh_after_fact_change(conn, TENANT)["refreshed"]
+    updated = world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    assert updated.endswith(manual)
+    assert "Friday" in updated and "Wednesday" not in updated
+
+    # Before the generated end marker existed, an appended note could be
+    # indistinguishable from an intent. Retain the bytes but stop delivery.
+    old = updated.split(working_context._GENERATED_END)[0] + manual
+    world.db.q(
+        "UPDATE agent_memory_blocks SET content = %s "
+        "WHERE tenant_id = %s AND block_name = 'working_context'",
+        (old, TENANT),
+    )
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active = false WHERE id = %s", (source,))
+        result = working_context.refresh_after_fact_change(conn, TENANT)
+        assert result["withheld"] and not result["refreshed"]
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+            (TENANT,),
+        )
+        == old
+    )
+    assert world.db.one(
+        "SELECT pruned_at IS NOT NULL FROM agent_memory_blocks "
+        "WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    # Only the block and reason are recorded. The original stays in its row.
+    assert world.db.q(
+        "SELECT p.reason, p.content_snapshot FROM memory_block_prune_log p "
+        "JOIN agent_memory_blocks b ON b.id = p.block_id AND b.tenant_id = p.tenant_id "
+        "WHERE p.tenant_id = %s AND p.block_name = 'working_context'",
+        (TENANT,),
+    ) == [("ambiguous_context_after_fact_change", None)]
+    assert not working_context.refresh_working_context(TENANT)["refreshed"]
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+            (TENANT,),
+        )
+        == old
+    )
+
+
+def test_background_refresh_alone_does_not_retire_legacy_notes(world: World) -> None:
+    from robothor.memory import working_context
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    old = working_context._render([], [], []).removesuffix(working_context._GENERATED_END)
+    mixed = old + "\n- Staff reminder"
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
+        "VALUES (%s, 'working_context', %s)",
+        (TENANT, mixed),
+    )
+    assert not working_context.refresh_working_context(TENANT)["refreshed"]
+    assert world.db.q(
+        "SELECT content, pruned_at FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,)
+    ) == [(mixed, None)]
+
+
+def test_delayed_background_refresh_cannot_replace_post_edit_context(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    from robothor.memory import working_context
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The lesson is on Wednesday.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET importance_score = 0.9 WHERE id = %s", (source,))
+    working_context.refresh_working_context(TENANT)
+    rendering, release, edited = Event(), Event(), Event()
+    original_render = working_context._render
+
+    def delayed_render(*args: Any) -> str:
+        if current_thread().name.startswith("delayed-refresh") and not rendering.is_set():
+            rendering.set()
+            assert release.wait(10)
+        return original_render(*args)
+
+    def edit() -> None:
+        with psycopg2.connect(world.db.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE memory_facts SET fact_text = 'The lesson is on Friday.' WHERE id = %s",
+                    (source,),
+                )
+            edited.set()
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+
+    monkeypatch.setattr(working_context, "_render", delayed_render)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="delayed-refresh") as pool:
+        delayed = pool.submit(working_context.refresh_working_context, TENANT)
+        try:
+            assert rendering.wait(10)
+            changed = pool.submit(edit)
+            assert edited.wait(10)
+        finally:
+            release.set()
+        delayed.result(timeout=10)
+        changed.result(timeout=10)
+    content = world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    assert "Friday" in content and "Wednesday" not in content
+
+
+def test_fresh_engine_process_reads_post_change_generated_context(world: World) -> None:
+    """A new process loads the transactionally refreshed block, not a cached value."""
+    import subprocess
+    import sys
+
+    from robothor.memory import working_context
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q("DELETE FROM agent_memory_blocks WHERE tenant_id = %s", (TENANT,))
+    source = _seed(world, "The service review is on Wednesday.", origin="user_stated")
+    other = _seed(world, "The checklist remains in the cabinet.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET importance_score = 0.9 WHERE id = ANY(%s)",
+        ([source, other],),
+    )
+    working_context.refresh_working_context(TENANT)
+
+    params = world.db.conn.info
+    env = dict(os.environ)
+    env.update(
+        {
+            "ROBOTHOR_DB_HOST": params.host,
+            "ROBOTHOR_DB_PORT": str(params.port),
+            "ROBOTHOR_DB_NAME": params.dbname,
+            "ROBOTHOR_DB_USER": params.user,
+            "ROBOTHOR_TEST_DB_ALLOW": params.dbname,
+        }
+    )
+    code = """from robothor.engine import warmup
+warmup._defer_write = lambda *args, **kwargs: None
+print(warmup._build_memory_blocks_section(['working_context'], 'test-tenant'))
+"""
+
+    def fresh() -> str:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr[-800:]
+        return result.stdout
+
+    assert "Wednesday" in fresh()
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The service review is on Friday.' "
+                "WHERE id = %s",
+                (source,),
+            )
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    after_edit = fresh()
+    assert "Friday" in after_edit and "Wednesday" not in after_edit
+    assert "cabinet" in after_edit
+
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active = false WHERE id = %s", (source,))
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    after_forget = fresh()
+    assert "Friday" not in after_forget and "Wednesday" not in after_forget
+    assert "cabinet" in after_forget
+
+
+def test_background_creation_keeps_a_manual_block_created_during_render(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    from robothor.memory import blocks, working_context
+
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id = %s AND block_name = 'working_context'",
+        (TENANT,),
+    )
+    rendering, release = Event(), Event()
+    original = working_context._render
+
+    def delayed(*args: Any) -> str:
+        if current_thread().name.startswith("new-snapshot"):
+            rendering.set()
+            assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(working_context, "_render", delayed)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="new-snapshot") as pool:
+        background = pool.submit(working_context.refresh_working_context, TENANT)
+        try:
+            assert rendering.wait(10)
+            assert blocks.write_block("working_context", "Manual staff checklist", TENANT)[
+                "success"
+            ]
+        finally:
+            release.set()
+        result = background.result(timeout=10)
+    assert blocks.read_block("working_context", TENANT)["content"] == "Manual staff checklist"
+    assert not result["refreshed"]
