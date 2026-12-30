@@ -119,8 +119,32 @@ def _current_support(cur: Any, tenant_id: str, ids: set[int]) -> dict[int, int]:
     return {int(original): int(head) for original, head in cur.fetchall()}
 
 
+def _independent_warnings(
+    cur: Any,
+    tenant_id: str,
+    current: dict[int, int],
+    evidence: tuple[int, ...],
+    warnings: list[int],
+) -> list[int]:
+    """A summary is new evidence only if it brings an uncited input."""
+    from robothor.memory.withdrawal import _archived_sources
+
+    heads = {current[i] for i in evidence if i in current}
+    return [
+        fid
+        for fid in warnings
+        if fid not in heads
+        or (fid not in evidence and _archived_sources(cur, tenant_id, fid, uncited_by=evidence))
+    ]
+
+
 def _filter_evidence(
-    prefs: list[dict[str, Any]], valid: set[int], *, touched: set[int] | None = None
+    cur: Any,
+    tenant_id: str,
+    prefs: list[dict[str, Any]],
+    valid: dict[int, int],
+    *,
+    touched: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Support determines visibility. Contradictions control only the advisory warning."""
     kept = []
@@ -136,6 +160,10 @@ def _filter_evidence(
             revised["evidence_fact_ids"] = support
         if isinstance(pref.get("stale_evidence_fact_ids"), list):
             warnings = [i for i in _citations(pref, "stale_evidence_fact_ids") if i in valid]
+            if warnings:
+                warnings = _independent_warnings(
+                    cur, tenant_id, valid, tuple(_citations(revised, "evidence_fact_ids")), warnings
+                )
             if warnings:
                 revised["stale_evidence_fact_ids"] = warnings
             else:
@@ -155,8 +183,8 @@ def current_preference_content(content: str, tenant_id: str) -> str:
     if not ids:
         return content
     with get_connection() as conn, conn.cursor() as cur:
-        current = set(_current_support(cur, tenant_id, ids))
-    visible = _filter_evidence(_complete_preferences(prefs), current)
+        current = _current_support(cur, tenant_id, ids)
+        visible = _filter_evidence(cur, tenant_id, _complete_preferences(prefs), current)
     if visible == prefs:
         return content
     return json.dumps(dict(payload, preferences=visible, summary=_format_summary(visible)))
@@ -306,8 +334,8 @@ def withdraw_preferences(cur: Any, *, tenant_id: str, fact_ids: list[int]) -> in
     if not touched:
         return 0
     remaining = {fid for index in touched for fid in _cited_ids(prefs[index])} - withdrawn
-    valid = set(_current_support(cur, tenant_id, remaining))
-    kept = _filter_evidence(prefs, valid, touched=touched)
+    valid = _current_support(cur, tenant_id, remaining)
+    kept = _filter_evidence(cur, tenant_id, prefs, valid, touched=touched)
     payload["preferences"] = kept
     cur.execute(
         "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
@@ -639,7 +667,7 @@ async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
                     p["preference"],
                     tuple(p.get("evidence_fact_ids") or []),
                     last_confirmed_str,
-                    [(r["id"], r["fact_text"]) for r in recent_contradictions[:3]],
+                    [(r["id"], r["fact_text"]) for r in recent_contradictions],
                 )
             )
 
@@ -704,8 +732,11 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
             )
             if match is None:
                 continue
+            independent = _independent_warnings(cur, tenant_id, current, evidence, eligible)
+            if not independent:
+                continue
             match["stale"] = True
-            match["stale_evidence_fact_ids"] = eligible
+            match["stale_evidence_fact_ids"] = independent[:3]
             marked += 1
         if marked and not _save_preferences(cur, tenant_id, parsed, row):
             return 0
