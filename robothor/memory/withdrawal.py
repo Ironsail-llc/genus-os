@@ -161,6 +161,9 @@ def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list
         "OR (metadata->'draft_input_ids') ?| %s::text[])",
         (tenant_id, evidence, [str(fid) for fid in evidence]),
     )
+    from robothor.memory.preferences import withdraw_preferences
+
+    withdraw_preferences(cur, tenant_id=tenant_id, fact_ids=evidence)
     cur.execute(
         "SELECT 1 FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s) "
         "AND scope_kind = 'shared' AND scope_id IS NULL LIMIT 1",

@@ -18,8 +18,10 @@ agent warmup can inject it directly.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -98,21 +100,128 @@ def _format_summary(prefs: list[dict[str, Any]]) -> str:
     """Plain-text rollup for quick scanning by agents."""
     if not prefs:
         return "No tracked preferences yet."
-    lines = [f"# Preferences ({len(prefs)} tracked)"]
-    for p in sorted(prefs, key=lambda x: float(x.get("confidence", 0)), reverse=True):
+
+    def confidence(pref: dict[str, Any]) -> float | None:
+        value = pref.get("confidence")
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    named = [p for p in prefs if isinstance(p, dict) and isinstance(p.get("preference"), str)]
+    lines = [f"# Preferences ({len(named)} tracked)"]
+    for p in sorted(named, key=lambda x: confidence(x) or 0.0, reverse=True):
         marker = " [STALE]" if p.get("stale") else ""
-        lines.append(f"- {p.get('preference', '?')}{marker} (conf={p.get('confidence', 0):.2f})")
+        score = confidence(p)
+        display = f"{score:.2f}" if score is not None else "?"
+        lines.append(f"- {p.get('preference', '?')}{marker} (conf={display})")
     return "\n".join(lines[:25])
+
+
+def withdraw_preferences(cur: Any, *, tenant_id: str, fact_ids: list[int]) -> int:
+    """Remove withdrawn fact evidence from the generated block in this transaction.
+
+    Entries without evidence are operator-authored and are left as they are.
+    The caller holds the fact mutation locks; this function then locks only the
+    tenant's preference block, so concurrent generated writes serialize here.
+    """
+    withdrawn = {fact_id for fact_id in fact_ids if type(fact_id) is int and fact_id > 0}
+    if not withdrawn:
+        return 0
+    cur.execute(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s "
+        "AND block_name = %s AND pruned_at IS NULL FOR UPDATE",
+        (tenant_id, _PREFERENCE_BLOCK),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return 0
+    try:
+        payload = json.loads(row[0])
+    except (TypeError, ValueError):
+        payload = _parse_legacy_block(row[0]) if isinstance(row[0], str) else None
+        # A manually authored text block is not ours to rewrite.
+    if not isinstance(payload, dict) or not isinstance(payload.get("preferences"), list):
+        return 0
+    prefs = payload["preferences"]
+    # Positive evidence supports the preference. Contradicting evidence
+    # supports only a warning, including warnings on handwritten preferences.
+    keys = ("evidence_fact_ids", "stale_evidence_fact_ids")
+
+    def cited(entry: Any, key: str) -> list[int]:
+        ids = entry.get(key) if isinstance(entry, dict) else None
+        return [i for i in ids if type(i) is int and i > 0] if isinstance(ids, list) else []
+
+    touched = {
+        index: {key: cited(pref, key) for key in keys}
+        for index, pref in enumerate(prefs)
+        if any(withdrawn.intersection(cited(pref, key)) for key in keys)
+    }
+    if not touched:
+        return 0
+    remaining_ids = sorted(
+        {i for refs in touched.values() for values in refs.values() for i in values} - withdrawn
+    )
+    valid: set[int] = set()
+    if remaining_ids:
+        cur.execute(
+            "SELECT id FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
+            "AND is_active = TRUE AND superseded_by IS NULL "
+            "AND scope_kind = 'shared' AND scope_id IS NULL "
+            "AND (valid_from IS NULL OR valid_from <= NOW()) "
+            "AND (valid_to IS NULL OR valid_to > NOW())",
+            (tenant_id, remaining_ids),
+        )
+        valid = {int(found[0]) for found in cur.fetchall()}
+    kept = []
+    removed = 0
+    for index, pref in enumerate(prefs):
+        if index not in touched:
+            kept.append(pref)
+            continue
+        refs = touched[index]
+        revised = dict(pref)
+        if refs["evidence_fact_ids"]:
+            evidence = [fid for fid in refs["evidence_fact_ids"] if fid in valid]
+            if not evidence:
+                removed += 1
+                continue
+            revised["evidence_fact_ids"] = evidence
+        if refs["stale_evidence_fact_ids"]:
+            stale = [fid for fid in refs["stale_evidence_fact_ids"] if fid in valid]
+            if stale:
+                revised["stale_evidence_fact_ids"] = stale
+            else:
+                revised.pop("stale_evidence_fact_ids")
+                revised.pop("stale", None)
+        kept.append(revised)
+    payload["preferences"] = kept
+    payload["summary"] = _format_summary(kept)
+    payload["updated_at"] = datetime.now(UTC).isoformat()
+    cur.execute(
+        "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
+        "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
+        (json.dumps(payload, indent=2, default=str), tenant_id, _PREFERENCE_BLOCK),
+    )
+    return removed
 
 
 def _match_existing(prefs: list[dict[str, Any]], text: str) -> dict[str, Any] | None:
     """Simple substring/normalized match to detect duplicates."""
-    norm = text.strip().lower()
+    norm = text.strip().casefold()
+    overlap = None
     for p in prefs:
-        existing = (p.get("preference") or "").strip().lower()
-        if existing and (existing == norm or existing in norm or norm in existing):
+        if not isinstance(p, dict) or not isinstance(p.get("preference"), str):
+            continue
+        existing = p["preference"].strip().casefold()
+        if existing == norm:
             return p
-    return None
+        if existing and (existing in norm or norm in existing):
+            overlap = p
+    return overlap
 
 
 async def extract_preferences_from_facts(
@@ -133,7 +242,8 @@ async def extract_preferences_from_facts(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
-            SELECT id, fact_text, category, confidence, importance_score
+            SELECT id, fact_text, category, confidence, importance_score,
+                   source_type, source_content, metadata, entities, origin
             FROM memory_facts
             WHERE is_active = TRUE
               AND tenant_id = %s
@@ -161,7 +271,7 @@ async def extract_preferences_from_facts(
     if not candidates:
         return stats
 
-    prefs = _load_preferences(tid)
+    proposals: list[tuple[dict[str, Any], str]] = []
     schema = {
         "type": "object",
         "properties": {
@@ -193,7 +303,7 @@ async def extract_preferences_from_facts(
             stats["skipped"] += 1
             continue
 
-        if not data.get("applies"):
+        if data.get("applies") is not True or not isinstance(data.get("preference"), str):
             stats["skipped"] += 1
             continue
 
@@ -202,30 +312,171 @@ async def extract_preferences_from_facts(
             stats["skipped"] += 1
             continue
 
-        existing = _match_existing(prefs, text)
-        now = datetime.now(UTC).isoformat()
-        if existing:
-            existing["confidence"] = min(1.0, float(existing.get("confidence", 0.5)) + 0.05)
-            existing["last_confirmed"] = now
-            existing["stale"] = False
-            evidence = existing.setdefault("evidence_fact_ids", [])
-            if fact["id"] not in evidence:
-                evidence.append(fact["id"])
-            stats["reinforced"] += 1
-        else:
-            prefs.append(
-                {
-                    "preference": text,
-                    "confidence": float(fact.get("importance_score", 0.6)),
-                    "last_confirmed": now,
-                    "evidence_fact_ids": [fact["id"]],
-                    "stale": False,
-                }
-            )
-            stats["new"] += 1
+        proposals.append((fact, text))
 
-    _save_preferences(prefs, tid)
+    if proposals:
+        new, reinforced, rejected = await asyncio.to_thread(
+            _publish_extracted_preferences, tid, proposals
+        )
+        stats["new"] = new
+        stats["reinforced"] = reinforced
+        stats["skipped"] += rejected
     return stats
+
+
+def _publish_extracted_preferences(
+    tenant_id: str, proposals: list[tuple[dict[str, Any], str]]
+) -> tuple[int, int, int]:
+    """Recheck model inputs under fact locks, then update the locked block."""
+    from robothor.engine.run_context import benchmark_write_refused
+    from robothor.memory.block_budget import budget_mode, check_budget
+
+    if benchmark_write_refused(tenant_id, what="write_block"):
+        return 0, 0, len(proposals)
+    expected = {int(fact["id"]): fact for fact, _ in proposals}
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, fact_text, category, confidence, importance_score, "
+            "source_type, source_content, metadata, entities, origin "
+            "FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
+            "AND is_active = TRUE AND superseded_by IS NULL "
+            "AND scope_kind = 'shared' AND scope_id IS NULL "
+            "AND (valid_from IS NULL OR valid_from <= NOW()) "
+            "AND (valid_to IS NULL OR valid_to > NOW()) "
+            "ORDER BY id FOR SHARE",
+            (tenant_id, sorted(expected)),
+        )
+        columns = (
+            "id",
+            "fact_text",
+            "category",
+            "confidence",
+            "importance_score",
+            "source_type",
+            "source_content",
+            "metadata",
+            "entities",
+            "origin",
+        )
+        current = {int(row[0]): dict(zip(columns, row, strict=True)) for row in cur.fetchall()}
+        stable = [
+            (fact, text)
+            for fact, text in proposals
+            if int(fact["id"]) in current
+            and all(current[int(fact["id"])][key] == fact.get(key) for key in columns[1:])
+        ]
+        rejected = len(proposals) - len(stable)
+        if not stable:
+            return 0, 0, rejected
+        cur.execute(
+            "SELECT content, max_chars, pruned_at FROM agent_memory_blocks WHERE tenant_id = %s "
+            "AND block_name = %s FOR UPDATE",
+            (tenant_id, _PREFERENCE_BLOCK),
+        )
+        row = cur.fetchone()
+        if row is not None and row[2] is not None:
+            return 0, 0, len(proposals)
+        if row is None or row[0] == "":
+            # The normal seed is an empty text block, not a JSON document.
+            payload: dict[str, Any] = {"preferences": []}
+        else:
+            try:
+                parsed = json.loads(row[0])
+            except (TypeError, ValueError):
+                parsed = _parse_legacy_block(row[0])
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("preferences"), list):
+                return 0, 0, len(proposals)
+            payload = parsed
+        prefs = payload["preferences"]
+        new = reinforced = 0
+        now = datetime.now(UTC).isoformat()
+        # Reading the same evidence on the next nightly pass cannot
+        # confirm itself or clear an outstanding warning, even if the
+        # generator restates a preference differently on the second pass.
+        credited = {
+            fid
+            for pref in prefs
+            if isinstance(pref, dict) and isinstance(pref.get("evidence_fact_ids"), list)
+            for fid in pref["evidence_fact_ids"]
+            if type(fid) is int and fid > 0
+        }
+        for fact, text in stable:
+            if fact["id"] in credited:
+                rejected += 1
+                continue
+            existing = _match_existing(prefs, text)
+            if existing is not None:
+                refs = existing.get("evidence_fact_ids")
+                if not isinstance(refs, list) or not any(
+                    type(ref) is int and ref > 0 for ref in refs
+                ):
+                    # Never adopt a handwritten preference as generated.
+                    rejected += 1
+                    continue
+                if existing["preference"].strip().casefold() != text.casefold():
+                    # A shorter statement does not support the extra details.
+                    existing = None
+            credited.add(fact["id"])
+            if existing is not None:
+                try:
+                    prior = float(existing.get("confidence", 0.5))
+                except (TypeError, ValueError, OverflowError):
+                    prior = 0.5
+                existing["confidence"] = min(
+                    1.0, max(0.0, prior if math.isfinite(prior) else 0.5) + 0.05
+                )
+                existing["last_confirmed"] = now
+                existing["stale"] = False
+                existing.pop("stale_evidence_fact_ids", None)
+                existing["evidence_fact_ids"].append(fact["id"])
+                reinforced += 1
+            else:
+                prefs.append(
+                    {
+                        "preference": text,
+                        "confidence": float(fact.get("importance_score", 0.6)),
+                        "last_confirmed": now,
+                        "evidence_fact_ids": [fact["id"]],
+                        "stale": False,
+                    }
+                )
+                new += 1
+        if not new and not reinforced:
+            return 0, 0, rejected
+        payload["updated_at"] = now
+        payload["summary"] = _format_summary(prefs)
+        content = json.dumps(payload, indent=2, default=str)
+        mode = budget_mode()
+        if mode != "off":
+            verdict = check_budget(content, max_chars=row[1] if row else None)
+            if verdict.over:
+                logger.warning("preferences block over budget: %s", verdict.reason)
+                if mode == "enforce":
+                    return 0, 0, len(proposals)
+        if row is None:
+            cur.execute(
+                "INSERT INTO agent_memory_blocks "
+                "(tenant_id, block_name, content, last_written_at, write_count) "
+                "VALUES (%s, %s, %s, NOW(), 1) "
+                "ON CONFLICT (tenant_id, block_name) DO NOTHING",
+                (tenant_id, _PREFERENCE_BLOCK, content),
+            )
+            if cur.rowcount == 0:
+                # A staff writer created this block while we were preparing it.
+                return 0, 0, len(proposals)
+        else:
+            cur.execute(
+                "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
+                "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
+                (content, tenant_id, _PREFERENCE_BLOCK),
+            )
+        return new, reinforced, rejected
+
+
+# Preference text, positive evidence, last confirmation, and the exact
+# candidate fact IDs and words seen by the search.
+_DriftUpdate = tuple[str, tuple[int, ...], str, list[tuple[int, str]]]
 
 
 async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
@@ -242,7 +493,7 @@ async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
 
     from robothor.memory.facts import search_facts
 
-    marked = 0
+    updates: list[_DriftUpdate] = []
     cutoff = datetime.now(UTC) - timedelta(days=_DRIFT_WINDOW_DAYS)
 
     for p in prefs:
@@ -252,6 +503,7 @@ async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
                 query,
                 limit=5,
                 use_reranker=False,
+                include_segments=False,
                 tenant_id=tid,
             )
         except Exception as e:
@@ -273,20 +525,105 @@ async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
         recent_contradictions = [
             r
             for r in results
-            if r.get("created_at") is not None
+            if r.get("kind") == "fact"
+            and not r.get("superseded_by")
+            and isinstance(r.get("fact_text"), str)
+            and r.get("created_at") is not None
             and r["created_at"] > last_confirmed
             and r["created_at"] > cutoff
-            and r.get("similarity", 0) > _STALE_CONTRADICTION_THRESHOLD
+            and (r.get("similarity") or 0) > _STALE_CONTRADICTION_THRESHOLD
             and r.get("id") not in (p.get("evidence_fact_ids") or [])
         ]
 
         if recent_contradictions:
-            p["stale"] = True
-            p["stale_evidence_fact_ids"] = [r["id"] for r in recent_contradictions[:3]]
-            marked += 1
+            updates.append(
+                (
+                    p["preference"],
+                    tuple(p.get("evidence_fact_ids") or []),
+                    last_confirmed_str,
+                    [(r["id"], r["fact_text"]) for r in recent_contradictions[:3]],
+                )
+            )
 
-    _save_preferences(prefs, tid)
+    marked = await asyncio.to_thread(_publish_drift, tid, updates) if updates else 0
     return {"checked": len(prefs), "marked_stale": marked}
+
+
+def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
+    """Apply drift only to still-present preferences and shared active evidence."""
+    from robothor.engine.run_context import benchmark_write_refused
+    from robothor.memory.block_budget import budget_mode, check_budget
+
+    if benchmark_write_refused(tenant_id, what="write_block"):
+        return 0
+    ids = sorted({fact_id for _, _, _, evidence in updates for fact_id, _ in evidence})
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, fact_text FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
+            "AND is_active = TRUE AND superseded_by IS NULL "
+            "AND scope_kind = 'shared' AND scope_id IS NULL "
+            "AND (valid_from IS NULL OR valid_from <= NOW()) "
+            "AND (valid_to IS NULL OR valid_to > NOW()) "
+            "ORDER BY id FOR SHARE",
+            (tenant_id, ids),
+        )
+        valid = {(int(row[0]), row[1]) for row in cur.fetchall()}
+        if not valid:
+            return 0
+        cur.execute(
+            "SELECT content, max_chars, pruned_at FROM agent_memory_blocks WHERE tenant_id = %s "
+            "AND block_name = %s FOR UPDATE",
+            (tenant_id, _PREFERENCE_BLOCK),
+        )
+        row = cur.fetchone()
+        if row is None or row[2] is not None:
+            return 0
+        try:
+            parsed = json.loads(row[0])
+        except (TypeError, ValueError):
+            parsed = _parse_legacy_block(row[0])
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("preferences"), list):
+            return 0
+        prefs = parsed["preferences"]
+        marked = 0
+        for name, evidence, confirmed, contradictions in updates:
+            eligible = [fid for fid, words in contradictions if (fid, words) in valid]
+            if not eligible:
+                continue
+            match = next(
+                (
+                    p
+                    for p in prefs
+                    if isinstance(p, dict)
+                    and p.get("preference") == name
+                    and tuple(p.get("evidence_fact_ids") or []) == evidence
+                    and (p.get("last_confirmed") or "") == confirmed
+                ),
+                None,
+            )
+            if match is None:
+                continue
+            match["stale"] = True
+            match["stale_evidence_fact_ids"] = eligible
+            marked += 1
+        if marked:
+            parsed["updated_at"] = datetime.now(UTC).isoformat()
+            parsed["summary"] = _format_summary(prefs)
+            content = json.dumps(parsed, indent=2, default=str)
+            mode = budget_mode()
+            if mode != "off":
+                verdict = check_budget(content, max_chars=row[1])
+                if verdict.over:
+                    logger.warning("preferences block over budget: %s", verdict.reason)
+                    if mode == "enforce":
+                        return 0
+            cur.execute(
+                "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
+                "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
+                (content, tenant_id, _PREFERENCE_BLOCK),
+            )
+        return marked
 
 
 def get_stale_preferences(tenant_id: str | None = None) -> list[dict[str, Any]]:
