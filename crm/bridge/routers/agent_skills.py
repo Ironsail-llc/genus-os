@@ -13,7 +13,7 @@ from robothor.engine.operator_skills import SkillEdit, safe_name  # noqa: TC001 
 from routers import agent_manifests as manifests
 from routers._audit import audited
 from routers._engine_client import DEFAULT_TIMEOUT_SECONDS, engine_request
-from routers._operator import require_tenant_admin
+from routers._operator import check_editor_assignment, require_tenant_admin
 
 router = APIRouter(tags=["agent-manifests"])
 EVENT = "helm.agent_manifest.skill"
@@ -38,6 +38,7 @@ async def _forward(
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
+    await check_editor_assignment(request)
     status, body = await engine_request(
         method, path, tenant=get_tenant_id(request), json=payload, timeout=timeout
     )

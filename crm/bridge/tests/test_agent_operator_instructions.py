@@ -50,7 +50,7 @@ def workspace(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def fake_engine(monkeypatch):
+def fake_engine(monkeypatch, active_teaching_account):
     engine = FakeEngine(monkeypatch)
     with patch("routers.agent_manifests.engine_request", new=engine):
         yield engine

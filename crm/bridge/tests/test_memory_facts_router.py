@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("active_teaching_account")
+
 FACTS = "/api/memory/facts"
 PREVIEW = "/api/memory/facts/1/forget/preview"
 FORGET = "/api/memory/facts/1/forget"

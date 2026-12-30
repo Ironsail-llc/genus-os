@@ -98,7 +98,7 @@ def workspace(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def engine(workspace, monkeypatch, _controls_auth_key):
+def engine(workspace, monkeypatch, _controls_auth_key, active_teaching_account):
     monkeypatch.delenv("GENUS_INSECURE_DEV_MODE", raising=False)
 
     def connect(tenant=PLATFORM_TENANT):
