@@ -1372,3 +1372,62 @@ async def test_consolidation_records_its_exact_inputs_in_one_transaction(world: 
     assert rows[-1]["metadata"]["source_fact_ids"] == [s["id"] for s in group]
     assert all(not r["is_active"] and r["superseded_by"] == new_id for r in rows[:-1])
     assert world.db.one("SELECT count(DISTINCT xmin::text) FROM memory_facts") == 1
+
+
+def _add_predecessors(world: World, target: int, count: int) -> None:
+    for i in range(count):
+        old = _seed(world, f"Previous review date {target} {i}.", origin="user_stated")
+        world.db.q(
+            "UPDATE memory_facts SET is_active = false, superseded_by = %s WHERE id = %s",
+            (target, old),
+        )
+        target = old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intraday", [True, False])
+@pytest.mark.parametrize("deepest", [0, 2])
+async def test_deep_chain_is_excluded_before_generation(
+    world: World, monkeypatch: Any, intraday: bool, deepest: int
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "1")
+    text = "The next project review will need an agenda."
+    sources = [
+        _seed(world, text, origin="user_stated"),
+        _seed(world, "Prepare slides for the next review.", origin="user_stated", anchor=text),
+        _seed(world, "Prepare minutes for the next review.", origin="user_stated", anchor=text),
+    ]
+    world.db.q("UPDATE memory_facts SET source_type = 'manual' WHERE id = ANY(%s)", (sources,))
+    protected = sources.pop(deepest)
+    _add_predecessors(world, protected, lifecycle._MAX_CHAIN_DEPTH)
+    _add_predecessors(world, sources[0], lifecycle._MAX_CHAIN_DEPTH - 1)
+    (group,) = await lifecycle.find_consolidation_candidates(
+        min_group_size=2, tenant_id=TENANT, unconsolidated_only=intraday
+    )
+    assert {f["id"] for f in group} == set(sources)
+    saved = await lifecycle.store_consolidated(group, "Prepare the project review materials.")
+    assert saved
+    active = {r["id"] for r in world.db.facts() if r["is_active"]}
+    assert active == {protected, saved}
+
+
+@pytest.mark.asyncio
+async def test_chain_reaching_cap_during_draft_aborts_the_whole_publication(
+    world: World, monkeypatch: Any
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "1")
+    anchor = "The next review needs a facilitator."
+    sources = [
+        _seed(world, anchor, origin="user_stated"),
+        _seed(world, "The next review needs minutes.", origin="external", anchor=anchor),
+    ]
+    world.db.q("UPDATE memory_facts SET source_type = 'manual' WHERE id = ANY(%s)", (sources,))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    _add_predecessors(world, group[-1]["id"], lifecycle._MAX_CHAIN_DEPTH)
+    before = world.db.facts()
+    assert await lifecycle.store_consolidated(group, "Prepare the project review minutes.") == 0
+    assert world.db.facts() == before
