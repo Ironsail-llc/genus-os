@@ -155,7 +155,7 @@ function AppShellBody() {
   // theirs while the role is merely unknown.
   const { data: session, status } = useSession();
   const role = session?.role;
-  // The landing greets the owner by first name; none when the session has none.
+  // The opening screen greets the person by first name; none when the session has none.
   const ownerName = session?.user?.name?.trim().split(/\s+/)[0] || undefined;
 
   // The dock's open state is remembered per browser. The server cannot see that
@@ -235,6 +235,7 @@ function AppShellBody() {
     screenSize,
     role,
     roleLoading: status === "loading",
+    ownerName,
     rootAtHome: isRootAtHome(session),
     navContext,
     tabBadges: { tasks: reviewCount },

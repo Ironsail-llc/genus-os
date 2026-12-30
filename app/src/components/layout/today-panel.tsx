@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
-import { formatToday, useIsClient } from "@/components/business/greeting";
+import { computeGreeting, formatToday, useIsClient } from "@/components/business/greeting";
 import { SectionError } from "@/components/business/section-error";
 import { useHomeMetrics } from "@/components/business/use-home-metrics";
 import { useQuickActions } from "@/components/business/quick-actions";
@@ -32,14 +32,20 @@ export function TodayPanel({
   /** Given while a view drawn earlier can be shown again. */
   onLastView?: () => void;
 }) {
+  const { ownerName } = useShell();
+  // The hour and the date are the reader's own, so the server draws neither.
   const isClient = useIsClient();
   return (
     <div className="h-full overflow-y-auto" data-testid="today-panel">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 @min-[640px]/canvas:p-6">
         <div className="flex flex-wrap items-start gap-2">
           <div className="min-w-0 flex-1">
-            <h2 className="text-lg font-semibold tracking-tight">Today</h2>
-            <p className="text-xs text-muted-foreground">{isClient ? formatToday() : "\u00a0"}</p>
+            <h2 className="text-lg font-semibold tracking-tight" data-testid="today-greeting">
+              {isClient ? `${computeGreeting()}${ownerName ? `, ${ownerName}` : ""}` : "Today"}
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              What needs you today{isClient ? `, ${formatToday()}` : ""}
+            </p>
           </div>
           {onLastView && (
             <Button variant="outline" size="sm" onClick={onLastView} data-testid="canvas-last-view">
@@ -65,10 +71,8 @@ function NeedsYou() {
   return (
     <Section title="Needs you" testId="today-needs-you">
       {reading && <Loading label="Reading your inbox" />}
-      {inbox.error && (
-        <Note alert>Your inbox could not be read. {inbox.error}</Note>
-      )}
-      {tasksError && <Note alert>Your tasks could not be read ({tasksError.status || "no response"}).</Note>}
+      {inbox.error && <Unread what="Your inbox" />}
+      {tasksError && <Unread what="Your tasks" />}
       {nothing && <Note>Nothing is waiting on you.</Note>}
       {waiting.map((item) => {
         const due = relativeTime(item.expires_at);
@@ -107,7 +111,7 @@ function RecentWorkspaces() {
   return (
     <Section title={`Recent ${ROOM_LABEL.plural.toLowerCase()}`} testId="today-workspaces">
       {rooms.isLoading && recent.length === 0 && <Loading label="Reading your workspaces" />}
-      {rooms.error && <Note alert>Your workspaces could not be read ({rooms.error.status}).</Note>}
+      {rooms.error && <Unread what="Your workspaces" />}
       {!rooms.isLoading && !rooms.error && recent.length === 0 && (
         <>
           <Note>No {ROOM_LABEL.plural.toLowerCase()} yet.</Note>
@@ -138,7 +142,7 @@ function AgentTrouble() {
   return (
     <Section title="Agents" testId="today-agents">
       {agents.isLoading && agents.agents.length === 0 && !agents.error && <Loading label="Checking on the agents" />}
-      {agents.error && <Note alert>The agents could not be read ({agents.error.status || "no response"}).</Note>}
+      {agents.error && <Unread what="The agents" />}
       {!agents.error && agents.agents.length > 0 && troubled.length === 0 && <Note>No agent needs a look.</Note>}
       {!agents.error && !agents.isLoading && agents.agents.length === 0 && (
         <Row title="Set up your first agent" onClick={() => navigate("agents", "team")} />
@@ -224,13 +228,15 @@ function Row({
   );
 }
 
-function Note({ alert = false, children }: { alert?: boolean; children: ReactNode }) {
+function Note({ children }: { children: ReactNode }) {
+  return <p className="px-3 py-2.5 text-sm text-muted-foreground">{children}</p>;
+}
+
+/** A listing that failed: said as such, never as an empty one. */
+function Unread({ what }: { what: string }) {
   return (
-    <p
-      role={alert ? "alert" : undefined}
-      className={`px-3 py-2.5 text-sm ${alert ? "text-destructive" : "text-muted-foreground"}`}
-    >
-      {children}
+    <p role="alert" className="px-3 py-2.5 text-sm text-destructive">
+      {what} could not be read. Reload the page to try again.
     </p>
   );
 }

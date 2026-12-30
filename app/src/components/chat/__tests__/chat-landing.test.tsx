@@ -182,7 +182,7 @@ describe("ChatLanding", () => {
     );
   });
 
-  it("shares one health poll with the Dashboard view mounted beside it", () => {
+  it("shares one health poll with the Today panel mounted beside it", () => {
     vi.useFakeTimers();
     const fetchMock = routedFetch();
     vi.stubGlobal("fetch", fetchMock);

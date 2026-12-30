@@ -10,7 +10,7 @@ import type { HealthResponse } from "@/lib/api/types";
 export const HEALTH_ENDPOINT = "/api/health";
 const HEALTH_POLL_MS = 30000;
 
-// One health poll for every consumer. The Dashboard view stays mounted while
+// One health poll for every consumer. The Today panel stays mounted while
 // hidden, so on the chat home it and the landing both read health; a module
 // store with one interval keeps them on the same figure and the same request.
 //
@@ -91,7 +91,7 @@ const SERVER_HEALTH_STATE: HealthState = { health: null, failure: null };
 const getServerHealthState = () => SERVER_HEALTH_STATE;
 
 /**
- * The home figures the Dashboard view and the chat landing both show:
+ * The home figures the Today panel and the chat landing both show:
  * services healthy of total, active tasks, agents online. Read-only, no model
  * call. Health is polled every 30 seconds while any consumer is mounted and
  * the tab is visible. Tasks and agents come from the shared query cache, so

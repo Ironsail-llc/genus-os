@@ -3,7 +3,7 @@
  * reads, so it draws at once and asks no model for anything.
  */
 import { describe, it, expect, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 const health = vi.hoisted(() => ({ troubled: [] as { name: string; label?: string; status: string }[] }));
 vi.mock("@/components/business/use-home-metrics", () => ({
@@ -51,6 +51,14 @@ function renderToday(value = shell(), props: Partial<React.ComponentProps<typeof
 }
 
 describe("TodayPanel", () => {
+  it("greets the person by first name, and without one when the session has none", () => {
+    renderToday(shell({ ownerName: "Alice" }));
+    expect(screen.getByTestId("today-greeting")).toHaveTextContent(/^Good (morning|afternoon|evening), Alice$/);
+    cleanup();
+    renderToday();
+    expect(screen.getByTestId("today-greeting")).toHaveTextContent(/^Good (morning|afternoon|evening)$/);
+  });
+
   it("says so plainly when nothing needs you and everything runs", () => {
     renderToday();
     expect(screen.getByTestId("today-needs-you")).toHaveTextContent("Nothing is waiting on you");

@@ -21,6 +21,8 @@ export interface ShellValue extends Pick<ViewRouteApi, "navigate" | "openRoom" |
   role?: string | null;
   /** The session has not resolved yet, so the role is unknown — not "denied". */
   roleLoading: boolean;
+  /** The person's first name, when the session has one. */
+  ownerName?: string;
   /** The root tenant's session, at home (`isRootAtHome`). */
   rootAtHome: boolean;
   navContext: NavContext;

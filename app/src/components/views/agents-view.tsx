@@ -117,7 +117,7 @@ export function AgentsView({
               // Only a row that names its manifest id can start a workspace or
               // show its runs: the display name is renamable and is not an id.
               agent.agentId ? (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 pt-1.5 [&>button]:h-auto [&>button]:max-w-full [&>button]:whitespace-normal">
                   {onOpenActivity && (
                     <Button
                       variant="outline"

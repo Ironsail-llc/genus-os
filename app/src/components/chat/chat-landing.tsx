@@ -34,7 +34,7 @@ function MetricTile({ label, testId, children }: { label: string; testId: string
 
 /**
  * What the chat home shows before the first message: a greeting, the
- * Dashboard view's three figures, what is new in the user's workspaces, its
+ * three home figures, what is new in the user's workspaces, its
  * quick actions and the suggested prompts. Read-only, no model call; the composer stays below it.
  */
 export function ChatLanding({ ownerName, suggestedPrompts, onPrompt, onViewOpened }: ChatLandingProps) {
@@ -67,7 +67,7 @@ export function ChatLanding({ ownerName, suggestedPrompts, onPrompt, onViewOpene
       <div className="grid grid-cols-3 gap-2" data-testid="chat-landing-metrics">
         <MetricTile label="Services" testId="landing-metric-services">
           {/* The last known figure stays beside a failed refresh, as on the
-              Dashboard view. */}
+              Today panel. */}
           <p
             className={`font-mono text-xl font-semibold tabular-nums ${
               totalServices > 0 && healthyCount < totalServices ? "text-warning" : "text-foreground"

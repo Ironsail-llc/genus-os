@@ -23,8 +23,20 @@ describe("DetailSplit", () => {
     expect(panel.className).toContain("@min-[950px]/split:static");
     expect(panel.className).toContain("@min-[950px]/split:w-[390px]");
     const list = screen.getByText("List").parentElement!;
-    expect(list.className).toContain("invisible");
-    expect(list.className).toContain("@min-[950px]/split:visible");
+    expect(list.className).toContain("[content-visibility:hidden]");
+    expect(list.className).toContain("@min-[950px]/split:[content-visibility:visible]");
+  });
+
+  it("returns focus to the row the panel was opened from", () => {
+    const view = (detail: React.ReactNode) => (
+      <DetailSplit list={<button>Row</button>} detail={detail} label="Main" onClose={vi.fn()} />
+    );
+    const { rerender } = render(view(null));
+    screen.getByText("Row").focus();
+    rerender(view(<p>Detail</p>));
+    expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+    rerender(view(null));
+    expect(screen.getByText("Row")).toHaveFocus();
   });
 
   it("goes back from its button and from Escape", () => {
