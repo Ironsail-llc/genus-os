@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
 
@@ -71,6 +71,7 @@ export function ReviewWorkspace({
   const [aiLabel, setAiLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const lastSuggestedAtRef = useRef<string | null>(null);
 
   const viewsKey = useMemo(() => ["rooms", room.id, "review-views"] as const, [room.id]);
   const viewsQuery = useQuery(
@@ -138,12 +139,17 @@ export function ReviewWorkspace({
     } else if (event.type === "room.review_view") {
       const p = (event.payload ?? {}) as Record<string, unknown>;
       const targetUserId = typeof p.user_id === "string" ? p.user_id : "";
-      if (!targetUserId || !viewerUserId || targetUserId !== viewerUserId) {
+      if (viewerUserId && targetUserId && targetUserId !== viewerUserId) {
         return;
       }
       void fetchSuggestedReviewView(room.id)
         .then((suggested) => {
           if (!suggested) return;
+          const nextUpdatedAt = suggested.updatedAt ?? null;
+          if (nextUpdatedAt && nextUpdatedAt === lastSuggestedAtRef.current) {
+            return;
+          }
+          lastSuggestedAtRef.current = nextUpdatedAt;
           setAiFilters(Array.isArray(suggested.filters) ? suggested.filters : []);
           setAiSort(Array.isArray(suggested.sort) ? suggested.sort : []);
           setSearch(typeof suggested.search === "string" ? suggested.search : "");
@@ -248,6 +254,8 @@ export function ReviewWorkspace({
         item={detailQuery.data?.item ?? items.find((i) => i.id === effectiveSelectedId) ?? null}
         decisions={detailQuery.data?.decisions ?? []}
         linkedAction={detailQuery.data?.linkedAction ?? null}
+        linkedActionLoading={detailQuery.isPending}
+        linkedActionError={detailQuery.isError}
         canDecide={canDecide}
         onDecide={handleDecide}
         onReload={() => {

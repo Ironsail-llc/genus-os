@@ -55,7 +55,7 @@ newest first and `limit` runs from 1 to 1000.
 |-------|-----|-----------|
 | `operator:<id>` | A human. The caller authenticates them before calling `decide`. | Any action in review |
 | `policy:<plugin>:<version>` | An automated rule shipped by `<plugin>`, at rule version `<version>` | Only actions whose `proposed_by` is `<plugin>` |
-| `member:<user id>` | A non-operator person, through the Inbox's member path (`robothor/rooms/approvals.py`) | Only a kind on `MEMBER_DECIDABLE_KINDS` (today only `room.email`), with no `proposed_by`, proposed for that person by their own interactive turn in a task workspace whose open task is theirs; re-checked under the row lock (`member_check`, `NotPermitted` otherwise) |
+| `member:<user id>` | A non-operator person, through the Inbox's member path (`robothor/rooms/approvals.py`) or a shared Review List workspace (`robothor/rooms/review.py`) | In a task workspace: only a kind on `MEMBER_DECIDABLE_KINDS` (today only `room.email`), with no `proposed_by`, proposed for that person by their own interactive turn in a task workspace whose open task is theirs. In a shared Review List workspace: only a room-bound action (`operation_actions.room_id = room.id`) linked to a review item whose kind is either on `MEMBER_DECIDABLE_KINDS` (with `proposed_by IS NULL`) or explicitly allow-listed by a tenant admin/owner in `room.settings.member_decidable_action_kinds`. Both paths re-check under the row lock (`member_check`, `NotPermitted` otherwise). |
 
 A policy naming a different plugin than the proposer is refused, and so is a
 policy deciding an action that names no proposer — every action proposed

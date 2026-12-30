@@ -23,6 +23,7 @@ SETTINGS_KEYS = frozenset(
         "notify_default",
         "review_schema",
         "default_action_expiry_seconds",
+        "member_decidable_action_kinds",
     }
 )
 #: The dashboard components an edition's blocks may name.

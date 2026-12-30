@@ -92,6 +92,7 @@ _CHANGE_KEYS = {
         "notify_default",
         "review_schema",
         "default_action_expiry_seconds",
+        "member_decidable_action_kinds",
     )
     for spelling in (name, _camel(name))
 }
@@ -515,6 +516,9 @@ class CreateRoomBody(_Body):
     default_grain: str | None = Field(None, alias="defaultGrain")
     review_schema: dict[str, Any] | None = Field(None, alias="reviewSchema")
     default_action_expiry_seconds: int | None = Field(None, alias="defaultActionExpirySeconds")
+    member_decidable_action_kinds: list[str] | None = Field(
+        None, alias="memberDecidableActionKinds"
+    )
     share_with: list[str] = Field(default_factory=list, alias="shareWith")
 
 
@@ -663,6 +667,10 @@ def api_create_room(request: Request, body: CreateRoomBody) -> Any:
         if body.default_action_expiry_seconds is not None:
             extra_review_kwargs["default_action_expiry_seconds"] = (
                 body.default_action_expiry_seconds
+            )
+        if body.member_decidable_action_kinds is not None:
+            extra_review_kwargs["member_decidable_action_kinds"] = (
+                body.member_decidable_action_kinds
             )
         room = definition.create_room_with_schedule(
             actor,
@@ -1123,10 +1131,18 @@ def api_decide_review_item(
             reason=body.reason,
             field_updates=body.fields,
         )
-    except OpNotPermitted as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
-    except OpConflict as exc:
-        return JSONResponse({"error": str(exc)}, status_code=409)
+    except OpNotPermitted:
+        return _problem(
+            403,
+            "forbidden",
+            "This action requires an operator or workspace authorization.",
+        )
+    except OpConflict:
+        return _problem(
+            409,
+            "conflict",
+            "Linked draft is missing, expired, or already decided.",
+        )
     except ValueError as exc:
         return _invalid(exc)
     _audit(

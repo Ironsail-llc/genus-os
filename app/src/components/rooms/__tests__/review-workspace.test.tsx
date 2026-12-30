@@ -166,6 +166,22 @@ describe("ReviewListPane", () => {
   });
 });
 
+const LINKED_ACTION = {
+  id: "action-1",
+  kind: "room.email",
+  status: "review",
+  payload: {
+    sender: "assistant@example.com",
+    reply_to: "reviewer@example.com",
+    recipient: ["alice@example.com"],
+    subject: "Partnership idea",
+    body: "Hi Alice, we loved your recent post.",
+  },
+  expiresAt: "2027-01-06T00:00:00Z",
+  decidedBy: null,
+  decidedAt: null,
+};
+
 describe("ReviewItemPane", () => {
   it("requires human acceptance of suggested fields before enabling Approve and submits decision", async () => {
     const onDecide = vi.fn().mockResolvedValue({ ok: true });
@@ -174,6 +190,7 @@ describe("ReviewItemPane", () => {
         schema={SCHEMA}
         item={ITEMS[0]}
         decisions={[]}
+        linkedAction={LINKED_ACTION}
         canDecide={true}
         onDecide={onDecide}
       />,
@@ -182,7 +199,9 @@ describe("ReviewItemPane", () => {
     // Structured sections render cleanly (no raw JSON).
     expect(screen.getByText("Strong campaign match.")).toBeTruthy();
     expect(screen.getByText("Engagement 3.8%")).toBeTruthy();
-    expect(screen.getByText("Hi Alice, we loved your recent post.")).toBeTruthy();
+    expect(screen.getAllByText("Hi Alice, we loved your recent post.").length).toBeGreaterThanOrEqual(
+      1,
+    );
 
     // Approve button is disabled until required fields are human-confirmed.
     const approveBtn = screen.getByTestId("review-action-approve") as HTMLButtonElement;
@@ -385,5 +404,82 @@ describe("Review linked action visibility & SSE room gate", () => {
         fields: { confirmed_score: 84.5, verified: true },
       });
     });
+  });
+
+  it("renders string recipients (sales.email) and extra payload fields without hiding anything", () => {
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        linkedAction={{
+          id: "action-sales-1",
+          kind: "sales.email",
+          status: "review",
+          payload: {
+            sender: "outreach@example.com",
+            recipient: "prospect@example.com",
+            subject: "Follow up",
+            body: "Checking in on your request.",
+            bcc: ["audit@example.com"],
+            amount: 250,
+          },
+          expiresAt: "2027-01-06T00:00:00Z",
+          decidedBy: null,
+          decidedAt: null,
+        }}
+        canDecide={true}
+        onDecide={vi.fn().mockResolvedValue({ ok: true })}
+      />,
+    );
+
+    const card = screen.getByTestId("review-linked-action");
+    expect(card.textContent).toContain("prospect@example.com");
+    expect(card.textContent).toContain("Follow up");
+    expect(card.textContent).toContain("Checking in on your request.");
+    const extra = screen.getByTestId("review-linked-action-extra");
+    expect(extra.textContent).toContain("audit@example.com");
+    expect(extra.textContent).toContain("250");
+  });
+
+  it("disables Approve while linked action is unloaded/missing while keeping Hold/Reject available", () => {
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={{
+          ...ITEMS[0],
+          fields: { ...ITEMS[0].fields, fit_rating: 75, quality_rating: 100 },
+        }}
+        decisions={[]}
+        linkedAction={null}
+        linkedActionError={true}
+        canDecide={true}
+        onDecide={vi.fn().mockResolvedValue({ ok: true })}
+        onReload={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("review-linked-action-unavailable")).toBeTruthy();
+    expect((screen.getByTestId("review-action-approve") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("review-action-hold") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("review-action-reject") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("populates already-confirmed editable fields on initial mount without extra render", () => {
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={{
+          ...ITEMS[0],
+          fields: { ...ITEMS[0].fields, fit_rating: 75, quality_rating: 100 },
+        }}
+        decisions={[]}
+        linkedAction={LINKED_ACTION}
+        canDecide={true}
+        onDecide={vi.fn().mockResolvedValue({ ok: true })}
+      />,
+    );
+    const approveBtn = screen.getByTestId("review-action-approve") as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(false);
   });
 });

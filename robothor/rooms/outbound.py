@@ -259,17 +259,7 @@ def propose_email(
         "room_id": turn["room_id"],
         "task_id": turn["task_id"],
     }
-    if expires_seconds is None:
-        from robothor.rooms import dal, review
-
-        room = dal.get_room(actor.tenant_id, turn["room_id"])
-        effective_expiry = (
-            review.action_expiry_seconds(room)
-            if room is not None and room.kind == "review"
-            else 86400
-        )
-    else:
-        effective_expiry = expires_seconds
+    effective_expiry = 86400 if expires_seconds is None else expires_seconds
     if (
         isinstance(effective_expiry, bool)
         or not isinstance(effective_expiry, int)

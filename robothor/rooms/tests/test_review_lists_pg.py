@@ -585,3 +585,180 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     assert review.get_suggested_view(alice, room_a.id) is None
     review.clear_suggested_view(bob, room_a.id)
     assert review.get_suggested_view(bob, room_a.id) is None
+
+    # 5. Member cannot approve operator-only action kinds (like sales.email) even when room-bound!
+    sales_action = ops.propose(
+        "sales.email",
+        f"sales-esc:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Sales outreach", "body": "Operator only"},
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    # Operations.propose without expires_seconds automatically applied the review room's 48h default!
+    rooms_db.cur.execute(
+        "SELECT EXTRACT(EPOCH FROM (expires_at - created_at)) FROM operation_actions WHERE id = %s",
+        (sales_action,),
+    )
+    ttl_seconds = float(rooms_db.cur.fetchone()[0])
+    assert 172000 <= ttl_seconds <= 173500
+
+    sales_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="sales-esc-1",
+        title="Sales Draft Item",
+        operation_action_id=sales_action,
+    )
+    with pytest.raises(NotPermitted):
+        review.decide_item(
+            bob,
+            room_a.id,
+            sales_item.id,
+            action_id="approve",
+            expected_rev=1,
+            field_updates={"fit_rating": 80, "trust_rating": 95},
+        )
+    # Operator Alice CAN approve it, and a subsequent refresh with operation_action_id=None
+    # does NOT cancel or detach the already-approved action!
+    review.decide_item(
+        alice,
+        room_a.id,
+        sales_item.id,
+        action_id="approve",
+        expected_rev=1,
+        field_updates={"fit_rating": 80, "trust_rating": 95},
+    )
+    refreshed_decided = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="sales-esc-1",
+        title="Sales Draft Item (refreshed)",
+        operation_action_id=None,
+    )
+    assert refreshed_decided.operation_action_id == sales_action
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (sales_action,))
+    assert rooms_db.cur.fetchone()[0] == "approved"
+
+    # 6. Rejecting an item whose linked draft has already expired MUST succeed (no 409 trap!).
+    expired_action = ops.propose(
+        "room.email",
+        f"expired:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Expired draft", "body": "Too old"},
+        expires_seconds=600,
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    expired_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="expired-reject-1",
+        title="Expired Draft Candidate",
+        operation_action_id=expired_action,
+    )
+    rooms_db.cur.execute(
+        "UPDATE operation_actions SET expires_at = now() - interval '1 hour' WHERE id = %s",
+        (expired_action,),
+    )
+    rooms_db.cur.connection.commit()
+
+    exp_rejected, exp_dec = review.decide_item(
+        bob,
+        room_a.id,
+        expired_item.id,
+        action_id="reject",
+        expected_rev=1,
+        reason="Draft timed out over weekend",
+    )
+    assert exp_rejected.status == "rejected"
+    assert exp_rejected.needs_decision is False
+    assert exp_dec["action_id"] == "reject"
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (expired_action,))
+    assert rooms_db.cur.fetchone()[0] == "cancelled"
+
+    # 7. Unlinked pending draft proposed inside a review room STILL appears in Inbox _pending
+    #    (never orphaned unseen!), and a pending draft on a decided item also stays visible.
+    import sys
+    from pathlib import Path
+
+    bridge_dir = str(Path(__file__).resolve().parents[3] / "crm" / "bridge")
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+    from routers import approvals as approvals_router
+
+    monkeypatch.setattr(approvals_router, "list_pending_approvals", lambda **kw: [])
+    monkeypatch.setattr(approvals_router, "list_pending_questions", lambda **kw: [])
+
+    unlinked_room_action = ops.propose(
+        "sales.email",
+        f"unlinked-room:{uuid.uuid4()}",
+        {"room_id": room_a.id, "recipient": "lead@example.com", "subject": "Orphaned", "body": "Hi"},
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    decided_item_pending_action = ops.propose(
+        "sales.email",
+        f"decided-pending:{uuid.uuid4()}",
+        {"room_id": room_a.id, "recipient": "lead2@example.com", "subject": "Follow-up", "body": "Hi"},
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    # Attach a pending draft directly to an already-decided item (needs_decision = FALSE).
+    rooms_db.cur.execute(
+        "UPDATE room_review_items SET operation_action_id = %s WHERE id = %s",
+        (decided_item_pending_action, exp_rejected.id),
+    )
+    rooms_db.cur.connection.commit()
+
+    inbox_items = approvals_router._pending(tenant, actor=alice)
+    inbox_action_ids = {p["id"] for p in inbox_items if p["kind"] == "action"}
+    assert unlinked_room_action in inbox_action_ids
+    assert decided_item_pending_action in inbox_action_ids
+
+    # 8. Admin-only member_decidable_action_kinds enables shared members to decide allow-listed
+    #    plugin actions; non-admin members cannot configure it or clone it via duplicate_room.
+    from robothor.rooms import definition as rooms_def
+
+    monkeypatch.setattr(rooms_def, "_sync_schedule", lambda room: None)
+    with pytest.raises(RoomForbidden):
+        rooms_def.create_room_with_schedule(
+            bob,
+            kind="review",
+            title="Unauthorized allow-list",
+            instructions="Try to self-authorize plugin actions",
+            review_schema=GENERIC_SCHEMA,
+            member_decidable_action_kinds=["plugin.email"],
+            agent_known=lambda _: True,
+        )
+    updated_room_a = rooms_def.apply_definition_change(
+        alice,
+        room_a.id,
+        expected_rev=room_a.rev,
+        changes={"member_decidable_action_kinds": ["plugin.email"]},
+    )
+    assert updated_room_a.settings["member_decidable_action_kinds"] == ["plugin.email"]
+
+    plugin_action = ops.propose(
+        "plugin.email",
+        f"plugin-email:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Plugin outreach", "body": "Approved by member"},
+        proposed_by="example-plugin",
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    plugin_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="plugin-allow-1",
+        title="Plugin Allow-Listed Candidate",
+        operation_action_id=plugin_action,
+    )
+    decided_plugin, _ = review.decide_item(
+        bob,
+        room_a.id,
+        plugin_item.id,
+        action_id="approve",
+        expected_rev=1,
+        field_updates={"fit_rating": 80, "trust_rating": 95},
+    )
+    assert decided_plugin.status == "approved"
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (plugin_action,))
+    assert rooms_db.cur.fetchone()[0] == "approved"
+
+    # Non-admin duplicate strips member_decidable_action_kinds so members cannot clone privileges.
+    bob_copy = rooms_def.duplicate_room(bob, room_a.id)
+    assert "member_decidable_action_kinds" not in bob_copy.settings

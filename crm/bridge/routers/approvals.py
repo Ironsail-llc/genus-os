@@ -232,13 +232,6 @@ def _action_row(row: dict) -> dict:
     }
 
 
-def _review_room_ids(tenant_id: str) -> set[str]:
-    try:
-        return room_review.review_room_ids(tenant_id)
-    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
-        return set()
-
-
 def _review_summaries(actor: Actor) -> list[dict[str, Any]]:
     try:
         return room_review.inbox_summaries(actor)
@@ -290,12 +283,10 @@ def _pending(tenant_id: str, *, actor: Actor | None = None) -> list[dict]:
         }
         for q in list_pending_questions(tenant_id=tenant_id)
     )
-    review_rooms = _review_room_ids(tenant_id)
     linked_actions = _review_linked_action_ids(tenant_id)
     for row in Operations(tenant_id).list_review():
-        rid = str(row.get("room_id") or "")
         aid = str(row.get("id") or "")
-        if (rid and rid in review_rooms) or (aid and aid in linked_actions):
+        if aid and aid in linked_actions:
             continue
         out.append(_action_item(row))
     if actor is not None:

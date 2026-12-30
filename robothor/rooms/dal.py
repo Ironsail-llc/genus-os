@@ -589,7 +589,12 @@ def restore_revision(
 
 
 def duplicate_room(
-    tenant_id: str, room_id: str, created_by: str, *, title: str | None = None
+    tenant_id: str,
+    room_id: str,
+    created_by: str,
+    *,
+    title: str | None = None,
+    strip_setting_keys: tuple[str, ...] = (),
 ) -> Room:
     """A new room with this room's definition only: no members but the creator
     (assigned), no editions, no tasks. A task room's copy is an agent room."""
@@ -597,6 +602,9 @@ def duplicate_room(
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         source = _locked_room(cur, tenant_id, room_id)
+        copied_settings = dict(source.settings)
+        for key in strip_setting_keys:
+            copied_settings.pop(key, None)
         room = _insert_room(
             cur,
             tenant_id,
@@ -605,7 +613,7 @@ def duplicate_room(
             agent_id=source.agent_id,
             created_by=creator,
             instructions=source.instructions,
-            settings=dict(source.settings),
+            settings=copied_settings,
             task_id=None,
             run_as_user_id=None,
         )

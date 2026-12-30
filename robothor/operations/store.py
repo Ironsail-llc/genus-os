@@ -408,7 +408,7 @@ class Operations:
         key: str,
         payload: dict[str, Any],
         *,
-        expires_seconds: int = 86400,
+        expires_seconds: int | None = None,
         proposed_by: str | None = None,
         proposer: Proposer | None = None,
         cur: Any = None,
@@ -421,8 +421,11 @@ class Operations:
 
         ``proposer`` (default: the run this is called in,
         ``robothor.operations.proposer``) records ``proposed_by_run_id``,
-        ``proposed_for_user_id`` and ``room_id``. A replayed key keeps the
-        attribution of its first proposal.
+        ``proposed_for_user_id`` and ``room_id``. When ``expires_seconds`` is
+        omitted and ``room_id`` names a ``review`` workspace, the workspace's
+        ``default_action_expiry_seconds`` (default 48h, max 7d) is applied
+        automatically. A replayed key keeps the attribution of its first
+        proposal.
         """
         if proposed_by is not None and not proposed_by.strip():
             raise ValueError("Proposer must be a plugin name or None")
@@ -438,6 +441,24 @@ class Operations:
                     cur=cursor,
                 )
         who = proposer if proposer is not None else current_proposer()
+        effective_expiry = 86400 if expires_seconds is None else expires_seconds
+        if expires_seconds is None and who and who.room_id:
+            cur.execute(
+                "SELECT kind, settings FROM rooms WHERE tenant_id=%s AND id=%s",
+                (self.tenant, who.room_id),
+            )
+            room_row = cur.fetchone()
+            if room_row and room_row.get("kind") == "review":
+                settings = room_row.get("settings") or {}
+                raw_exp = settings.get("default_action_expiry_seconds")
+                if (
+                    isinstance(raw_exp, int)
+                    and not isinstance(raw_exp, bool)
+                    and 300 <= raw_exp <= 604800
+                ):
+                    effective_expiry = raw_exp
+                else:
+                    effective_expiry = 172800
         action = str(uuid4())
         cur.execute(
             "INSERT INTO operation_actions"
@@ -452,7 +473,7 @@ class Operations:
                 key,
                 Json(payload),
                 digest(payload),
-                expires_seconds,
+                effective_expiry,
                 proposed_by,
                 who.run_id if who else None,
                 who.user_id if who else None,
@@ -795,8 +816,14 @@ class Operations:
                 and (actor or "").startswith("member:")
                 and bool((actor or "").partition(":")[2])
             )
+            is_review_refresh = (
+                room_id is not None
+                and str(row.get("room_id") or "") == room_id
+                and actor == "system:review_refresh"
+                and row["status"] == "review"
+            )
             if proposed_by is not None or not (
-                (actor or "").startswith("operator:") or is_room_member
+                (actor or "").startswith("operator:") or is_room_member or is_review_refresh
             ):
                 raise Conflict("Human operator decision required")
             audited = str(actor)
