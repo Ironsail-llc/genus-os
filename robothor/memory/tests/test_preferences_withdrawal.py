@@ -492,3 +492,18 @@ def test_legacy_summary_never_returns_as_a_handwritten_note():
     )
     assert "Use paper" not in stored
     assert json.loads(stored)["preferences"] == []
+
+
+@pytest.mark.parametrize("preamble", ["", "Keep the checklist.\n\n"])
+def test_withdrawal_recognizes_the_historical_default_score(preamble):
+    # The first writer printed missing confidence as 0.00.
+    summary = "# Preferences (1 tracked)\n- Old reminder (conf=0.00)"
+    entries = [{"preference": "Old reminder", "evidence_fact_ids": [7]}]
+    block = preamble + summary + "\n\n" + json.dumps({"preferences": entries})
+    cur = Cursor([(block,)])
+    assert preferences.withdraw_preferences(cur, tenant_id="test-tenant", fact_ids=[7]) == 1
+    stored = next(
+        params[0] for sql, params in cur.calls if sql.startswith("UPDATE agent_memory_blocks")
+    )
+    assert "Old reminder" not in stored
+    assert json.loads(stored).get("legacy_note", "") == preamble.rstrip()
