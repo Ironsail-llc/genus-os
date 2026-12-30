@@ -109,7 +109,8 @@ def _moment(value: Any, what: str) -> str:
     if _RELATIVE.match(text):
         return text
     try:
-        datetime.fromisoformat(text)
+        if not 1900 <= datetime.fromisoformat(text).year <= 2200:
+            raise ValueError("outside the calendar this compares")
     except ValueError as exc:
         raise InvalidView(
             f"{what} must be a date such as 2030-01-31, or today, today-7d, now"
@@ -263,6 +264,25 @@ def _resolve_moment(text: str) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
+_DAY = re.compile(r"\A(\d{4}-\d{2}-\d{2}|today(?:[+-]\d{1,4}d)?)\Z")
+
+
+def _whole_day(column: str, op: str, text: str) -> Statement:
+    """A comparison with a day covers all of it: "at most the 31st" includes
+    what happened on the 31st."""
+    start = _resolve_moment(text)
+    end = start + timedelta(days=1)
+    inside = f"({column} >= %s AND {column} < %s)"
+    return {
+        "eq": Statement(inside, (start, end)),
+        "neq": Statement(f"({inside} IS NOT TRUE)", (start, end)),
+        "gt": Statement(f"{column} >= %s", (end,)),
+        "gte": Statement(f"{column} >= %s", (start,)),
+        "lt": Statement(f"{column} < %s", (start,)),
+        "lte": Statement(f"{column} < %s", (end,)),
+    }[op]
+
+
 def _condition(field: Field, op: str, value: Any) -> Statement:
     column = f"({field.sql})"
     if field.hidden:
@@ -272,9 +292,15 @@ def _condition(field: Field, op: str, value: Any) -> Statement:
         return Statement(blank if value else f"NOT {blank}")
     if op == "contains":
         return Statement(f"{column} ILIKE %s", (_like(value),))
+    if field.type == "date" and op == "in":
+        days = [_condition(field, "eq", v) for v in value]
+        return Statement(
+            "(" + " OR ".join(d.sql for d in days) + ")", tuple(v for d in days for v in d.values)
+        )
     if field.type == "date":
-        moments = [_resolve_moment(v) for v in (value if op == "in" else [value])]
-        value = moments if op == "in" else moments[0]
+        if _DAY.match(value):
+            return _whole_day(column, op, value)
+        value = _resolve_moment(value)
     if op == "in":
         return Statement(f"{column} = ANY(%s)", (value,))
     if op == "neq":

@@ -109,6 +109,8 @@ def _check(field: Input, value: Any) -> Any:
             moment = datetime.fromisoformat(text)
         except ValueError as exc:
             raise InvalidView(f"{field.label} must be a date such as 2030-01-31") from exc
+        if not 1900 <= moment.year <= 2200:
+            raise InvalidView(f"{field.label} is not a year this can hold")
         return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).isoformat()
     if field.pattern and not field.pattern.match(text):
         raise InvalidView(f"{field.label} is not in the right form")
