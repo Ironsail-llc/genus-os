@@ -20,11 +20,12 @@ describe("bulkDecideReviewItems", () => {
       conflicts: [{ itemId: "item-2", expectedRev: 1, currentRev: 3 }],
       errors: [],
     };
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify(mockResult), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () =>
+        new Response(JSON.stringify(mockResult), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -46,7 +47,8 @@ describe("bulkDecideReviewItems", () => {
         headers: { "Content-Type": "application/json" },
       }),
     );
-    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit)?.body));
+    const firstCall = fetchMock.mock.calls[0];
+    const body = JSON.parse(String(firstCall?.[1]?.body));
     expect(body).toEqual({
       items: [
         { itemId: "item-1", expectedRev: 1 },

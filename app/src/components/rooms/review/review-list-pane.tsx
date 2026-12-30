@@ -16,6 +16,9 @@ export interface ReviewListPaneProps {
   selectedItemId: string | null;
   search: string;
   aiViewLabel?: string | null;
+  checkedIds?: ReadonlySet<string>;
+  onToggleCheck?: (itemId: string) => void;
+  onToggleCheckAll?: (itemIds: string[], checked: boolean) => void;
   onResetAiView?: () => void;
   onSearchChange: (value: string) => void;
   onSelectView: (viewId: string | null) => void;
@@ -45,6 +48,9 @@ export function ReviewListPane({
   selectedItemId,
   search,
   aiViewLabel,
+  checkedIds,
+  onToggleCheck,
+  onToggleCheckAll,
   onResetAiView,
   onSearchChange,
   onSelectView,
@@ -54,6 +60,11 @@ export function ReviewListPane({
   const [saving, setSaving] = useState(false);
   const [viewName, setViewName] = useState("");
   const visibleCols = schema.columns.filter((c) => c.default_visible !== false).slice(0, 3);
+  const hasSelectionControls = Boolean(onToggleCheck);
+  const visibleIds = items.map((i) => i.id);
+  const checkedCount = checkedIds ? visibleIds.filter((id) => checkedIds.has(id)).length : 0;
+  const allVisibleChecked = items.length > 0 && checkedCount === items.length;
+  const someVisibleChecked = checkedCount > 0 && checkedCount < items.length;
 
   function submitSave() {
     const trimmed = viewName.trim();
@@ -159,6 +170,22 @@ export function ReviewListPane({
             data-testid="review-search"
           />
         </div>
+
+        {hasSelectionControls && onToggleCheckAll && items.length > 0 && (
+          <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={allVisibleChecked}
+              aria-checked={allVisibleChecked ? "true" : someVisibleChecked ? "mixed" : "false"}
+              data-testid="review-select-all"
+              onChange={() => onToggleCheckAll(visibleIds, !allVisibleChecked)}
+              className="size-3.5 cursor-pointer accent-primary"
+            />
+            <span>
+              {checkedCount > 0 ? `${checkedCount} of ${items.length} selected` : `Select all (${items.length})`}
+            </span>
+          </label>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-border" role="listbox" aria-label="Review items">
@@ -169,40 +196,55 @@ export function ReviewListPane({
         ) : (
           items.map((item) => {
             const selected = item.id === selectedItemId;
+            const checked = Boolean(checkedIds?.has(item.id));
             return (
-              <button
+              <div
                 key={item.id}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                data-testid={`review-row-${item.id}`}
-                onClick={() => onSelectItem(item.id)}
-                className={`flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors ${
+                className={`flex items-start gap-2 px-3 py-2.5 transition-colors ${
                   selected ? "bg-accent/70" : "hover:bg-accent/35"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-sm font-medium text-foreground">{item.title}</span>
-                  {item.priorityScore !== null && (
-                    <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
-                      {formatCell(item.priorityScore)}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                    {statusLabel(schema, item.status)}
-                  </Badge>
-                  {item.subtitle && <span className="truncate">{item.subtitle}</span>}
-                  {visibleCols
-                    .filter((c) => c.key !== "score")
-                    .map((col) => (
-                      <span key={col.key} className="truncate">
-                        · {col.label}: {formatCell(item.fields[col.key])}
+                {onToggleCheck && (
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onToggleCheck(item.id)}
+                    aria-label={`Select ${item.title}`}
+                    data-testid={`review-check-${item.id}`}
+                    className="mt-1 size-3.5 shrink-0 cursor-pointer accent-primary"
+                  />
+                )}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-testid={`review-row-${item.id}`}
+                  onClick={() => onSelectItem(item.id)}
+                  className="flex min-w-0 flex-1 flex-col gap-1 text-left"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-sm font-medium text-foreground">{item.title}</span>
+                    {item.priorityScore !== null && (
+                      <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
+                        {formatCell(item.priorityScore)}
                       </span>
-                    ))}
-                </div>
-              </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      {statusLabel(schema, item.status)}
+                    </Badge>
+                    {item.subtitle && <span className="truncate">{item.subtitle}</span>}
+                    {visibleCols
+                      .filter((c) => c.key !== "score")
+                      .map((col) => (
+                        <span key={col.key} className="truncate">
+                          · {col.label}: {formatCell(item.fields[col.key])}
+                        </span>
+                      ))}
+                  </div>
+                </button>
+              </div>
             );
           })
         )}
