@@ -37,7 +37,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from robothor.crm.dal import send_notification
 from robothor.events.bus import publish
-from robothor.rooms import access, dal, definition, tasks
+from robothor.rooms import access, dal, definition, review, tasks
 from robothor.rooms.errors import (
     InvalidBlocks,
     RevisionConflict,
@@ -70,7 +70,7 @@ logger = logging.getLogger(__name__)
 _HUMAN_ROLES = frozenset({"owner", "admin", "member", "user", "viewer"})
 _WORKING_ROLES = _HUMAN_ROLES - {"viewer"}
 _ADMIN_ROLES = frozenset({"owner", "admin"})
-_CREATABLE_KINDS = frozenset({"report", "agent"})
+_CREATABLE_KINDS = frozenset({"report", "agent", "review"})
 
 
 def _camel(name: str) -> str:
@@ -90,6 +90,8 @@ _CHANGE_KEYS = {
         "default_grain",
         "paused",
         "notify_default",
+        "review_schema",
+        "default_action_expiry_seconds",
     )
     for spelling in (name, _camel(name))
 }
@@ -511,7 +513,34 @@ class CreateRoomBody(_Body):
     schedule_text: str | None = Field(None, alias="scheduleText")
     tz: str | None = None
     default_grain: str | None = Field(None, alias="defaultGrain")
+    review_schema: dict[str, Any] | None = Field(None, alias="reviewSchema")
+    default_action_expiry_seconds: int | None = Field(None, alias="defaultActionExpirySeconds")
     share_with: list[str] = Field(default_factory=list, alias="shareWith")
+
+
+class DecideReviewBody(_Body):
+    action_id: str = Field(alias="actionId")
+    expected_rev: int = Field(alias="expectedRev")
+    reason: str = ""
+    fields: dict[str, Any] | None = None
+
+
+class CreateReviewViewBody(_Body):
+    name: str
+    filters: list[dict[str, Any]] = Field(default_factory=list)
+    sort: list[dict[str, Any]] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+    shared: bool = False
+    is_default: bool = Field(False, alias="isDefault")
+
+
+class UpdateReviewViewBody(_Body):
+    name: str | None = None
+    filters: list[dict[str, Any]] | None = None
+    sort: list[dict[str, Any]] | None = None
+    columns: list[str] | None = None
+    shared: bool | None = None
+    is_default: bool | None = Field(None, alias="isDefault")
 
 
 class UpdateRoomBody(_Body):
@@ -637,6 +666,8 @@ def api_create_room(request: Request, body: CreateRoomBody) -> Any:
             schedule_text=body.schedule_text,
             tz=body.tz,
             default_grain=body.default_grain,
+            review_schema=body.review_schema,
+            default_action_expiry_seconds=body.default_action_expiry_seconds,
             share_with=tuple(u for u in share_with if u != actor.user_id),
             agent_known=agents.__contains__,
         )
@@ -1019,3 +1050,130 @@ def api_dismiss_task(room_id: str, task_id: str, request: Request) -> Any:
     _audit(request, "room.task_dismiss", room.id, task_id=view.task_id)
     _announce(actor, room.id, task_id=view.task_id)
     return _task_json(view)
+
+
+# ─── review lists ────────────────────────────────────────────────────────
+
+
+@router.get("/{room_id}/review/items")
+def api_list_review_items(
+    room_id: str,
+    request: Request,
+    search: str | None = Query(None),
+    filters: str | None = Query(None),
+    sort: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+) -> Any:
+    import json
+
+    actor = _human(request)
+    try:
+        parsed_filters = json.loads(filters) if filters else None
+        parsed_sort = json.loads(sort) if sort else None
+        items = review.list_items(
+            actor,
+            room_id,
+            filters=parsed_filters,
+            sort=parsed_sort,
+            search=search,
+            limit=limit,
+        )
+    except ValueError as exc:
+        return _invalid(exc)
+    return {"items": [review.item_json(it) for it in items]}
+
+
+@router.get("/{room_id}/review/items/{item_id}")
+def api_get_review_item(room_id: str, item_id: str, request: Request) -> Any:
+    actor = _human(request)
+    item, decisions = review.get_item(actor, room_id, item_id)
+    return {
+        "item": review.item_json(item),
+        "decisions": [review.decision_json(d) for d in decisions],
+    }
+
+
+@router.post("/{room_id}/review/items/{item_id}/decide")
+def api_decide_review_item(
+    room_id: str, item_id: str, request: Request, body: DecideReviewBody
+) -> Any:
+    actor = _human(request)
+    try:
+        updated, decision = review.decide_item(
+            actor,
+            room_id,
+            item_id,
+            action_id=body.action_id,
+            expected_rev=body.expected_rev,
+            reason=body.reason,
+            field_updates=body.fields,
+        )
+    except ValueError as exc:
+        return _invalid(exc)
+    _audit(
+        request,
+        "room.review_decide",
+        room_id,
+        item_id=updated.id,
+        action_id=body.action_id,
+        to_status=updated.status,
+    )
+    return {"item": review.item_json(updated), "decision": review.decision_json(decision)}
+
+
+@router.get("/{room_id}/review/views")
+def api_list_review_views(room_id: str, request: Request) -> Any:
+    actor = _human(request)
+    views = review.list_views(actor, room_id)
+    return {"views": [review.view_json(v) for v in views]}
+
+
+@router.post("/{room_id}/review/views", status_code=201)
+def api_create_review_view(room_id: str, request: Request, body: CreateReviewViewBody) -> Any:
+    actor = _human(request)
+    try:
+        created = review.create_view(
+            actor,
+            room_id,
+            name=body.name,
+            filters=body.filters,
+            sort=body.sort,
+            columns=body.columns,
+            shared=body.shared,
+            is_default=body.is_default,
+        )
+    except ValueError as exc:
+        return _invalid(exc)
+    _audit(request, "room.review_view_create", room_id, view_id=created.id)
+    return review.view_json(created)
+
+
+@router.patch("/{room_id}/review/views/{view_id}")
+def api_update_review_view(
+    room_id: str, view_id: str, request: Request, body: UpdateReviewViewBody
+) -> Any:
+    actor = _human(request)
+    try:
+        updated = review.update_view(
+            actor,
+            room_id,
+            view_id,
+            name=body.name,
+            filters=body.filters,
+            sort=body.sort,
+            columns=body.columns,
+            shared=body.shared,
+            is_default=body.is_default,
+        )
+    except ValueError as exc:
+        return _invalid(exc)
+    _audit(request, "room.review_view_update", room_id, view_id=updated.id)
+    return review.view_json(updated)
+
+
+@router.delete("/{room_id}/review/views/{view_id}")
+def api_delete_review_view(room_id: str, view_id: str, request: Request) -> Any:
+    actor = _human(request)
+    review.delete_view(actor, room_id, view_id)
+    _audit(request, "room.review_view_delete", room_id, view_id=view_id)
+    return {"deleted": view_id}

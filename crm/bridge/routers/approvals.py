@@ -68,6 +68,7 @@ from robothor.engine.approvals import (
     list_pending_approvals,
 )
 from robothor.operations.store import Conflict, NotPermitted, Operations
+from robothor.rooms import review as room_review
 from robothor.rooms.access import Actor
 from robothor.rooms.approvals import decide_member_action, list_member_actions, member_actor_id
 from routers._audit import audited
@@ -231,7 +232,21 @@ def _action_row(row: dict) -> dict:
     }
 
 
-def _pending(tenant_id: str) -> list[dict]:
+def _review_room_ids(tenant_id: str) -> set[str]:
+    try:
+        return room_review.review_room_ids(tenant_id)
+    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
+        return set()
+
+
+def _review_summaries(actor: Actor) -> list[dict[str, Any]]:
+    try:
+        return room_review.inbox_summaries(actor)
+    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
+        return []
+
+
+def _pending(tenant_id: str, *, actor: Actor | None = None) -> list[dict]:
     """Everything waiting on a person in ``tenant_id``, newest deadline last.
 
     Composed rather than unioned in SQL: the two tables have different columns
@@ -268,7 +283,14 @@ def _pending(tenant_id: str) -> list[dict]:
         }
         for q in list_pending_questions(tenant_id=tenant_id)
     )
-    out.extend(_action_item(row) for row in Operations(tenant_id).list_review())
+    review_rooms = _review_room_ids(tenant_id)
+    for row in Operations(tenant_id).list_review():
+        rid = str(row.get("room_id") or "")
+        if rid and rid in review_rooms:
+            continue
+        out.append(_action_item(row))
+    if actor is not None:
+        out.extend(_review_summaries(actor))
     out.sort(key=lambda item: str(item["expires_at"] or ""))
     return out
 
@@ -286,8 +308,14 @@ def list_approvals(request: Request) -> Any:
     if not is_tenant_operator(request):
         return _list_own(_member(request))
     who = require_tenant_operator(request)
+    auth = getattr(request.state, "auth", None)
+    op_actor = (
+        Actor.from_auth(auth)
+        if auth is not None
+        else Actor(user_id=who.actor_id, role="admin", tenant_id=who.tenant_id)
+    )
     with tenant_scope(who.tenant_id):
-        pending = _pending(who.tenant_id)
+        pending = _pending(who.tenant_id, actor=op_actor)
     return {"count": len(pending), "pending": pending}
 
 
@@ -303,6 +331,7 @@ def _list_own(me: Actor) -> Any:
     try:
         with tenant_scope(me.tenant_id):
             rows = list_member_actions(me)
+            summaries = _review_summaries(me)
     except Exception:
         logger.exception("member approvals could not be listed")
         return JSONResponse({"error": "approvals_unavailable"}, status_code=503)
@@ -310,6 +339,7 @@ def _list_own(me: Actor) -> Any:
         {**_action_item(row), "room_id": str(row["room_id"]), "task_id": str(row["task_id"])}
         for row in rows
     ]
+    pending.extend(summaries)
     return {"count": len(pending), "pending": pending, "scope": "own"}
 
 
