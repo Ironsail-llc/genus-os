@@ -70,7 +70,7 @@ def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, An
             row = cur.fetchone()
             if not row:
                 return {"error": f"Block '{block_name}' not found"}
-            result = {
+            result: dict[str, Any] = {
                 "block_name": block_name,
                 "content": row[0] or "",
                 "last_written_at": row[1].isoformat() if row[1] else None,

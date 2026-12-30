@@ -54,7 +54,7 @@ def current_preference_content(content: str, tenant_id: str) -> str:
         for pref in prefs
         if isinstance(pref, dict)
         for key in ("evidence_fact_ids", "stale_evidence_fact_ids")
-        for fid in (pref.get(key) if isinstance(pref.get(key), list) else [])
+        for fid in (pref[key] if isinstance(pref.get(key), list) else [])
         if type(fid) is int and fid > 0
     }
     if not ids:
