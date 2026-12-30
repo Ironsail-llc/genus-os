@@ -159,3 +159,42 @@ async def test_shutdown_during_the_commit_acknowledgement_keeps_the_wait():
         finally:
             for run_id in saved:
                 _cleanup(run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [False, True])
+async def test_a_notice_failure_cannot_finalize_a_committed_wait(second):
+    data = _wf()
+    step = "review" if second else "gate"
+    if second:
+        data["steps"].insert(2, {"id": step, "type": "approval", "prompt": "Release?"})
+        with patch.object(WorkflowEngine, "_notify_approval_request"):
+            first = await _engine(data).execute(data["id"], trigger_type="cron")
+        assert approvals.decide_approval(
+            first.id,
+            "gate",
+            approvals.ApprovalDecision.APPROVED,
+            decided_by="operator",
+            tenant_id=TENANT,
+        )
+    engine = _engine(data)
+    with (
+        patch.object(
+            engine, "_notify_approval_request", side_effect=RuntimeError("inbox stopped")
+        ) as notice,
+        patch.object(engine, "_notify_run_failure") as failed,
+    ):
+        run = (
+            await engine.resume_run(first.id)
+            if second
+            else await engine.execute(data["id"], trigger_type="cron")
+        )
+        try:
+            notice.assert_awaited_once()
+            assert approvals.get_approval(run.id, step, tenant_id=TENANT).is_pending
+            assert _engine(data)._load_suspended_run(run.id)[1] == step
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            assert run.completed_at is None
+            failed.assert_not_called()
+        finally:
+            _cleanup(run.id)
