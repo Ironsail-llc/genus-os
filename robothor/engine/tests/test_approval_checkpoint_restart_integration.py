@@ -175,3 +175,23 @@ async def test_detector_measures_work_since_pickup_not_the_human_wait(decided_ga
         )
         conn.commit()
     assert 7200 <= overdue()[run_id] < 7320
+
+
+@pytest.mark.parametrize("dispatch_committed", [False, True])
+async def test_interrupted_admission_cannot_strand_or_replay_a_decision(
+    decided_gate, dispatch_committed
+):
+    data, run_id = decided_gate
+    owner = _engine(data)
+    original = approvals.begin_continuation
+
+    def lost_ack(run, step_id):
+        if dispatch_committed:
+            assert original(run, step_id)
+        raise ConnectionError("dispatch unavailable")
+
+    with patch.object(approvals, "begin_continuation", side_effect=lost_ack):
+        assert await owner.resume_run(run_id) is None
+    assert _status(run_id) == ("awaiting_approval", "gate")
+    assert bool(approvals.get_held_approval(run_id, "gate", tenant_id=TENANT)) == dispatch_committed
+    assert (await owner.drive_approvals())["resumed"] == int(not dispatch_committed)
