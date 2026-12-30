@@ -31,7 +31,7 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
 from robothor.engine.json_utils import parse_llm_json
 from robothor.memory import generation
-from robothor.memory.blocks import read_block, write_block
+from robothor.memory.blocks import read_block
 
 logger = logging.getLogger(__name__)
 
@@ -40,57 +40,78 @@ _STALE_CONTRADICTION_THRESHOLD = 0.6
 _DRIFT_WINDOW_DAYS = 30
 
 
-def current_preference_content(content: str, tenant_id: str) -> str:
-    """Render cited preferences against current shared facts without rewriting the block."""
+def _preference_payload(content: str) -> dict[str, Any] | None:
+    """Return only blocks in a recognized writer format. Leave free text alone."""
     try:
-        payload = json.loads(content)
+        data = json.loads(content)
     except (TypeError, ValueError):
-        payload = _parse_legacy_block(content) if isinstance(content, str) else None
-    if not isinstance(payload, dict) or not isinstance(payload.get("preferences"), list):
-        return content
-    prefs = payload["preferences"]
-    ids = {
-        fid
-        for pref in prefs
-        if isinstance(pref, dict)
-        for key in ("evidence_fact_ids", "stale_evidence_fact_ids")
-        for fid in (pref[key] if isinstance(pref.get(key), list) else [])
-        if type(fid) is int and fid > 0
-    }
+        data = _parse_legacy_block(content) if isinstance(content, str) else None
+    if isinstance(data, dict) and isinstance(data.get("preferences"), list):
+        return data
+    return None
+
+
+def _citations(pref: Any, key: str) -> list[int]:
+    values = pref.get(key) if isinstance(pref, dict) else None
+    return [i for i in values if type(i) is int and i > 0] if isinstance(values, list) else []
+
+
+def _cited_ids(pref: Any) -> set[int]:
+    return set(_citations(pref, "evidence_fact_ids") + _citations(pref, "stale_evidence_fact_ids"))
+
+
+def _current_ids(cur: Any, tenant_id: str, ids: set[int]) -> set[int]:
     if not ids:
-        return content
-    with get_connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT id FROM memory_facts WHERE tenant_id=%s AND id=ANY(%s::bigint[]) "
-            "AND is_active=TRUE AND superseded_by IS NULL "
-            "AND scope_kind='shared' AND scope_id IS NULL "
-            "AND (valid_from IS NULL OR valid_from<=NOW()) "
-            "AND (valid_to IS NULL OR valid_to>NOW())",
-            (tenant_id, sorted(ids)),
-        )
-        current = {int(row[0]) for row in cur.fetchall()}
-    visible = []
-    for pref in prefs:
-        if not isinstance(pref, dict):
-            visible.append(pref)
+        return set()
+    cur.execute(
+        "SELECT id FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
+        "AND is_active = TRUE AND superseded_by IS NULL "
+        "AND scope_kind = 'shared' AND scope_id IS NULL "
+        "AND (valid_from IS NULL OR valid_from <= NOW()) "
+        "AND (valid_to IS NULL OR valid_to > NOW())",
+        (tenant_id, sorted(ids)),
+    )
+    return {int(row[0]) for row in cur.fetchall()}
+
+
+def _filter_evidence(
+    prefs: list[dict[str, Any]], valid: set[int], *, touched: set[int] | None = None
+) -> list[dict[str, Any]]:
+    """Support determines visibility. Contradictions control only the advisory warning."""
+    kept = []
+    for index, pref in enumerate(prefs):
+        if not isinstance(pref, dict) or (touched is not None and index not in touched):
+            kept.append(pref)
             continue
-        positive = pref.get("evidence_fact_ids")
-        if isinstance(positive, list) and positive:
-            retained = [fid for fid in positive if type(fid) is int and fid in current]
-            if not retained:
+        revised = dict(pref)
+        if isinstance(pref.get("evidence_fact_ids"), list) and pref["evidence_fact_ids"]:
+            support = [i for i in _citations(pref, "evidence_fact_ids") if i in valid]
+            if not support:
                 continue
-            revised = dict(pref, evidence_fact_ids=retained)
-        else:
-            revised = dict(pref)  # Handwritten or unlinked entry remains.
-        warning = pref.get("stale_evidence_fact_ids")
-        if isinstance(warning, list):
-            warning = [fid for fid in warning if type(fid) is int and fid in current]
-            if warning:
-                revised["stale_evidence_fact_ids"] = warning
+            revised["evidence_fact_ids"] = support
+        if isinstance(pref.get("stale_evidence_fact_ids"), list):
+            warnings = [i for i in _citations(pref, "stale_evidence_fact_ids") if i in valid]
+            if warnings:
+                revised["stale_evidence_fact_ids"] = warnings
             else:
                 revised.pop("stale_evidence_fact_ids", None)
                 revised.pop("stale", None)
-        visible.append(revised)
+        kept.append(revised)
+    return kept
+
+
+def current_preference_content(content: str, tenant_id: str) -> str:
+    """Render cited preferences against current shared facts without rewriting the block."""
+    payload = _preference_payload(content)
+    if payload is None:
+        return content
+    prefs = payload["preferences"]
+    ids = {fid for pref in prefs for fid in _cited_ids(pref)}
+    if not ids:
+        return content
+    with get_connection() as conn, conn.cursor() as cur:
+        current = _current_ids(cur, tenant_id, ids)
+    visible = _filter_evidence(prefs, current)
     if visible == prefs:
         return content
     return json.dumps(dict(payload, preferences=visible, summary=_format_summary(visible)))
@@ -150,24 +171,43 @@ def _parse_legacy_block(content: str) -> Any | None:
     return data
 
 
-def _save_preferences(prefs: list[dict[str, Any]], tenant_id: str) -> None:
-    """Persist the preferences list back to the block."""
-    payload = {
-        "updated_at": datetime.now(UTC).isoformat(),
-        "preferences": prefs,
-    }
-    # The summary goes INSIDE the payload. It used to be prepended as plain text
-    # ahead of the JSON, which made the block unparseable by _load_preferences'
-    # own json.loads() — every read threw, logged "starting fresh", and returned
-    # [], discarding the operator's preferences. Measured 2026-08-22: 115 times
-    # in 24 hours, on both tenants. It is still human-readable here, which was
-    # the only reason it was prepended.
-    payload["summary"] = _format_summary(prefs)
-    write_block(
-        _PREFERENCE_BLOCK,
-        json.dumps(payload, indent=2, default=str),
-        tenant_id=tenant_id,
+def _encode_block(payload: dict[str, Any]) -> str:
+    # Keep the summary inside the JSON so the reader accepts the entire block.
+    payload["updated_at"] = datetime.now(UTC).isoformat()
+    payload["summary"] = _format_summary(payload["preferences"])
+    return json.dumps(payload, indent=2, default=str)
+
+
+def _save_preferences(
+    cur: Any, tenant_id: str, payload: dict[str, Any], row: tuple[Any, ...] | None
+) -> bool:
+    """Publish a generated update from the locked block, respecting its budget."""
+    from robothor.memory.block_budget import budget_mode, check_budget
+
+    content = _encode_block(payload)
+    mode = budget_mode()
+    if mode != "off":
+        verdict = check_budget(content, max_chars=row[1] if row else None)
+        if verdict.over:
+            logger.warning("preferences block over budget: %s", verdict.reason)
+            if mode == "enforce":
+                return False
+    if row is None:
+        # A staff writer can still create a block after an empty lookup.
+        cur.execute(
+            "INSERT INTO agent_memory_blocks "
+            "(tenant_id, block_name, content, last_written_at, write_count) "
+            "VALUES (%s, %s, %s, NOW(), 1) "
+            "ON CONFLICT (tenant_id, block_name) DO NOTHING",
+            (tenant_id, _PREFERENCE_BLOCK, content),
+        )
+        return bool(cur.rowcount)
+    cur.execute(
+        "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
+        "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
+        (content, tenant_id, _PREFERENCE_BLOCK),
     )
+    return True
 
 
 def _format_summary(prefs: list[dict[str, Any]]) -> str:
@@ -213,74 +253,23 @@ def withdraw_preferences(cur: Any, *, tenant_id: str, fact_ids: list[int]) -> in
     row = cur.fetchone()
     if row is None:
         return 0
-    try:
-        payload = json.loads(row[0])
-    except (TypeError, ValueError):
-        payload = _parse_legacy_block(row[0]) if isinstance(row[0], str) else None
-        # A manually authored text block is not ours to rewrite.
-    if not isinstance(payload, dict) or not isinstance(payload.get("preferences"), list):
+    payload = _preference_payload(row[0])
+    if payload is None:
         return 0
     prefs = payload["preferences"]
-    # Positive evidence supports the preference. Contradicting evidence
-    # supports only a warning, including warnings on handwritten preferences.
-    keys = ("evidence_fact_ids", "stale_evidence_fact_ids")
-
-    def cited(entry: Any, key: str) -> list[int]:
-        ids = entry.get(key) if isinstance(entry, dict) else None
-        return [i for i in ids if type(i) is int and i > 0] if isinstance(ids, list) else []
-
-    touched = {
-        index: {key: cited(pref, key) for key in keys}
-        for index, pref in enumerate(prefs)
-        if any(withdrawn.intersection(cited(pref, key)) for key in keys)
-    }
+    touched = {i for i, pref in enumerate(prefs) if withdrawn.intersection(_cited_ids(pref))}
     if not touched:
         return 0
-    remaining_ids = sorted(
-        {i for refs in touched.values() for values in refs.values() for i in values} - withdrawn
-    )
-    valid: set[int] = set()
-    if remaining_ids:
-        cur.execute(
-            "SELECT id FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s::bigint[]) "
-            "AND is_active = TRUE AND superseded_by IS NULL "
-            "AND scope_kind = 'shared' AND scope_id IS NULL "
-            "AND (valid_from IS NULL OR valid_from <= NOW()) "
-            "AND (valid_to IS NULL OR valid_to > NOW())",
-            (tenant_id, remaining_ids),
-        )
-        valid = {int(found[0]) for found in cur.fetchall()}
-    kept = []
-    removed = 0
-    for index, pref in enumerate(prefs):
-        if index not in touched:
-            kept.append(pref)
-            continue
-        refs = touched[index]
-        revised = dict(pref)
-        if refs["evidence_fact_ids"]:
-            evidence = [fid for fid in refs["evidence_fact_ids"] if fid in valid]
-            if not evidence:
-                removed += 1
-                continue
-            revised["evidence_fact_ids"] = evidence
-        if refs["stale_evidence_fact_ids"]:
-            stale = [fid for fid in refs["stale_evidence_fact_ids"] if fid in valid]
-            if stale:
-                revised["stale_evidence_fact_ids"] = stale
-            else:
-                revised.pop("stale_evidence_fact_ids")
-                revised.pop("stale", None)
-        kept.append(revised)
+    remaining = {fid for index in touched for fid in _cited_ids(prefs[index])} - withdrawn
+    valid = _current_ids(cur, tenant_id, remaining)
+    kept = _filter_evidence(prefs, valid, touched=touched)
     payload["preferences"] = kept
-    payload["summary"] = _format_summary(kept)
-    payload["updated_at"] = datetime.now(UTC).isoformat()
     cur.execute(
         "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
         "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
-        (json.dumps(payload, indent=2, default=str), tenant_id, _PREFERENCE_BLOCK),
+        (_encode_block(payload), tenant_id, _PREFERENCE_BLOCK),
     )
-    return removed
+    return len(prefs) - len(kept)
 
 
 def _match_existing(prefs: list[dict[str, Any]], text: str) -> dict[str, Any] | None:
@@ -403,7 +392,6 @@ def _publish_extracted_preferences(
 ) -> tuple[int, int, int]:
     """Recheck model inputs under fact locks, then update the locked block."""
     from robothor.engine.run_context import benchmark_write_refused
-    from robothor.memory.block_budget import budget_mode, check_budget
 
     if benchmark_write_refused(tenant_id, what="write_block"):
         return 0, 0, len(proposals)
@@ -455,11 +443,8 @@ def _publish_extracted_preferences(
             # The normal seed is an empty text block, not a JSON document.
             payload: dict[str, Any] = {"preferences": []}
         else:
-            try:
-                parsed = json.loads(row[0])
-            except (TypeError, ValueError):
-                parsed = _parse_legacy_block(row[0])
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("preferences"), list):
+            parsed = _preference_payload(row[0])
+            if parsed is None:
                 return 0, 0, len(proposals)
             payload = parsed
         prefs = payload["preferences"]
@@ -468,13 +453,7 @@ def _publish_extracted_preferences(
         # Reading the same evidence on the next nightly pass cannot
         # confirm itself or clear an outstanding warning, even if the
         # generator restates a preference differently on the second pass.
-        credited = {
-            fid
-            for pref in prefs
-            if isinstance(pref, dict) and isinstance(pref.get("evidence_fact_ids"), list)
-            for fid in pref["evidence_fact_ids"]
-            if type(fid) is int and fid > 0
-        }
+        credited = {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
         for fact, text in stable:
             if fact["id"] in credited:
                 rejected += 1
@@ -518,33 +497,8 @@ def _publish_extracted_preferences(
                 new += 1
         if not new and not reinforced:
             return 0, 0, rejected
-        payload["updated_at"] = now
-        payload["summary"] = _format_summary(prefs)
-        content = json.dumps(payload, indent=2, default=str)
-        mode = budget_mode()
-        if mode != "off":
-            verdict = check_budget(content, max_chars=row[1] if row else None)
-            if verdict.over:
-                logger.warning("preferences block over budget: %s", verdict.reason)
-                if mode == "enforce":
-                    return 0, 0, len(proposals)
-        if row is None:
-            cur.execute(
-                "INSERT INTO agent_memory_blocks "
-                "(tenant_id, block_name, content, last_written_at, write_count) "
-                "VALUES (%s, %s, %s, NOW(), 1) "
-                "ON CONFLICT (tenant_id, block_name) DO NOTHING",
-                (tenant_id, _PREFERENCE_BLOCK, content),
-            )
-            if cur.rowcount == 0:
-                # A staff writer created this block while we were preparing it.
-                return 0, 0, len(proposals)
-        else:
-            cur.execute(
-                "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
-                "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
-                (content, tenant_id, _PREFERENCE_BLOCK),
-            )
+        if not _save_preferences(cur, tenant_id, payload, row):
+            return 0, 0, len(proposals)
         return new, reinforced, rejected
 
 
@@ -626,7 +580,6 @@ async def detect_drift(tenant_id: str | None = None) -> dict[str, Any]:
 def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
     """Apply drift only to still-present preferences and shared active evidence."""
     from robothor.engine.run_context import benchmark_write_refused
-    from robothor.memory.block_budget import budget_mode, check_budget
 
     if benchmark_write_refused(tenant_id, what="write_block"):
         return 0
@@ -653,11 +606,8 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
         row = cur.fetchone()
         if row is None or row[2] is not None:
             return 0
-        try:
-            parsed = json.loads(row[0])
-        except (TypeError, ValueError):
-            parsed = _parse_legacy_block(row[0])
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("preferences"), list):
+        parsed = _preference_payload(row[0])
+        if parsed is None:
             return 0
         prefs = parsed["preferences"]
         marked = 0
@@ -681,22 +631,8 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
             match["stale"] = True
             match["stale_evidence_fact_ids"] = eligible
             marked += 1
-        if marked:
-            parsed["updated_at"] = datetime.now(UTC).isoformat()
-            parsed["summary"] = _format_summary(prefs)
-            content = json.dumps(parsed, indent=2, default=str)
-            mode = budget_mode()
-            if mode != "off":
-                verdict = check_budget(content, max_chars=row[1])
-                if verdict.over:
-                    logger.warning("preferences block over budget: %s", verdict.reason)
-                    if mode == "enforce":
-                        return 0
-            cur.execute(
-                "UPDATE agent_memory_blocks SET content = %s, last_written_at = NOW(), "
-                "write_count = write_count + 1 WHERE tenant_id = %s AND block_name = %s",
-                (content, tenant_id, _PREFERENCE_BLOCK),
-            )
+        if marked and not _save_preferences(cur, tenant_id, parsed, row):
+            return 0
         return marked
 
 

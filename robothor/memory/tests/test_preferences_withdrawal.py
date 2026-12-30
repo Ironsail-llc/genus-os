@@ -265,7 +265,7 @@ async def test_extraction_drops_model_result_when_source_changes_before_publicat
 
     saves = []
     monkeypatch.setattr(preferences, "get_connection", connection)
-    monkeypatch.setattr(preferences, "_save_preferences", lambda p, _t: saves.append(p))
+    monkeypatch.setattr(preferences, "_save_preferences", lambda *_args: saves.append(_args))
     monkeypatch.setattr(preferences, "_load_preferences", lambda _t: [])
     monkeypatch.setattr(
         preferences.generation,
@@ -375,7 +375,7 @@ async def test_drift_does_not_restore_preference_removed_while_search_ran(monkey
 
     saved = []
     monkeypatch.setattr(preferences, "get_connection", connection)
-    monkeypatch.setattr(preferences, "_save_preferences", lambda p, _t: saved.append(p))
+    monkeypatch.setattr(preferences, "_save_preferences", lambda *_args: saved.append(_args))
     result = await preferences.detect_drift("test-tenant")
     assert result == {"checked": 1, "marked_stale": 0}
     assert not saved
