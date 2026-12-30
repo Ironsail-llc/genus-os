@@ -134,7 +134,18 @@ def _parse_legacy_block(content: str) -> Any | None:
         # The old writer prepended the generated rollup. Preserve any other
         # prose as a note when a later write converts the block to JSON.
         prefix = content[:start].rstrip("\r\n")
-        if prefix and prefix != _format_summary(data["preferences"]):
+        entries = data["preferences"]
+        # Before summaries moved inside JSON, the writer rendered missing
+        # confidence as 0.00. Remove only an exact generated suffix on its
+        # own line, never the staff note that may precede it.
+        historical = [
+            {"confidence": 0.0, **entry} if isinstance(entry, dict) else entry for entry in entries
+        ]
+        for summary in (_format_summary(entries), _format_summary(historical)):
+            if prefix == summary or prefix.endswith("\n" + summary):
+                prefix = prefix.removesuffix(summary).rstrip("\r\n")
+                break
+        if prefix:
             data["legacy_note"] = [prefix, data["legacy_note"]] if "legacy_note" in data else prefix
     return data
 
