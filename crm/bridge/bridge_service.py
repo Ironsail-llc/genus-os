@@ -53,6 +53,7 @@ from routers.auth import sso_secret_present
 from routers.automations import router as automations_router
 from routers.channel_access import router as channel_access_router
 from routers.controls import router as controls_router
+from routers.decisions import router as decisions_router
 from routers.conversations import router as conversations_router
 from routers.flag_audit import router as flag_audit_router
 from routers.fleet import router as fleet_router
@@ -273,6 +274,9 @@ app.include_router(automations_router)
 # ask_user question (a row) and a permission escalation (a proxy to the engine,
 # where the pending request actually lives).
 app.include_router(approvals_router)
+# The same queue as the Inbox shows it: one paged list with owners, due dates,
+# what expired, and group review. Answers still go through approvals and tasks.
+app.include_router(decisions_router)
 # Personal automation, behind the instance-level switch that governs the rest
 # of the feature. `require_personal_owner` inside the router checks role and
 # identity; it does not ask whether this appliance offers the feature at all,

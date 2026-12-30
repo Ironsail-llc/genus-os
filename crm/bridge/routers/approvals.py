@@ -44,6 +44,10 @@ is refused — also writes exactly one ``audited`` event, identifiers only, so t
 free-text answer never lands in the audit store that gets exported to a SIEM.
 The listing does not: it changes nothing, and a read that writes a row per poll
 would bury the decisions in the same table an auditor is reading them from.
+
+``GET /api/approvals`` is the older whole-list read, kept for its callers. The
+Inbox itself reads ``/api/decisions`` (``routers/decisions.py``), which pages,
+adds tasks and owners, and answers through the POST route here.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from robothor.db.connection import tenant_scope
+from robothor.decisions.store import Decisions
 from robothor.engine.agent_questions import answer_question, get_question, list_pending_questions
 from robothor.engine.approvals import (
     ApprovalDecision,
@@ -273,6 +278,25 @@ def _pending(tenant_id: str) -> list[dict]:
     return out
 
 
+def _totals(tenant_id: str, pending: list[dict]) -> dict[str, int]:
+    """``count``: how many of these kinds wait, listed here or not (each source
+    lists a bounded number). ``waiting``: everything the Inbox shows, tasks
+    that wait on a person included, which is the figure its badge owes.
+
+    When the count cannot be made, the rows that were listed are counted."""
+    try:
+        waiting = Decisions(tenant_id).open_by_kind()
+    except Exception:  # noqa: BLE001 - a listing must not fail over a figure
+        logger.warning("waiting decisions could not be counted", exc_info=True)
+        return {"count": len(pending)}
+    extra = sum(1 for item in pending if item["kind"] not in _UUID_KINDS)
+    listed = sum(waiting.get(kind, 0) for kind in _UUID_KINDS)
+    return {
+        "count": max(listed + extra, len(pending)),
+        "waiting": max(sum(waiting.values()) + extra, len(pending)),
+    }
+
+
 @router.get("")
 def list_approvals(request: Request) -> Any:
     """Everything waiting on a human decision, of either durable kind.
@@ -288,7 +312,8 @@ def list_approvals(request: Request) -> Any:
     who = require_tenant_operator(request)
     with tenant_scope(who.tenant_id):
         pending = _pending(who.tenant_id)
-    return {"count": len(pending), "pending": pending}
+        totals = _totals(who.tenant_id, pending)
+    return {**totals, "pending": pending}
 
 
 def _member(request: Request) -> Actor:

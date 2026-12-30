@@ -2321,6 +2321,24 @@ async def _emit_due_tasks(tenant_id: str) -> int:
     return len(due)
 
 
+async def _send_decision_reminders(tenant_id: str) -> int:
+    """Remind owners, then backups, of decisions nearing their deadline, and
+    send the daily summaries people asked for (``robothor.decisions.reminders``).
+
+    What was sent is recorded in the same transaction as the notice, so a
+    restart or a second engine repeats nothing. Never raises, like every other
+    watchdog sweep.
+    """
+    try:
+        from robothor.decisions import reminders
+
+        sent = await asyncio.to_thread(reminders.sweep, tenant_id)
+    except Exception as exc:  # noqa: BLE001 -- the next tick retries
+        logger.warning("Watchdog: decision reminder sweep failed: %s", exc)
+        return 0
+    return int(sum(sent.values()))
+
+
 async def _run_outage_detectors(tenant_id: str) -> None:
     """The slow, multi-day detectors the watchdog runs on its outage tick.
 
@@ -2579,6 +2597,7 @@ async def _watchdog(
         if tick_count % 2 == 0:
             await _drive_approvals_and_sweep(workflow_engine)
             await _emit_due_tasks(config.tenant_id)
+            await _send_decision_reminders(config.tenant_id)
 
         # Expired plugin_state rows (every 120 ticks = 1 hour).
         if tick_count % 120 == 0:
