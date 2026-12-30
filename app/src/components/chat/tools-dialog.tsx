@@ -288,7 +288,7 @@ function ToolsBody({
   );
 }
 
-function ToolsDetail({ agentId, listingRefused }: { agentId: string | null; listingRefused: boolean }) {
+function ToolsDetail({ open, agentId, listingRefused }: { open: boolean; agentId: string | null; listingRefused: boolean }) {
   const [load, setLoad] = useState<Load>({ state: "idle" });
 
   // Each fetch takes a number; only the latest may write. Switching agent and
@@ -358,9 +358,10 @@ function ToolsDetail({ agentId, listingRefused }: { agentId: string | null; list
   // Mounted when the dialog opens, so it asks then, and never shows a previous
   // answer as if it were this one. It asks again if the chat learns (or
   // changes) its agent while open: the agent listing can answer after the click.
+  // Closing, it stays mounted until the animation ends, and must not ask then.
   useEffect(() => {
-    void fetchAll();
-  }, [fetchAll]);
+    if (open) void fetchAll();
+  }, [open, fetchAll]);
 
   return <ToolsBody agentId={agentId} load={load} listingRefused={listingRefused} />;
 }
@@ -385,7 +386,7 @@ export function ToolsDialog({
             <SheetTitle>{TITLE}</SheetTitle>
             <SheetDescription>{DESCRIPTION}</SheetDescription>
           </SheetHeader>
-          <ToolsDetail {...detail} />
+          <ToolsDetail key={detail.agentId} open={open} {...detail} />
         </SheetContent>
       </Sheet>
     );
@@ -397,7 +398,7 @@ export function ToolsDialog({
           <DialogTitle>{TITLE}</DialogTitle>
           <DialogDescription>{DESCRIPTION}</DialogDescription>
         </DialogHeader>
-        <ToolsDetail {...detail} />
+        <ToolsDetail key={detail.agentId} open={open} {...detail} />
       </DialogContent>
     </Dialog>
   );
