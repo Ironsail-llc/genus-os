@@ -1,6 +1,6 @@
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { VisualStateProvider } from "@/hooks/use-visual-state";
+import { VisualStateProvider, useVisualState } from "@/hooks/use-visual-state";
 import { DashboardView } from "../dashboard-view";
 
 /**
@@ -69,6 +69,17 @@ describe("DashboardView", () => {
   it("renders the real-data dashboard as the home content", async () => {
     renderView();
     expect(await screen.findByTestId("default-dashboard")).toBeTruthy();
+  });
+
+  it("stays the home page while the chat has a stored view on its canvas", async () => {
+    const Show = () => {
+      const { showView } = useVisualState();
+      return <button onClick={() => showView({ viewId: "v1", rev: 1, title: "Tasks" })}>show</button>;
+    };
+    render(<VisualStateProvider><Show /><DashboardView visible /></VisualStateProvider>);
+    fireEvent.click(screen.getByText("show"));
+    expect(await screen.findByTestId("default-dashboard")).toBeTruthy();
+    expect(screen.queryByText(/Unknown component/)).toBeNull();
   });
 
   it("makes no dashboard-generation call on mount", async () => {

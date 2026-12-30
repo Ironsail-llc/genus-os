@@ -91,6 +91,23 @@ describe("ChatPanel and views", () => {
     expect(visual.showView).not.toHaveBeenCalled();
   });
 
+  it("opens the view a link names: on the canvas, or over the chat on a phone", async () => {
+    const id = "22222222-2222-4222-8222-222222222222";
+    backend([]);
+    window.history.replaceState(null, "", `/?v=chat&view=${id}`);
+    const { unmount } = render(<ChatPanel />);
+    await waitFor(() => expect(visual.showView).toHaveBeenCalledWith({ viewId: id, rev: 0, title: "View" }));
+    expect(window.location.search).toBe("?v=chat");
+    unmount();
+    visual.showView.mockClear();
+
+    vi.stubGlobal("innerWidth", 390);
+    window.history.replaceState(null, "", `/?v=chat&view=${id}`);
+    render(<ChatPanel mobile />);
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(visual.showView).not.toHaveBeenCalled();
+  });
+
   it("finds the view again when the stream was lost", async () => {
     backend([{ event: "delta", data: { text: "Working" } }], (url) => {
       if (url.startsWith("/api/chat/outcome")) return { terminal: true, state: "completed", text: "Done.", reconciliation_pending: false };

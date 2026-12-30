@@ -43,6 +43,16 @@ describe("a stored view", () => {
     expect(JSON.stringify(body.spec)).toContain('"sort":[{"field":"owner","dir":"asc"}]');
   });
 
+  it("cannot be shared while it holds fixed figures", async () => {
+    const figures = { id: "m", component: "render_metric_card", props: { title: "Cost", value: 12 } };
+    mockViews({ "GET /v1": savedView({ spec: { ...TASK_SPEC, blocks: [...TASK_SPEC.blocks, figures] } }), "POST /query": tasks() });
+    withClient(pane());
+    fireEvent.click(await screen.findByRole("button", { name: "Save view" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("checkbox")).toBeDisabled();
+    expect(dialog).toHaveTextContent("It holds fixed figures, which would show everyone the same");
+  });
+
   it("somebody else's is saved as a copy; a viewer is offered neither", async () => {
     const shared = savedView({ mine: false, canEdit: false, state: "saved", visibility: "shared" });
     const api = mockViews({ "GET /v1": shared, "POST /query": tasks(), "POST": savedView({ id: "v2" }) });

@@ -12,6 +12,8 @@ const STATUS = [
 ];
 const NAMES = ["Draft the quarterly summary", "Call the supplier", "Review the new contract", "Book the venue", "Update the price list"];
 
+const LINKED = "22222222-2222-4222-8222-222222222222";
+
 interface Task { id: string; title: string; status: string; owner: string; due_at: string; rev: number }
 
 async function setup(page: Page) {
@@ -58,6 +60,7 @@ async function setup(page: Page) {
     ];
     return r.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(([e, d]) => `event: ${e}\ndata: ${JSON.stringify(d)}\n\n`).join("") });
   });
+  await page.route("**/api/bridge/api/views/" + LINKED, (r) => r.fulfill(json(view())));
   await page.route("**/api/bridge/api/views/v1", (r) => r.fulfill(json(view())));
   await page.route("**/api/bridge/api/views/action", (r) => {
     const body = r.request().postDataJSON();
@@ -170,3 +173,13 @@ test("on a phone the reply opens the view over the chat", async ({ page }) => {
   await pane.getByRole("button", { name: "Back" }).click();
   await expect(pane.getByRole("button", { name: "Call the supplier 2", exact: true })).toBeVisible();
 });
+
+for (const width of [1440, 390]) {
+  test(`a link opens its view at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await setup(page);
+    await page.goto(`/?v=chat&view=${LINKED}`);
+    await expect(page.getByTestId("view-pane").getByRole("heading", { name: "All tasks" })).toBeVisible({ timeout: 20_000 });
+    expect(new URL(page.url()).searchParams.has("view")).toBe(false);
+  });
+}

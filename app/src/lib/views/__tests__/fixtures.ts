@@ -72,7 +72,7 @@ export const savedView = (overrides: Partial<SavedView> = {}): SavedView => ({
   canSave: true,
   createdAt: "2026-01-02T09:00:00+00:00",
   updatedAt: "2026-01-02T09:00:00+00:00",
-  link: "/?v=work&tab=views&view=v1",
+  link: "/?v=chat&view=v1",
   spec: TASK_SPEC,
   ...overrides,
 });

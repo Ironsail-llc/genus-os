@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { draftSince, queryView, ViewError } from "../api";
 import { useViewEdits } from "../edits";
 import { filterText, formatCell, opsFor } from "../format";
+import { parseViewRoute } from "@/hooks/use-view-route";
+import { takeLinkedView } from "../on-screen";
 import { recordLink } from "../record";
 import { leaveScreen, reportScreen, screenContext } from "../screen";
 import type { ViewSpec } from "../types";
@@ -115,9 +117,23 @@ describe("words", () => {
     expect(opsFor(columns[1])).not.toContain("contains");
     expect(opsFor(columns[3])).toContain("gte");
   });
-  it("links a record to its own page, with its id escaped", () => {
-    expect(recordLink({ type: "person", id: "a&b" })).toBe("/?v=records&type=person&id=a%26b");
-    expect(recordLink({ type: "run", id: "r" })).toBe("/?v=admin&tab=runs&run=r");
-    expect(recordLink({ type: "review_item", id: "r" })).toBeNull();
+  it("links a record only to a page the app really opens", () => {
+    const agent = recordLink({ type: "agent", id: "a&b" })!;
+    expect(agent).toBe("/?v=agents&agent=a%26b");
+    expect(parseViewRoute(agent.slice(1)).view).toBe("agents");
+    const room = "11111111-1111-4111-8111-111111111111";
+    expect(parseViewRoute(recordLink({ type: "workspace", id: room })!.slice(1))).toMatchObject({ view: "chat", room });
+    for (const type of ["person", "company", "task", "run", "decision", "review_item"] as const) {
+      expect(recordLink({ type, id: "x" })).toBeNull();
+    }
+  });
+  it("takes the view out of a link once, and only a real id", () => {
+    const id = "22222222-2222-4222-8222-222222222222";
+    window.history.replaceState(null, "", `/?v=chat&view=${id}&x=1`);
+    expect(takeLinkedView()).toEqual({ viewId: id, rev: 0, title: "View" });
+    expect(window.location.search).toBe("?v=chat&x=1");
+    expect(takeLinkedView()).toBeNull();
+    window.history.replaceState(null, "", "/?v=chat&view=../x");
+    expect(takeLinkedView()).toBeNull();
   });
 });
