@@ -125,49 +125,77 @@ def request_approval(
     """
     from robothor.db.connection import get_connection
 
-    expires_at = datetime.now(UTC) + timedelta(hours=max(1, timeout_hours))
     with get_connection() as conn:
         cur = conn.cursor()
-        # ON CONFLICT DO NOTHING rather than DO UPDATE: the stored question,
-        # its deadline, and any decision against it all outrank whatever this
-        # caller is proposing. The SELECT below then returns what stands.
-        cur.execute(
-            """INSERT INTO workflow_approvals
-                   (tenant_id, run_id, workflow_id, step_id, prompt, detail, expires_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (run_id, step_id) DO NOTHING""",
-            (
-                tenant_id or DEFAULT_TENANT,
-                run_id,
-                workflow_id,
-                step_id,
-                prompt,
-                detail,
-                expires_at,
-            ),
+        req = request_approval_in_transaction(
+            cur,
+            run_id=run_id,
+            workflow_id=workflow_id,
+            step_id=step_id,
+            prompt=prompt,
+            detail=detail,
+            timeout_hours=timeout_hours,
+            tenant_id=tenant_id,
         )
-        created = bool(cur.rowcount > 0)
         conn.commit()
-
+        # Keep the standalone API's post-commit read. A decision can arrive
+        # immediately after publication, and the caller should see it.
         cur.execute(
             f"SELECT {_COLUMNS} FROM workflow_approvals WHERE run_id = %s AND step_id = %s",
             (run_id, step_id),
         )
         row = cur.fetchone()
 
-    if row is None:  # pragma: no cover — the INSERT above guarantees a row
+    if row is None:
         raise RuntimeError(f"approval row vanished for {workflow_id}:{step_id}")
-
-    req = _row(row)
-    req.newly_created = created
-    if created:
+    current = _row(row)
+    current.newly_created = req.newly_created
+    req = current
+    if req.newly_created:
         logger.info(
             "Approval requested: workflow=%s step=%s run=%s expires=%s",
             workflow_id,
             step_id,
             run_id,
-            expires_at.isoformat(),
+            req.expires_at.isoformat(),
         )
+    return req
+
+
+def request_approval_in_transaction(
+    cur: Any,
+    *,
+    run_id: str,
+    workflow_id: str,
+    step_id: str,
+    prompt: str,
+    detail: str,
+    timeout_hours: int,
+    tenant_id: str,
+) -> ApprovalRequest:
+    """Create the workflow's question inside its waiting-step transaction.
+
+    The caller commits the question, step and resumable run together. The
+    standalone request_approval API keeps its existing behavior.
+    """
+    expires_at = datetime.now(UTC) + timedelta(hours=max(1, timeout_hours))
+    cur.execute(
+        """INSERT INTO workflow_approvals
+               (tenant_id, run_id, workflow_id, step_id, prompt, detail, expires_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (run_id, step_id) DO NOTHING""",
+        (tenant_id or DEFAULT_TENANT, run_id, workflow_id, step_id, prompt, detail, expires_at),
+    )
+    created = bool(cur.rowcount)
+    cur.execute(
+        f"SELECT {_COLUMNS} FROM workflow_approvals WHERE run_id = %s AND step_id = %s",
+        (run_id, step_id),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise RuntimeError(f"approval row vanished for {workflow_id}:{step_id}")
+    req = _row(row)
+    req.newly_created = created
     return req
 
 
