@@ -94,7 +94,13 @@ def editor(monkeypatch, request):
     monkeypatch.setattr(memory_facts, "get_connection", _no_memory_db)
     for module in (agent_manifests, agent_skills, team_knowledge):
         monkeypatch.setattr(module, "engine_request", engine)
-    for module in (agent_manifests, agent_operator_instructions, agent_skills, team_knowledge, memory_facts):
+    for module in (
+        agent_manifests,
+        agent_operator_instructions,
+        agent_skills,
+        team_knowledge,
+        memory_facts,
+    ):
         app.include_router(module.router)
         monkeypatch.setattr(module, "audited", lambda *_a, **_kw: None)
     return TestClient(app), assignment, engine, lookups

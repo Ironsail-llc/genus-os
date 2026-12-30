@@ -240,10 +240,9 @@ async def patch_manifest(agent_id: str, body: PatchRequest, request: Request) ->
     """Edit the paths the form owns, and nothing else."""
     require_tenant_admin(request)
     await check_editor_assignment(request)
-    agent_id = _safe_id(agent_id)
-    changes = body.owned_paths()
-    result = await _forward_edit(request, agent_id, changes, "PATCH", "", body.model_dump())
-    return _audited_edit(request, agent_id, changes, result)
+    return await _edit_manifest(
+        request, agent_id, body.owned_paths(), "PATCH", "", body.model_dump()
+    )
 
 
 @router.post("/api/agent-manifests/{agent_id}/enable")
@@ -251,10 +250,7 @@ async def enable_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """Put the agent back on its schedule. Never a no-op."""
     require_tenant_admin(request)
     await check_editor_assignment(request)
-    agent_id = _safe_id(agent_id)
-    changes = {"schedule.enabled": True}
-    result = await _forward_edit(request, agent_id, changes, "POST", "enable")
-    return _audited_edit(request, agent_id, changes, result)
+    return await _edit_manifest(request, agent_id, {"schedule.enabled": True}, "POST", "enable")
 
 
 @router.post("/api/agent-manifests/{agent_id}/disable")
@@ -262,13 +258,10 @@ async def disable_manifest(agent_id: str, request: Request) -> dict[str, Any]:
     """Silence the agent without retiring it — cron, heartbeat and worker."""
     require_tenant_admin(request)
     await check_editor_assignment(request)
-    agent_id = _safe_id(agent_id)
-    changes = {"schedule.enabled": False}
-    result = await _forward_edit(request, agent_id, changes, "POST", "disable")
-    return _audited_edit(request, agent_id, changes, result)
+    return await _edit_manifest(request, agent_id, {"schedule.enabled": False}, "POST", "disable")
 
 
-async def _forward_edit(
+async def _edit_manifest(
     request: Request,
     agent_id: str,
     changes: dict[str, Any],
@@ -276,28 +269,25 @@ async def _forward_edit(
     action: str,
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return await _forward_write(
+    """Forward a manifest edit and record one audit event with its new version."""
+    safe = _safe_id(agent_id)
+    fields = sorted(changes)
+    result = await _forward_write(
         request,
         "helm.agent_manifest.update",
-        agent_id,
+        safe,
         method,
-        _engine_path(agent_id, action),
+        _engine_path(safe, action),
         body,
-        fields=sorted(changes),
+        fields=fields,
     )
-
-
-def _audited_edit(
-    request: Request, agent_id: str, changes: dict[str, Any], result: dict[str, Any]
-) -> dict[str, Any]:
-    """One audit event per accepted edit, naming the fields and the new version."""
     manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
     audited(
         request,
         "helm.agent_manifest.update",
-        action=agent_id,
-        agent_id=agent_id,
-        fields=sorted(changes),
+        action=safe,
+        agent_id=safe,
+        fields=fields,
         version=str((manifest or {}).get("version") or ""),
     )
     return result
