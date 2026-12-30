@@ -85,6 +85,9 @@ REVIEWED_NOT_READ_ONLY = frozenset(
         "memory_vault_get",  # returns secrets: never in plan mode
         "pr_review_status",
         "toggle_conversation_status",  # a write
+        "view_save",  # "view" is the noun here: these three write a stored screen
+        "view_show",
+        "view_update",
     }
 )
 
