@@ -1163,6 +1163,14 @@ retried. A reinforced fact is marked whatever the verdict. Unjudged events
 older than 30 days are scored 0.3, plus their reinforcement, without the
 judge, and marked.
 
+A background score applies only while the original statement is still active
+and eligible. A correction, withdrawal or deliberate priority change during
+scoring discards the late result. Reinforcement of unchanged text still counts.
+
+A text correction clears a marked automatic score in the same transaction.
+The new wording starts at the default plus previous reinforcement. An edit
+to entities alone keeps the score. Unmarked priorities are preserved.
+
 ```python
 from robothor.memory.lifecycle import compute_decay_score, run_lifecycle_maintenance
 

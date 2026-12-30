@@ -81,6 +81,7 @@ from pydantic import BaseModel
 
 from robothor.db.connection import get_connection
 from robothor.llm import ollama as llm_client
+from robothor.memory.importance import edit_assignments
 from robothor.sanitize import sanitize_log
 from routers._audit import audited
 from routers._operator import check_editor_assignment_sync, require_tenant_admin
@@ -799,7 +800,7 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
             cur.execute(
                 "UPDATE memory_facts SET fact_text = %s, entities = %s, content_hash = %s, "
                 "embedding = COALESCE(%s::vector, embedding), "
-                "metadata = (COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb, "
+                f"{edit_assignments(text_changed=text_changed)}, "
                 "updated_at = now() WHERE id = %s AND tenant_id = %s",
                 (
                     text,

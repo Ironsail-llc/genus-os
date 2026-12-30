@@ -712,6 +712,74 @@ def test_an_entities_only_edit_leaves_the_text_and_its_embedding_alone(
     assert _history(db_conn, fact_id)[0]["snapshot"]["entities"] == ["Bobby"]
 
 
+@pytest.mark.parametrize(
+    ("action", "score", "reinforcements", "marked", "expected"),
+    [
+        ("text", 0.9, 0, True, 0.5),
+        ("text", 0.1, 0, True, 0.5),
+        ("text", 1.0, 2, True, 0.6),
+        ("text", 0.83, 0, False, 0.83),
+        ("tags", 0.9, 0, True, 0.9),
+        ("forget", 0.9, 0, True, 0.9),
+    ],
+)
+def test_staff_change_keeps_importance_for_the_current_words(
+    controls_client_as_operator,
+    live_db,
+    make_fact,
+    tenants,
+    db_conn,
+    embeddings,
+    action,
+    score,
+    reinforcements,
+    marked,
+    expected,
+):
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.memory.lifecycle import _select_unscored_facts
+
+    platform, _ = tenants
+    token = uuid.uuid4().hex[:8]
+    fact_id = make_fact(f"The review is on Wednesday {token}", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET importance_score = %s, reinforcement_count = %s, "
+            "metadata = CASE WHEN %s THEN jsonb_build_object('importance_scored_at', now()) "
+            "ELSE '{}'::jsonb END WHERE id = %s",
+            (score, reinforcements, marked, fact_id),
+        )
+    if action == "forget":
+        response = controls_client_as_operator.post(
+            f"{FACTS}/{fact_id}/forget", json={"reason": "Review withdrawn"}
+        )
+    else:
+        change = (
+            {"fact_text": f"The review is on Friday {token}"}
+            if action == "text"
+            else {"entities": ["Review"]}
+        )
+        response = controls_client_as_operator.patch(
+            f"{FACTS}/{fact_id}", json={**change, "reason": "Review corrected"}
+        )
+    assert response.status_code == 200, response.text
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT importance_score, metadata ? 'importance_scored_at', is_active, "
+            "reinforcement_count FROM memory_facts WHERE id = %s",
+            (fact_id,),
+        )
+        after_score, after_marked, active, count = cur.fetchone()
+    assert after_score == pytest.approx(expected)
+    assert after_marked == (marked and action != "text")
+    assert active == (action != "forget")
+    assert count == reinforcements
+    with db_conn.cursor(cursor_factory=RealDictCursor) as cur:
+        unscored = _select_unscored_facts(cur, platform)
+    assert any(fact["id"] == fact_id for fact in unscored) == (action == "text" and marked)
+
+
 def test_an_edit_onto_another_active_facts_text_is_refused_and_changes_nothing(
     controls_client_as_operator, live_db, make_fact, tenants, db_conn, embeddings
 ):

@@ -45,6 +45,7 @@ from robothor.memory.drift import (
     compute_fact_hash,
     evaluate_drift,
 )
+from robothor.memory.importance import edit_assignments
 from robothor.memory.recall import Candidate, apply_reserved, fuse, relevance_from_rank
 from robothor.memory.vector_tuning import apply_hnsw_session
 from robothor.memory.visibility import (
@@ -972,12 +973,12 @@ async def update_fact(
         # Metadata is merged onto the stored object, never replaced, so keys the
         # caller did not send (operator_confirmed among them) survive.
         cur.execute(
-            """
+            f"""
             UPDATE memory_facts
                SET fact_text = %s,
                    category = COALESCE(%s, category),
                    embedding = COALESCE(%s::vector, embedding),
-                   metadata = (COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb,
+                   {edit_assignments(text_changed=fact_text != current_text)},
                    content_hash = %s,
                    consolidated_at = CASE
                        WHEN fact_text IS DISTINCT FROM %s

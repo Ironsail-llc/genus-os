@@ -81,7 +81,8 @@ def _seed(conn: Any, tenant: str, text: str, **cols: Any) -> int:
 def _row(conn: Any, fact_id: int) -> dict[str, Any]:
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
-            "SELECT is_active, access_count, last_accessed, metadata, importance_score "
+            "SELECT id, tenant_id, fact_text, is_active, access_count, last_accessed, "
+            "metadata, importance_score "
             "FROM memory_facts WHERE id = %s",
             (fact_id,),
         )
@@ -253,8 +254,9 @@ class TestImportanceSelection:
         conn, tenant = facts_db
         fact_id = _seed(conn, tenant, "Bob signs off on budget changes.", importance_score=0.5)
 
+        fact = _row(conn, fact_id)
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            _record_importance(cur, fact_id, 0.7)
+            _record_importance(cur, fact, 0.7)
             ids = [r["id"] for r in _select_unscored_facts(cur, tenant, limit=10_000)]
         conn.commit()
 
@@ -271,8 +273,9 @@ class TestImportanceSelection:
         conn, tenant = facts_db
         fact_id = _seed(conn, tenant, "Alice may change teams next year.", importance_score=0.5)
 
+        fact = _row(conn, fact_id)
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            _record_importance(cur, fact_id, 0.5)
+            _record_importance(cur, fact, 0.5)
             ids = [r["id"] for r in _select_unscored_facts(cur, tenant, limit=10_000)]
         conn.commit()
         assert fact_id in ids
@@ -298,8 +301,9 @@ def _auto_score(conn: Any, tenant: str) -> None:
 def _judge(conn: Any, fact_id: int, score: float) -> None:
     from robothor.memory.lifecycle import _record_importance
 
+    fact = _row(conn, fact_id)
     with conn.cursor() as cur:
-        _record_importance(cur, fact_id, score)
+        _record_importance(cur, fact, score)
     conn.commit()
 
 
@@ -308,6 +312,65 @@ def _set(conn: Any, fact_id: int, **cols: Any) -> None:
     with conn.cursor() as cur:
         cur.execute(f"UPDATE memory_facts SET {sets} WHERE id = %s", [*cols.values(), fact_id])
     conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"fact_text": "Send reports on Friday."}, id="corrected"),
+        pytest.param({"is_active": False}, id="withdrawn"),
+        pytest.param({"importance_score": 0.8}, id="already-scored"),
+    ],
+)
+async def test_late_importance_does_not_replace_a_newer_decision(
+    facts_db, monkeypatch, change: dict[str, Any]
+) -> None:
+    """A score computed from the old text can arrive after a staff edit."""
+    from robothor.memory import lifecycle
+
+    conn, tenant = facts_db
+    text = "Send reports on Wednesday."
+    fact_id = _seed(conn, tenant, text, category="preference", importance_score=0.5)
+    scored: list[str] = []
+
+    async def score_while_editing(content: str) -> float:
+        scored.append(content)
+        _set(conn, fact_id, **change)
+        return 0.9
+
+    class ScoringFinishedError(Exception):
+        pass
+
+    async def stop_before_decay() -> None:
+        raise ScoringFinishedError
+
+    monkeypatch.setattr(lifecycle, "judge_importance", score_while_editing)
+    monkeypatch.setattr(lifecycle, "_perform_generation_model_unload", stop_before_decay)
+    with pytest.raises(ScoringFinishedError):
+        await lifecycle._run_tenant_core_steps(tenant, 90, {})
+
+    assert scored == [text]
+    after = _row(conn, fact_id)
+    assert after["importance_score"] == pytest.approx(change.get("importance_score", 0.5))
+    assert "importance_scored_at" not in (after["metadata"] or {})
+    assert (fact_id in _select_ids(conn, tenant)) == ("fact_text" in change)
+
+
+def test_reinforcement_while_scoring_still_counts(facts_db) -> None:
+    from robothor.memory.conflicts import _reinforce_fact
+    from robothor.memory.lifecycle import _record_importance
+
+    conn, tenant = facts_db
+    fact_id = _seed(conn, tenant, "Send reports on Friday.", importance_score=0.5)
+    selected = _row(conn, fact_id)
+    _reinforce_fact(fact_id, tenant_id=tenant)
+
+    with conn.cursor() as cur:
+        assert _record_importance(cur, selected, 0.7)
+        assert not _record_importance(cur, selected, 0.9)
+    conn.commit()
+    assert _row(conn, fact_id)["importance_score"] == pytest.approx(0.75)
 
 
 class TestImportanceKeepsDeliberateScores:

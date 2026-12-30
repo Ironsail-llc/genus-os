@@ -2103,3 +2103,49 @@ async def test_retry_budget_skips_only_exhausted_evidence_and_not_a_new_arrival(
         "SELECT fact_text FROM memory_facts WHERE is_active AND consolidated_at IS NULL"
     ) == [("The community concert is on Thursday.",)]
     assert sum(row["is_active"] for row in world.db.facts()) == 19
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marked", "old", "reinforcements", "corrected", "expected"),
+    [
+        (True, 0.9, 0, True, 0.5),
+        (True, 0.25, 2, True, 0.6),
+        (True, 0.75, 0, False, 0.75),
+        (False, 0.85, 0, True, 0.85),
+    ],
+)
+async def test_corrected_priority_follows_the_words(
+    world: World, marked: bool, old: float, reinforcements: int, corrected: bool, expected: float
+) -> None:
+    from robothor.memory import facts, lifecycle
+
+    original = "The delivery is on Wednesday."
+    source = _seed(world, original, origin="user_stated")
+    meta = {"importance_scored_at": "2025-06-14"} if marked else {}
+    world.db.q(
+        "UPDATE memory_facts SET importance_score = %s, reinforcement_count = %s, "
+        "metadata = %s::jsonb WHERE id = %s",
+        (old, reinforcements, json.dumps(meta), source),
+    )
+    result = await facts.update_fact(
+        source,
+        fact_text="The delivery is on Friday." if corrected else original,
+        metadata={"note": "kept"},
+        tenant_id=TENANT,
+    )
+    assert result["ok"]
+    score, count, after = world.db.q(
+        "SELECT importance_score, reinforcement_count, metadata FROM memory_facts WHERE id = %s",
+        (source,),
+    )[0]
+    assert score == pytest.approx(expected)
+    assert count == reinforcements
+    assert after["note"] == "kept"
+    assert ("importance_scored_at" in after) == (marked and not corrected)
+    with (
+        lifecycle.get_connection() as conn,
+        conn.cursor(cursor_factory=lifecycle.RealDictCursor) as cur,
+    ):
+        selected = lifecycle._select_unscored_facts(cur, TENANT)
+    assert any(item["id"] == source for item in selected) == (marked and corrected)
