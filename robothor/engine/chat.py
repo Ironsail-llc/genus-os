@@ -454,6 +454,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
             )
 
             # Persist to DB: fire-and-forget, except a room's turn holds its lock until saved
+            saved: asyncio.Task[Any] | None = None
             if final_text and _config:
                 saving = save_exchange_async(
                     session_key,
@@ -468,7 +469,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                     user_at=received_at,
                 )
                 if target.room is None:
-                    early.spawn(saving, name=f"chat-save:{session_key}")
+                    saved = early.spawn(saving, name=f"chat-save:{session_key}")
                 else:
                     await chat_rooms.saved(target, saving)
 
@@ -476,7 +477,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 remember_exchange(
                     session_key=session_key, history=session.history, agent_id=agent_id,
                     channel="webchat", run_id=run.id, tenant_id=auth.tenant_id,
-                    name=f"conv-ingest:{session_key}",
+                    name=f"conv-ingest:{session_key}", after=saved,
                 )  # fmt: skip
 
             if not early.released:  # signal completion with metadata

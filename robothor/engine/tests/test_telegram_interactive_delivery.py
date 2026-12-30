@@ -199,3 +199,16 @@ class TestInteractiveDeliveryTruth:
 
         assert run.delivery_status == "delivered"
         assert run.delivery_channel == "telegram"
+
+
+@pytest.mark.asyncio
+async def test_telegram_delivers_but_memory_waits_for_the_save(bot, persist_spy, monkeypatch):
+    from robothor.engine import telegram
+    from robothor.engine.tests.pending_exchange import pending_exchange
+
+    run = _completed_run()
+    bot.send_message = AsyncMock(return_value=[MagicMock(message_id=777)])
+    async with pending_exchange(monkeypatch, telegram):
+        await _drive_interactive(bot, run)
+        assert run.delivery_status == "delivered"
+        persist_spy.assert_awaited()
