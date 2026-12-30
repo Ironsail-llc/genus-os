@@ -46,6 +46,8 @@ _DRIVER_BATCH = 100
 # same evidence boundary both when paging decisions and when claiming a run.
 # A step dispatched before the decision (such as the original prepare step)
 # is ordinary prior history, not evidence that the decision was consumed.
+# A retried approval read can also leave a closed, failed attempt before
+# the question was first saved. It could not have consumed that decision.
 _UNTOUCHED_DECIDED_GATE_SQL = """a.decided_at IS NOT NULL
     AND EXISTS (
       SELECT 1 FROM workflow_run_steps AS gate_wait
@@ -56,7 +58,11 @@ _UNTOUCHED_DECIDED_GATE_SQL = """a.decided_at IS NOT NULL
       SELECT 1 FROM workflow_run_steps AS progress
        WHERE progress.run_id = r.id AND (
          (progress.step_id = a.step_id
-          AND (progress.step_type <> 'approval' OR progress.status <> 'waiting'))
+          AND NOT (progress.step_type = 'approval' AND (
+              progress.status = 'waiting'
+              OR (progress.status = 'failed' AND progress.created_at < a.created_at
+                  AND progress.completed_at IS NOT NULL AND progress.completed_at < a.decided_at)
+          )))
          OR (progress.step_id <> a.step_id
              AND progress.created_at >= a.decided_at)
        )
@@ -418,6 +424,28 @@ def get_held_approval(
         )
         row = cur.fetchone()
     return _row(row) if row else None
+
+
+def status_after_decision(
+    run_id: str, step_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> str | None:
+    """A competing worker can pick up the decision before the CLI."""
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT r.status FROM workflow_runs AS r
+               JOIN workflow_approvals AS a
+                 ON a.run_id = r.id AND a.tenant_id = r.tenant_id AND a.workflow_id = r.workflow_id
+               WHERE r.tenant_id = %s AND r.id = %s AND a.step_id = %s
+                 AND a.status IN ('approved', 'rejected', 'expired')
+                 AND (r.status IN ('completed', 'failed', 'timeout', 'cancelled')
+                   OR (r.status = 'running' AND r.resume_claimed_at >= a.decided_at)
+                   OR (r.status = 'awaiting_approval' AND r.context->>'_resume_step' <> a.step_id))""",
+            (tenant_id or DEFAULT_TENANT, run_id, step_id),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row else None
 
 
 def list_decided_approvals(

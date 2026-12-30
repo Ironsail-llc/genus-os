@@ -120,7 +120,7 @@ def _cmd_workflow_decide(args: argparse.Namespace, verb: str) -> int:
     engine.load_workflows(config.workflow_dir)
     run = asyncio.run(engine.resume_run(run_id))
     if run is None:
-        from robothor.engine.approvals import get_held_approval
+        from robothor.engine.approvals import get_held_approval, status_after_decision
 
         held = get_held_approval(run_id, step_id, tenant_id=config.tenant_id)
         if held is not None:
@@ -129,6 +129,10 @@ def _cmd_workflow_decide(args: argparse.Namespace, verb: str) -> int:
                 "Inspect stored steps and actual effects before intervening."
             )
         else:
+            observed = status_after_decision(run_id, step_id, tenant_id=config.tenant_id)
+            if observed is not None:
+                print(f"Status: {observed}")
+                return 0
             print(
                 "Continuation unconfirmed. Inspect the run status and effects before intervening."
             )

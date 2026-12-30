@@ -1106,3 +1106,16 @@ class WorkflowRun:
     start_unrecorded: bool = False
     #: A waiting checkpoint could not be confirmed. Never a terminal breaker outcome.
     approval_checkpoint_unverified: bool = False
+    # Loaded rows audit every attempt. The checkpoint already accounts for
+    # retries and skipped failures. Add only results from this continuation.
+    checkpoint_rows: int = 0
+    checkpoint_counts: tuple[int, int, int] = (0, 0, 0)
+
+    def step_counts(self) -> tuple[int, int, int]:
+        """Logical completions, failures and skips across approval waits."""
+        completed, failed, skipped = self.checkpoint_counts
+        for result in self.step_results[self.checkpoint_rows :]:
+            completed += result.status == WorkflowStepStatus.COMPLETED
+            failed += result.status == WorkflowStepStatus.FAILED
+            skipped += result.status == WorkflowStepStatus.SKIPPED
+        return completed, failed, skipped

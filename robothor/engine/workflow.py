@@ -1310,7 +1310,7 @@ class WorkflowEngine:
 
         # Set final status if not already failed/timed out
         if run.status == RunStatus.RUNNING:
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
+            _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
         # A FAILED run that consumed the whole workflow budget was really
@@ -2190,7 +2190,7 @@ class WorkflowEngine:
             # are where actual compute time lives.
             run.duration_ms = int((run.completed_at - run.started_at).total_seconds() * 1000)
         if run.status == RunStatus.RUNNING:
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
+            _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
         persisted = self._persist_run_end(run, uncertain_wait=uncertain_wait)
@@ -2220,7 +2220,8 @@ class WorkflowEngine:
             cur = conn.cursor()
             cur.execute(
                 """SELECT workflow_id, tenant_id, trigger_type, trigger_detail,
-                          correlation_id, status, context, started_at
+                          correlation_id, status, context, started_at,
+                          steps_completed, steps_failed, steps_skipped
                      FROM workflow_runs WHERE id = %s""",
                 (run_id,),
             )
@@ -2261,9 +2262,11 @@ class WorkflowEngine:
             started_at=row[7],
             context=context,
         )
-        # Prior results are reloaded for their STATUS only — the finalizer
-        # counts them, and a resumed run that forgot its earlier failures
-        # would report itself completed.
+        # Keep the attempt ledger for inspection, including the waiting
+        # row used for reconciliation. Count its logical outcomes just once.
+        if all(value is not None for value in row[8:11]):
+            run.checkpoint_rows = len(prior)
+            run.checkpoint_counts = (row[8], row[9], row[10])
         run.step_results = [
             WorkflowStepResult(
                 step_id=s[0],
@@ -2612,9 +2615,7 @@ class WorkflowEngine:
         try:
             from robothor.db.connection import get_connection
 
-            completed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.COMPLETED)
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
-            skipped = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.SKIPPED)
+            completed, failed, skipped = run.step_counts()
             desired_context = json.dumps(run.context, default=str)
             saved_context = json.loads(desired_context) if uncertain_wait is not None else None
             if uncertain_wait is not None:
@@ -2910,9 +2911,7 @@ class WorkflowEngine:
                         (
                             RunStatus.AWAITING_APPROVAL.value,
                             json.dumps(run.context, default=str),
-                            sum(r.status == WorkflowStepStatus.COMPLETED for r in run.step_results),
-                            sum(r.status == WorkflowStepStatus.FAILED for r in run.step_results),
-                            sum(r.status == WorkflowStepStatus.SKIPPED for r in run.step_results),
+                            *run.step_counts(),
                             run.id,
                         ),
                     )
@@ -2982,11 +2981,7 @@ class WorkflowEngine:
             if row is None:
                 return False
             expected_context = json.loads(json.dumps(run.context, default=str))
-            expected_counts = (
-                sum(r.status == WorkflowStepStatus.COMPLETED for r in run.step_results),
-                sum(r.status == WorkflowStepStatus.FAILED for r in run.step_results),
-                sum(r.status == WorkflowStepStatus.SKIPPED for r in run.step_results),
-            )
+            expected_counts = run.step_counts()
             return (
                 row[0] == RunStatus.AWAITING_APPROVAL.value
                 and row[1] == expected_context
