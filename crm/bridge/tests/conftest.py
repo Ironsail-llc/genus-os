@@ -301,6 +301,17 @@ def _controls_auth_key(monkeypatch):
 
 
 @pytest.fixture
+def active_teaching_account(monkeypatch):
+    """A matching current account for the synthetic staff editor fixtures."""
+    from robothor.auth import accounts
+
+    def active(user_id, tenant_id):
+        return {"id": user_id, "tenant_id": tenant_id, "status": "active", "role": "admin"}
+
+    monkeypatch.setattr(accounts, "get_admin_account", active)
+
+
+@pytest.fixture
 def controls_client_as_operator(_controls_auth_key):
     """A verified human operator session (typ="user", role="owner") in the
     PLATFORM tenant.

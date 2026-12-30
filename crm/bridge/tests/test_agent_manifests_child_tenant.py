@@ -22,6 +22,15 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+@pytest.fixture(autouse=True)
+def _active_child_and_acting_editors(monkeypatch, active_teaching_account):
+    """Default active acting role for child-tenant builder tests; individual tests may override."""
+    from robothor.auth import acting
+
+    monkeypatch.setattr(acting, "acting_role", lambda _user, _home, _tenant: "admin")
+
+
 KEY = "test-signing-key-at-least-32-bytes-long-xyz"
 ROOT = "acme-parent"
 CHILD = "acme-child-a"
@@ -363,7 +372,16 @@ def test_running_an_agent_on_an_old_engine_is_a_502_naming_the_upgrade(root_work
     )
 
 
-def test_standing_instructions_are_saved_on_the_childs_engine(root_workspace, engine):
+def test_standing_instructions_are_saved_on_the_childs_engine(root_workspace, engine, monkeypatch):
+    from robothor.auth import accounts
+
+    lookups = []
+
+    def staff(user_id, tenant_id):
+        lookups.append((user_id, tenant_id))
+        return {"id": "alice", "tenant_id": CHILD, "role": "admin", "status": "active"}
+
+    monkeypatch.setattr(accounts, "get_admin_account", staff)
     url = "/api/agent-manifests/child-agent/operator-instructions"
     read = _client().get(url).json()["read_stamp"]
     response = _client().put(url, json={"text": "Copy Bob on every reply.", "read_stamp": read})
@@ -373,3 +391,4 @@ def test_standing_instructions_are_saved_on_the_childs_engine(root_workspace, en
     fragment = engine.workspace / "brain" / "agents" / "child-agent.d" / "operator.md"
     assert fragment.read_text() == "Copy Bob on every reply."
     assert _client().get(url).json()["text"] == "Copy Bob on every reply."
+    assert lookups == [("alice", CHILD)] * 3
