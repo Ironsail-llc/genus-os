@@ -53,8 +53,8 @@ from routers.auth import sso_secret_present
 from routers.automations import router as automations_router
 from routers.channel_access import router as channel_access_router
 from routers.controls import router as controls_router
-from routers.decisions import router as decisions_router
 from routers.conversations import router as conversations_router
+from routers.decisions import router as decisions_router
 from routers.flag_audit import router as flag_audit_router
 from routers.fleet import router as fleet_router
 from routers.health import router as health_router

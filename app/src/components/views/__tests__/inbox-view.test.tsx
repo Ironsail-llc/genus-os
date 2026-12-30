@@ -373,6 +373,17 @@ describe("layout and keyboard", () => {
   });
 });
 
+describe("the address", () => {
+  it("names the open item, and does not carry it to another page", async () => {
+    const { rerender } = show([decision(1)]);
+    fireEvent.click(await row(1));
+    expect(new URLSearchParams(window.location.search).get("item")).toBe(`action:${id(1)}`);
+    window.history.replaceState(null, "", `/?v=work&item=action:${id(1)}`);
+    rerender(<InboxView visible={false} />);
+    expect(window.location.search).toBe("?v=work");
+  });
+});
+
 describe("the daily summary", () => {
   it("is off until the reader asks for it, in their own time zone", async () => {
     const { calls } = show([]);

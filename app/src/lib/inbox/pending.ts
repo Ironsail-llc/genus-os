@@ -26,6 +26,13 @@
  * is shared with the agents and providers pages.
  */
 
+/**
+ * Said on `window` after anything was decided, so the badge reads again. Here,
+ * not in `decisions.ts`: the shell loads this file on every page, that one only
+ * with the Inbox.
+ */
+export const DECISIONS_CHANGED = "genus:decisions-changed";
+
 /** The kinds this screen may render and answer. */
 export type PendingKind = "workflow" | "question" | "action";
 
@@ -138,6 +145,11 @@ export function relativeTime(iso: string | null | undefined, now: number = Date.
   return delta >= 0 ? `in ${spelled}` : `${spelled} ago`;
 }
 
+/** Whether an instant has passed. A missing one has not. */
+export function isPast(iso: string | null | undefined, now: number = Date.now()): boolean {
+  return Date.parse(iso ?? "") <= now;
+}
+
 /** The same instant spelled out, for the hover title beside the relative one. */
 export function absoluteTime(iso: string | null | undefined): string {
   const at = Date.parse(iso ?? "");
@@ -206,6 +218,15 @@ export function normalizePending(body: unknown): PendingItem[] {
     });
   }
   return out;
+}
+
+/**
+ * The badge: everything the Inbox shows, tasks that wait on a person included
+ * (`waiting`). An older bridge, or one that could not count, sends `count` alone.
+ */
+export function waitingCount(body: unknown, fallback: number): number {
+  const waiting = (body as { waiting?: unknown } | null)?.waiting;
+  return routeCount({ count: waiting }, routeCount(body, fallback));
 }
 
 /**

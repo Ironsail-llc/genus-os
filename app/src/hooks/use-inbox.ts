@@ -2,20 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { useQuery } from "@tanstack/react-query";
-
 import { readBridgeReply } from "@/lib/bridge/read-reply";
 import { postApprovalAnswer } from "@/lib/inbox/answer";
 import {
-  fetchMyNotifications,
-  markNotificationRead,
-  type InboxNotification,
-} from "@/lib/inbox/notifications";
-import { refusalOf } from "@/lib/query/fetch-refused";
-import { useAppQueryClient } from "@/lib/query/query-client";
-import {
+  DECISIONS_CHANGED,
   normalizePending,
   routeCount,
+  waitingCount,
   type AnswerBody,
   type AnswerOutcome,
   type PendingItem,
@@ -25,11 +18,10 @@ import {
 /**
  * The one reader of `GET /api/approvals` in the Helm.
  *
- * It is mounted ONCE, by `AppShell`, and feeds both the Inbox view and the
- * Inbox badge in the sidebar and the phone tab bar. Two pollers on one
- * operator-gated route would double the traffic to say the same number twice,
- * and would let the badge and the list disagree about what is waiting — which
- * is the one thing a badge exists to prevent.
+ * It is mounted ONCE, by `AppShell`, and feeds the Inbox badge in the sidebar
+ * and the phone tab bar. The Inbox itself reads `/api/decisions`, page by page
+ * (`components/views/inbox/use-decisions.ts`), and says `genus:decisions-changed`
+ * when something was settled, so this reads again and the two agree.
  *
  * `active` is whether the Inbox view is the one on screen, and it sets the
  * CADENCE rather than switching the poll on and off. The badge exists to tell
@@ -67,9 +59,9 @@ export interface UseInboxOptions {
 
 export interface UseInboxApi {
   items: PendingItem[];
-  /** What the ROUTE says is waiting — see `routeCount`. This is the badge. */
+  /** Everything the Inbox shows — see `waitingCount`. This is the badge. */
   count: number;
-  /** `count` minus the rows that actually rendered. Normally 0. */
+  /** Rows the route counts that were not listed or could not be rendered. Normally 0. */
   unrenderable: number;
   isLoading: boolean;
   /** A listing that failed for a reason that is not "this is not your screen". */
@@ -83,6 +75,7 @@ export interface UseInboxApi {
 export function useInbox({ active = false }: UseInboxOptions = {}): UseInboxApi {
   const [items, setItems] = useState<PendingItem[]>([]);
   const [count, setCount] = useState(0);
+  const [unrenderable, setUnrenderable] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refusedAsNonOperator, setRefusedAsNonOperator] = useState(false);
@@ -126,6 +119,7 @@ export function useInbox({ active = false }: UseInboxOptions = {}): UseInboxApi 
           setRefusedAsNonOperator(true);
           setItems([]);
           setCount(0);
+          setUnrenderable(0);
           setError(null);
           return;
         }
@@ -147,7 +141,8 @@ export function useInbox({ active = false }: UseInboxOptions = {}): UseInboxApi 
       setRefusedAsNonOperator(false);
       setItems(visible);
       // The route's own count, less the settled rows it is still listing.
-      setCount(Math.max(0, routeCount(body, fresh.length) - (fresh.length - visible.length)));
+      setCount(Math.max(0, waitingCount(body, fresh.length) - (fresh.length - visible.length)));
+      setUnrenderable(Math.max(0, routeCount(body, fresh.length) - fresh.length));
       setError(null);
     } catch {
       if (id !== loadIdRef.current) return;
@@ -199,10 +194,15 @@ export function useInbox({ active = false }: UseInboxOptions = {}): UseInboxApi 
       start();
     };
 
+    // The Inbox settles items through its own calls and then says so.
+    const onChanged = () => void load({ silent: true });
+
     start();
+    window.addEventListener(DECISIONS_CHANGED, onChanged);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       stop();
+      window.removeEventListener(DECISIONS_CHANGED, onChanged);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [active, load]);
@@ -227,53 +227,11 @@ export function useInbox({ active = false }: UseInboxOptions = {}): UseInboxApi 
   return {
     items,
     count,
-    unrenderable: Math.max(0, count - items.length),
+    unrenderable,
     isLoading,
     error,
     refusedAsNonOperator,
     refresh: load,
     answer,
-  };
-}
-
-/** The cache entry for the caller's own notifications. */
-export const MY_NOTIFICATIONS_QUERY_KEY = ["inbox", "notifications", "mine"] as const;
-
-/**
- * The signed-in person's own notifications (workspace notes among them), for
- * the Inbox view. Read while the Inbox is on screen; marking one read updates
- * this user's row and the list at once.
- */
-export function useMyNotifications({ active = false }: UseInboxOptions = {}) {
-  const client = useAppQueryClient();
-  const query = useQuery(
-    {
-      queryKey: MY_NOTIFICATIONS_QUERY_KEY,
-      queryFn: ({ signal }) => fetchMyNotifications(signal),
-      enabled: active,
-      staleTime: 30_000,
-      refetchInterval: active ? ACTIVE_POLL_MS : false,
-    },
-    client,
-  );
-  const markRead = useCallback(
-    async (id: string) => {
-      const ok = await markNotificationRead(id);
-      if (ok) {
-        const at = new Date().toISOString();
-        client.setQueryData<InboxNotification[]>(MY_NOTIFICATIONS_QUERY_KEY, (prev) =>
-          prev?.map((n) => (n.id === id ? { ...n, readAt: n.readAt ?? at } : n)),
-        );
-      }
-      return ok;
-    },
-    [client],
-  );
-  const refusal = refusalOf(query.error);
-  return {
-    notifications: query.data ?? [],
-    isLoading: active && query.isPending,
-    error: refusal ? { endpoint: refusal.endpoint, status: refusal.status } : null,
-    markRead,
   };
 }
