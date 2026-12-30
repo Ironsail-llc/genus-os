@@ -2484,11 +2484,11 @@ class WorkflowEngine:
             current = await asyncio.to_thread(
                 get_approval, run.id, step.id, tenant_id=run.tenant_id
             )
+            if current is not None and current.is_pending:
+                await self._notify_approval_request(run, step, current)
         except Exception as e:
-            logger.warning("Could not confirm pending approval notice: %s", e)
-            return
-        if current is not None and current.is_pending:
-            await self._notify_approval_request(run, step, current)
+            # A failed notice cannot change the recorded decision point.
+            logger.warning("Approval notice unavailable for run %s: %s", run.id, type(e).__name__)
 
     async def _notify_approval_request(
         self, run: WorkflowRun, step: WorkflowStepDef, req: Any

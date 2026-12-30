@@ -192,7 +192,8 @@ async def test_a_notice_failure_cannot_finalize_a_committed_wait(second):
         try:
             notice.assert_awaited_once()
             assert approvals.get_approval(run.id, step, tenant_id=TENANT).is_pending
-            assert _engine(data)._load_suspended_run(run.id)[1] == step
+            saved = _engine(data)._load_suspended_run(run.id)
+            assert saved is not None and saved[1] == step
             assert run.status == RunStatus.AWAITING_APPROVAL
             assert run.completed_at is None
             failed.assert_not_called()
