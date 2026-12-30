@@ -365,3 +365,10 @@ class TestDisputedCorrection:
         assert "Chat extraction" in formatted[1]["fact"]
         assert all(row["conflict_open"] and "unresolved" in row["fact"] for row in formatted)
         assert all("metadata" not in row for row in formatted)
+
+
+@pytest.mark.parametrize("metadata", ["unknown", ["not a mapping"], 1, None])
+def test_invalid_dispute_metadata_cannot_authorize_a_promotion(metadata):
+    from robothor.memory.facts import _current_dispute_row
+
+    assert not _current_dispute_row({"is_active": True, "valid_now": True, "metadata": metadata})

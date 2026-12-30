@@ -1029,3 +1029,21 @@ class TestMissingCorrection:
         assert [r["id"] for r in result] == ([old] if rewrite else [current])
         if rewrite:
             assert not result[0].get("dispute_source")
+
+    @pytest.mark.parametrize("limit", [1, 50])
+    async def test_current_value_alone_keeps_the_existing_receipt(
+        self, tenants, monkeypatch, limit
+    ):
+        """An absent rival must not add text to the current match."""
+        from robothor.memory.conflicts import _mark_conflicts
+        from robothor.memory.recall import row_text
+
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        text = "Place samples in the blue box."
+        current = self._add(text, {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        rows = await self._lexical(monkeypatch, query="blue box", limit=limit)
+        assert [r["id"] for r in rows] == [current]
+        assert rows[0]["conflict_with"] == old
+        assert row_text(rows[0]) == f"Conflicting value, unresolved: {text}"
+        assert "dispute_source" not in rows[0]
