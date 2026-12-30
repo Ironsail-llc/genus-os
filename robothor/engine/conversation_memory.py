@@ -9,6 +9,7 @@ exchange, however short, is handed over. Here rather than in ``chat.py`` and
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 
@@ -21,23 +22,28 @@ def remember_exchange(
     run_id: str,
     tenant_id: str,
     name: str,
+    after: asyncio.Future[Any] | None = None,
 ) -> None:
-    """Spawn conversation ingest for this session (fire-and-forget).
+    """Spawn capture after any pending save, without delaying delivery.
 
-    ``tenant_id`` must be the tenant the exchange was saved under: ingest reads
-    the stored turns back.
+    Ingest reads committed stored turns under the same tenant as the save.
     """
     from robothor.engine.task_registry import get_task_registry
     from robothor.memory.conversation_ingest import ingest_conversation_session
 
-    get_task_registry().spawn(
-        ingest_conversation_session(
+    snapshot = list(history)
+
+    async def ingest() -> None:
+        if after is not None:
+            # Cancelling capture must not cancel the pending chat write.
+            await asyncio.shield(after)
+        await ingest_conversation_session(
             session_key=session_key,
-            history=list(history),
+            history=snapshot,
             agent_id=agent_id,
             trigger_type=channel,
             run_id=run_id,
             tenant_id=tenant_id,
-        ),
-        name=name,
-    )
+        )
+
+    get_task_registry().spawn(ingest(), name=name)
