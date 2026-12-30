@@ -1727,9 +1727,8 @@ SECURITY_PREAMBLE = (
 )
 
 
-#: agent id -> (stamp, assembled body). The stamp includes source file mtimes,
-#: skill directory mtimes/files, the capability block, and the granted toolset
-#: so any manifest, setting, or skill change rebuilds the cached prompt.
+#: Agent id -> (stamp, assembled body). Reuse depends on the selected sources,
+#: the skill catalog, the capability block and the granted tools.
 _prompt_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
 #: (agent id, manifest path) pairs already warned about as missing, so a stale
 #: path is reported once per process instead of on every prompt rebuild.
@@ -1800,7 +1799,7 @@ class SystemPromptParts:
     """Split system prompt: static (cacheable) + dynamic (changes per call).
 
     The static portion includes SECURITY_PREAMBLE, BEHAVIORAL_RULES, instruction
-    file, and bootstrap files — all cached by file mtime. The dynamic tail is
+    file, and bootstrap files, cached by path and file identity. The dynamic tail is
     the time context which changes every minute.
 
     For Anthropic models, this split enables API-level prompt caching: the static
@@ -1826,7 +1825,7 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     """
     if config.knowledge_snapshot is not None:
         return _prompt_with_time(_snapshot_prompt_body(config), config.timezone)
-    # Collect all source file paths for mtime checking
+    # Track the files in the order they contribute to the prompt.
     source_files: list[Path] = []
     workspace_resolved = workspace.resolve()
     if config.instruction_file:
@@ -1841,16 +1840,10 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     if operator_path is not None:
         source_files.append(operator_path)
 
-    # Check cache: if all files unchanged, reuse cached body
+    # File restores can preserve the previous size and modification time.
+    # Match each path and its identity, including absent optional files.
     cache_key = config.id
-    # Every file's own mtime, not the newest one: a file deleted, or restored
-    # with an older mtime, behind a newer one must still miss the cache.
-    mtimes: list[int | None] = []
-    for fp in source_files:
-        try:
-            mtimes.append(fp.stat().st_mtime_ns)
-        except OSError:
-            mtimes.append(None)
+    sources = tuple((fp, file_identity(fp)) for fp in source_files)
 
     from robothor.engine.capabilities import capability_block
     from robothor.engine.skills import skill_catalog_fingerprint
@@ -1860,7 +1853,7 @@ def build_system_prompt(config: AgentConfig, workspace: Path) -> SystemPromptPar
     interactive = config.delivery_mode != DeliveryMode.NONE or not config.cron_expr
     capabilities = capability_block(config)
     skill_stamp = (skill_catalog_fingerprint(), config.skills)
-    stamp: tuple[Any, ...] = (tuple(mtimes), skill_stamp, capabilities, granted_tools, interactive)
+    stamp = (workspace_resolved, sources, skill_stamp, capabilities, granted_tools, interactive)
 
     cached = _prompt_cache.get(cache_key)
     if cached and cached[0] == stamp:
