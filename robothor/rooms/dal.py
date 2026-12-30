@@ -225,6 +225,8 @@ def _summary(row: Mapping[str, Any]) -> RoomSummary:
         unread=int(row["unread"]),
         last_activity_at=row["last_activity_at"],
         latest_edition=latest,
+        mine=bool(row["mine"]),
+        failed_runs=int(row["consecutive_failures"]),
     )
 
 
@@ -405,8 +407,8 @@ def _locked_room(cur: Any, tenant_id: str, room_id: str) -> Room:
 
 _SUMMARY_SELECT = """
 SELECT r.tenant_id, r.id, r.kind, r.title, r.agent_id, r.paused, r.archived_at,
-       r.last_activity_at, r.created_at,
-       {unread} AS unread,
+       r.last_activity_at, r.created_at, r.consecutive_failures,
+       {unread} AS unread, {mine} AS mine,
        le.id AS le_id, le.seq AS le_seq, le.published_seq AS le_published_seq,
        le.title AS le_title,
        le.period_start AS le_start, le.period_end AS le_end
@@ -451,6 +453,7 @@ def list_rooms_for_user(
         return []
     query = _SUMMARY_SELECT.format(
         unread="msg.n + ed.n",
+        mine="m.assigned",
         source="room_members m JOIN rooms r ON r.id = m.room_id AND r.tenant_id = m.tenant_id",
         extra=_UNREAD_JOINS,
         where="AND m.user_id = %(user)s",
@@ -462,8 +465,9 @@ def list_rooms_for_user(
 
 
 def list_all_rooms(tenant_id: str, *, include_archived: bool = False) -> list[RoomSummary]:
-    """Every room of the tenant (an admin's view). ``unread`` is 0: there is no reader."""
-    query = _SUMMARY_SELECT.format(unread="0", source="rooms r", extra="", where="")
+    """Every room of the tenant (an admin's view). ``unread`` is 0 and ``mine``
+    false: there is no reader."""
+    query = _SUMMARY_SELECT.format(unread="0", mine="FALSE", source="rooms r", extra="", where="")
     with get_connection(read_only=True) as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(query, {"tenant": tenant_id, "archived": include_archived})
@@ -1780,6 +1784,7 @@ def room_summary(tenant_id: str, room_id: str, user_id: str) -> RoomSummary | No
         return None
     query = _SUMMARY_SELECT.format(
         unread="COALESCE(msg.n + ed.n, 0)",
+        mine="COALESCE(m.assigned, FALSE)",
         source=(
             "rooms r LEFT JOIN room_members m ON m.tenant_id = r.tenant_id "
             "AND m.room_id = r.id AND m.user_id = %(user)s"

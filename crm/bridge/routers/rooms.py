@@ -401,6 +401,8 @@ def _summary_json(summary: RoomSummary) -> dict[str, Any]:
         "archived": summary.archived,
         "unread": summary.unread,
         "lastActivityAt": _iso(summary.last_activity_at),
+        "mine": summary.mine,
+        "failedRuns": summary.failed_runs,
     }
     latest = summary.latest_edition
     if latest:
