@@ -1104,3 +1104,5 @@ class WorkflowRun:
     definition: WorkflowDef | None = field(default=None, repr=False)
     #: Queued hook run deferred before its start receipt was committed. In memory only.
     start_unrecorded: bool = False
+    #: A waiting checkpoint could not be confirmed. Never a terminal breaker outcome.
+    approval_checkpoint_unverified: bool = False

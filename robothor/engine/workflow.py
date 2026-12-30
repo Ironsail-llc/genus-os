@@ -931,6 +931,7 @@ class WorkflowEngine:
             self._finalize_status(run, wf)
             persisted = self._persist_run_end(run, uncertain_wait=uncertain_wait)
             if uncertain_wait is not None and not persisted:
+                self._reconcile_uncertain_wait(run, uncertain_wait.step_id)
                 return run
 
             logger.info(
@@ -1537,7 +1538,17 @@ class WorkflowEngine:
             # engine restart during an overnight wait must be survivable.
             if result.status == WorkflowStepStatus.WAITING:
                 if approval_req is not None and approval_req.newly_created:
-                    self._notify_approval_request(run, step, approval_req)
+                    from robothor.engine.approvals import get_approval
+
+                    try:
+                        current = await asyncio.to_thread(
+                            get_approval, run.id, step.id, tenant_id=run.tenant_id
+                        )
+                    except Exception as e:
+                        logger.warning("Could not confirm pending approval notice: %s", e)
+                    else:
+                        if current is not None and current.is_pending:
+                            self._notify_approval_request(run, step, current)
                 logger.info(
                     "Workflow %s suspended at step %s awaiting approval (run=%s)",
                     _sanitize(run.workflow_id),
@@ -2166,6 +2177,7 @@ class WorkflowEngine:
 
         persisted = self._persist_run_end(run, uncertain_wait=uncertain_wait)
         if uncertain_wait is not None and not persisted:
+            self._reconcile_uncertain_wait(run, uncertain_wait.step_id)
             return run
         logger.info(
             "Resumed workflow complete: %s status=%s",
@@ -2495,6 +2507,39 @@ class WorkflowEngine:
                 conn.commit()
         except Exception as e:
             logger.warning("Failed to mark workflow run running: %s", e)
+
+    def _reconcile_uncertain_wait(self, run: WorkflowRun, step_id: str) -> None:
+        """Report a durable wait if it can now be read; otherwise retain uncertainty.
+
+        A lost acknowledgement can outlast the first verification read. The
+        guarded finalizer refuses to overwrite a matching committed wait, so
+        check that ledger again before returning a failed in-memory run.
+        """
+        from robothor.engine.approvals import get_approval
+
+        try:
+            state = self._load_suspended_run(run.id)
+            req = get_approval(run.id, step_id, tenant_id=run.tenant_id) if state else None
+            if (
+                state is not None
+                and state[1] == step_id
+                and req is not None
+                and any(
+                    result.step_id == step_id and result.status == WorkflowStepStatus.WAITING
+                    for result in state[0].step_results
+                )
+            ):
+                run.status = RunStatus.AWAITING_APPROVAL
+                run.context = state[0].context
+                run.error_message = None
+                run.completed_at = None
+                run.duration_ms = 0
+                return
+        except Exception as e:
+            logger.warning("Could not reconcile approval checkpoint for %s: %s", run.id, e)
+        run.approval_checkpoint_unverified = True
+        run.completed_at = None
+        run.duration_ms = 0
 
     def _persist_run_end(
         self, run: WorkflowRun, *, uncertain_wait: _UncertainApprovalCheckpointError | None = None
