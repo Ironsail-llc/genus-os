@@ -1387,9 +1387,13 @@ skills: [intake-triage, refund-policy]
 
 The list narrows, it never grants: a listed skill whose `tools_required` the
 agent does not hold is still left out, and the agent still needs a skill tool.
-A listed skill's `depends_on` prerequisites are still prepended when it is
-invoked, listed or not. A name no skill on the instance answers to fails manifest
-check `S`, the same way an unknown name in `tools_allowed` fails check `D`.
+In plan mode, `skill_view` can read a skill allowed by the full configured
+tool list, while only read-only tools can execute.
+Invocation prepends the direct `depends_on` prerequisites even when the
+manifest omits their names. If the agent lacks a tool required by any of
+those prerequisites, the catalogue and skill tools omit the parent skill. An
+unknown skill name fails manifest check `S`, just as an unknown name in
+`tools_allowed` fails check `D`.
 `skills:` limits what an agent sees; to carry skills inside an exported bundle,
 also name them under `requires.skills` (below).
 

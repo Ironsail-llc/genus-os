@@ -245,7 +245,7 @@ def publish_toolset(
 ) -> tuple[Any, ...]:
     """Install this run's tool context vars; returns tokens for withdrawal.
 
-    Three of them, and they are not the same thing (plus, on a deferred run
+    They have different purposes (plus, on a deferred run
     given ``advertised``, the schema names the model was shown, which
     ``tool_search`` uses to say which hits are already directly callable):
 
@@ -254,10 +254,11 @@ def publish_toolset(
       set to ``None`` on a run that is not: a sub-agent runs inline in its
       parent's task, and leaving the parent's set in place would hand the
       child's ``tool_call`` (and its refusals' unlocks) the parent's reach;
-    * the agent's TOOLSET, set on every run, gates nothing. It exists so
-      ``tool_search`` can answer a non-deferred run with the agent's own tools
-      instead of "only available on deferred runs", which it returned 18 times
-      in one week to an agent that went on calling it;
+    * the agent's TOOLSET, set on every run, lets ``tool_search`` describe the
+      executable tools. It does not grant execution;
+    * the skill visibility grant uses the full configured tool names, including
+      in plan mode. Reading a procedure never adds its tools to the executable
+      set;
     * the run's capability tier (``capability``, the run's ``TierDecision``,
       None outside a run), which dispatch copies onto ``ToolContext``.
 
@@ -270,7 +271,7 @@ def publish_toolset(
     promotes nothing, rather than from an allow-set full of writes.
     """
     from robothor.engine.capability_tier import set_run_tier
-    from robothor.engine.skills import set_agent_skills
+    from robothor.engine.skills import set_agent_skills, set_skill_visibility_tools
     from robothor.engine.tools.dispatch import (
         set_advertised_toolset,
         set_agent_toolset,
@@ -281,6 +282,7 @@ def publish_toolset(
     tier = capability.tier if capability is not None else ""
     tier_kw = {"tier": tier} if tier else {}
     deferred = not readonly and registry.should_defer(agent_config, **tier_kw)
+    skill_grant = frozenset(registry.get_tool_names(agent_config) if readonly else tool_names)
     defer_token = set_deferred_allowed(
         registry.deferred_whitelist(agent_config, **tier_kw) if deferred else None
     )
@@ -298,13 +300,14 @@ def publish_toolset(
         promoted_token,
         # The agent's manifest `skills:` list, for the skill tools (None: all).
         set_agent_skills(getattr(agent_config, "skills", None)),
+        set_skill_visibility_tools(skill_grant),
     )
 
 
 def withdraw_toolset(tokens: tuple[Any, ...]) -> None:
     """Undo :func:`publish_toolset`. Safe to call with anything it returned."""
     from robothor.engine.capability_tier import clear_run_tier
-    from robothor.engine.skills import clear_agent_skills
+    from robothor.engine.skills import clear_agent_skills, clear_skill_visibility_tools
     from robothor.engine.tools.dispatch import (
         clear_advertised_toolset,
         clear_agent_toolset,
@@ -312,7 +315,16 @@ def withdraw_toolset(tokens: tuple[Any, ...]) -> None:
         clear_promotion_sink,
     )
 
-    defer_token, toolset_token, advertised_token, tier_token, promoted_token, skills_token = tokens
+    (
+        defer_token,
+        toolset_token,
+        advertised_token,
+        tier_token,
+        promoted_token,
+        skills_token,
+        skill_grant_token,
+    ) = tokens
+    clear_skill_visibility_tools(skill_grant_token)
     clear_agent_skills(skills_token)
     clear_promotion_sink(promoted_token)
     if advertised_token is not None:
