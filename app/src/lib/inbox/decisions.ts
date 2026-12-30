@@ -231,12 +231,15 @@ export function partyName(party: Party | null | undefined): string {
   return ROLE_NAMES[party.role ?? ""] ?? party.role ?? "Nobody";
 }
 
-/** Where a record opens. Every form here is one the shell keeps routing. */
+/**
+ * Where a record opens. The label says what the link does today: Tasks and Runs
+ * open as pages, and the address already names the record for when they read it.
+ */
 export function refLink(ref: RecordRef | null): { href: string; label: string } | null {
   if (ref?.type === "workspace") return { href: roomLink(ref.id), label: "Open workspace" };
   if (ref?.type === "task")
-    return { href: `/?v=tasks&task=${encodeURIComponent(ref.id)}`, label: "Open task" };
+    return { href: `/?v=tasks&task=${encodeURIComponent(ref.id)}`, label: "Go to Tasks" };
   if (ref?.type === "run")
-    return { href: `/?v=runs&run=${encodeURIComponent(ref.id)}`, label: "Open run" };
+    return { href: `/?v=runs&run=${encodeURIComponent(ref.id)}`, label: "Go to Runs" };
   return null;
 }

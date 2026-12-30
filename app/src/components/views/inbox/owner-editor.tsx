@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import {
+  DecisionRefused,
   assignDecision,
   fetchPeople,
   partyName,
@@ -40,15 +41,18 @@ export function DecisionOwner({
   decision: Decision;
   canEdit: boolean;
   onSaved: (d: Decision) => void;
-  /** Somebody else changed it first: read it again. */
-  onStale: () => void;
+  /** Refused because the item moved on: say why, and read it again. */
+  onStale: (why: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   if (editing)
     return (
       <OwnerForm
         decision={decision}
-        onStale={onStale}
+        onStale={(why) => {
+          setEditing(false);
+          onStale(why);
+        }}
         onClose={() => setEditing(false)}
         onSaved={(d) => {
           setEditing(false);
@@ -90,7 +94,7 @@ function OwnerForm({
   decision: Decision;
   onSaved: (d: Decision) => void;
   onClose: () => void;
-  onStale: () => void;
+  onStale: (why: string) => void;
 }) {
   const client = useAppQueryClient();
   const people = useQuery(
@@ -115,8 +119,11 @@ function OwnerForm({
     try {
       onSaved(await assignDecision(decision, change));
     } catch (err) {
-      setProblem(err instanceof Error ? err.message : "That could not be saved. Try again.");
-      onStale();
+      const why = err instanceof Error ? err.message : "That could not be saved. Try again.";
+      // The reload replaces this form with what is there now, so the reason is
+      // said outside it. Any other refusal keeps what was chosen.
+      if (err instanceof DecisionRefused && err.status === 409) onStale(why);
+      else setProblem(why);
     } finally {
       setBusy(false);
     }

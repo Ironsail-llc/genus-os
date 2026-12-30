@@ -51,6 +51,9 @@ ASSIGNABLE_ROLES = frozenset({"owner", "admin"})
 MAX_PAGE = 200
 #: The most items one group review previews or decides.
 MAX_GROUP = 100
+#: How far back the Expired list goes. Nothing is deleted: a link to an older
+#: item still opens it.
+EXPIRED_DAYS = 90
 
 _KEEP: Any = object()
 
@@ -101,7 +104,8 @@ _WHERE: dict[str, dict[str, str]] = {
         "practice": "false",
     },
     "task": {
-        "open": "t.requires_human IS TRUE AND t.deleted_at IS NULL "
+        # A dismissed suggestion is resolved with its status left as it was.
+        "open": "t.requires_human IS TRUE AND t.deleted_at IS NULL AND t.resolved_at IS NULL "
         "AND COALESCE(t.status, '') NOT IN ('DONE', 'CANCELED') "
         "AND (t.follow_up_at IS NULL OR t.follow_up_at <= now())",
         "expired": "false",
@@ -219,7 +223,10 @@ class Decisions:
             for kind in KINDS
             if _WHERE[kind][state] != "false"
         ]
-        put_away = "WHERE o.dismissed_at IS NULL AND o.renewed_as IS NULL"
+        put_away = (
+            "WHERE o.dismissed_at IS NULL AND o.renewed_as IS NULL "
+            f"AND d.expires_at > now() - interval '{EXPIRED_DAYS} days'"
+        )
         return (
             f"WITH d AS ({' UNION ALL '.join(parts)}), "
             f"x AS ({_OWNED} {put_away if state == 'expired' else ''}) "
@@ -374,7 +381,11 @@ class Decisions:
             if row["state"] == "expired":
                 row["reason"] = rules.expired_reason(row["kind"])
             elif row["state"] == "done":
-                row["reason"] = rules.done_reason(source["status"])
+                # Undecided, neither open nor expired: it belongs to a review list.
+                elsewhere = row["kind"] == "action" and source["status"] == "review"
+                row["reason"] = (
+                    rules.IN_REVIEW_LIST if elsewhere else rules.done_reason(source["status"])
+                )
             out.append(row)
         return out
 
@@ -556,7 +567,7 @@ class Decisions:
         if row["state"] == "practice":
             return row, "This is practice activity, not a decision."
         if row["state"] != "open":
-            return row, "Someone already decided this."
+            return row, row["reason"] or "Someone already decided this."
         if row["group_key"] != group:
             return row, "This belongs to another group."
         if not row["groupable"]:

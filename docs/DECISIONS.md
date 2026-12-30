@@ -13,7 +13,7 @@ routes in `crm/bridge/routers/decisions.py`.
 | `action` | A proposed effect in review ([Operations ledger](OPERATIONS.md)) | Approve or reject |
 | `question` | A question an agent asked | Answer |
 | `workflow` | An approval step in a workflow | Approve or reject, with an optional note |
-| `task` | An open task with `requires_human`, not snoozed | Approve, send back, answer or mark done, depending on its status |
+| `task` | An open task with `requires_human`, not snoozed and not a dismissed suggestion | Approve, send back, answer or mark done, depending on its status |
 
 A task that is sent back to its agent keeps `requires_human`, so it stays
 listed until it is finished.
@@ -72,7 +72,8 @@ waits.
 
 ## Expired items
 
-An item nobody decided in time moves to **Expired**, with the reason. Nothing
+An item nobody decided in time moves to **Expired**, with the reason, and is
+listed there for 90 days. After that a link still opens it. Nothing
 was done, and it can never be approved: the check is made when the decision is
 recorded, not only in the list.
 

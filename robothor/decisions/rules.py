@@ -8,6 +8,7 @@ from typing import Any
 from robothor.operations.practice import is_envelope
 
 __all__ = [
+    "IN_REVIEW_LIST",
     "NEVER_GROUPABLE",
     "RENEWABLE_KINDS",
     "action_title",
@@ -83,6 +84,10 @@ _DONE = {
     "DONE": "This task is done.",
     "CANCELED": "This task was canceled.",
 }
+
+
+#: Said of a proposal that a review list shows, where it is decided.
+IN_REVIEW_LIST = "This is decided in its review list, not here."
 
 
 def done_reason(status: str | None) -> str:

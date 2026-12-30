@@ -183,9 +183,20 @@ export function DecisionDetail({
               key={decision.rev}
               decision={decision}
               canEdit={canManage && decision.state === "open"}
-              onSaved={onSaved}
-              onStale={onReload}
+              onSaved={(d) => {
+                setRefused(null);
+                onSaved(d);
+              }}
+              onStale={(why) => {
+                setRefused(why);
+                onReload();
+              }}
             />
+          )}
+          {refused && (
+            <p role="alert" className="text-xs text-destructive">
+              {refused}
+            </p>
           )}
           {link && (
             <a
@@ -249,11 +260,6 @@ export function DecisionDetail({
                 </Button>
               )}
             </div>
-          )}
-          {refused && (
-            <p role="alert" className="text-xs text-destructive">
-              {refused}
-            </p>
           )}
         </>
       )}
