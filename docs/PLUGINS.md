@@ -818,13 +818,16 @@ reaching for `memory` has shown what it is willing to do.
 
 ### Team knowledge
 
-The built-in `team_knowledge_v1` service serves a tenant when no installed
-provider owns that name. An installed provider takes priority. A failed
-provider leaves the editor unavailable until it is repaired, so the engine
-does not start a second collection. The service exposes the team's documents
-to owners and admins in the agent's tenant. It is a synchronous
-callable. The engine calls it off the event loop, using the verified
-`tenant_id`, the human `actor`, one `action` and a `params` dictionary.
+The built-in `team_knowledge_v1` service operates when no installed provider
+owns the collection. An installed provider takes priority. If a service fails
+or is disabled, the engine checks its declared service names. It withholds the
+built-in collection and logs a warning if the service could own it or its
+declarations cannot be established. An unrelated service with reliable
+declarations does not block the editor.
+
+The service exposes documents to owners and admins in the agent's tenant. It
+is a synchronous callable. The engine calls it off the event loop, using the
+verified `tenant_id`, the human `actor`, one `action` and a `params` dictionary.
 A provider must reject a tenant it does not serve. Give the service the
 same backing store and version history as any existing teaching tool.
 

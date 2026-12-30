@@ -2177,14 +2177,22 @@ Curated reference documents, grouped in collections named `<plugin>/<topic>`
 | `kb_upsert_document` | Add or replace a document. An identical re-send is `unchanged`; a changed one replaces its chunks and bumps `version`. |
 | `kb_delete_document` | Remove a document and its chunks. |
 
-**Which to use.** Use `kb_search` for curated reference documents scoped to a
-collection, and `search_memory` for remembered facts and current shared team
-guidance from the built-in knowledge service when a query matches.
-`kb_search` never returns memory facts, and `search_memory` never returns
-knowledge-base collection documents. The built-in general search excludes
-staff-only team documents. The writes are refused in a benchmark run. How
-collections are named and how documents are versioned:
-[Knowledge Base](knowledge-base.md).
+**Which to use.** Use `kb_search` for curated documents scoped to a
+collection. `search_memory` does not search those collections. Knowledge base
+writes are refused in a benchmark run. See [Knowledge Base](knowledge-base.md).
+
+For a remembered fact, omit `source` from `search_memory`. With the built-in
+team service, a unique exact article title or one document covering all
+significant search terms can add a current version alongside the facts.
+This match uses no additional embedding request.
+
+For a staff procedure, use `search_memory(query="travel rules", source="team_knowledge")`.
+This searches only the built-in shared documents by title, words and vector
+similarity. It falls back to words and titles if embeddings are unavailable.
+It returns up to three whole references within the recall budget. Verify
+the text supports the answer before using it. References include
+`knowledge_id` and `version`. Neither form searches removed or staff-only
+documents. When a plugin owns the collection, use its own document tools.
 
 ### What plugins contribute: `plugins_overview`
 

@@ -1,4 +1,4 @@
-"""Hybrid vector + full-text search for core team knowledge (GEN-1499).
+"""Hybrid vector + full-text search for core team knowledge.
 
 Verifies that paraphrased queries with zero lexical overlap retrieve relevant
 team guidance via semantic similarity, while preserving tenant isolation,
@@ -49,8 +49,8 @@ def test_paraphrase_query_with_zero_keyword_overlap_hits_vector_leg(monkeypatch)
     article = {
         "id": "00000000-0000-0000-0000-000000000001",
         "version": 2,
-        "title": "Clinic cancellation window",
-        "body": "Cancel visits at least 24 hours ahead to avoid the fee.",
+        "title": "Workshop cancellation window",
+        "body": "Cancel bookings at least 24 hours ahead to avoid the fee.",
         "similarity": 0.78,
     }
     cur = _FakeCursor(keyword_rows=[], vector_rows=[article])
@@ -63,7 +63,7 @@ def test_paraphrase_query_with_zero_keyword_overlap_hits_vector_leg(monkeypatch)
         limit=3,
     )
     assert [h["id"] for h in hits] == [article["id"]]
-    assert hits[0]["title"] == "Clinic cancellation window"
+    assert hits[0]["title"] == "Workshop cancellation window"
     vector_sqls = [sql for sql, _ in cur.queries if "<=>" in sql]
     assert len(vector_sqls) == 1
     assert "NOT k.removed" in vector_sqls[0]
