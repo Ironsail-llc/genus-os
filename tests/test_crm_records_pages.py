@@ -66,12 +66,14 @@ def seed(db_cursor, mock_get_connection):
                 (tenant, person, company, role, active),
             )
 
-        def activity(self, person, kind="email", days_ago=0, tenant_id=tenant, title="t"):
+        def activity(
+            self, person, kind="email", days_ago=0, tenant_id=tenant, title="t", source="message"
+        ):
             db_cursor.execute(
                 "INSERT INTO timeline_activity (tenant_id, person_id, occurred_at, activity_type, "
                 "source_table, source_id, title) VALUES (%s, %s, now() - make_interval(days => %s), "
-                "%s, 'message', %s, %s)",
-                (tenant_id, person, days_ago, kind, uuid.uuid4().hex, title),
+                "%s, %s, %s, %s)",
+                (tenant_id, person, days_ago, kind, source, uuid.uuid4().hex, title),
             )
 
     return Seed()
@@ -158,14 +160,46 @@ class TestPeoplePage:
         ordered = list_people_page(sort="lastActivity", tenant_id=seed.tenant_id)
         assert _names(ordered) == ["New", "Old", "None"]
 
-    def test_hidden_types_do_not_count_as_activity(self, seed):
+    def test_a_meeting_still_to_come_is_not_recent_activity(self, seed):
+        from robothor.crm.records import list_people_page
+
+        booked, met = seed.person("Booked"), seed.person("Met")
+        seed.activity(booked, "calendar_event", days_ago=-21)
+        seed.activity(met, "calendar_event", days_ago=1)
+        seed.activity(met, "calendar_event", days_ago=-5)
+        kw = {"tenant_id": seed.tenant_id}
+        assert _names(list_people_page(active_within_days=7, **kw)) == ["Met"]
+        page = list_people_page(sort="lastActivity", **kw)
+        assert _names(page) == ["Met", "Booked"]
+        assert page["people"][1]["lastActivityAt"] is None
+        assert datetime.fromisoformat(page["people"][0]["lastActivityAt"]) < datetime.now(UTC)
+
+    def test_sort_by_company_uses_the_company_the_list_shows(self, seed):
+        from robothor.crm.records import list_people_page
+
+        alpha, beta, gamma = (seed.company(n) for n in ("alpha", "Beta", "Gamma"))
+        by_link = seed.person("Link", updated=1)
+        seed.link(by_link, beta)
+        # Linked to Alpha, though the row itself still names Gamma.
+        both = seed.person("Both", updated=2, company_id=gamma)
+        seed.link(both, alpha)
+        seed.link(both, gamma)
+        seed.person("Row", updated=3, company_id=gamma)
+        seed.person("None", updated=0)
+        kw = {"sort": "company", "tenant_id": seed.tenant_id}
+        up = list_people_page(direction="asc", **kw)
+        assert _names(up) == ["Both", "Link", "Row", "None"]
+        assert up["people"][0]["affiliations"][0]["companyName"] == "alpha"
+        assert _names(list_people_page(direction="desc", **kw)) == ["Row", "Link", "Both", "None"]
+
+    def test_private_chats_do_not_count_as_activity(self, seed):
         from robothor.crm.records import list_people_page
 
         alice = seed.person("Alice")
         seed.activity(alice, "telegram_message")
         kw = {"active_within_days": 7, "tenant_id": seed.tenant_id}
         assert list_people_page(**kw)["total"] == 1
-        assert list_people_page(**kw, hidden_types=("telegram_message",))["total"] == 0
+        assert list_people_page(**kw, contact_only=True)["total"] == 0
 
     def test_sort_by_name_both_ways_and_unknown_sort_is_refused(self, seed):
         from robothor.crm.records import list_people_page
@@ -215,7 +249,7 @@ class TestPeoplePage:
 
 
 class TestCompaniesPage:
-    def test_total_people_count_parent_and_search(self, seed):
+    def test_total_people_count_parent_and_search(self, seed, db_cursor):
         from robothor.crm.records import list_companies_page
 
         group = seed.company("Group", domain_name="group.example.com")
@@ -230,11 +264,23 @@ class TestCompaniesPage:
             ("Branch", 1, "Group"),
             ("Group", 0, None),
         ]
-        assert bob
+        # A person linked both ways counts once; one on the row alone counts too.
+        seed.link(bob, group)
+        for name in ("Both", "Row"):
+            seed.person(name, company_id=group)
+        db_cursor.execute("UPDATE crm_people SET company_id = %s WHERE id = %s", (group, bob))
+        assert (
+            list_companies_page("group.example", tenant_id=seed.tenant_id)["companies"][0][
+                "peopleCount"
+            ]
+            == 3
+        )
         found = list_companies_page("group.example", tenant_id=seed.tenant_id)
         assert [c["name"] for c in found["companies"]] == ["Group"]
+        seed.company("Empty")
         empty = list_companies_page(without_people=True, tenant_id=seed.tenant_id)
-        assert [c["name"] for c in empty["companies"]] == ["Group"]
+        assert [c["name"] for c in empty["companies"]] == ["Empty"]
+        assert empty["total"] == 1
 
     def test_another_tenants_companies_never_appear(self, seed):
         from robothor.crm.records import list_companies_page
@@ -295,7 +341,7 @@ class TestHistory:
         seed.activity(alice, "email", title="Hello")
         seed.activity(alice, "agent_run", title="Secret run")
         seed.activity(bob, "email", title="Unrelated")
-        rows = get_company_timeline(a, hidden_types=("agent_run",), tenant_id=seed.tenant_id)
+        rows = get_company_timeline(a, contact_only=True, tenant_id=seed.tenant_id)
         assert [(r["title"], r["person_name"]) for r in rows] == [("Hello", "Alice Moreno")]
 
     def test_company_tasks(self, seed, db_cursor):
@@ -310,15 +356,24 @@ class TestHistory:
         assert [t["title"] for t in get_company_tasks(a, tenant_id=seed.tenant_id)] == ["Call back"]
         assert get_company_tasks(a, tenant_id=OTHER) == []
 
-    def test_person_history_and_summary_leave_out_hidden_types(self, seed):
+    def test_person_history_and_summary_can_be_kept_to_contact(self, seed):
         from robothor.crm.dal import get_person_summary, get_person_timeline
 
         alice = seed.person("Alice")
         seed.activity(alice, "email", days_ago=2)
-        seed.activity(alice, "agent_run")
-        kw = {"exclude_types": ("agent_run",), "tenant_id": seed.tenant_id}
-        assert [r["activity_type"] for r in get_person_timeline(alice, **kw)] == ["email"]
-        assert get_person_summary(alice, **kw)["counts"] == {"email": 1}
+        for private in ("agent_run", "memory_fact", "telegram_message", "webchat_message"):
+            seed.activity(alice, private)
+        # A chat on any other channel, and an old CRM conversation, share a type.
+        seed.activity(alice, "conversation_message", title="Chat", source="message")
+        seed.activity(
+            alice, "conversation_message", days_ago=3, title="Ticket", source="crm_messages"
+        )
+        kw = {"contact_only": True, "tenant_id": seed.tenant_id}
+        kept = [(r["activity_type"], r["title"]) for r in get_person_timeline(alice, **kw)]
+        assert kept == [("email", "t"), ("conversation_message", "Ticket")]
+        summary = get_person_summary(alice, **kw)
+        assert summary["counts"] == {"email": 1, "conversation_message": 1}
+        assert len(get_person_timeline(alice, tenant_id=seed.tenant_id)) == 7
 
     def test_messages_are_the_newest_ones_newest_first(self, seed, db_cursor):
         from robothor.crm.dal import get_person_messages
@@ -331,7 +386,7 @@ class TestHistory:
         )
         thread = db_cursor.fetchone()["id"]
         for n in range(6):
-            channel = "telegram" if n == 0 else "email"
+            channel = {0: "telegram", 2: "slack", 3: "sms"}.get(n, "email")
             db_cursor.execute(
                 "INSERT INTO message (tenant_id, thread_id, channel, direction, "
                 "external_message_id, subject, occurred_at) VALUES (%s, %s, %s, 'inbound', %s, %s, "
@@ -343,10 +398,10 @@ class TestHistory:
                 "VALUES (%s, %s, 'from', %s, 'a@example.com')",
                 (seed.tenant_id, db_cursor.fetchone()["id"], alice),
             )
-        rows = get_person_messages(
-            alice, limit=3, exclude_channels=("telegram",), tenant_id=seed.tenant_id
-        )
-        assert [r["subject"] for r in rows] == ["m1", "m2", "m3"]
+        rows = get_person_messages(alice, limit=3, contact_only=True, tenant_id=seed.tenant_id)
+        assert [r["subject"] for r in rows] == ["m1", "m3", "m4"]
+        everything = get_person_messages(alice, limit=3, tenant_id=seed.tenant_id)
+        assert [r["subject"] for r in everything] == ["m0", "m1", "m2"]
 
 
 class TestEdits:

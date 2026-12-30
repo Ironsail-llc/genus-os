@@ -40,7 +40,6 @@ def client_as(_controls_auth_key):
 
 
 READERS = ["viewer", "auditor", "member", "admin"]
-PRIVATE = {"agent_run", "memory_fact", "telegram_message", "webchat_message"}
 
 
 # ── Lists ────────────────────────────────────────────────────────────────────
@@ -58,7 +57,7 @@ def test_every_reader_gets_the_page_for_their_own_tenant(client_as, role):
     assert kw["tenant_id"] == "test-tenant"
     assert (kw["role"], kw["company_id"], kw["active_within_days"]) == ("owner", CID, 30)
     assert (kw["sort"], kw["direction"], kw["limit"], kw["offset"]) == ("name", "asc", 25, 50)
-    assert set(kw["hidden_types"]) == (set() if role == "admin" else PRIVATE)
+    assert kw["contact_only"] is (role != "admin")
 
 
 def test_filters_are_optional_and_unaffiliated_passes_through(client_as):
@@ -119,28 +118,27 @@ def test_an_admin_reads_runs_and_memory(client_as):
 @pytest.mark.parametrize("role", READERS)
 def test_history_leaves_out_what_the_role_cannot_read(client_as, role):
     client = client_as(role)
-    hidden = set() if role == "admin" else PRIVATE
+    trimmed = role != "admin"
     with patch("routers.people.get_person_timeline", return_value=[]) as mock:
         body = client.get(f"/api/people/{PID}/timeline").json()
-    assert set(mock.call_args.kwargs.get("exclude_types") or ()) == hidden
+    assert mock.call_args.kwargs["contact_only"] is trimmed
     assert body == {"activities": [], **({} if role == "admin" else {"limited": True})}
     with patch("routers.people.get_person_summary", return_value={}) as mock:
         client.get(f"/api/people/{PID}/summary")
-    assert set(mock.call_args.kwargs.get("exclude_types") or ()) == hidden
+    assert mock.call_args.kwargs["contact_only"] is trimmed
     with (
         patch("routers.people.get_company", return_value={"id": CID}),
         patch("routers.people.get_company_timeline", return_value=[]) as mock,
     ):
         client.get(f"/api/companies/{CID}/timeline")
-    assert set(mock.call_args.kwargs["hidden_types"]) == hidden
+    assert mock.call_args.kwargs["contact_only"] is trimmed
 
 
 @pytest.mark.parametrize("role", READERS)
 def test_messages_leave_out_private_chats(client_as, role):
     with patch("routers.people.get_person_messages", return_value=[]) as mock:
         client_as(role).get(f"/api/people/{PID}/messages")
-    hidden = set(mock.call_args.kwargs.get("exclude_channels") or ())
-    assert hidden == (set() if role == "admin" else {"telegram", "webchat"})
+    assert mock.call_args.kwargs["contact_only"] is (role != "admin")
 
 
 def test_contact_360_is_trimmed_for_a_member(client_as):
@@ -163,8 +161,8 @@ def test_contact_360_is_trimmed_for_a_member(client_as):
     assert "memory" not in member
     assert member["timeline"] == []
     assert member["summary"] == trimmed
-    assert set(timeline.call_args.kwargs["exclude_types"]) == PRIVATE
-    assert set(summary.call_args.kwargs["exclude_types"]) == PRIVATE
+    assert timeline.call_args.kwargs["contact_only"] is True
+    assert summary.call_args.kwargs["contact_only"] is True
 
 
 # ── Writes ───────────────────────────────────────────────────────────────────
