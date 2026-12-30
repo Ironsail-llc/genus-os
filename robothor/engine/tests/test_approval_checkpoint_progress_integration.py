@@ -174,3 +174,33 @@ async def test_only_a_retried_read_before_the_question_is_safe_to_resume(after_d
             assert bool(held) == after_decision
         finally:
             _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_cli_records_a_decision_when_the_definition_is_only_on_the_worker(capsys):
+    data = _wf()
+    with patch.object(WorkflowEngine, "_notify_approval_request"):
+        first = await _engine(data).execute(data["id"], trigger_type="cron")
+    cli = _engine(data)
+    cli._workflows.clear()
+    try:
+        with (
+            patch("robothor.engine.config.EngineConfig.from_env", return_value=cli.config),
+            patch("robothor.engine.runner.AgentRunner"),
+            patch("robothor.engine.workflow.WorkflowEngine", return_value=cli),
+            patch.object(cli, "load_workflows"),
+            patch.object(cli_workflow, "_operator_identity", return_value="operator"),
+        ):
+            result = await asyncio.to_thread(
+                cli_workflow._cmd_workflow_decide,
+                Namespace(run_id=first.id, step="gate", note=""),
+                "approve",
+            )
+        output = capsys.readouterr().out.lower()
+        assert result == 0
+        assert "decision recorded" in output and "not loaded" in output
+        assert "will pick it up" not in output
+        assert _outcome(first.id)[0] == "awaiting_approval"
+        assert (await _engine(data).resume_run(first.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(first.id)

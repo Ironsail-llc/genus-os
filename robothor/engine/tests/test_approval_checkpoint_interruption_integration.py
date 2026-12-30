@@ -147,12 +147,13 @@ async def test_shutdown_during_the_commit_acknowledgement_keeps_the_wait():
 
     with (
         patch.object(engine, "_persist_step", side_effect=interrupt),
-        patch.object(engine, "_notify_approval_request"),
+        patch.object(engine, "_notify_approval_request") as notice,
     ):
         task = asyncio.create_task(engine.execute(data["id"], trigger_type="cron"))
         try:
             with pytest.raises(asyncio.CancelledError):
                 await task
+            notice.assert_awaited_once()
             (run_id,) = saved
             assert _engine(data)._load_suspended_run(run_id) is not None
             assert approvals.get_approval(run_id, "gate", tenant_id=TENANT).is_pending
