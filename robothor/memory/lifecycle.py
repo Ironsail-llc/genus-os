@@ -117,7 +117,9 @@ def _chain_depth(cur: Any, fact_id: int) -> int:
     return int(row[0]) if row and row[0] is not None else 0
 
 
-def _apply_consolidation_supersession(new_id: int, source_ids: list[int]) -> None:
+def _apply_consolidation_supersession(
+    new_id: int, source_ids: list[int], cursor: Any | None = None
+) -> None:
     """Supersede ``source_ids`` into the consolidated ``new_id``.
 
     With the guard off this is the original loop (set is_active=false,
@@ -125,9 +127,11 @@ def _apply_consolidation_supersession(new_id: int, source_ids: list[int]) -> Non
     source importance onto the consolidated fact and (b) skips any source whose
     chain is already at ``_MAX_CHAIN_DEPTH`` so chains stay bounded.
     """
+    from robothor.memory.source_guard import SourceChangedError
+
     guard = _consolidation_guard_enabled()
-    with get_connection() as conn:
-        cur = conn.cursor()
+
+    def retire(cur: Any) -> None:
         if guard:
             cur.execute(
                 "SELECT COALESCE(MAX(importance_score), 0.5) FROM memory_facts WHERE id = ANY(%s)",
@@ -142,6 +146,8 @@ def _apply_consolidation_supersession(new_id: int, source_ids: list[int]) -> Non
             )
         for source_id in source_ids:
             if guard and _chain_depth(cur, source_id) >= _MAX_CHAIN_DEPTH:
+                if cursor is not None:
+                    raise SourceChangedError
                 logger.debug("consolidation: skip supersede of deep-chain fact %s", source_id)
                 continue
             # Re-checked here: selection and this write are separated by the
@@ -154,6 +160,14 @@ def _apply_consolidation_supersession(new_id: int, source_ids: list[int]) -> Non
                 """,
                 (new_id, source_id),
             )
+            if cursor is not None and cur.rowcount != 1:
+                raise SourceChangedError
+
+    if cursor is not None:
+        retire(cursor)
+    else:
+        with get_connection() as conn:
+            retire(conn.cursor())
 
 
 #: Half-life of the recency term, from the last use.
@@ -415,7 +429,7 @@ async def store_consolidated(group: list[dict[str, Any]], text: str) -> int:
     superseded, those edges' origins are recomputed from what still supports
     them. Returns the new fact's id, or 0 when nothing was stored.
     """
-    from robothor.memory.write_path import recompute_derived_edges, write_derived_fact
+    from robothor.memory.write_path import write_derived_fact
 
     consolidated_fact = {
         "fact_text": text,
@@ -423,17 +437,13 @@ async def store_consolidated(group: list[dict[str, Any]], text: str) -> int:
         "entities": list({e for f in group for e in (f.get("entities") or [])}),
         "confidence": 0.9,
     }
-    new_id, edges = await write_derived_fact(
+    new_id, _ = await write_derived_fact(
         consolidated_fact,
         group,
         source_content="[consolidated from similar facts]",
         source_type="consolidation",
+        retire_sources=_apply_consolidation_supersession,
     )
-    if not new_id:
-        return 0
-    # Supersede originals (guarded: importance propagation + chain cap)
-    _apply_consolidation_supersession(new_id, [int(f["id"]) for f in group])
-    await recompute_derived_edges(group[0].get("tenant_id") or "", edges)
     return new_id
 
 

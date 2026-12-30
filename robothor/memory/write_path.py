@@ -56,7 +56,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -776,37 +776,29 @@ def _write_graph(
     return out
 
 
-def _copy_graph(tenant_id: str, new_id: int, source_ids: Sequence[int]) -> list[int]:
-    """A derived fact inherits its sources' mentions and becomes evidence of their edges."""
-    with tenant_scope(tenant_id), get_connection() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO memory_mentions (tenant_id, fact_id, entity_id, surface_form, "
-            "entity_type, decision_id) SELECT tenant_id, %s, entity_id, surface_form, "
-            "entity_type, decision_id FROM (SELECT DISTINCT ON (lower(surface_form)) * "
-            "FROM memory_mentions WHERE tenant_id = %s AND fact_id = ANY(%s) "
-            "ORDER BY lower(surface_form), id) m "
-            "ON CONFLICT (fact_id, lower(surface_form)) DO NOTHING",
-            (new_id, tenant_id, list(source_ids)),
-        )
-        cur.execute(
-            "INSERT INTO memory_relation_evidence (tenant_id, relation_id, fact_id) "
-            "SELECT DISTINCT tenant_id, relation_id, %s FROM memory_relation_evidence "
-            "WHERE tenant_id = %s AND fact_id = ANY(%s) "
-            "ON CONFLICT (relation_id, fact_id) DO NOTHING",
-            (new_id, tenant_id, list(source_ids)),
-        )
-        cur.execute(
-            "SELECT relation_id FROM memory_relation_evidence WHERE tenant_id = %s "
-            "AND fact_id = %s",
-            (tenant_id, new_id),
-        )
-        return [int(r[0]) for r in cur.fetchall()]
-
-
-def _recompute(tenant_id: str, relation_ids: Sequence[int]) -> None:
-    with tenant_scope(tenant_id), get_connection() as conn:
-        recompute_edge_origins(conn.cursor(), tenant_id, relation_ids)
+def _copy_graph(cur: Any, tenant_id: str, new_id: int, source_ids: Sequence[int]) -> list[int]:
+    """Copy mentions and evidence in the transaction that publishes the new fact."""
+    cur.execute(
+        "INSERT INTO memory_mentions (tenant_id, fact_id, entity_id, surface_form, "
+        "entity_type, decision_id) SELECT tenant_id, %s, entity_id, surface_form, "
+        "entity_type, decision_id FROM (SELECT DISTINCT ON (lower(surface_form)) * "
+        "FROM memory_mentions WHERE tenant_id = %s AND fact_id = ANY(%s) "
+        "ORDER BY lower(surface_form), id) m "
+        "ON CONFLICT (fact_id, lower(surface_form)) DO NOTHING",
+        (new_id, tenant_id, list(source_ids)),
+    )
+    cur.execute(
+        "INSERT INTO memory_relation_evidence (tenant_id, relation_id, fact_id) "
+        "SELECT DISTINCT tenant_id, relation_id, %s FROM memory_relation_evidence "
+        "WHERE tenant_id = %s AND fact_id = ANY(%s) "
+        "ON CONFLICT (relation_id, fact_id) DO NOTHING",
+        (new_id, tenant_id, list(source_ids)),
+    )
+    cur.execute(
+        "SELECT relation_id FROM memory_relation_evidence WHERE tenant_id = %s AND fact_id = %s",
+        (tenant_id, new_id),
+    )
+    return [int(r[0]) for r in cur.fetchall()]
 
 
 async def write_derived_fact(
@@ -815,16 +807,16 @@ async def write_derived_fact(
     *,
     source_content: str,
     source_type: str,
+    retire_sources: Callable[[int, list[int], Any], None] | None = None,
 ) -> tuple[int, list[int]]:
-    """Store a fact derived from ``sources`` (consolidation). Returns ``(id, edge ids)``.
+    """Publish a new derived fact only while all inputs still match.
 
-    Its tenant and scope are the sources' own and its origin the least trusted
-    of theirs. Sources from more than one tenant or scope are refused (``0``):
-    a derived row is never built across readers. Mentions are copied from the
-    sources and the new fact becomes evidence of every edge they supported (no
-    model call); edge origins are NOT recomputed here — the caller does it once
-    the sources are retired (:func:`recompute_derived_edges`).
+    Embedding finishes before the insert transaction. Its callback locks the
+    exact source rows, copies the graph, and optionally retires the originals.
+    Refusing any source rolls the whole change back, including the new fact.
     """
+    from robothor.memory.source_guard import SourceChangedError, lock_sources
+
     keys = {
         (
             s.get("tenant_id") or DEFAULT_TENANT,
@@ -837,35 +829,35 @@ async def write_derived_fact(
         logger.warning("write path: refused a derived fact over %d scopes", len(keys))
         return 0, []
     tenant, kind, sid = next(iter(keys))
-    origin = least_trusted(*[s.get("origin") for s in sources])
-    new_id = await _facts.store_fact(
-        dict(fact),
-        source_content,
-        source_type,
-        tenant_id=tenant,
-        origin=origin,
-        scope_kind=kind,
-        scope_id=sid,
-    )
-    if not new_id:
+    source_ids = sorted({int(s["id"]) for s in sources})
+    if len(source_ids) != len(sources):
         return 0, []
-    if int(new_id) in {int(s["id"]) for s in sources}:
-        # The derived text deduplicated into one of its own sources (a failed
-        # consolidation falls back to a member's text). Nothing was derived: do
-        # not copy the group's graph onto that member, and let the caller retire
-        # nothing.
-        logger.info("write path: derived fact %s is one of its sources; not derived", new_id)
+    edges: list[int] = []
+
+    def publish(cur: Any, new_id: int) -> None:
+        lock_sources(cur, tenant, sources, scope_kind=kind, scope_id=sid, retiring=True)
+        edges.extend(_copy_graph(cur, tenant, new_id, source_ids))
+        if retire_sources is not None:
+            retire_sources(new_id, source_ids, cur)
+        recompute_edge_origins(cur, tenant, edges)
+
+    try:
+        new_id = await _facts.store_fact(
+            dict(fact),
+            source_content,
+            source_type,
+            metadata={"source_fact_ids": source_ids},
+            tenant_id=tenant,
+            origin=least_trusted(*[s.get("origin") for s in sources]),
+            scope_kind=kind,
+            scope_id=sid,
+            require_new=True,
+            after_insert=publish,
+        )
+    except SourceChangedError:
+        logger.info("Skipped summary because its supporting facts changed")
         return 0, []
-    edges = await asyncio.to_thread(
-        _copy_graph, tenant, int(new_id), [int(s["id"]) for s in sources]
-    )
     return int(new_id), edges
-
-
-async def recompute_derived_edges(tenant_id: str, relation_ids: Sequence[int]) -> None:
-    """Recompute edge origins after a derivation retired its sources."""
-    if relation_ids:
-        await asyncio.to_thread(_recompute, tenant_id, list(relation_ids))
 
 
 __all__ = [
