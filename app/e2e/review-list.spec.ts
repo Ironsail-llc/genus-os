@@ -124,7 +124,7 @@ async function setupReviewMocks(page: Page) {
     updatedAt: "2026-12-30T09:00:00Z",
   };
 
-  const item2 = {
+  let item2 = {
     ...item1,
     id: ITEM_2,
     externalKey: "cand-2",
@@ -136,6 +136,7 @@ async function setupReviewMocks(page: Page) {
 
   const decisions: Array<Record<string, unknown>> = [];
   const decidePayloads: Array<Record<string, unknown>> = [];
+  const bulkPayloads: Array<Record<string, unknown>> = [];
 
   await page.route("**/api/bridge/api/agent-manifests", (route) => json(route, { agents: [], default_agent: "main" }));
   await page.route("**/api/chat/plan/status*", (route) => json(route, { active: false }));
@@ -199,6 +200,21 @@ async function setupReviewMocks(page: Page) {
     if (path === `/${ROOM}/review/items/${ITEM_2}` && method === "GET") {
       return json(route, { item: item2, decisions: [] });
     }
+    if (path === `/${ROOM}/review/items/bulk-decide` && method === "POST") {
+      const payload = JSON.parse(route.request().postData() || "{}");
+      bulkPayloads.push(payload);
+      const decided: Array<Record<string, unknown>> = [];
+      for (const entry of payload.items || []) {
+        if (entry.itemId === ITEM_1) {
+          item1 = { ...item1, status: "hold", rev: item1.rev + 1 };
+          decided.push({ item: item1, decision: { id: "bdec-1", itemId: ITEM_1, actionId: payload.actionId } });
+        } else if (entry.itemId === ITEM_2) {
+          item2 = { ...item2, status: "hold", rev: item2.rev + 1 };
+          decided.push({ item: item2, decision: { id: "bdec-2", itemId: ITEM_2, actionId: payload.actionId } });
+        }
+      }
+      return json(route, { decided, conflicts: [], errors: [] });
+    }
     if (path === `/${ROOM}/review/items/${ITEM_1}/decide` && method === "POST") {
       const payload = JSON.parse(route.request().postData() || "{}");
       decidePayloads.push(payload);
@@ -229,7 +245,7 @@ async function setupReviewMocks(page: Page) {
     return json(route, { error: "Not found" }, 404);
   });
 
-  return { decidePayloads };
+  return { decidePayloads, bulkPayloads };
 }
 
 test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
@@ -267,5 +283,38 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
     await page.getByTestId(`inbox-review-open-${ROOM}`).click();
     await expect(page).toHaveURL(new RegExp(`room=${ROOM}`));
     await expect(page.locator('[data-testid="review-workspace"]')).toBeVisible({ timeout: 15000 });
+  });
+
+  test("bulk selects items, opens side-by-side compare, runs bulk hold, and toggles board view", async ({ page }) => {
+    const { bulkPayloads } = await setupReviewMocks(page);
+
+    await page.goto(`/?v=chat&room=${ROOM}`, { waitUntil: "networkidle" });
+    const workspace = page.locator('[data-testid="review-workspace"]');
+    await expect(workspace).toBeVisible({ timeout: 15000 });
+
+    // Select both rows via checkboxes -> bulk bar appears with Compare (2)
+    await workspace.getByTestId(`review-check-${ITEM_1}`).check();
+    await workspace.getByTestId(`review-check-${ITEM_2}`).check();
+    await expect(workspace.getByTestId("review-bulk-bar")).toBeVisible();
+    await expect(workspace.getByTestId("review-bulk-compare")).toBeVisible();
+
+    // Open side-by-side compare pane and verify both columns render
+    await workspace.getByTestId("review-bulk-compare").click();
+    await expect(workspace.getByTestId("review-compare-pane")).toBeVisible();
+    await expect(workspace.getByTestId(`review-compare-col-${ITEM_1}`)).toBeVisible();
+    await expect(workspace.getByTestId(`review-compare-col-${ITEM_2}`)).toBeVisible();
+    await workspace.getByTestId("review-compare-close").click();
+
+    // Execute Bulk Hold across both selected items
+    await workspace.getByTestId("review-bulk-action-hold").click();
+    await expect.poll(() => bulkPayloads.length).toBe(1);
+    expect(bulkPayloads[0]).toMatchObject({ actionId: "hold" });
+
+    // Switch to Board view and confirm status columns & card open
+    await workspace.getByTestId("review-mode-board").click();
+    await expect(workspace.getByTestId("review-board-pane")).toBeVisible();
+    await expect(workspace.getByTestId("review-board-col-hold")).toBeVisible();
+    await workspace.getByTestId(`review-board-open-${ITEM_1}`).click();
+    await expect(workspace.getByTestId("review-item-pane")).toBeVisible();
   });
 });
