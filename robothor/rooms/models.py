@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-#: A room's kind: a scheduled report, an extra thread with an agent, a CRM task.
-KINDS = frozenset({"report", "agent", "task"})
+#: A room's kind: a scheduled report, an extra thread with an agent, a CRM task, or a review list.
+KINDS = frozenset({"report", "agent", "task", "review"})
 #: The period an edition covers.
 GRAINS = frozenset({"day", "week", "month", "custom"})
 EDITION_KINDS = frozenset({"edition", "dashboard"})
@@ -21,6 +21,8 @@ SETTINGS_KEYS = frozenset(
         "default_grain",
         "schedule_text",
         "notify_default",
+        "review_schema",
+        "default_action_expiry_seconds",
     }
 )
 #: The dashboard components an edition's blocks may name.

@@ -230,6 +230,7 @@ def propose_email(
     subject: Any,
     body: Any,
     attachments: Any = None,
+    expires_seconds: int = 86400,
 ) -> ProposedEmail:
     """Propose an email from the member's own turn in their task workspace.
 
@@ -258,11 +259,18 @@ def propose_email(
         "room_id": turn["room_id"],
         "task_id": turn["task_id"],
     }
+    if (
+        isinstance(expires_seconds, bool)
+        or not isinstance(expires_seconds, int)
+        or not 300 <= expires_seconds <= 604800
+    ):
+        raise EmailRefused("expires_seconds must be between 300 and 604800 seconds")
     ops = Operations(actor.tenant_id)
     action = ops.propose(
         KIND,
         f"room-email:{uuid4()}",
         payload,
+        expires_seconds=expires_seconds,
         proposer=Proposer(
             run_id=str(canonical_uuid(run_id)),
             user_id=sender.on_behalf_of.user_id,

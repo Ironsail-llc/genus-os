@@ -520,11 +520,12 @@ def test_review_tools_registered_without_any_decide_tool() -> None:
     }
     assert expected_tools <= set(room_review.HANDLERS)
     assert expected_tools <= constants.ROOM_TOOLS
+    all_schemas = schemas.get_engine_schemas()
     for name in expected_tools:
-        assert name in schemas.TOOL_SCHEMAS
+        assert name in all_schemas
 
     # Invariant: NO agent tool may take or trigger a review decision.
-    for name in (*room_review.HANDLERS, *constants.ROOM_TOOLS, *schemas.TOOL_SCHEMAS):
+    for name in (*room_review.HANDLERS, *constants.ROOM_TOOLS, *all_schemas):
         assert "review_decide" not in name
 
 

@@ -219,3 +219,4 @@ crm/204_a2a_phi_gate_hardening.sql
 crm/205_chat_messages_and_child_rls.sql
 crm/206_run_child_tenant_rls.sql
 crm/207_team_knowledge.sql
+crm/208_review_lists.sql
