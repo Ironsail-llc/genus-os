@@ -158,6 +158,11 @@ class PluginSet:
     remote: dict[str, dict[str, Any]] = field(default_factory=dict)
     loaded: list[Any] = field(default_factory=list)
     failures: list[PluginFailure] = field(default_factory=list)
+    #: Service entry point -> reliably declared names. None means its names
+    #: cannot be established without loading the unavailable plugin.
+    service_declarations: dict[tuple[str | None, str], frozenset[str] | None] = field(
+        default_factory=dict
+    )
 
     def _target(self, group: str) -> dict[str, Any]:
         return {
@@ -436,6 +441,39 @@ def load_plugins(
         # distribution is a fact, an empty string is a string.
         distribution = _dist_name(getattr(ep, "dist", None))
 
+        # A disabled service must remain unimported, but its packaged manifest
+        # can still say whether it could own a core fallback name. An absent or
+        # empty declaration is unknown, never evidence that the name is free.
+        service_manifest = None
+        if group == "genus.services":
+            from robothor.plugins.manifest import manifest_mode, read_manifest
+
+            try:
+                dist = getattr(ep, "dist", None)
+                service_manifest = read_manifest(dist)
+                row = lock.rows.get(distribution) if lock.usable and distribution else None
+                drifted = bool(
+                    row is not None and row.manifest_sha256 != _lockfile.manifest_digest(dist)
+                )
+                pinned = bool(row is not None and row.source is not None and not drifted)
+                reliable = not drifted and (manifest_mode() == "enforce" or pinned)
+            except Exception as exc:  # noqa: BLE001 - unreadable metadata stays unknown
+                logger.warning("Service manifest unreadable (%s)", type(exc).__name__)
+                reliable = False
+            declared_services = (
+                service_manifest.declares("services")
+                if reliable
+                and service_manifest is not None
+                and "services" in service_manifest.declared
+                else set()
+            )
+            key = (distribution, name)
+            names = frozenset(declared_services) if declared_services else None
+            if key in result.service_declarations:
+                previous = result.service_declarations[key]
+                names = previous | names if previous is not None and names is not None else None
+            result.service_declarations[key] = names
+
         # THE LOCKFILE IS CONSULTED BEFORE `ep.load()`, for the reason the
         # manifest gate below gives: after the import, "refused" means the code
         # has already run. A distribution with no row is unconstrained -- the
@@ -467,7 +505,11 @@ def load_plugins(
         from robothor.plugins.manifest import MANIFEST_NAME, manifest_mode, read_manifest
 
         _mode = manifest_mode()
-        manifest = read_manifest(getattr(ep, "dist", None))
+        manifest = (
+            service_manifest
+            if group == "genus.services"
+            else read_manifest(getattr(ep, "dist", None))
+        )
         if manifest is None and _mode != "off":
             if _mode == "enforce":
                 result.failures.append(
