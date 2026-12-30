@@ -1,15 +1,21 @@
 # Views
 
 A view is a live screen made of blocks: tables, boards, records, numbers,
-charts, timelines, text and forms. This page describes what a view may contain,
-who may do what in one, and the API that serves it.
+charts, timelines, text and forms. The assistant draws one beside the chat when
+you ask to see something, and changes it as you talk. You sort, filter, select,
+open and act in it yourself. Keep one to come back to it, or share it with your
+company.
 
 ## What you can do in a view
 
 - **Sort, search, filter, choose columns.** The server does it over every
   record, not only the page on screen.
+- **Open a record** beside the list, or over it when there is not enough room.
+  Back returns you to the same place in the list.
 - **Edit in place and act.** Which cells you can edit and which actions you see
   depend on your role. The server checks again when you press.
+- **Select rows.** The assistant is told which records you selected, so "email
+  these two" works.
 - **Save it**, privately or shared. A shared view shows each person only the
   records they may see.
 
@@ -19,9 +25,19 @@ who may do what in one, and the API that serves it.
 | **Member** | Everything a viewer can, edit people, companies and tasks, complete a task, save and share views |
 | **Owner or admin** | Everything a member can, see agents and runs, approve a task or send it back, finish a task that needs a person, change a shared view |
 
-If a record changed since it was read, an edit is refused (409), so nobody's
-change is overwritten unseen. No agent tool runs a record's action, and the
-routes refuse a service token.
+If something changed since your screen drew it, your edit is refused and the
+view reloads, so nobody's change is overwritten unseen.
+
+## What the assistant can do
+
+It can show a view, change it and, when you ask, save it. It cannot press
+anything in it: no agent tool runs a record's action. It is not sent the rows
+either; your browser reads them, as you. See
+[the view tools](TOOLS.md#views-view_).
+
+With each message the app sends the ids of what you have open and selected.
+The server reads those records again as you, leaves out anything you may not
+see, and tells the assistant their names for that one turn.
 
 ## The shape of a view
 

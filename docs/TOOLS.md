@@ -2165,6 +2165,38 @@ workspace, no sharing, no editions and no run-as user. Before `room_create`,
 restate the title, the period, the schedule, the data sources and who it is
 shared with, and get a yes; before `room_update`, show the change.
 
+### Views (`view_*`)
+
+A view is the live, interactive screen beside the chat: tables, boards,
+records, numbers, charts, timelines and forms. The main agent draws one for the
+person it is talking to and changes it as they talk. The rules live in
+`robothor/views/`, which the bridge's `/api/views` routes call as well. What a
+view may contain is [Views](VIEWS.md).
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `view_show` | `title` and `blocks`, or `view_id` to open an existing one | Makes a draft only this person can see |
+| `view_update` | `view_id`, `expected_rev`, any of `title`, `blocks`, `remove` | Changes blocks by id, in place. A saved view is left alone: the change is a new draft |
+| `view_save` | `view_id`, optional `title`, `visibility` (`private` or `shared`), `replaces` | Only when the person asks. Not for a `viewer` |
+| `view_list` | none | The person's saved views and the shared ones |
+| `view_read` | `view_id` | The definition and its `rev`, never the records |
+
+- **Which to use.** `view_show` when the person wants to see, compare or work
+  through records. It does not tell you what they are: use `search_records`,
+  `list_my_tasks` and the other read tools when you need the content to answer.
+  In a scheduled workspace run nobody is looking, so publish with
+  `room_publish_edition`. For a one-off drawing with no records in it, the
+  free-form canvas stays.
+- **It cannot act.** No view tool, and no other agent tool, runs a record's
+  action. A view offers actions; the server decides which ones this person may
+  take, and only the person can press them.
+- **As the person.** Every tool needs a verified person on the run. A view
+  another company, or another person privately, holds is "not found".
+- **How they reach an agent.** Opt-in (`VIEW_TOOLS` in `OPT_IN_TOOLS`), always
+  given to the main agent, like the workspace tools. Migration 209 seeds the
+  roles: `member` and `user` allow `view_*`; `viewer` allows all but
+  `view_save`.
+
 ### Knowledge base (`kb_*`)
 
 Curated reference documents, grouped in collections named `<plugin>/<topic>`
@@ -2730,6 +2762,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
+| Views | [`view_show`, `view_update`, `view_save`, `view_list`, `view_read`](#views-view_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
 | n8n automations | `n8n_list_workflows`, `n8n_recent_failures` (the n8n monitor's snapshot — see above) |
