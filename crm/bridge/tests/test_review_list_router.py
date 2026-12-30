@@ -1,0 +1,291 @@
+"""Bridge HTTP routes for Review List workspaces and single-line Inbox rollup.
+
+Pure unit tests against TestClient with fake DAL/stores (no live Postgres).
+Generic fixtures only.
+"""
+
+from __future__ import annotations
+
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+TENANT = "acme-tenant"
+ALICE = str(uuid.uuid4())
+VERA = str(uuid.uuid4())
+DANA = str(uuid.uuid4())
+ROOM_ID = str(uuid.uuid4())
+ITEM_ID = str(uuid.uuid4())
+VIEW_ID = str(uuid.uuid4())
+ACTION_ID = str(uuid.uuid4())
+
+
+@pytest.fixture(autouse=True)
+def _signing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robothor.auth import tokens
+
+    monkeypatch.setenv("GENUS_AUTH_SIGNING_KEY", "test-signing-key-32-bytes-minimum-ok!")
+    monkeypatch.setattr(tokens, "_signing_key_cache", None)
+    monkeypatch.setattr(tokens, "_signing_key_unavailable_until", None)
+
+
+def _client(role: str, actor: str, *, tenant: str = TENANT):
+    from bridge_service import app
+    from fastapi.testclient import TestClient
+
+    from robothor.auth import tokens
+
+    client = TestClient(app)
+    client.headers.update(
+        {"Authorization": f"Bearer {tokens.issue_access_token(actor, tenant, role)}"}
+    )
+    return client
+
+
+def _sample_item(rev: int = 1, status: str = "new") -> Any:
+    from robothor.rooms.review import ReviewItem
+
+    return ReviewItem(
+        tenant_id=TENANT,
+        id=ITEM_ID,
+        room_id=ROOM_ID,
+        external_key="cand-1",
+        item_kind="example.candidate",
+        title="Alice Example",
+        subtitle="Instagram",
+        status=status,
+        needs_decision=status in {"new", "hold"},
+        priority_score=84.0,
+        fields={"score": 84.0, "channel": "Instagram"},
+        suggested_fields={"fit_rating": 75},
+        sections=[{"kind": "summary", "title": "Summary", "text": "Good match."}],
+        operation_action_id=ACTION_ID,
+        rev=rev,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+
+
+def _sample_view() -> Any:
+    from robothor.rooms.review import ReviewView
+
+    return ReviewView(
+        tenant_id=TENANT,
+        id=VIEW_ID,
+        room_id=ROOM_ID,
+        name="Needs a decision",
+        created_by=ALICE,
+        filters=[{"field": "needs_decision", "op": "eq", "value": True}],
+        sort=[{"field": "priority_score", "dir": "desc"}],
+        columns=["score", "channel"],
+        shared=False,
+        is_default=True,
+    )
+
+
+def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from routers import rooms as rooms_router
+
+    from robothor.rooms import review
+    from robothor.rooms.errors import RevisionConflict, RoomForbidden
+
+    monkeypatch.setattr(rooms_router, "_audit", lambda *a, **kw: None)
+    monkeypatch.setattr(review, "list_items", lambda actor, rid, **kw: [_sample_item()])
+    monkeypatch.setattr(
+        review,
+        "get_item",
+        lambda actor, rid, iid: (
+            _sample_item(),
+            [
+                {
+                    "id": str(uuid.uuid4()),
+                    "item_id": iid,
+                    "item_rev": 1,
+                    "action_id": "hold",
+                    "from_status": "new",
+                    "to_status": "hold",
+                    "decided_by": ALICE,
+                    "reason": "Check links",
+                    "field_changes": {},
+                    "operation_action_id": None,
+                    "created_at": datetime.now(UTC),
+                }
+            ],
+        ),
+    )
+
+    alice = _client("member", ALICE)
+    resp = alice.get(f"/api/rooms/{ROOM_ID}/review/items")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["items"]) == 1
+    assert body["items"][0]["externalKey"] == "cand-1"
+
+    detail = alice.get(f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}")
+    assert detail.status_code == 200
+    assert detail.json()["item"]["id"] == ITEM_ID
+    assert len(detail.json()["decisions"]) == 1
+
+    # Human decision succeeds for non-admin member.
+    def _decide(actor, rid, iid, *, action_id, expected_rev, reason="", field_updates=None):
+        if actor.role == "viewer":
+            raise RoomForbidden("viewer cannot decide")
+        if expected_rev != 1:
+            raise RevisionConflict(1)
+        return _sample_item(rev=2, status="approved"), {
+            "id": str(uuid.uuid4()),
+            "item_id": iid,
+            "item_rev": 2,
+            "action_id": action_id,
+            "from_status": "new",
+            "to_status": "approved",
+            "decided_by": actor.user_id,
+            "reason": reason,
+            "field_changes": dict(field_updates or {}),
+            "operation_action_id": ACTION_ID,
+            "created_at": datetime.now(UTC),
+        }
+
+    monkeypatch.setattr(review, "decide_item", _decide)
+
+    ok = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}/decide",
+        json={
+            "actionId": "approve",
+            "expectedRev": 1,
+            "reason": "Verified",
+            "fields": {"fit_rating": 75},
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["item"]["status"] == "approved"
+    assert ok.json()["item"]["rev"] == 2
+
+    # Stale expectedRev -> 409 with currentRev.
+    stale = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}/decide",
+        json={"actionId": "approve", "expectedRev": 99},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["currentRev"] == 1
+
+    # Viewer -> 403.
+    vera = _client("viewer", VERA)
+    denied = vera.post(
+        f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}/decide",
+        json={"actionId": "approve", "expectedRev": 1},
+    )
+    assert denied.status_code == 403
+
+
+def test_review_views_crud_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from routers import rooms as rooms_router
+
+    from robothor.rooms import review
+
+    monkeypatch.setattr(rooms_router, "_audit", lambda *a, **kw: None)
+    monkeypatch.setattr(review, "list_views", lambda actor, rid: [_sample_view()])
+    monkeypatch.setattr(review, "create_view", lambda actor, rid, **kw: _sample_view())
+    monkeypatch.setattr(review, "update_view", lambda actor, rid, vid, **kw: _sample_view())
+    monkeypatch.setattr(review, "delete_view", lambda actor, rid, vid: None)
+
+    alice = _client("member", ALICE)
+    assert alice.get(f"/api/rooms/{ROOM_ID}/review/views").status_code == 200
+    created = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/views",
+        json={"name": "Needs a decision", "filters": [], "sort": [], "columns": ["score"]},
+    )
+    assert created.status_code == 201
+    assert created.json()["name"] == "Needs a decision"
+
+    updated = alice.patch(
+        f"/api/rooms/{ROOM_ID}/review/views/{VIEW_ID}",
+        json={"name": "Priority"},
+    )
+    assert updated.status_code == 200
+
+    deleted = alice.delete(f"/api/rooms/{ROOM_ID}/review/views/{VIEW_ID}")
+    assert deleted.status_code == 200
+
+
+def test_approvals_rolls_up_review_lists_into_single_line_for_member_and_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from routers import approvals
+
+    from robothor.rooms import review
+
+    summary = {
+        "kind": "review_summary",
+        "id": ROOM_ID,
+        "room_id": ROOM_ID,
+        "run_id": "",
+        "agent_id": "",
+        "question": "Creators to review: 12 items need a decision",
+        "detail": f"/?v=chat&room={ROOM_ID}",
+        "pending_count": 12,
+        "link": f"/?v=chat&room={ROOM_ID}",
+        "options": [],
+        "expires_at": None,
+        "created_at": datetime.now(UTC).isoformat(),
+        "mine": True,
+    }
+
+    monkeypatch.setattr(approvals, "list_member_actions", lambda me: [])
+    monkeypatch.setattr(review, "inbox_summaries", lambda actor: [summary])
+    monkeypatch.setattr(review, "review_room_ids", lambda tid: {ROOM_ID})
+    monkeypatch.setattr(approvals, "list_pending_approvals", lambda **kw: [])
+    monkeypatch.setattr(approvals, "list_pending_questions", lambda **kw: [])
+
+    class _OpsWithReviewAction:
+        def __init__(self, tenant_id: str) -> None:
+            self.tenant_id = tenant_id
+
+        def list_review(self, **kw: Any) -> list[dict[str, Any]]:
+            # One action owned by the review room (must be suppressed from flat Inbox)
+            # and one regular action outside any review room (must remain visible).
+            return [
+                {
+                    "id": ACTION_ID,
+                    "kind": "plugin.email",
+                    "room_id": ROOM_ID,
+                    "payload": {"subject": "Draft 1", "body": "Hi"},
+                    "created_at": datetime.now(UTC),
+                    "expires_at": datetime.now(UTC),
+                },
+                {
+                    "id": str(uuid.uuid4()),
+                    "kind": "sales.email",
+                    "room_id": None,
+                    "payload": {"subject": "Regular", "body": "Hello"},
+                    "created_at": datetime.now(UTC),
+                    "expires_at": datetime.now(UTC),
+                },
+            ]
+
+    monkeypatch.setattr(approvals, "Operations", _OpsWithReviewAction)
+
+    # Non-admin member gets ONLY the single review_summary line (never operator actions!).
+    alice = _client("member", ALICE)
+    m_resp = alice.get("/api/approvals")
+    assert m_resp.status_code == 200
+    m_body = m_resp.json()
+    assert m_body["scope"] == "own"
+    assert m_body["count"] == 1
+    assert m_body["pending"][0]["kind"] == "review_summary"
+    assert m_body["pending"][0]["pending_count"] == 12
+
+    # Operator gets the regular action + ONE review_summary (NOT the individual review-room action!).
+    dana = _client("admin", DANA)
+    o_resp = dana.get("/api/approvals")
+    assert o_resp.status_code == 200
+    o_body = o_resp.json()
+    kinds = sorted(p["kind"] for p in o_body["pending"])
+    assert kinds == ["action", "review_summary"]
+    assert all(p["id"] != ACTION_ID for p in o_body["pending"])
