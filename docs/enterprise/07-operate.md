@@ -101,9 +101,20 @@ Browsing pages with a cursor; searching does not, because a relevance ranking
 has no place to resume from.
 
 **Forget shows its consequences first.** The preview counts the named fact,
-linked summaries, active episodes and insights. It also lists memory blocks
-that quote the text. A fact under twelve characters is too short for that
+linked summaries, active episodes and insights. It shows how many other
+archived inputs it can trace directly to the affected summaries. A nested
+summary may have more inputs. The preview also lists memory blocks that
+quote the text. A fact under twelve characters is too short for that
 check. The page tells you when the check was skipped.
+
+To withdraw an earlier value, choose **Inactive** or **All**. A replaced
+fact can still have a **Forget** action. Check the preview before confirming.
+The original keeps its end date. An independent replacement stays active.
+Once the earlier value has been forgotten, the action disappears.
+
+The counts describe the time of the preview. If a new summary appears
+before confirmation, Genus also withdraws it when it depends on the same
+fact. A change to the fact itself requires a new preview.
 
 Forgetting sets an end date and retires linked generated content. A recorded
 input to an insight counts even if the model left it out of the citations.

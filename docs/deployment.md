@@ -1320,6 +1320,20 @@ Changing the text refreshes the fact's search vector when the bridge can reach
 the embedding provider. When it cannot, the card says **search index pending**:
 search ranks the fact by its previous wording until it is re-indexed.
 
+**Updating the Memory page.** Update the Bridge and dashboard together.
+When the rollout finishes, refresh open pages. A new dashboard requires a
+revision from the Bridge to submit an edit or Forget. Older clients that
+omit the revision can still write without a comparison. An older Bridge
+can ignore a revision even when the page sends one. During an upgrade or
+rollback, wait for all replicas to match before relying on conflict checks.
+
+The Memory page keeps the draft if the server reports a changed fact.
+Review the current text and names before retrying. A stale Forget needs
+a new preview. Use **Inactive** or **All** to find an original that has
+already been replaced. It can be forgotten once. The preview shows a lower
+bound on other archived inputs to a withdrawn summary. Those inputs stay
+archived. The actual change uses current links at confirmation time.
+
 **Observe › Audit** has two tabs: the audit log itself, and the guardrail
 change log (every `PATCH /api/controls`, with the reason its operator typed).
 **Export CSV** is a plain download link carrying the same filters the table is

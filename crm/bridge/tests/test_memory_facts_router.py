@@ -300,6 +300,8 @@ class _ScriptedCursor:
                 None,
                 {"at": "2026-10-30T12:00:00+00:00", "by": "operator:alice"},
                 self.stale,
+                False,
+                ["fact", "shared", None, None],
             )
         return None
 

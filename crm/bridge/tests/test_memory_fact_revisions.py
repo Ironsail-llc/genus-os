@@ -30,6 +30,7 @@ def fact(db_conn):
     "change",
     [
         "fact_text = 'The review is on Friday'",
+        "category = 'event'",
         "entities = ARRAY['Monthly review']",
         "metadata = jsonb_build_object('operator_confirmed', jsonb_build_object('at', now()))",
         "is_active = false, valid_to = now()",

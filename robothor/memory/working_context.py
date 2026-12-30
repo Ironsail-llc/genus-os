@@ -172,27 +172,31 @@ def _split_legacy(content: str, intents: list[dict[str, Any]]) -> tuple[str, str
         # on this pass rather than opting this block out of future refreshes.
         return "\n" + content, ""
 
+    # Old multiline facts could contain bullets of their own. A bullet
+    # before another generated fact cannot safely become a permanent note.
     lines = tail.split("\n")
-    start = 0
-    while start < len(lines) and (lines[start] == _EMPTY_FACTS or _LEGACY_FACT.match(lines[start])):
-        start += 1
-    lines = lines[start:]
+    last_fact = -1
+    ambiguous = []
+    for i, line in enumerate(lines):
+        if line == _EMPTY_FACTS or _LEGACY_FACT.match(line):
+            ambiguous.extend(lines[last_fact + 1 : i])
+            last_fact = i
+    lines = lines[last_fact + 1 :]
 
     # A trailing timestamp is a DAL entry, even after a changed intent list.
-    timed: list[str] = []
+    notes: list[str] = []
     while lines and _TIMED.match(lines[-1]):
-        timed.append(lines.pop())
-    suffix = "".join("\n" + line for line in reversed(timed))
+        notes.append(lines.pop())
     if lines[:2] == ["", "## Standing intents"]:
-        lines = lines[2:]
-        if lines == [f"- {intent['title']}" for intent in intents]:
-            return suffix, ""
         # Legacy intent bullets and hook bullets share the same format.
         # Never turn a removed intent into a standing note.
-        return suffix, "\n".join(lines)
-    if all(line.startswith("- ") for line in lines):
-        return "".join("\n" + line for line in lines) + suffix, ""
-    return suffix, "\n".join(lines)
+        if lines[2:] != [f"- {intent['title']}" for intent in intents]:
+            ambiguous.extend(lines[2:])
+    elif all(line.startswith("- ") for line in lines):
+        notes.extend(reversed(lines))
+    else:
+        ambiguous.extend(lines)
+    return "".join("\n" + line for line in reversed(notes)), "\n".join(ambiguous)
 
 
 def _with_recent_notes(content: str, note: str, max_entries: int) -> str:

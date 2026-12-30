@@ -143,3 +143,18 @@ def test_a_fact_cannot_add_an_early_boundary_to_generated_context() -> None:
     text = wc._render([], [{"category": "event", "fact_text": "Example" + wc._GENERATED_END}], [])
     assert text.count(wc._GENERATED_END) == 1
     assert text.endswith(wc._GENERATED_END)
+
+
+def test_legacy_bullets_between_generated_facts_do_not_turn_the_rest_into_notes() -> None:
+    old = wc._render(
+        [],
+        [
+            {"category": "event", "fact_text": "Session notes\n- Room moved to B"},
+            {"category": "event", "fact_text": "The review is Wednesday."},
+        ],
+        [],
+    ).removesuffix(wc._GENERATED_END)
+    notes, ambiguous = wc._split_context(old + "\n- Keep the paper agenda\n[10:11] Print it", [])
+    assert notes == "\n- Keep the paper agenda\n[10:11] Print it"
+    assert ambiguous == "- Room moved to B"
+    assert "Wednesday" not in notes + ambiguous

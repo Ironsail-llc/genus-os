@@ -358,3 +358,27 @@ def test_notes_that_fill_the_budget_cannot_prevent_a_fitting_snapshot(
         "WHERE b.tenant_id = %s AND p.reason = 'context_notes_over_budget'",
         (DEFAULT_TENANT,),
     ) == [(note,)]
+
+
+def test_upgrading_an_old_multiline_fact_cannot_promote_later_facts_to_notes(world: World) -> None:
+    _clear_default_block(world)
+    old = working_context._render(
+        [],
+        [
+            {"category": "event", "fact_text": "Planning notes\n- Reserve a whiteboard"},
+            {"category": "event", "fact_text": "The meeting is on Wednesday."},
+        ],
+        [],
+    ).removesuffix(working_context._GENERATED_END)
+    assert blocks.write_block("working_context", old + "\n- Bring paper")["success"]
+    for _ in range(2):
+        assert working_context.refresh_working_context()["refreshed"]
+        final = blocks.read_block("working_context")["content"]
+        assert "Wednesday" not in final and "whiteboard" not in final
+        assert final.endswith("- Bring paper")
+    assert world.db.q(
+        "SELECT p.content_snapshot FROM memory_block_prune_log p "
+        "JOIN agent_memory_blocks b ON b.id = p.block_id AND b.tenant_id = p.tenant_id "
+        "WHERE b.tenant_id = %s AND p.reason = 'ambiguous_context_notes'",
+        (DEFAULT_TENANT,),
+    ) == [("- Reserve a whiteboard",)]

@@ -15,7 +15,7 @@ pipeline — and every route on it is a thin pass-through to
 audit row, and folding them in would have meant one module where half the
 routes are agent-reachable under ``_memory_admin_scope`` and half are not.
 
-Four rules the routes enforce:
+Rules for the Memory page
 
 1. **Forget BOUNDS a fact; it does not delete one.** ``is_active = false`` and
    ``valid_to = now()`` — the migration-095 shape, the same one supersession
@@ -56,6 +56,10 @@ Four rules the routes enforce:
    A corrected text under :data:`PRUNE_MIN_CHARS` characters is refused unless
    the fact's category is one the nightly prune protects: otherwise it would
    carry the Operator-confirmed badge today and be retired tonight.
+
+6. **The dashboard sends the revision it displayed.** A stale decision
+   returns 412 before changing the fact, withdrawing linked recall or
+   recording an audit event. Older API clients can omit the revision.
 
 Handlers are plain ``def`` (not ``async def``) on purpose: psycopg2 is
 synchronous, so FastAPI must run them in its worker threadpool rather than on
@@ -146,8 +150,8 @@ MIN_BLOCK_SCAN_CHARS = 12
 #: an empty string meaning "both" is the kind of contract a UI gets wrong once.
 ACTIVE_FILTERS = ("true", "false", "all")
 
-#: Every column the API returns, in payload order. One tuple so the SELECT, the
-#: search re-read and the payload builder cannot disagree about what a fact is.
+#: Use one row shape for list, search and locked reads. The last two values
+#: feed the revision and eligibility calculation only. Do not serialize them.
 _COLUMNS = (
     "id",
     "fact_text",
@@ -161,13 +165,15 @@ _COLUMNS = (
     "superseded_by",
     "operator_confirmed",
     "embedding_stale",
+    "forgotten",
+    "decision_context",
 )
-#: Payload keys that are not plain columns. Each is one key
-#: of ``metadata`` rather than the whole JSONB, which can be large and is not
-#: the page's business.
+#: Read only the metadata values the page needs.
 _EXPRESSIONS = {
     "operator_confirmed": "metadata -> 'operator_confirmed'",
     "embedding_stale": "COALESCE((metadata ->> 'embedding_stale')::boolean, false)",
+    "forgotten": "COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb",
+    "decision_context": "jsonb_build_array(category, scope_kind, scope_id, person_id)",
 }
 _SELECT = ", ".join(_EXPRESSIONS.get(column, column) for column in _COLUMNS)
 
@@ -270,6 +276,11 @@ def _payload(row: tuple[Any, ...]) -> dict[str, Any]:
         "source": record["source_type"],
         "created_at": _iso(record["created_at"]),
         "superseded_by": record["superseded_by"],
+        "can_forget_replaced": (
+            not record["is_active"]
+            and record["superseded_by"] is not None
+            and not record["forgotten"]
+        ),
         "operator_confirmed": confirmed if isinstance(confirmed, dict) else None,
         # An edit the embedding provider could not embed: vector search still
         # ranks this fact by its previous wording (rule 5 in the header).
@@ -287,9 +298,14 @@ def _payload(row: tuple[Any, ...]) -> dict[str, Any]:
             "valid_from",
             "valid_to",
             "superseded_by",
+            "source",
             "operator_confirmed",
+            "can_forget_replaced",
         )
     ]
+    # A reclassification or ownership move is a new decision even if the
+    # wording is unchanged. Only the resulting stamp crosses the API.
+    revision.append(record["decision_context"])
     fact["read_stamp"] = hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()
     return fact
 
@@ -529,17 +545,8 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
                 (tenant_id, needle),
             )
             blocks = [row[0] for row in cur.fetchall()]
-        cur.execute(
-            "SELECT COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb "
-            "FROM memory_facts WHERE id = %s AND tenant_id = %s",
-            (identifier, tenant_id),
-        )
-        marked = cur.fetchone()
-        forgotten = bool(marked and marked[0])
-
-        # A replaced original remains actionable once. Count only other
-        # archived direct inputs of summaries this action would retire.
-        replaced = not fact["is_active"] and fact["superseded_by"] is not None and not forgotten
+        # A previously replaced original remains actionable once.
+        replaced = fact["can_forget_replaced"]
         already_inactive = not fact["is_active"] and not replaced
         archived_inputs = (
             0
@@ -549,8 +556,6 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
             )
         )
 
-    # A value since replaced is inactive but still shown after its current
-    # value, so a forget still acts on it (once): the preview says so.
     return {
         "fact": fact,
         # The named row and only active, proven consolidation descendants.

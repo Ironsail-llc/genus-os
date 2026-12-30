@@ -444,8 +444,21 @@ def test_a_replaced_value_can_still_be_forgotten_once(
     db_conn.commit()
     before = _row(db_conn, earlier)["valid_to"]
 
-    resp = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget", json={"reason": "wrong"})
+    previous = controls_client_as_operator.get(FACTS, params={"active": "false"}).json()
+    prior = next(row for row in previous["facts"] if row["id"] == earlier)
+    assert prior["can_forget_replaced"] is True
+    assert "decision_context" not in prior and "forgotten" not in prior
+    preview = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget/preview").json()
+    assert preview["fact"]["read_stamp"] == prior["read_stamp"]
+    resp = controls_client_as_operator.post(
+        f"{FACTS}/{earlier}/forget",
+        json={"reason": "wrong", "read_stamp": preview["fact"]["read_stamp"]},
+    )
     assert resp.status_code == 200
+    assert resp.json()["fact"]["can_forget_replaced"] is False
+    assert resp.json()["fact"]["read_stamp"] != prior["read_stamp"]
+    checked = controls_client_as_operator.post(f"{FACTS}/{earlier}/forget/preview").json()
+    assert checked["already_inactive"] is True and checked["would_deactivate"] == []
     with db_conn.cursor() as cur:
         cur.execute("SELECT metadata, valid_to FROM memory_facts WHERE id = %s", (earlier,))
         metadata, valid_to = cur.fetchone()
@@ -1228,3 +1241,54 @@ def test_older_direct_client_without_a_stamp_keeps_its_existing_write_contract(
     assert result.status_code == 200, result.text
     with db_conn.cursor() as cur:
         assert memory_facts._load(cur, identifier, platform)["entities"] == ["Project"]
+
+
+def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, audit_rows
+):
+    platform, _ = tenants
+    fact = make_fact("Use the printed workshop schedule.", tenant=platform, entities=["Workshop"])
+    client = controls_client_as_operator
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO memory_episodes (tenant_id, start_time, end_time, title, summary, fact_ids) "
+            "VALUES (%s, now(), now(), 'Workshop', 'Use the printed schedule', %s) RETURNING id",
+            (platform, [fact]),
+        )
+        episode = cur.fetchone()[0]
+
+    def still_current():
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT is_active FROM memory_episodes WHERE tenant_id = %s AND id = %s",
+                (platform, episode),
+            )
+            return cur.fetchone()[0]
+
+    preview = client.post(f"{FACTS}/{fact}/forget/preview").json()
+    assert preview["references"]["episodes"] == 1
+    opened = preview["fact"]["read_stamp"]
+    same = client.patch(
+        f"{FACTS}/{fact}",
+        json={"entities": ["Workshop"], "reason": "Rechecked the schedule", "read_stamp": opened},
+    )
+    assert same.status_code == 200 and still_current()
+    current = same.json()["fact"]["read_stamp"]
+    assert current != opened
+    stale = {"reason": "Old draft", "read_stamp": opened}
+    edit = client.patch(f"{FACTS}/{fact}", json={**stale, "entities": ["Former team"]})
+    forget = client.post(f"{FACTS}/{fact}/forget", json=stale)
+    assert edit.status_code == forget.status_code == 412
+    assert still_current() and _row(db_conn, fact)["is_active"]
+    assert [event["event_type"] for event in audit_rows] == ["memory.edit"]
+    reviewed = client.patch(
+        f"{FACTS}/{fact}",
+        json={
+            "entities": ["New team"],
+            "reason": "Reviewed the current row",
+            "read_stamp": current,
+        },
+    )
+    assert reviewed.status_code == 200
+    assert not still_current()
+    assert [event["event_type"] for event in audit_rows] == ["memory.edit", "memory.edit"]

@@ -17,8 +17,8 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
  * Observe › Memory — what this tenant believes, and the one way to stop
  * believing it.
  *
- * Three routes, and a shape to each of them that this page has to respect
- * rather than paper over:
+ * The Memory page reads facts, previews a withdrawal, and edits or
+ * forgets the exact revision its operator reviewed.
  *
  * * `GET /api/memory/facts` has **two orders**, not one. Without `q` it is
  *   `id DESC` with keyset pagination; with `q` it is a relevance ranking, and
@@ -31,9 +31,8 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
  *   facts match. Nothing on this page counts results or says "N of M".
  * * `POST …/forget` **bounds** the named fact — `is_active=false`,
  *   `valid_to=now()` — and retires exact linked consolidation summaries.
- *   Separately active facts and original history remain. Nothing is deleted. An
- *   always-in-context memory block that QUOTES the text still quotes it
- *   afterwards, so the preview keeps that warning visible.
+ *   Separately active facts and original history remain. Generated working
+ *   context can refresh while independent notes may still quote the text.
  *
  * `references.blocks_scanned: false` is not "no blocks". Below twelve
  * characters the bridge skips the scan, because `strpos(content, '')` is 1 in
@@ -87,6 +86,8 @@ export interface Fact {
   source: string | null;
   createdAt: string | null;
   supersededBy: number | null;
+  /** Explicitly eligible previously replaced original, as decided by the bridge. */
+  canForgetReplaced: boolean;
   /** Set by an operator's edit: when, and by whom. */
   operatorConfirmed: { at: string | null; by: string | null } | null;
   /** An edit the embedding provider could not embed: ranked by the old wording. */
@@ -165,6 +166,7 @@ interface Preview {
   fact: Fact | null;
   wouldDeactivate: number[];
   references: References;
+  replaced: boolean;
   alreadyInactive: boolean;
 }
 
@@ -206,6 +208,7 @@ export function normalizeFact(entry: unknown): Fact | null {
     source: str(row.source),
     createdAt: str(row.created_at),
     supersededBy: typeof row.superseded_by === "number" ? row.superseded_by : null,
+    canForgetReplaced: row.can_forget_replaced === true,
     operatorConfirmed: confirmation(row.operator_confirmed),
     embeddingStale: row.embedding_stale === true,
   };
@@ -239,6 +242,7 @@ function normalizePreview(body: unknown): Preview {
       // rather than warning about everything.
       blocksScanned: refs.blocks_scanned === true,
     },
+    replaced: root.replaced === true,
     alreadyInactive: root.already_inactive === true,
   };
 }
@@ -447,7 +451,8 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
     (id: number) => {
       const preview = previews[id];
       const previewFact = preview?.fact;
-      if (preview?.alreadyInactive || !previewFact?.readStamp || previewFact.id !== id) return;
+      if (preview?.alreadyInactive || !previewFact?.readStamp || previewFact.id !== id ||
+        (!previewFact.isActive && !preview.replaced)) return;
       const reason = reasons[id] ?? "";
       void act(
         String(id),
@@ -464,19 +469,22 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
             setPreviews((previous) => without(previous, id));
             return;
           }
-          replaceFact(fact);
+          replaceFact({ ...fact, canForgetReplaced: false });
           applyWithdrawalReceipt(id, body);
           setPreviews((previous) => without(previous, id));
           setReasons((previous) => ({ ...previous, [id]: "" }));
         },
         (res) => {
           if (res.status === 412) {
+            if (!previewFact.isActive) {
+              setRowError(String(id), "This archived fact changed. Refresh and open a new Forget preview.");
+            }
             setPreviews((previous) => without(previous, id));
             return;
           }
           if (res.status === 409) {
             setFacts((previous) =>
-              previous.map((row) => (row.id === id ? { ...row, isActive: false } : row))
+              previous.map((row) => (row.id === id ? { ...row, isActive: false, canForgetReplaced: false } : row))
             );
             setPreviews((previous) => without(previous, id));
           }
@@ -725,6 +733,8 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           const reasonOk = trimmed >= REASON_MIN && reason.length <= REASON_MAX;
           const draft = drafts[fact.id];
           const withdrawnCount = withdrawnReceipts[fact.id];
+          const canForgetReplaced = !fact.isActive && fact.canForgetReplaced &&
+            fact.supersededBy !== null && fact.readStamp !== null;
 
           return (
             <div
@@ -826,17 +836,19 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                 </p>
               ) : null}
 
-              {fact.isActive && !preview && !draft ? (
+              {(fact.isActive || canForgetReplaced) && !preview && !draft ? (
                 <div className="flex items-center gap-2 pt-0.5">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    data-testid={`memory-edit-${fact.id}`}
-                    disabled={busyRow === id}
-                    onClick={() => openEditor(fact)}
-                  >
-                    Edit
-                  </Button>
+                  {fact.isActive ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid={`memory-edit-${fact.id}`}
+                      disabled={busyRow === id}
+                      onClick={() => openEditor(fact)}
+                    >
+                      Edit
+                    </Button>
+                  ) : null}
                   <Button
                     variant="outline"
                     size="sm"
@@ -881,7 +893,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                     Forget “{preview.fact?.factText ?? fact.factText}”?
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    This marks the fact inactive and gives it an end date. Nothing is deleted.
+                    {preview.replaced
+                      ? "This records a forget for the previously replaced input. Its existing end date stays the same."
+                      : "This marks the fact inactive and gives it an end date."} Nothing is deleted.
                     Linked generated summaries and episodes may also become inactive. Insights can be
                     withdrawn if the model saw this fact, even if they did not cite it.
                     Separately active facts stay available. Earlier inputs folded into a
@@ -978,7 +992,8 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                       size="sm"
                       data-testid={`memory-confirm-go-${fact.id}`}
                       disabled={!reasonOk || busyRow === id || !preview.fact?.readStamp ||
-                        preview.fact.id !== fact.id || preview.alreadyInactive}
+                        preview.fact.id !== fact.id || preview.alreadyInactive ||
+                        (!preview.fact.isActive && !preview.replaced)}
                       onClick={() => confirmForget(fact.id)}
                     >
                       {busyRow === id ? "Forgetting…" : "Forget this fact"}
@@ -1014,8 +1029,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
       ) : null}
 
       <p className="max-w-3xl pb-2 text-[11px] text-muted-foreground">
-        Forgetting bounds a fact; it never deletes one. The row keeps its text and its provenance,
-        gains an end date, and stops being retrieved. Editing keeps the original text in the
+        Forgetting an active fact gives it an end date. Forgetting a replaced original keeps its
+        existing end date and can withdraw linked generated statements. Neither deletes the row.
+        Editing keeps the original text in the
         fact&rsquo;s history and marks the fact operator-confirmed. Either way the audit record
         carries the fact id and the reason — never the text.
       </p>
