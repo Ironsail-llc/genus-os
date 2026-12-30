@@ -960,6 +960,21 @@ owns, visited, uses, speaks, plays): never closes.
   through every open conflict; each is asked again at most once a night with
   the store-time rules (judge and decision table, or the classifier, where only `update`
   closes), closed in one transaction and its marks cleared when resolved.
+- **When only the old wording matches.** In a current search, a match from
+  a conversation can lead to a correction that uses different words.
+  Genus checks both active facts in the reader's scope. Each must name
+  only the other as its unresolved conflict. One must be an automatic
+  extraction and the other a staff confirmation or a personal correction.
+  Both must belong to the same scope. A related graph node alone cannot
+  trigger the change.
+- The correction takes the extraction's place if it would be missing or
+  later. The pair stays marked as unresolved. A moved correction and its
+  rival show their sources. A pair already in the right order keeps its
+  wording. The extraction can follow if there is room. If the correction
+  does not fit, the shorter extraction cannot appear alone. Other matches
+  keep their places. Historical searches retain their usual order.
+- Rewriting a fact removes its previous dispute link. Changing its tags
+  alone preserves the link. Reading a conflict does not settle it.
 - **One transaction.** The insert and every close run in the insert's
   transaction (`store_fact(after_insert=...)`), under per-slot advisory
   locks (always the subject's name or owner, and its resolved entity too when
