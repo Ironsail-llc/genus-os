@@ -47,8 +47,11 @@ DEFAULT_BLOCK_SEEDS = [
 ]
 
 
-def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
-    """Read a named memory block and increment its read count.
+def _read_block_raw(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    """Read the stored document and increment its read count.
+
+    The opt-in portable export uses this private path so it preserves the
+    document instead of exporting an agent's filtered view of it.
 
     Returns:
         dict with block_name, content, last_written_at, or error if not found.
@@ -75,10 +78,29 @@ def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, An
                 "content": row[0] or "",
                 "last_written_at": row[1].isoformat() if row[1] else None,
             }
+    return result
+
+
+def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    """Read an agent-visible block, filtering cited preferences."""
+    result = _read_block_raw(block_name, tenant_id)
+    if "error" in result:
+        return result
     if block_name == "preferences":
         from robothor.memory.preferences import current_preference_content
 
-        result["content"] = current_preference_content(result["content"], tenant_id)
+        try:
+            visible = current_preference_content(result["content"], tenant_id)
+        except Exception as exc:
+            logger.warning("Preference evidence unavailable (%s)", type(exc).__name__)
+            return {"error": "Preference evidence unavailable", "block_name": block_name}
+        if visible != result["content"]:
+            result["content"] = visible
+            result["filtered"] = True
+            result["note"] = (
+                "This filtered view is read-only. Do not write it back as the whole block. "
+                "Make edits to the complete stored document."
+            )
     return result
 
 
