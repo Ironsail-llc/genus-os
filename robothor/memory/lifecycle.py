@@ -94,27 +94,23 @@ def _intent_populate_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def _chain_depth(cur: Any, fact_id: int) -> int:
-    """Depth of the supersession chain that has collapsed INTO ``fact_id``.
-
-    Walks ``superseded_by`` backwards: how many facts were transitively
-    superseded into this one. Used to refuse extending an already-deep chain.
-    """
+def _depth_capped_sources(cur: Any, source_ids: list[int]) -> set[int]:
+    """Find the sources that must stay active in a single bounded walk."""
     cur.execute(
         """
-        WITH RECURSIVE chain(id, depth) AS (
-            SELECT id, 0 FROM memory_facts WHERE id = %s
+        WITH RECURSIVE chain(root, tenant_id, id, depth) AS (
+            SELECT id, tenant_id, id, 0 FROM memory_facts WHERE id = ANY(%s)
             UNION ALL
-            SELECT m.id, c.depth + 1
-            FROM memory_facts m JOIN chain c ON m.superseded_by = c.id
-            WHERE c.depth < 200
+            SELECT c.root, c.tenant_id, m.id, c.depth + 1
+            FROM memory_facts m JOIN chain c
+              ON m.tenant_id = c.tenant_id AND m.superseded_by = c.id
+            WHERE c.depth < %s
         )
-        SELECT COALESCE(MAX(depth), 0) FROM chain
+        SELECT DISTINCT root FROM chain WHERE depth = %s
         """,
-        (fact_id,),
+        (source_ids, _MAX_CHAIN_DEPTH, _MAX_CHAIN_DEPTH),
     )
-    row = cur.fetchone()
-    return int(row[0]) if row and row[0] is not None else 0
+    return {row[0] for row in cur.fetchall()}
 
 
 def _apply_consolidation_supersession(
@@ -124,14 +120,19 @@ def _apply_consolidation_supersession(
 
     With the guard off this is the original loop (set is_active=false,
     superseded_by=new_id). With the guard on it also (a) propagates the max
-    source importance onto the consolidated fact and (b) skips any source whose
-    chain is already at ``_MAX_CHAIN_DEPTH`` so chains stay bounded.
+    source importance onto the consolidated fact and (b) prevents extending a
+    chain past ``_MAX_CHAIN_DEPTH``. A source reaching the cap during generation
+    cancels the whole publication when using the caller's transaction. The
+    standalone helper skips that source.
     """
     from robothor.memory.source_guard import SourceChangedError
 
     guard = _consolidation_guard_enabled()
 
     def retire(cur: Any) -> None:
+        capped = _depth_capped_sources(cur, source_ids) if guard else set()
+        if capped and cursor is not None:
+            raise SourceChangedError
         if guard:
             cur.execute(
                 "SELECT COALESCE(MAX(importance_score), 0.5) FROM memory_facts WHERE id = ANY(%s)",
@@ -145,9 +146,7 @@ def _apply_consolidation_supersession(
                 (max_imp, new_id),
             )
         for source_id in source_ids:
-            if guard and _chain_depth(cur, source_id) >= _MAX_CHAIN_DEPTH:
-                if cursor is not None:
-                    raise SourceChangedError
+            if source_id in capped:
                 logger.debug("consolidation: skip supersede of deep-chain fact %s", source_id)
                 continue
             # Re-checked here: selection and this write are separated by the
@@ -415,6 +414,14 @@ async def find_consolidation_candidates(
         if len(group) >= min_group_size:
             groups.append(group)
 
+    if groups and _consolidation_guard_enabled():
+        # Walk only the selected rows, once per pass. A correlated walk in
+        # the nearest-neighbor query also visits nonmatching candidates.
+        ids = [row["id"] for group in groups for row in group]
+        with get_connection() as conn:
+            capped = _depth_capped_sources(conn.cursor(), ids)
+        groups = [[row for row in group if row["id"] not in capped] for group in groups]
+        groups = [group for group in groups if len(group) >= min_group_size]
     return groups
 
 

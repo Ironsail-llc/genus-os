@@ -1403,6 +1403,9 @@ async def test_deep_chain_is_excluded_before_generation(
     protected = sources.pop(deepest)
     _add_predecessors(world, protected, lifecycle._MAX_CHAIN_DEPTH)
     _add_predecessors(world, sources[0], lifecycle._MAX_CHAIN_DEPTH - 1)
+    assert not await lifecycle.find_consolidation_candidates(
+        min_group_size=3, tenant_id=TENANT, unconsolidated_only=intraday
+    )
     (group,) = await lifecycle.find_consolidation_candidates(
         min_group_size=2, tenant_id=TENANT, unconsolidated_only=intraday
     )

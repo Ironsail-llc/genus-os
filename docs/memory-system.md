@@ -1182,7 +1182,11 @@ stats = await run_lifecycle_maintenance()
 
 ## Consolidation
 
-Similar facts (cosine similarity >= 0.8) are grouped and merged into a single summary fact. The originals are deactivated when the summary is stored.
+Genus groups similar facts (cosine similarity >= 0.8) and drafts a summary. When the consolidation guard is enabled, it removes facts that already have three successive replacements leading to them. These facts stay active. A group that falls below the minimum size skips generation.
+
+Before saving, Genus locks the original facts in ID order and checks that they still describe the same information and are still eligible. If a source changes, reaches the replacement limit during drafting or is no longer eligible, the entire draft is discarded. A summary matching an existing fact also leaves the sources alone.
+
+A successful save records the exact source IDs, copies their graph evidence, retires the originals and updates the affected relationships in one database transaction. If a write fails, none of those changes commit.
 
 If the local model reports `done_reason: length`, consolidation discards the incomplete summary and leaves the original facts active. This applies even if the last sentence looks complete. A response without a stop reason is handled as before. If generating the summary raises an exception, both daytime and nightly maintenance skip that group and keep the original facts active. Neither treats the first fact as a summary of the others.
 

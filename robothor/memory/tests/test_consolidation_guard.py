@@ -55,7 +55,7 @@ class TestSupersession:
         # source 2 sits on an already-deep chain → must be skipped
         with (
             patch.object(lc, "get_connection", return_value=ctx),
-            patch.object(lc, "_chain_depth", side_effect=lambda _cur, fid: 5 if fid == 2 else 0),
+            patch.object(lc, "_depth_capped_sources", return_value={2}),
         ):
             lc._apply_consolidation_supersession(99, [1, 2])
         sqls = [c.args[0] for c in cur.execute.call_args_list]
@@ -123,7 +123,7 @@ class TestOperatorConfirmedFactsAreLeftAlone:
         cur.fetchone.side_effect = [(0.5,)]
         with (
             patch.object(lc, "get_connection", return_value=ctx),
-            patch.object(lc, "_chain_depth", return_value=0),
+            patch.object(lc, "_depth_capped_sources", return_value=set()),
         ):
             lc._apply_consolidation_supersession(99, [1, 2])
         supersedes = [
