@@ -243,7 +243,9 @@ def test_what_was_decided_after_the_preview_is_reported_and_not_changed(db, deci
     a, b = seed.action(groupable=True), seed.action(groupable=True)
     assert all(r["ok"] for r in decisions.preview_group("action:acme.note", [a, b]))
     Operations(db.tenant).decide(a, False, "operator:other")
-    results = {r["id"]: r["settled"] for r in decisions.decide_group("action:acme.note", [a, b], True, OP)}
+    results = {
+        r["id"]: r["settled"] for r in decisions.decide_group("action:acme.note", [a, b], True, OP)
+    }
     assert results == {a: False, b: True}
     assert Operations(db.tenant).get_action(a)["status"] == "rejected"
 
@@ -270,4 +272,4 @@ def test_a_group_request_is_bounded(decisions):
     from robothor.decisions.store import MAX_GROUP, Refused
 
     with pytest.raises(Refused):
-        decisions.decide_group("action:acme.note", ["x"] * (MAX_GROUP + 1), True, OP)
+        decisions.decide_group("action:acme.note", [str(n) for n in range(MAX_GROUP + 1)], True, OP)

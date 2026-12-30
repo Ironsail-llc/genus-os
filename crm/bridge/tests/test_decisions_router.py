@@ -302,6 +302,10 @@ def test_a_review_summary_has_a_place(admin, monkeypatch):
     body = admin.get("/api/decisions").json()
     assert body["total"] == 2
     row = body["decisions"][0]
-    assert (row["kind"], row["title"], row["actions"]) == ("review_summary", line["question"], ["open"])
+    assert (row["kind"], row["title"], row["actions"]) == (
+        "review_summary",
+        line["question"],
+        ["open"],
+    )
     assert row["link"] == line["link"]
     assert admin.get("/api/decisions?offset=1").json()["decisions"][0]["kind"] == "action"

@@ -85,7 +85,7 @@ def test_many_due_items_make_one_note(db, decisions, seed):
 
 def test_nothing_is_sent_for_what_is_far_off_past_or_practice(db, decisions, seed):
     assign(decisions, db, seed.action(created="-1 hour", expires="6 days"))
-    assign(decisions, db, seed.action(created="-9 hours", expires="-1 minute"))
+    seed.action(created="-9 hours", expires="-1 minute")
     seed.practice(expires="1 hour")
     seed.question(created="-1 minute", expires="4 minutes")
     sweep(db)

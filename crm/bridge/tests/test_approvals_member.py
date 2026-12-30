@@ -146,7 +146,9 @@ def member_rule(monkeypatch):
 def test_an_operator_listing_is_exactly_what_it_was(_controls_auth_key, stores, member_rule):
     body = _client("admin", "alice").get("/api/approvals").json()
 
-    assert set(body) == {"count", "pending"}
+    # `waiting` (everything the Inbox shows, for its badge) is there when the
+    # figure can be counted; nothing else was added.
+    assert set(body) - {"waiting"} == {"count", "pending"}
     assert body["count"] == len(body["pending"]) == 2
     action = next(i for i in body["pending"] if i["kind"] == "action")
     assert set(action) == {

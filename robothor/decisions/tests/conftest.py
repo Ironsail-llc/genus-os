@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import uuid
-from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from robothor.rooms.tests.conftest import committed_connection, rooms_db  # noqa: F401
 from robothor.rooms.tests.staff import staff_db  # noqa: F401
+
+if TYPE_CHECKING:
+    from types import SimpleNamespace
 
 TABLES = (
     "decision_notices",
