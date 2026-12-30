@@ -1052,10 +1052,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             return {"error": str(refused)}
 
     if name == "search_memory":
-        from robothor.engine.tools.handlers.memory import (
-            _team_guidance_fields,
-            _with_team_guidance,
-        )
+        from robothor.engine.tools.handlers.memory import _with_team_guidance
         from robothor.memory.facts import search_facts
         from robothor.memory.recall import (
             recall_limit,
@@ -1081,7 +1078,15 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
                     "category": r.get("category") or r.get("kind") or "fact",
                     "confidence": r.get("confidence", 1.0),
                     "similarity": round(r.get("similarity") or 0, 4),
-                    **_team_guidance_fields(r),
+                    **(
+                        {
+                            "source": "team_knowledge",
+                            "knowledge_id": r["knowledge_id"],
+                            "version": r["version"],
+                        }
+                        if r.get("source") == "team_knowledge"
+                        else {}
+                    ),
                     **superseded_fields(r),
                 }
                 for r in results

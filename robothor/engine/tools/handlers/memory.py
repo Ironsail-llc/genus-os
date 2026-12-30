@@ -207,17 +207,6 @@ def _with_team_guidance(
     return [entry, *pack_rows(results, remaining)][: _recall_limit(args)]
 
 
-def _team_guidance_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """Return attribution fields for a team_knowledge result row."""
-    if row.get("source") != "team_knowledge":
-        return {}
-    return {
-        "source": "team_knowledge",
-        "knowledge_id": row["knowledge_id"],
-        "version": row["version"],
-    }
-
-
 @_handler("search_memory")
 async def _search_memory(
     args: dict[str, Any], ctx: ToolContext, *, record_access: bool = True
