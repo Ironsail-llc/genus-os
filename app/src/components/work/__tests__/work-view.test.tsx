@@ -22,10 +22,12 @@ vi.mock("next-auth/react", () => ({
 vi.mock("@/lib/event-bus/use-event-stream", () => ({
   useEventStream: () => ({ events: [], connected: true, synced: true }),
 }));
+const chat = vi.hoisted(() => ({ broken: false }));
 vi.mock("@/components/chat-panel", () => ({
-  ChatPanel: (props: { room?: { id: string; readOnly?: boolean } }) => (
-    <div data-testid="room-chat" data-readonly={String(Boolean(props.room?.readOnly))} />
-  ),
+  ChatPanel: (props: { room?: { id: string; readOnly?: boolean } }) => {
+    if (chat.broken) throw new Error("broken on purpose");
+    return <div data-testid="room-chat" data-readonly={String(Boolean(props.room?.readOnly))} />;
+  },
 }));
 // The lazily loaded screens, resolved at once.
 vi.mock("next/dynamic", async () => {
@@ -234,6 +236,18 @@ describe("WorkView: workspaces", () => {
     const gone = await screen.findByTestId("room-unavailable");
     fireEvent.click(within(gone).getByText("Back to workspaces"));
     expect(window.location.search).toBe("?v=work&tab=workspaces");
+  });
+
+  it("loses only the workspace when it fails to draw", async () => {
+    chat.broken = true;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    window.history.replaceState(null, "", `/?v=work&room=${AGENT_ID}`);
+    view();
+    await waitFor(() => expect(quiet).toHaveBeenCalled());
+    fireEvent.click(await screen.findByRole("button", { name: "Back to workspaces" }));
+    expect(screen.getByTestId(`workspace-${REPORT_ID}`)).toBeInTheDocument();
+    chat.broken = false;
+    quiet.mockRestore();
   });
 
   it("closes the open workspace while another place is showing", async () => {
