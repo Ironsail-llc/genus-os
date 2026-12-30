@@ -178,6 +178,10 @@ _BODY_FIELDS = [
     "muted",
     "channels",
     "rev",
+    "items",
+    "action_id",
+    "reason",
+    "field_updates",
 ]
 _FIELDS = {spelling: _camel(name) for name in _BODY_FIELDS for spelling in (name, _camel(name))}
 
@@ -523,6 +527,18 @@ class DecideReviewBody(_Body):
     expected_rev: int = Field(alias="expectedRev")
     reason: str = ""
     fields: dict[str, Any] | None = None
+
+
+class BulkDecideItemBody(_Body):
+    item_id: str = Field(alias="itemId")
+    expected_rev: int = Field(alias="expectedRev")
+
+
+class BulkDecideReviewBody(_Body):
+    items: list[BulkDecideItemBody]
+    action_id: str = Field(alias="actionId")
+    reason: str = ""
+    field_updates: dict[str, Any] | None = Field(None, alias="fieldUpdates")
 
 
 class CreateReviewViewBody(_Body):
@@ -1087,6 +1103,84 @@ def api_list_review_items(
     except ValueError as exc:
         return _invalid(exc)
     return {"items": [review.item_json(it) for it in items]}
+
+
+def _bulk_decide_json(result: dict[str, Any]) -> dict[str, Any]:
+    decided_out = []
+    for entry in result.get("decided", ()):
+        item_obj = entry.get("item")
+        decision_obj = entry.get("decision")
+        item_id = (
+            item_obj.id
+            if isinstance(item_obj, review.ReviewItem)
+            else str(entry.get("item_id") or entry.get("itemId") or "")
+        )
+        decided_out.append(
+            {
+                "itemId": item_id,
+                "item": (
+                    review.item_json(item_obj)
+                    if isinstance(item_obj, review.ReviewItem)
+                    else item_obj
+                ),
+                "decision": (
+                    review.decision_json(decision_obj)
+                    if isinstance(decision_obj, dict) and "item_id" in decision_obj
+                    else decision_obj
+                ),
+            }
+        )
+    conflicts_out = [
+        {
+            "itemId": str(c.get("item_id") or c.get("itemId") or ""),
+            "expectedRev": c["expected_rev"] if "expected_rev" in c else c.get("expectedRev"),
+            "currentRev": (
+                int(c["current_rev"]) if "current_rev" in c else int(c.get("currentRev", 0))
+            ),
+        }
+        for c in result.get("conflicts", ())
+    ]
+    errors_out = [
+        {
+            "itemId": str(e.get("item_id") or e.get("itemId") or ""),
+            "error": str(e.get("error") or "decision failed"),
+        }
+        for e in result.get("errors", ())
+    ]
+    return {"decided": decided_out, "conflicts": conflicts_out, "errors": errors_out}
+
+
+@router.post("/{room_id}/review/items/bulk-decide")
+def api_bulk_decide_review_items(room_id: str, request: Request, body: BulkDecideReviewBody) -> Any:
+    actor = _human(request, _WORKING_ROLES)
+    if not body.items or len(body.items) > review.MAX_BULK_DECIDE_ITEMS:
+        return _problem(
+            400,
+            "invalid_request",
+            f"Select between 1 and {review.MAX_BULK_DECIDE_ITEMS} items.",
+            field="items",
+        )
+    try:
+        result = review.bulk_decide_items(
+            actor,
+            room_id,
+            items=[{"item_id": it.item_id, "expected_rev": it.expected_rev} for it in body.items],
+            action_id=body.action_id,
+            reason=body.reason,
+            field_updates=body.field_updates,
+        )
+    except ValueError as exc:
+        return _invalid(exc)
+    _audit(
+        request,
+        "room.review_bulk_decide",
+        room_id,
+        action_id=body.action_id,
+        decided=len(result.get("decided", ())),
+        conflicts=len(result.get("conflicts", ())),
+        errors=len(result.get("errors", ())),
+    )
+    return _bulk_decide_json(result)
 
 
 @router.get("/{room_id}/review/items/{item_id}")
