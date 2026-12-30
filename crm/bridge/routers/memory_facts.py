@@ -22,10 +22,11 @@ Four rules the routes enforce:
    uses. The row, its text and its provenance stay, because "the operator
    forgot this on the 3rd" is itself a thing the appliance has to be able to
    say afterwards. Nothing here issues a DELETE.
-2. **One fact, never a chain.** A forget touches the row the operator named and
-   no other. Facts that this one superseded stay exactly as they are: the
-   operator asked to stop believing one claim, not to rewrite the history that
-   produced it.
+2. **Only proven generated descendants.** A forget bounds the named row and
+   retires active consolidation summaries linked by exact source IDs or a
+   predecessor pointer. It also retires linked episodes and insights,
+   including insights with a recorded but uncited draft input. Independent
+   facts and historical rows remain unchanged.
 3. **Another tenant's fact is a 404.** Never a 403 — a 403 confirms the id
    names a real fact, which is the whole of what an enumeration needs.
 4. **The audit row carries the id and the reason. Never the text.** The text is
@@ -82,6 +83,11 @@ from pydantic import BaseModel
 from robothor.db.connection import get_connection
 from robothor.llm import ollama as llm_client
 from robothor.memory.importance import edit_assignments
+from robothor.memory.withdrawal import (
+    archived_sibling_impact,
+    invalidate_fact_evidence,
+    recall_impact,
+)
 from robothor.sanitize import sanitize_log
 from routers._audit import audited
 from routers._operator import check_editor_assignment_sync, require_tenant_admin
@@ -445,16 +451,15 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     """What forgetting this fact would do. Writes nothing.
 
     ``references`` is what the operator needs to know BEFORE the click, and
-    each of the three answers a different question:
+    each field answers a different question:
 
-    * ``entities``  — which people/projects this claim is filed under;
-    * ``episodes``  — how many nightly summaries were built citing it, none of
-      which are rewritten by a forget (they keep the id; the fact stops being
-      believed);
-    * ``blocks``    — which always-in-context memory blocks QUOTE the text, and
-      therefore keep telling agents the thing after it is forgotten. That is
-      the one an operator cannot discover any other way, and the one that makes
-      a forget look like it did not work.
+    * ``entities``  — which names this claim is filed under;
+    * ``episodes`` and ``insights`` — active generated rows linked to the
+      evidence by citation or recorded draft input;
+    * archived_inputs counts other direct inputs that stay archived
+      when a linked summary is withdrawn.
+    * blocks lists blocks quoting the text. Generated working context can
+      refresh automatically. Manual notes may still repeat the old wording.
 
     ``blocks_scanned`` says whether that last question was asked at all. Below
     :data:`MIN_BLOCK_SCAN_CHARS` the substring test stops meaning anything —
@@ -473,11 +478,7 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     with get_connection() as conn:
         cur = conn.cursor()
         fact = _load(cur, identifier, tenant_id)
-        cur.execute(
-            "SELECT count(*) FROM memory_episodes WHERE tenant_id = %s AND %s = ANY(fact_ids)",
-            (tenant_id, identifier),
-        )
-        episodes = int(cur.fetchone()[0])
+        summaries, episodes, insights = recall_impact(cur, tenant_id=tenant_id, fact_id=identifier)
         needle = (fact["fact_text"] or "").strip()
         blocks_scanned = len(needle) >= MIN_BLOCK_SCAN_CHARS
         blocks: list[str] = []
@@ -499,19 +500,30 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
         marked = cur.fetchone()
         forgotten = bool(marked and marked[0])
 
+        # A replaced original remains actionable once. Count only other
+        # archived direct inputs of summaries this action would retire.
+        replaced = not fact["is_active"] and fact["superseded_by"] is not None and not forgotten
+        already_inactive = not fact["is_active"] and not replaced
+        archived_inputs = (
+            0
+            if already_inactive
+            else archived_sibling_impact(
+                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=summaries
+            )
+        )
+
     # A value since replaced is inactive but still shown after its current
     # value, so a forget still acts on it (once): the preview says so.
-    replaced = not fact["is_active"] and fact["superseded_by"] is not None and not forgotten
-    already_inactive = not fact["is_active"] and not replaced
     return {
         "fact": fact,
-        # Only ever this fact. Rule 2 in the module header — and the write path
-        # asserts the same list, so the two cannot drift.
-        "would_deactivate": [] if already_inactive else [fact["id"]],
+        # The named row and only active, proven consolidation descendants.
+        "would_deactivate": [] if already_inactive else [fact["id"], *summaries],
         "replaced": replaced,
         "references": {
             "entities": fact["entities"],
             "episodes": episodes,
+            "insights": insights,
+            "archived_inputs": archived_inputs,
             "blocks": blocks,
             "blocks_scanned": blocks_scanned,
         },
@@ -568,6 +580,9 @@ def forget_fact(
             "updated_at = now() WHERE id = %s AND tenant_id = %s",
             (identifier, tenant_id),
         )
+        withdrawn_summary_ids = invalidate_fact_evidence(
+            conn, tenant_id=tenant_id, fact_id=identifier
+        )
         fact = _load(cur, identifier, tenant_id)
 
     audited(
@@ -579,7 +594,7 @@ def forget_fact(
         fact_id=identifier,
         reason=reason,
     )
-    return {"fact": fact, "forgotten": True}
+    return {"fact": fact, "forgotten": True, "withdrawn_summary_ids": withdrawn_summary_ids}
 
 
 def _edited_text(raw: Any) -> str | None:
@@ -818,6 +833,11 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
             raise HTTPException(
                 status_code=409, detail="an active fact with this text already exists"
             ) from None
+        withdrawn_summary_ids = (
+            invalidate_fact_evidence(conn, tenant_id=tenant_id, fact_id=identifier)
+            if text_changed or entities != old_entities
+            else []
+        )
         fact = _load(cur, identifier, tenant_id)
 
     audited(
@@ -829,4 +849,8 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
         fact_id=identifier,
         reason=reason,
     )
-    return {"fact": fact, "snapshot_id": snapshot_id}
+    return {
+        "fact": fact,
+        "snapshot_id": snapshot_id,
+        "withdrawn_summary_ids": withdrawn_summary_ids,
+    }

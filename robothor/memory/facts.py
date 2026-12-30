@@ -54,6 +54,7 @@ from robothor.memory.visibility import (
     readers_for,
     served_reader,
 )
+from robothor.memory.withdrawal import invalidate_fact_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -872,6 +873,8 @@ async def update_fact(
     The write requires an active row with the same text and category. This
     also applies to a metadata-only update so a delayed note cannot restore
     an old statement under the priority assigned to a newer one.
+    A change to the wording or category also retires linked generated
+    recall in this transaction.
     """
     resolved_tenant = tenant_id or DEFAULT_TENANT
 
@@ -1013,6 +1016,8 @@ async def update_fact(
         )
         if cur.rowcount == 0:
             return {"error": "concurrent_change", "fact_id": fact_id}
+        if fact_text != current_text or new_category != current_category:
+            invalidate_fact_evidence(conn, tenant_id=resolved_tenant, fact_id=fact_id)
 
     return {"ok": True, "fact_id": fact_id}
 

@@ -945,3 +945,215 @@ def test_live_role_demotion_and_disable_immediately_block_memory_facts(
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM user_accounts WHERE id = %s", (user_id,))
         db_conn.commit()
+
+
+def test_forget_retires_only_proven_linked_summary_and_derived_rows(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    original = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    sibling = make_fact("The review needs a printed agenda.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([original, sibling], summary),
+        )
+        cur.execute(
+            "UPDATE memory_facts SET superseded_by = %s WHERE id = ANY(%s)",
+            (summary, [original, sibling]),
+        )
+        for source, label in ((summary, "linked"), (independent, "independent")):
+            cur.execute(
+                "INSERT INTO memory_episodes (tenant_id, start_time, end_time, title, summary, fact_ids) "
+                "VALUES (%s, now(), now(), %s, %s, %s)",
+                (platform, label, label, [source]),
+            )
+            cur.execute(
+                "INSERT INTO memory_insights (tenant_id, insight_text, source_fact_ids) "
+                "VALUES (%s, %s, %s)",
+                (platform, label, [source]),
+            )
+    db_conn.commit()
+    try:
+        preview = controls_client_as_operator.post(f"{FACTS}/{original}/forget/preview")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["would_deactivate"] == [original, summary]
+        assert preview.json()["references"]["archived_inputs"] == 1
+        assert "printed agenda" not in preview.text
+        assert preview.json()["references"]["episodes"] == 1
+        assert preview.json()["references"]["insights"] == 1
+        assert _row(db_conn, summary)["is_active"] is True
+        result = controls_client_as_operator.post(
+            f"{FACTS}/{original}/forget", json={"reason": "corrected source"}
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["withdrawn_summary_ids"] == [summary]
+        assert _row(db_conn, summary)["is_active"] is False
+        assert _row(db_conn, sibling)["is_active"] is False
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT title, is_active FROM memory_episodes WHERE fact_ids && %s ORDER BY title",
+                ([summary, independent],),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+            cur.execute(
+                "SELECT insight_text, is_active FROM memory_insights WHERE tenant_id = %s "
+                "AND source_fact_ids && %s::int[] ORDER BY insight_text",
+                (platform, [summary, independent]),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_insights WHERE tenant_id = %s AND source_fact_ids && %s::int[]",
+                (platform, [summary, independent]),
+            )
+        db_conn.commit()
+
+
+def test_edit_current_summary_retires_derived_citations_but_keeps_independent_fact(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, embeddings
+):
+    platform, _ = tenants
+    original = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([original], summary),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (summary, original))
+        for source, label in ((original, "linked"), (independent, "independent")):
+            cur.execute(
+                "INSERT INTO memory_insights (tenant_id, insight_text, source_fact_ids) "
+                "VALUES (%s, %s, %s)",
+                (platform, label, [source]),
+            )
+    db_conn.commit()
+    try:
+        result = controls_client_as_operator.patch(
+            f"{FACTS}/{summary}",
+            json={
+                "fact_text": "The review is on Friday with an agenda.",
+                "reason": "reviewed date",
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert _row(db_conn, summary)["fact_text"] == "The review is on Friday with an agenda."
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT insight_text, is_active FROM memory_insights WHERE tenant_id = %s "
+                "AND source_fact_ids && %s::int[] ORDER BY insight_text",
+                (platform, [original, independent]),
+            )
+            assert cur.fetchall() == [("independent", True), ("linked", False)]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_insights WHERE tenant_id = %s AND source_fact_ids && %s::int[]",
+                (platform, [original, independent]),
+            )
+        db_conn.commit()
+
+
+def test_legacy_pointer_withdraws_only_its_generated_successor(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    legacy = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The review is on Wednesday in another room.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', metadata = '{}'::jsonb "
+            "WHERE id = %s",
+            (legacy,),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (legacy, source))
+    db_conn.commit()
+    preview = controls_client_as_operator.post(f"{FACTS}/{source}/forget/preview")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["would_deactivate"] == [source, legacy]
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    assert _row(db_conn, legacy)["is_active"] is False
+    assert _row(db_conn, independent)["is_active"] is True
+
+
+def test_a_separately_confirmed_summary_is_not_automatically_retired(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    confirmed = make_fact("The review remains on Wednesday.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[], "
+            "'operator_confirmed', jsonb_build_object('at', now())) WHERE id = %s",
+            ([source], confirmed),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (confirmed, source))
+    db_conn.commit()
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    assert _row(db_conn, confirmed)["is_active"] is True
+
+
+def test_fresh_ordinary_lexical_reader_skips_withdrawn_summary(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, monkeypatch
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from robothor.memory import facts
+
+    platform, _ = tenants
+    source = make_fact("The review is on Wednesday.", tenant=platform, active=False)
+    summary = make_fact("The review is on Wednesday with an agenda.", tenant=platform)
+    independent = make_fact("The checklist is in the cabinet.", tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE memory_facts SET source_type = 'consolidation', "
+            "source_content = '[consolidated from similar facts]', "
+            "metadata = jsonb_build_object('source_fact_ids', %s::int[]) WHERE id = %s",
+            ([source], summary),
+        )
+        cur.execute("UPDATE memory_facts SET superseded_by = %s WHERE id = %s", (summary, source))
+    db_conn.commit()
+    response = controls_client_as_operator.post(
+        f"{FACTS}/{source}/forget", json={"reason": "reviewed old source"}
+    )
+    assert response.status_code == 200, response.text
+    db_conn.commit()
+    monkeypatch.setattr(facts, "_embed_query", AsyncMock(return_value=None))
+
+    def read(query):
+        return asyncio.run(
+            facts.search_facts(
+                query,
+                limit=10,
+                tenant_id=platform,
+                use_reranker=False,
+                include_segments=False,
+                include_graph=False,
+            )
+        )
+
+    assert summary not in {row["id"] for row in read("review Wednesday")}
+    assert independent in {row["id"] for row in read("checklist cabinet")}

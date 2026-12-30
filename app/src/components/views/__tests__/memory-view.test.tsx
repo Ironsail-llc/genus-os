@@ -14,9 +14,8 @@
  *   without meaning anything. Nothing here counts.
  * * **forget shows its consequences before it happens.** The preview is
  *   read-only and says which entities the fact is filed under, how many
- *   episodes cite it, and which always-in-context blocks QUOTE its text. That
- *   last one is the warning that matters: bounding the fact does not edit a
- *   block, so an agent carrying the text in context will keep repeating it.
+ *   episodes cite it and which blocks quote the text. Working context can
+ *   refresh automatically while manual copies may remain.
  * * **`blocks_scanned: false` is not "no blocks".** Under twelve characters
  *   the scan is skipped, because `strpos(content, '')` is 1 in Postgres and a
  *   stub fact reported every block on the instance. It must say "too short to
@@ -291,13 +290,39 @@ describe("Observe › Memory", () => {
 
     const card = await screen.findByTestId("memory-confirm-4711");
     expect(card.textContent).toContain("Alice prefers tea");
+    expect(card.textContent).toContain("Linked generated summaries");
+    expect(card.textContent).toContain("Separately active facts stay available");
+    expect(card.textContent).toContain("Earlier inputs folded into a withdrawn summary");
+    expect(within(card).queryByTestId("memory-archived-inputs-4711")).toBeNull();
     expect(card.textContent).toContain("3");
     const warning = within(card).getByTestId("memory-blocks-warning-4711");
     expect(warning.textContent).toContain("working_context");
-    // Bounding the fact does not edit a block, and the warning has to say so.
-    expect(warning.textContent?.toLowerCase()).toMatch(/repeat|keep|context/);
+    expect(warning.textContent).toContain("refreshes generated working context");
+    expect(warning.textContent).toContain("Check manual notes");
+    expect(warning.textContent).not.toContain("does not edit a block");
     // Read-only: showing the preview must not have written anything.
     expect(requests.filter((u) => /\/forget$/.test(u))).toHaveLength(0);
+  });
+
+  it("shows the count of other archived inputs without their IDs or text", async () => {
+    respond([
+      [/forget\/preview/, () => ({
+        body: {
+          ...PREVIEW_WITH_BLOCKS,
+          would_deactivate: [4711, 4710],
+          references: { ...PREVIEW_WITH_BLOCKS.references, archived_inputs: 2 },
+        },
+      })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    const card = await screen.findByTestId("memory-confirm-4711");
+    const note = within(card).getByTestId("memory-archived-inputs-4711");
+    expect(note.textContent).toContain("At least 2 other archived inputs");
+    expect(note.textContent).toContain("remain archived");
+    expect(note.textContent).not.toContain("4710");
   });
 
   /**
@@ -927,5 +952,152 @@ describe("Observe › Memory › edit", () => {
     fireEvent.click(within(editor).getByTestId("memory-edit-save-4711"));
     expect(await screen.findByTestId("memory-index-pending-4711")).toBeTruthy();
     expect(screen.getByTestId("memory-confirmed-4711")).toBeTruthy();
+  });
+});
+
+describe("linked summary receipts", () => {
+  it("shows active insight count in preview without claiming a committed withdrawal", async () => {
+    respond([
+      [
+        /forget\/preview/,
+        () => ({
+          body: {
+            ...PREVIEW_WITH_BLOCKS,
+            references: { ...PREVIEW_WITH_BLOCKS.references, insights: 2 },
+          },
+        }),
+      ],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    const card = await screen.findByTestId("memory-confirm-4711");
+    expect(card.textContent).toContain("2 active insights");
+    expect(card.textContent).toContain("even if they did not cite it");
+    expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull();
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+  });
+
+  it("uses a successful edit receipt to retire only loaded summaries and keeps their drafts", async () => {
+    respond([
+      [
+        /\/api\/memory\/facts\/4711$/,
+        () => ({
+          body: {
+            fact: fact({ id: 4711, fact_text: "Alice prefers green tea" }),
+            withdrawn_summary_ids: [4710],
+          },
+        }),
+      ],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-edit-4710"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4710"), {
+      target: { value: "Unsaved unrelated draft" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4710"), {
+      target: { value: "Unsent independent correction" },
+    });
+    expect(screen.getByTestId("memory-edit-save-4710")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Corrected from staff review" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await screen.findByTestId("memory-withdrawn-4711");
+    expect(screen.getByTestId("memory-withdrawn-4711").textContent).toContain(
+      "1 linked summary marked inactive"
+    );
+    expect(screen.getByTestId("memory-inactive-4710")).toBeTruthy();
+    expect((screen.getByTestId("memory-edit-text-4710") as HTMLTextAreaElement).value).toBe(
+      "Unsaved unrelated draft"
+    );
+    expect(screen.getByTestId("memory-edit-save-4710")).toBeDisabled();
+    expect(screen.queryByTestId("memory-editor-4711")).toBeNull();
+  });
+
+  it("uses only a successful forget receipt and distinguishes zero from older responses", async () => {
+    let outcome: Record<string, unknown> = {
+      fact: fact({ id: 4711, is_active: false }),
+      withdrawn_summary_ids: [],
+    };
+    respond([
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/forget$/, () => ({ body: outcome })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), {
+      target: { value: "No longer current" },
+    });
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await screen.findByTestId("memory-withdrawn-4711");
+    expect(screen.getByTestId("memory-withdrawn-4711").textContent).toContain(
+      "No linked summaries were marked inactive"
+    );
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+
+    // A fresh list clears the committed receipt. An old response has no count.
+    outcome = { fact: fact({ id: 4711, is_active: false }) };
+    fireEvent.click(screen.getByTestId("memory-active-all"));
+    await waitFor(() => expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull());
+  });
+
+  it("does not infer summary retirement from an older successful forget response", async () => {
+    respond([
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/forget$/, () => ({ body: { fact: fact({ id: 4711, is_active: false }) } })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4711"));
+    await screen.findByTestId("memory-confirm-4711");
+    fireEvent.change(screen.getByTestId("memory-reason-4711"), {
+      target: { value: "No longer current" },
+    });
+    fireEvent.click(screen.getByTestId("memory-confirm-go-4711"));
+    await screen.findByTestId("memory-inactive-4711");
+    expect(screen.queryByTestId("memory-withdrawn-4711")).toBeNull();
+    expect(screen.queryByTestId("memory-inactive-4710")).toBeNull();
+  });
+});
+
+describe("linked summary receipt with an open card", () => {
+  it("closes a loaded summary's stale Forget preview after a successful edit", async () => {
+    respond([
+      [
+        /\/api\/memory\/facts\/4711$/,
+        () => ({
+          body: { fact: fact({ id: 4711, fact_text: "Alice prefers green tea" }), withdrawn_summary_ids: [4710] },
+        }),
+      ],
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4710"));
+    await screen.findByTestId("memory-confirm-4710");
+    fireEvent.click(screen.getByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Corrected from staff review" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await screen.findByTestId("memory-inactive-4710");
+    expect(screen.queryByTestId("memory-confirm-4710")).toBeNull();
+    expect(screen.queryByTestId("memory-confirm-go-4710")).toBeNull();
   });
 });

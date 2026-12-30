@@ -996,6 +996,20 @@ preview lists it (`replaced: true`, `would_deactivate`), the forget marks it
 `metadata.forgotten`, keeps its validity bound, and it is never shown again;
 a second forget is a 409.
 
+Corrections and forget requests retire consolidation summaries with exact
+source links, linked episodes and insights in the same transaction. A new
+insight records the IDs of uncited prompt inputs separately from citations.
+A change to either can retire the insight, even when the remaining facts
+support it. An older insight with no draft input record can be traced only
+through its citations. When the evidence changes before publication, insight
+discovery reports `skipped_stale` separately from `deduped`.
+
+The preview counts the named fact, active linked summaries, episodes and
+insights. An edit or forget returns the IDs of summaries actually retired.
+Separately active facts, original history and memory blocks remain. Earlier
+inputs folded into a withdrawn summary may stop appearing in current recall.
+Other generated context can still need correction.
+
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
 result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip
@@ -2744,3 +2758,36 @@ if not is_already_ingested("email", "msg-123", h):
 ## Memory Blocks
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
+
+A correction or forget affecting shared evidence rebuilds an existing
+generated `working_context` in the same transaction. A fresh engine read sees
+the new snapshot. This can delay the edit while another refresh finishes.
+The renderer reads current tasks, facts and intents without calling a model.
+A background refresh and a note appended before compression use the same
+block lock. A staff member can still write a manual block.
+
+Genus puts the snapshot above freeform text on the next refresh. A marker
+separates the generated section from notes. A note saved before the first
+scheduled run leaves future refreshes enabled. The append tool and the
+compression hook keep up to 20 recent entries together. They skip duplicate
+lines and preserve the snapshot and any separately written list. The tool
+can request a smaller limit. A full block write still replaces the content.
+A write to a previously pruned working context reports an error.
+
+On upgrade, Genus replaces recognizable old tasks, facts and intents.
+It keeps ordinary notes after the last fact. Some older intent lists have
+no clear boundary between an intent and a note. Genus saves uncertain lines
+for review and continues refreshing the live block. With an enforced character
+limit, Genus keeps a complete snapshot if it fits. Otherwise it keeps any
+notes that fit together and tries again on the next refresh. It saves
+displaced notes in the same review log without truncating them.
+
+**Recover a note.** An authorized operator can find the affected block in
+the tenant's existing `memory_block_prune_log`. Match the tenant, block ID,
+`working_context` name and the reason `ambiguous_context_notes` or
+`context_notes_over_budget`. Inspect the matching row's `content_snapshot`
+in place. Check each line against current facts and standing instructions.
+Use `append_to_block` on that tenant's `working_context` to add only a
+verified note. Read the block again to check the new note and the current
+snapshot. Restoring an entire old block could bring back a withdrawn fact.
+The application logs only the reason and character count.

@@ -5284,6 +5284,18 @@ def append_to_block(
     """Append a timestamped line to a memory block, trimming oldest entries."""
     timestamp = datetime.now(UTC).strftime("%H:%M")
     line = f"[{timestamp}] {entry}"
+    if block_name == "working_context":
+        # Count only appends against the line limit. A raw tail slice could
+        # keep stale fact text while losing the generated section's header.
+        from robothor.memory.working_context import append_remembered_context
+
+        try:
+            return append_remembered_context(
+                " ".join(line.splitlines()), tenant_id, max_entries=max_entries
+            )
+        except Exception as exc:
+            logger.error("Working context append failed: %s", type(exc).__name__)
+            return False
     with get_connection() as conn:
         cur = conn.cursor()
         try:
