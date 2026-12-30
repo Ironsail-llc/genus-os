@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from robothor.memory.confirmed import is_operator_confirmed
+from robothor.memory.confirmed import is_retirement_protected
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -51,6 +51,6 @@ def lock_sources(
         if (source.get("entities") or []) != (entities or []):
             raise SourceChangedError
         if retiring and (
-            source.get("origin") != origin or is_operator_confirmed({"metadata": metadata})
+            source.get("origin") != origin or is_retirement_protected({"metadata": metadata})
         ):
             raise SourceChangedError

@@ -18,6 +18,7 @@ Usage (from daemon.py autodream loop):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -32,6 +33,7 @@ from robothor.memory.lifecycle import (
     active_tenant_ids,
     discover_cross_domain_insights,
     prune_low_quality_facts,
+    retry_failed_consolidation,
     run_intraday_consolidation,
     run_lifecycle_maintenance,
     store_insight,
@@ -89,6 +91,38 @@ def _is_quiet_hours() -> bool:
 
 _LOCK_KEY = "robothor:autodream:lock"
 _LAST_RUN_KEY = "robothor:autodream:last_run"
+_FAILED_GROUP_KEY = "robothor:autodream:failed_groups:"
+_FAILED_GROUP_TTL_SECONDS = 24 * 3600
+
+
+def _take_failed_group_hints(tenant_id: str) -> list[list[list[int | str]]]:
+    """Consume the one-use hint before any generation can begin."""
+    try:
+        from robothor.events.bus import _get_redis
+
+        r = _get_redis()
+        raw = r.getdel(_FAILED_GROUP_KEY + tenant_id) if r is not None else None
+        value = json.loads(raw) if raw else []
+        return value if isinstance(value, list) else []
+    except Exception:
+        logger.debug("Could not take failed consolidation hint")
+        return []
+
+
+def _remember_failed_group_hints(tenant_id: str, hints: list[list[list[int | str]]]) -> None:
+    """Retain only attempted failed groups until the next scheduled opportunity."""
+    if not hints:
+        return
+    try:
+        from robothor.events.bus import _get_redis
+
+        r = _get_redis()
+        if r is not None:
+            r.set(
+                _FAILED_GROUP_KEY + tenant_id, json.dumps(hints[:8]), ex=_FAILED_GROUP_TTL_SECONDS
+            )
+    except Exception:
+        logger.debug("Could not remember failed consolidation hint")
 
 
 def _validate_ts(ts: float) -> bool:
@@ -332,6 +366,35 @@ def _sum_into(total: dict[str, Any], part: Any) -> None:
             total[k] = total.get(k, 0) + v
 
 
+async def _run_light_maintenance(tid: str, results: dict[str, Any]) -> None:
+    """Consolidate, prune and save insights within the current tenant scope."""
+    # Step 1: Consolidate similar facts
+    hint = await asyncio.to_thread(_take_failed_group_hints, tid)
+    consol = await run_intraday_consolidation(threshold=3, tenant_id=tid)
+    if consol.get("skipped") and hint:
+        consol = await retry_failed_consolidation(hint, tenant_id=tid)
+    else:
+        failed = consol.get("failed_group_hints") or []
+        if failed:
+            await asyncio.to_thread(_remember_failed_group_hints, tid, failed)
+    results["facts_consolidated"] += consol.get("consolidation_groups", 0)
+    for key in ("consolidation_failures", "consolidation_deferred"):
+        results[key] += consol.get(key, 0)
+
+    # Step 2: Prune low-quality facts
+    pruned = await prune_low_quality_facts(tenant_id=tid)
+    results["facts_pruned"] += pruned.get("total_pruned", 0)
+
+    # Step 3: Discover cross-domain insights, and keep them
+    insights = await discover_cross_domain_insights(hours_back=72, tenant_id=tid)
+    results["insights_discovered"] += len(insights)
+    for insight in insights:
+        try:
+            await store_insight(insight, tenant_id=tid)
+        except Exception:  # noqa: BLE001 - one insight must not sink the pass
+            logger.warning("autoDream insight store failed")
+
+
 async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, Any]:
     """Run an autoDream memory consolidation pass.
 
@@ -365,15 +428,16 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
         "run_id": run_id,
         "mode": mode,
         "facts_consolidated": 0,
+        "consolidation_failures": 0,
+        "consolidation_deferred": 0,
+        "core_failures": 0,
         "facts_pruned": 0,
         "insights_discovered": 0,
         "importance_scores_updated": 0,
     }
 
     error_msg: str | None = None
-    # A tenant whose light pass failed. The pass carries on for the others, and
-    # the run is still recorded as failed, naming them.
-    tenant_errors: list[str] = []
+    status = "completed"
 
     try:
         # Every step reads and writes one tenant at a time, inside that
@@ -385,41 +449,28 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
             # Full lifecycle: importance scoring + decay + prune + consolidate + insights.
             # run_lifecycle_maintenance loops the tenants itself.
             maint_results = await run_lifecycle_maintenance()
+            if maint_results.get("skipped"):
+                # The outer run can still refresh working context. Its own
+                # scheduling lock and cooldown are independent of this lock.
+                status = "skipped"
+                error_msg = "Deep lifecycle skipped (lock held)"
             results["facts_consolidated"] = maint_results.get("consolidation_groups", 0)
+            for key in ("consolidation_failures", "consolidation_deferred", "core_failures"):
+                results[key] = maint_results.get(key, 0)
             results["facts_pruned"] = maint_results.get("facts_pruned", 0)
             results["insights_discovered"] = (maint_results.get("insights") or {}).get(
                 "discovered", 0
             )
             results["importance_scores_updated"] = maint_results.get("facts_scored", 0)
         else:
-            # Lightweight: consolidation + pruning + insights (no importance
-            # re-scoring). One tenant failing must not cost the tenants after
-            # it their pass: the order is fixed, so it would every time.
+            # Continue past a failed tenant so later tenants still get a turn.
             for tid in tenant_ids:
                 try:
                     with tenant_scope(tid):
-                        # Step 1: Consolidate similar facts
-                        consol = await run_intraday_consolidation(threshold=3, tenant_id=tid)
-                        if not consol.get("skipped"):
-                            results["facts_consolidated"] += consol.get("consolidation_groups", 0)
-
-                        # Step 2: Prune low-quality facts
-                        pruned = await prune_low_quality_facts(tenant_id=tid)
-                        results["facts_pruned"] += pruned.get("total_pruned", 0)
-
-                        # Step 3: Discover cross-domain insights, and keep them
-                        insights = await discover_cross_domain_insights(
-                            hours_back=72, tenant_id=tid
-                        )
-                        results["insights_discovered"] += len(insights)
-                        for insight in insights:
-                            try:
-                                await store_insight(insight, tenant_id=tid)
-                            except Exception as e:  # noqa: BLE001 - one insight must not sink the pass
-                                logger.warning("autoDream insight store failed for %s: %s", tid, e)
-                except Exception as e:  # noqa: BLE001 - one tenant must not sink the rest
-                    logger.warning("autoDream light pass failed for tenant %s: %s", tid, e)
-                    tenant_errors.append(f"{tid}: {e}")
+                        await _run_light_maintenance(tid, results)
+                except Exception:
+                    results["core_failures"] += 1
+                    logger.warning("autoDream light pass failed for a tenant")
 
         # Near-duplicate collapse. Runs here rather than on its own timer so it
         # inherits autoDream's Redis lock, cooldown and quiet hours — a second
@@ -479,12 +530,21 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
                 except Exception as e:  # noqa: BLE001 — best-effort hygiene
                     logger.warning("autoDream preference extraction failed for %s: %s", tid, e)
 
-    except Exception as e:
-        error_msg = str(e)
-        logger.exception("autoDream failed (mode=%s): %s", mode, e)
+    except Exception:
+        status = "failed"
+        error_msg = "Memory maintenance failed"
+        logger.error("autoDream failed (mode=%s, run_id=%s)", mode, run_id)
 
-    if tenant_errors and error_msg is None:
-        error_msg = "light pass failed for " + "; ".join(tenant_errors)
+    # The event and history can be read outside the originating scope.
+    # Keep per-step counts internal and never copy an exception or tenant ID.
+    if error_msg is None and (results["consolidation_failures"] or results["core_failures"]):
+        status = "partial"
+        error_msg = (
+            "Memory consolidation incomplete"
+            if results["consolidation_failures"]
+            else "Memory maintenance incomplete"
+        )
+    results["status"] = status
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     results["duration_ms"] = elapsed_ms
@@ -503,13 +563,13 @@ async def run_autodream(mode: str = "idle", tenant_id: str = "") -> dict[str, An
                 "facts_consolidated": results["facts_consolidated"],
                 "facts_pruned": results["facts_pruned"],
                 "insights_discovered": results["insights_discovered"],
+                "status": status,
                 "error": error_msg,
             },
         )
     finally:
         release_lock(run_id)
 
-    status = "completed" if error_msg is None else "failed"
     logger.info(
         "autoDream %s (mode=%s, %dms): consolidated=%d, pruned=%d, insights=%d",
         status,

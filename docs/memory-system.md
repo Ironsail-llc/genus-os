@@ -1188,7 +1188,11 @@ Before saving, Genus locks the original facts in ID order and checks that they s
 
 A successful save records the exact source IDs, copies their graph evidence, retires the originals and updates the affected relationships in one database transaction. If a write fails, none of those changes commit.
 
-If the local model reports `done_reason: length`, consolidation discards the incomplete summary and leaves the original facts active. This applies even if the last sentence looks complete. A response without a stop reason is handled as before. If generating the summary raises an exception, both daytime and nightly maintenance skip that group and keep the original facts active. Neither treats the first fact as a summary of the others.
+If the local model reports `done_reason: length`, consolidation discards the incomplete summary and leaves the original facts active. This applies even if the last sentence looks complete. A response without a stop reason is handled as before. If generating the summary raises an exception, both daytime and nightly maintenance skip that group and keep the original facts active. Neither treats the first fact as a summary of the others. Only examined facts without a group are marked processed. A fact edited while maintenance is working stays pending, and a later change to its text or category requeues it.
+
+When a daytime pass cannot generate or save a summary, it keeps a Redis hint for up to eight attempted groups. The hint contains source IDs and fingerprints. At the next daytime pass after cooldown, normal discovery runs if three or more eligible facts are pending. Below that threshold, the worker tries each hinted group once. Reading a fact or marking it examined overnight does not cancel a retry. A change to the evidence, retirement or a replacement limit does. The worker consumes the hint once. Another failure below the threshold waits for ordinary discovery. The hint expires after 24 hours and is lost if Redis is reset. Failure to publish a summary leaves the originals available.
+
+Maintenance reports successful publications in `consolidation_groups`. A change in evidence or an existing matching fact counts as `consolidation_deferred`. Generation and publication failures count as `consolidation_failures`. The worker continues with later groups and marks the run `partial` when some work failed. A held lifecycle lock yields `skipped`. If the entire run raises, the result is `failed`.
 
 ```python
 from robothor.memory.lifecycle import find_consolidation_candidates, consolidate_facts
