@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import httpx
@@ -79,6 +80,7 @@ def test_only_human_administrators_reach_any_route(request, fixture, provider, m
     monkeypatch.setattr(_engine_client, "_shared_client", connect)
     for path in ("", "/entry-1", "/entry-1/history"):
         assert client.get(URL + path).status_code == 403
+    assert client.post(URL + "/search-preview", json={"query": "Hours"}).status_code == 403
     for method, path, _, payload in WRITES:
         assert client.request(method, URL + path, json=payload).status_code == 403
     connect.assert_not_called()
@@ -123,6 +125,56 @@ def test_list_passes_optional_consumer_agents_through_engine_and_bridge(
     response = controls_client_as_admin.get(URL)
     assert response.status_code == 200
     assert response.json()["consumer_agents"] == ["agent-one"]
+
+
+def test_preview_is_unavailable_for_a_plugin_even_if_it_claims_the_panel(
+    engine, provider, controls_client_as_admin
+):
+    engine()
+    provider.side_effect = None
+    provider.return_value = {"status": 200, "body": {"items": [], "built_in_recall": True}}
+    client = controls_client_as_admin
+    listing = client.get(URL)
+    assert listing.status_code == 200
+    assert "built_in_recall" not in listing.json()
+    provider.reset_mock()
+    response = client.post(URL + "/search-preview", json={"query": "Hours"})
+    assert response.status_code == 503
+    provider.assert_not_called()
+
+
+def test_preview_forwards_only_the_search_terms_to_the_builtin_reader(
+    engine, controls_client_as_other_tenant_owner, monkeypatch
+):
+    from robothor.knowledge import team
+
+    engine("acme-corp")
+    client = controls_client_as_other_tenant_owner
+    monkeypatch.setattr(services, "_services", lambda: {"team_knowledge_v1": team.team_knowledge})
+    monkeypatch.setattr(team, "get_connection", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(team, "_read", Mock(return_value={"status": 200, "body": {"items": []}}))
+    result = {"match": None, "suggestions": [], "related_only": False}
+    preview = Mock(return_value={"status": 200, "body": result})
+    monkeypatch.setattr(team, "preview_search", preview)
+    listing = client.get(URL)
+    assert listing.status_code == 200 and listing.json()["built_in_recall"] is True
+    response = client.post(URL + "/search-preview", json={"query": "  Opening hours  "})
+    assert response.status_code == 200 and response.json() == result
+    assert "no-store" in response.headers["cache-control"]
+    preview.assert_called_once_with(tenant_id="acme-corp", params={"query": "Opening hours"})
+
+
+@pytest.mark.parametrize(
+    "body", [{"query": " "}, {"query": "x" * 201}, {"query": "y", "draft": "z"}]
+)
+def test_invalid_search_terms_stay_in_the_bridge(body, controls_client_as_admin, monkeypatch):
+    from routers import team_knowledge
+
+    forward = Mock(side_effect=AssertionError("the request should fail validation"))
+    monkeypatch.setattr(team_knowledge, "engine_request", forward)
+    response = controls_client_as_admin.post(URL + "/search-preview", json=body)
+    assert response.status_code == 422
+    forward.assert_not_called()
 
 
 @pytest.mark.parametrize(("method", "path", "action", "payload"), WRITES)

@@ -98,9 +98,9 @@ function KnowledgeSearchPreview() {
         "Full saved article exceeds the current search result budget, so the agent skips it."}</p>
     </div>}
     {result?.related_only && <div role="status" className="space-y-1 text-xs">
-      <p>Related suggestions only. This check shows up to three related articles. Agents see these in document search. Check whether each answers the question before relying on it.</p>
+      <p>Related suggestions only. This check shows up to three related articles. A search for one result is stricter and may skip weak or close matches. Check whether each article answers your question.</p>
       {new Set(result.suggestions.map((item) => item.title.trim().toLowerCase())).size < result.suggestions.length &&
-        <p>Several articles share a title. An agent asking for one result may receive none when titles repeat. Give them distinct titles and check again.</p>}
+        <p>An agent asking for one result may receive none when titles repeat. Give these articles distinct titles and check again.</p>}
       {result.suggestions.map((item, index) => <p key={`${item.title}:${item.version}:${index}`} className="[overflow-wrap:anywhere]">
         {item.title} · Version {item.version} · {item.fits ? "fits" : "over budget"}
       </p>)}

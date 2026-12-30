@@ -143,6 +143,8 @@ describe("Knowledge", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
     expect(await within(panel).findByText(/Related guide.*Version 4/)).toBeInTheDocument();
     expect(within(panel).getByText(/related suggestions only/i)).toBeInTheDocument();
+    expect(panel.textContent).toMatch(/one result.*stricter/i);
+    expect(panel.textContent).toMatch(/weak|close matches/i);
   });
 
   it("discards replies for earlier terms without changing the unsaved document", async () => {

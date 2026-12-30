@@ -240,6 +240,7 @@ ROUTE_CLASSES: dict[tuple[str, str], str] = {
     ("GET", "/api/knowledge/{entry_id}"): T,
     ("GET", "/api/knowledge/{entry_id}/history"): T,
     ("POST", "/api/knowledge"): T,
+    ("POST", "/api/knowledge/search-preview"): T,
     ("PUT", "/api/knowledge/{entry_id}"): T,
     ("DELETE", "/api/knowledge/{entry_id}"): T,
     ("POST", "/api/knowledge/{entry_id}/restore"): T,

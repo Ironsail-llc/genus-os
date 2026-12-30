@@ -73,6 +73,7 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("GET", "/api/knowledge/{entry_id}"),
         ("GET", "/api/knowledge/{entry_id}/history"),
         ("POST", "/api/knowledge"),
+        ("POST", "/api/knowledge/search-preview"),
         ("PUT", "/api/knowledge/{entry_id}"),
         ("DELETE", "/api/knowledge/{entry_id}"),
         ("POST", "/api/knowledge/{entry_id}/restore"),
