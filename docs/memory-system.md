@@ -1001,7 +1001,11 @@ the Helm) is never superseded: the new fact is stored superseded by it and the
 result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip
 confirmed facts too. `update_fact` re-embeds a changed text, sets
 `metadata.embedding_stale` if the embedding fails, and merges `metadata` rather
-than replacing it.
+than replacing it. The writer reads only active facts. If the fact is retired
+or its text or category changes between the read and the write, even a
+metadata-only update returns `concurrent_change`. Read the current fact before
+deciding whether the edit still applies. A new score alone leaves the update
+eligible and a metadata-only edit retains that score.
 
 ```python
 from robothor.memory.conflicts import resolve_and_store

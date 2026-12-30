@@ -848,7 +848,7 @@ async def update_fact(
 ) -> dict[str, Any]:
     """Update a `memory_facts` row with Rip 7 external-drift detection.
 
-    Reads the current row, recomputes the canonical content_hash from
+    Reads the active row, recomputes the canonical content_hash from
     the stored fields, and compares it to the persisted hash. If the
     two disagree, another writer has touched the row out of band — we
     snapshot the stored state into `memory_facts_audit` and (in
@@ -858,6 +858,7 @@ async def update_fact(
 
         {"ok": True, "fact_id": int}
         {"error": "not_found", "fact_id": int}
+        {"error": "concurrent_change", "fact_id": int}
         {"error": "drift_refused", "fact_id": int, "audit_snapshot_id": int|None}
 
     The drift check is fully bypassed when Rip 7 is off (default).
@@ -867,6 +868,10 @@ async def update_fact(
     retries), so a slow provider delays the write and widens the unlocked gap
     after the drift check. A caller that needs a bound sets its own, as the
     bridge's edit route does.
+
+    The write requires an active row with the same text and category. This
+    also applies to a metadata-only update so a delayed note cannot restore
+    an old statement under the priority assigned to a newer one.
     """
     resolved_tenant = tenant_id or DEFAULT_TENANT
 
@@ -877,7 +882,7 @@ async def update_fact(
             SELECT fact_text, tenant_id, category, person_id, content_hash,
                    scope_kind, scope_id
               FROM memory_facts
-             WHERE id = %s AND tenant_id = %s
+             WHERE id = %s AND tenant_id = %s AND is_active
             """,
             (fact_id, resolved_tenant),
         )
@@ -987,7 +992,9 @@ async def update_fact(
                        ELSE consolidated_at
                    END,
                    updated_at = NOW()
-             WHERE id = %s AND tenant_id = %s
+             WHERE id = %s AND tenant_id = %s AND is_active
+               AND fact_text IS NOT DISTINCT FROM %s
+               AND category IS NOT DISTINCT FROM %s
             """,
             (
                 fact_text,
@@ -1000,8 +1007,12 @@ async def update_fact(
                 category,
                 fact_id,
                 resolved_tenant,
+                current_text,
+                current_category,
             ),
         )
+        if cur.rowcount == 0:
+            return {"error": "concurrent_change", "fact_id": fact_id}
 
     return {"ok": True, "fact_id": fact_id}
 

@@ -2149,3 +2149,49 @@ async def test_corrected_priority_follows_the_words(
     ):
         selected = lifecycle._select_unscored_facts(cur, TENANT)
     assert any(item["id"] == source for item in selected) == (marked and corrected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["text", "category", "retired", "score"])
+async def test_a_delayed_note_cannot_restore_a_statement_with_another_priority(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from robothor.memory import facts
+
+    original = "Ship the sample on Monday."
+    source = _seed(world, original, origin="user_stated")
+    later = "Ship the sample on Friday." if change == "text" else original
+    category = "event" if change == "category" else "project"
+    active = change != "retired"
+    connection = facts.get_connection
+    read = False
+
+    @contextmanager
+    def interleave() -> Iterator[Any]:
+        nonlocal read
+        with connection() as conn:
+            yield conn
+        if not read:
+            read = True
+            # A second writer commits between the initial read and the note.
+            world.db.q(
+                "UPDATE memory_facts SET fact_text = %s, category = %s, is_active = %s, "
+                "importance_score = 0.9, metadata = jsonb_build_object('importance_scored_at', now()) "
+                "WHERE id = %s",
+                (later, category, active, source),
+            )
+
+    monkeypatch.setattr(facts, "get_connection", interleave)
+    result = await facts.update_fact(
+        source, tenant_id=TENANT, fact_text=original, metadata={"note": "reviewed"}
+    )
+    assert read
+    assert world.db.q(
+        "SELECT fact_text, category, is_active, metadata ? 'importance_scored_at', "
+        "importance_score > 0.89, metadata ? 'note' FROM memory_facts WHERE id = %s",
+        (source,),
+    ) == [(later, category, active, True, True, change == "score")]
+    if change == "score":
+        assert result == {"ok": True, "fact_id": source}
+    else:
+        assert result == {"error": "concurrent_change", "fact_id": source}
