@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from psycopg2.extras import RealDictCursor
 
@@ -21,10 +21,10 @@ _BATCH_SIZE = 2
 _after: dict[str, uuid.UUID] = {}
 
 
-def _pending(tenant_id: str) -> list[dict]:
+def _pending(tenant_id: str) -> list[dict[str, Any]]:
     """Take a bounded snapshot without retaining a connection during embedding."""
     after = _after.get(tenant_id)
-    rows: list[dict] = []
+    rows: list[dict[str, Any]] = []
     with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         ranges = (
@@ -51,7 +51,7 @@ def _pending(tenant_id: str) -> list[dict]:
     return rows
 
 
-def _save(tenant_id: str, row: dict, literal: str) -> bool:
+def _save(tenant_id: str, row: dict[str, Any], literal: str) -> bool:
     with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -62,7 +62,7 @@ def _save(tenant_id: str, row: dict, literal: str) -> bool:
             "AND EXISTS (SELECT 1 FROM crm_tenants t WHERE t.id = k.tenant_id AND t.active)",
             (literal, tenant_id, row["id"], row["version"], row["title"], row["body"]),
         )
-        return cur.rowcount == 1
+        return bool(cur.rowcount == 1)
 
 
 async def repair_missing_team_vectors(tenant_id: str) -> int:
@@ -79,7 +79,9 @@ async def repair_missing_team_vectors(tenant_id: str) -> int:
         try:
             vector = await asyncio.to_thread(_embed_text, f"{row['title']}\n\n{row['body']}")
             literal = _embedding_literal(vector)
-            if literal and await asyncio.to_thread(_save, tenant_id, row, literal):
+            if literal is None:
+                continue
+            if await asyncio.to_thread(_save, tenant_id, row, literal):
                 repaired += 1
         except Exception as exc:  # noqa: BLE001 -- other rows still get a chance
             logger.warning("Knowledge vector repair failed (%s)", type(exc).__name__)
