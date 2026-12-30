@@ -1159,6 +1159,47 @@ describe("Memory revision decisions", () => {
     });
   });
 
+  it.each(["connection lost", "unreadable reply"])(
+    "unlocks a draft after %s and retries only with the original revision",
+    async (failure) => {
+      const attempts: Record<string, unknown>[] = [];
+      fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return reply(200, PAGE_ONE);
+        attempts.push(JSON.parse(String(init.body)));
+        if (attempts.length > 1) return reply(412, { detail: "Review the saved fact first" });
+        if (failure === "connection lost") throw new TypeError("Disconnected");
+        return { ok: true, status: 200, json: async () => JSON.parse("{") } as Response;
+      });
+      render(<MemoryView role="owner" />);
+      fireEvent.click(await screen.findByTestId("memory-edit-4711"));
+      fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+        target: { value: "Alice prefers green tea" },
+      });
+      fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+        target: { value: "Confirmed current choice" },
+      });
+      const save = screen.getByTestId("memory-edit-save-4711");
+      fireEvent.click(save);
+      await screen.findByTestId("memory-error-4711");
+      expect(save).toBeEnabled();
+      expect(screen.getByTestId("memory-edit-cancel-4711")).toBeEnabled();
+      for (const field of ["text", "entities", "reason"]) {
+        expect(screen.getByTestId(`memory-edit-${field}-4711`)).not.toHaveAttribute("readonly");
+      }
+      expect(screen.getByTestId("memory-edit-text-4711")).toHaveValue("Alice prefers green tea");
+      expect(screen.getByTestId("memory-edit-reason-4711")).toHaveValue("Confirmed current choice");
+      expect(attempts).toHaveLength(1);
+
+      fireEvent.click(save);
+      await screen.findByText("Review the saved fact first");
+      expect(attempts[0].read_stamp).toBe(OLD);
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(save).toBeDisabled();
+      expect(screen.getByTestId("memory-edit-cancel-4711")).toBeEnabled();
+      expect(screen.getByTestId("memory-edit-text-4711")).toHaveValue("Alice prefers green tea");
+    }
+  );
+
   it("uses the previewed stamp for Forget and retains the reason across a 412", async () => {
     let current = fact({ id: 4711 });
     const sent: Record<string, unknown>[] = [];

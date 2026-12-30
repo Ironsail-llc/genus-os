@@ -19,6 +19,7 @@ function json(route: Route, body: unknown, status = 200) {
 }
 
 const ACTIVE_FACT = {
+  read_stamp: "a".repeat(64),
   id: 4711,
   fact_text: "Alice prefers tea",
   entities: ["Alice"],
@@ -33,6 +34,7 @@ const ACTIVE_FACT = {
 
 const OTHER_FACT = {
   ...ACTIVE_FACT,
+  read_stamp: "b".repeat(64),
   id: 4710,
   fact_text: "Bob works at Example Corp",
   entities: ["Bob", "Example Corp"],
@@ -40,6 +42,7 @@ const OTHER_FACT = {
 
 const EDITED_FACT = {
   ...ACTIVE_FACT,
+  read_stamp: "c".repeat(64),
   fact_text: "Alice prefers green tea",
   entities: ["Alice", "Tea"],
   operator_confirmed: { at: "2099-01-01T11:00:00+00:00", by: "operator:alice" },
@@ -102,7 +105,7 @@ async function setupMocks(page: Page): Promise<Recorded> {
       body: (route.request().postDataJSON() ?? {}) as Record<string, unknown>,
     });
     return json(route, {
-      fact: { ...ACTIVE_FACT, is_active: false, valid_to: "2099-01-01T10:00:00+00:00" },
+      fact: { ...ACTIVE_FACT, read_stamp: "e".repeat(64), is_active: false, valid_to: "2099-01-01T10:00:00+00:00" },
       forgotten: true,
     });
   });
@@ -120,7 +123,7 @@ async function setupMocks(page: Page): Promise<Recorded> {
     json(route, {
       facts: [
         recorded.forgets.length
-          ? { ...ACTIVE_FACT, is_active: false, valid_to: "2099-01-01T10:00:00+00:00" }
+          ? { ...ACTIVE_FACT, read_stamp: "e".repeat(64), is_active: false, valid_to: "2099-01-01T10:00:00+00:00" }
           : ACTIVE_FACT,
         OTHER_FACT,
       ],
@@ -166,7 +169,10 @@ test.describe("Observe › Memory", () => {
     await expect(page.locator('[data-testid="memory-inactive-4710"]')).toHaveCount(0);
 
     expect(recorded.forgets).toHaveLength(1);
-    expect(recorded.forgets[0].body).toEqual({ reason: "she asked for this to be dropped" });
+    expect(recorded.forgets[0].body).toEqual({
+      reason: "she asked for this to be dropped",
+      read_stamp: ACTIVE_FACT.read_stamp,
+    });
   });
 
   test("keeps the whole forget flow usable on a 390 px screen", async ({ page }) => {
@@ -225,6 +231,54 @@ test.describe("Observe › Memory", () => {
       fact_text: "Alice prefers green tea",
       entities: ["Alice", "Tea"],
       reason: "the extraction dropped a word",
+      read_stamp: ACTIVE_FACT.read_stamp,
+    });
+  });
+
+  test("requires review of a newer fact before retrying a saved draft", async ({ page }) => {
+    const recorded = await setupMocks(page);
+    const newer = { ...ACTIVE_FACT, fact_text: "Alice prefers herbal tea", read_stamp: "d".repeat(64) };
+    await page.route(/\/api\/bridge\/api\/memory\/facts\?/, (route) =>
+      json(route, { facts: [recorded.edits.length ? newer : ACTIVE_FACT], next_cursor: null })
+    );
+    await page.route(/\/api\/bridge\/api\/memory\/facts\/4711$/, (route) => {
+      recorded.edits.push({
+        url: route.request().url(),
+        method: route.request().method(),
+        body: route.request().postDataJSON(),
+      });
+      if (recorded.edits.length === 1) {
+        return json(route, { detail: "This fact changed after you read it." }, 412);
+      }
+      return json(route, { fact: EDITED_FACT, snapshot_id: 10, withdrawn_summary_ids: [] });
+    });
+    await page.goto(MEMORY_URL, { waitUntil: "networkidle" });
+    await page.getByTestId("memory-edit-4711").click();
+    const text = page.getByTestId("memory-edit-text-4711");
+    const reason = page.getByTestId("memory-edit-reason-4711");
+    const save = page.getByTestId("memory-edit-save-4711");
+    await text.fill(EDITED_FACT.fact_text);
+    await page.getByTestId("memory-edit-entities-4711").fill("Alice, Tea");
+    await reason.fill("Confirmed the current preference");
+    await save.click();
+    await expect(page.getByTestId("memory-error-4711")).toContainText("changed after you read");
+    await expect(save).toBeDisabled();
+    await page.getByTestId("memory-refresh").click();
+    await expect(page.getByTestId("memory-editor-4711")).toContainText(newer.fact_text);
+    await expect(text).toHaveValue(EDITED_FACT.fact_text);
+    await expect(reason).toHaveValue("Confirmed the current preference");
+    await expect(save).toBeDisabled();
+    await page.getByRole("button", { name: "Review current fact" }).click();
+    await save.click();
+    await expect(page.getByTestId("memory-confirmed-4711")).toBeVisible();
+    await expect(page.getByTestId("memory-editor-4711")).toHaveCount(0);
+    expect(recorded.edits.map((edit) => edit.body.read_stamp)).toEqual([
+      ACTIVE_FACT.read_stamp,
+      newer.read_stamp,
+    ]);
+    expect(recorded.edits[1].body).toEqual({
+      ...recorded.edits[0].body,
+      read_stamp: newer.read_stamp,
     });
   });
 
