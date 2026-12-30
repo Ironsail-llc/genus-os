@@ -2064,8 +2064,8 @@ same way. What people see and may do in a workspace is
 
 | Tool | Does | Needs |
 |---|---|---|
-| `room_create` | `kind` report or agent, `title`, `instructions`, optional `agent_id` (default: the main agent), `schedule`, `tz`, `default_grain`, `share_with` | a staff role (not viewer) |
-| `room_update` | `room_id`, `expected_rev`, `changes` (`title`, `instructions`, `schedule_text`, `tz`, `default_grain`, `paused`, `notify_default`) | assigned, or owner/admin |
+| `room_create` | `kind` report, agent, or review, `title`, `instructions`, optional `agent_id` (default: the main agent), `schedule`, `tz`, `default_grain`, `review_schema`, `default_action_expiry_seconds`, `share_with` | a staff role (not viewer) |
+| `room_update` | `room_id`, `expected_rev`, `changes` (`title`, `instructions`, `schedule_text`, `tz`, `default_grain`, `paused`, `notify_default`, `review_schema`, `default_action_expiry_seconds`) | assigned, or owner/admin |
 | `room_list` | `scope` `mine` (default) or `all` | `all`: owner/admin |
 | `room_read` | `room_id`, `editions` (3), `messages` (10) | any access |
 | `room_share` / `room_unshare` | `room_id`, `user` (id or email), `assigned`. Re-sharing a member keeps their role unless `assigned` is given; `assigned: false` and unshare never touch the run-as user or the last assigned member | assigned, or owner/admin |
@@ -2077,7 +2077,11 @@ same way. What people see and may do in a workspace is
 | `room_task_accept` | `room_id`, `task_id`; the task becomes the caller's (`crm_tasks.assignee_id`). Someone else's is refused, naming who has it; a task workspace's own task is never taken from inside it | shared or more, not archived |
 | `room_task_dismiss` | `room_id`, `task_id`; a suggested task only, which then never returns | shared or more, not archived |
 | `room_open_task` | `task_id`; the task's own workspace, made on first open | a staff role (not viewer) to create one |
-| `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
+| `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in), optional `expires_seconds` (300–604800, default 86400); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
+| `room_review_list_items` | `room_id` (optional when inside the workspace), `filters`, `sort`, `search`, `limit`; read-only list of items in a review list workspace | any access |
+| `room_review_get_item` | `room_id`, `item_id`; read-only detail of one review item, its evidence, AI suggestions, draft, and human decision history | any access |
+| `room_review_upsert_item` | `room_id`, `external_key`, `title`, `status`, `fields`, `suggested_fields`, `sections`, `crm_person_id`, `operation_action_id`; preserves human-confirmed editable fields and cancels superseded actions; never decides | post access or plugin/workflow call |
+| `room_review_set_view` | `room_id`, `filters`, `sort`, `search`, `select_item_id`, `label`; display-only filter/sort/highlight for the user's open review pane when asked in chat; never alters buttons or records a decision | the person's own interactive turn with read access |
 
 - **Who is asking.** Always the human on the run, from the tool context
   (`user_id`, `user_role`), never the agent. An unverified identity is refused
