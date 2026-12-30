@@ -163,18 +163,19 @@ def invalidate_fact_evidence(
         "OR (metadata->'draft_input_ids') ?| %s::text[])",
         (tenant_id, evidence, [str(fid) for fid in evidence]),
     )
-    from robothor.memory.preferences import withdraw_preferences
-
-    # Tags affect derived summaries. The original words used by the
-    # preference scan still stand when only their indexing tags changed.
-    withdraw_preferences(cur, tenant_id=tenant_id, fact_ids=summaries if tags_only else evidence)
     cur.execute(
         "SELECT 1 FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s) "
         "AND scope_kind = 'shared' AND scope_id IS NULL LIMIT 1",
         (tenant_id, evidence),
     )
     if cur.fetchone():
+        from robothor.memory.preferences import withdraw_preferences
         from robothor.memory.working_context import refresh_after_fact_change
 
+        # Both projections are shared. Tags can invalidate a summary but
+        # leave the original preference source unchanged.
+        withdraw_preferences(
+            cur, tenant_id=tenant_id, fact_ids=summaries if tags_only else evidence
+        )
         refresh_after_fact_change(conn, tenant_id)
     return retired
