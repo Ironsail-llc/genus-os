@@ -142,3 +142,30 @@ def test_deep_document_search_reports_an_unavailable_collection(monkeypatch):
         tenant_id="example",
     )
     assert preload and "unavailable" in preload.lower()
+
+
+@pytest.mark.parametrize("source", ["other", False, [], 0])
+async def test_unknown_document_source_is_not_a_successful_empty_search(
+    search, monkeypatch, source
+):
+    facts = AsyncMock(side_effect=AssertionError("unexpected recall on invalid input"))
+    monkeypatch.setattr("robothor.memory.facts.search_facts", facts)
+    result = await memory._search_memory({"source": source, "query": "Filing rules"}, CONTEXT)
+    assert result["results"] == [] and "source" in result["error"].lower()
+    assert "team_knowledge" in result["error"]
+    deep = rlm_tool._make_search_memory_fn(tenant_id="example")
+    assert json.loads(deep("Filing rules", source=source)) == result
+    search.assert_not_called()
+    facts.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", ["", "  "])
+def test_blank_source_means_ordinary_recall(search, monkeypatch, source):
+    facts = AsyncMock(return_value=[{"id": 4, "fact_text": "Read the appendix."}])
+    monkeypatch.setattr("robothor.memory.facts.search_facts", facts)
+    search.return_value = []
+    read = rlm_tool._make_search_memory_fn(tenant_id="example")
+    result = json.loads(read("Filing rules", source=source))
+    assert result[0]["fact"] == "Read the appendix."
+    facts.assert_awaited_once()
+    assert search.call_args.kwargs["purpose"] == "guidance"
