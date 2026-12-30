@@ -2246,7 +2246,7 @@ async def _drive_approvals_and_sweep(workflow_engine: WorkflowEngine | None) -> 
     """
     if workflow_engine is not None:
         try:
-            await workflow_engine.drive_approvals()
+            workflow_engine.start_approval_driver()
         except Exception as e:  # noqa: BLE001 — never take the loop down
             logger.warning("Watchdog: approval driver failed: %s", e)
 

@@ -614,6 +614,7 @@ class WorkflowEngine:
         self.runner: AgentRunner = runner
         #: The definitions in force: what the next run of each workflow uses.
         self._workflows: dict[str, WorkflowDef] = {}
+        self._approval_driver: asyncio.Task[dict[str, int]] | None = None
         #: What an admin set: which workflows are paused, and their schedules.
         self.edits = WorkflowEdits(config.workspace)
         #: What an admin wrote in place of a shipped file.
@@ -2112,7 +2113,7 @@ class WorkflowEngine:
             )
             return None
 
-        from robothor.engine.approvals import begin_continuation, release_continuation
+        from robothor.engine.approvals import begin_continuation
 
         pickup = asyncio.create_task(
             asyncio.to_thread(self._claim_decided_run, run, resume_step_id)
@@ -2128,22 +2129,31 @@ class WorkflowEngine:
                     return None
             except Exception as e:
                 logger.warning("Could not admit decided workflow %s: %s", run_id, type(e).__name__)
+                await self._return_pickup(run, resume_step_id)
                 return None
             return await self._continue_approval(run, resume_step_id, wf)
         except asyncio.CancelledError:
             # A thread can commit after its awaiter is cancelled. Settle that
             # claim before trying to return it. A later wait has a different
             # gate or status and cannot be overwritten by this worker.
-            try:
-                if await asyncio.shield(pickup) == "claimed" and await asyncio.to_thread(
-                    release_continuation, run, resume_step_id
-                ):
-                    logger.warning(
-                        "Approval pickup interrupted for %s. Check workflow pending.", run_id
-                    )
-            except Exception as e:
-                logger.warning("Approval release unverified for %s: %s", run_id, type(e).__name__)
+            with contextlib.suppress(Exception):
+                await asyncio.shield(pickup)
+            await self._return_pickup(run, resume_step_id)
             raise
+
+    @staticmethod
+    async def _return_pickup(run: WorkflowRun, step_id: str) -> None:
+        from robothor.engine.approvals import release_continuation
+
+        if run.approval_claimed_at is None:
+            return
+        try:
+            if await asyncio.to_thread(release_continuation, run, step_id):
+                logger.warning(
+                    "Approval pickup interrupted for %s. Check workflow pending.", run.id
+                )
+        except Exception as e:
+            logger.warning("Approval release unverified for %s: %s", run.id, type(e).__name__)
 
     async def _continue_approval(
         self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
@@ -2316,8 +2326,8 @@ class WorkflowEngine:
             )
             token = cur.fetchone()
             if token:
-                conn.commit()
                 run.approval_claimed_at = token[0]
+                conn.commit()
                 return "claimed"
             cur.execute(
                 """SELECT r.status, r.context, a.status
@@ -2431,6 +2441,15 @@ class WorkflowEngine:
             f"→ {step.on_timeout}."
         )
         return "\n".join(lines)
+
+    def start_approval_driver(self) -> None:
+        """Keep one tracked driver off the watchdog heartbeat path."""
+        from robothor.engine.task_registry import get_task_registry
+
+        if self._approval_driver is None or self._approval_driver.done():
+            self._approval_driver = get_task_registry().spawn(
+                self.drive_approvals(), name="workflow-approval-driver"
+            )
 
     async def drive_approvals(self) -> dict[str, int]:
         """One sweep: expire what ran out of time, resume what was decided.
