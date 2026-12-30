@@ -251,7 +251,7 @@ async def test_extraction_drops_model_result_when_source_changes_before_publicat
         "confidence": 0.9,
         "importance_score": 0.8,
     }
-    read_cur = Cursor([[candidate]])
+    read_cur = Cursor([None, [candidate]])
     publish_cur = Cursor([[]])  # Source was edited or forgotten while the model ran.
     cursors = iter((read_cur, publish_cur))
 
@@ -293,7 +293,7 @@ async def test_extraction_reloads_locked_block_and_preserves_staff_entry(monkeyp
         "entities": [],
         "origin": "user",
     }
-    read_cur = Cursor([[candidate]])
+    read_cur = Cursor([None, [candidate]])
     stable_row = tuple(
         candidate[key]
         for key in (
@@ -385,7 +385,7 @@ async def test_drift_does_not_restore_preference_removed_while_search_ran(monkey
 @pytest.mark.asyncio
 async def test_extraction_publishes_off_the_event_loop(monkeypatch):
     candidate = {"id": 7, "fact_text": "Alice prefers tea", "importance_score": 0.8}
-    cur = Cursor([[candidate]])
+    cur = Cursor([None, [candidate]])
 
     @contextmanager
     def connection():

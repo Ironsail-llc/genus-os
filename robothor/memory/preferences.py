@@ -303,6 +303,18 @@ async def extract_preferences_from_facts(
 
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Save inference on evidence we have already used. A correction
+        # withdraws its citation, making an edited fact eligible again.
+        # Publication still rechecks both the facts and the locked block.
+        cur.execute(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id = %s "
+            "AND block_name = %s AND pruned_at IS NULL",
+            (tid, _PREFERENCE_BLOCK),
+        )
+        block = cur.fetchone()
+        payload = _preference_payload(block["content"]) if block else None
+        prefs = payload["preferences"] if payload else []
+        credited = {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
         cur.execute(
             """
             SELECT id, fact_text, category, confidence, importance_score,
@@ -311,6 +323,9 @@ async def extract_preferences_from_facts(
             WHERE is_active = TRUE
               AND tenant_id = %s
               AND scope_kind = 'shared'  -- derived for every reader: shared facts only (memory/visibility.py)
+              AND scope_id IS NULL AND superseded_by IS NULL
+              AND (valid_from IS NULL OR valid_from <= NOW())
+              AND (valid_to IS NULL OR valid_to > NOW())
               AND created_at >= %s
               AND (category IN ('preference', 'opinion', 'decision', 'personal')
                    OR metadata->>'type' IN ('preference', 'choice'))
@@ -323,10 +338,10 @@ async def extract_preferences_from_facts(
               AND fact_text NOT ILIKE '%%in the image%%'
               AND fact_text NOT ILIKE '%%the woman %%'
               AND fact_text NOT ILIKE '%%the man %%'
-            ORDER BY importance_score DESC, created_at DESC
+            ORDER BY (id = ANY(%s::bigint[])), importance_score DESC, created_at DESC, id
             LIMIT 80
             """,
-            (tid, cutoff),
+            (tid, cutoff, sorted(credited)),
         )
         candidates = [dict(r) for r in cur.fetchall()]
 
@@ -345,6 +360,9 @@ async def extract_preferences_from_facts(
     }
 
     for fact in candidates:
+        if fact["id"] in credited:
+            stats["skipped"] += 1
+            continue
         try:
             raw = await generation.generate(
                 prompt=(
@@ -371,7 +389,8 @@ async def extract_preferences_from_facts(
             continue
 
         text = (data.get("preference") or "").strip()
-        if len(text) < 5:
+        # A model can echo just the requested opener without its object.
+        if len(text) < 5 or text.rstrip(" .:!…").casefold() in {"prefers", "avoids", "always"}:
             stats["skipped"] += 1
             continue
 
