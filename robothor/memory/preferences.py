@@ -1,7 +1,7 @@
 """
 Preference Tracking with Drift Detection.
 
-The `preferences` block stores a JSON list of structured operator preferences,
+The `preferences` block contains a JSON list of structured operator preferences,
 each with confidence, last-confirmed timestamp, supporting evidence fact ids,
 and a `stale` flag. The list is maintained by two nightly passes:
 
@@ -294,7 +294,7 @@ async def extract_preferences_from_facts(
     """LLM pass: mine recent high-importance facts for preferences.
 
     Candidate facts are limited to those with category in (preference, opinion,
-    decision, personal) and importance_score >= 0.6. For each candidate, we
+    decision, personal) and importance_score >= 0.5. For each candidate, we
     ask the LLM for a normalized one-line preference statement or "none".
     Matches merge into existing entries (bump confidence), misses create new.
     """

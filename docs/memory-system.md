@@ -2779,7 +2779,29 @@ if not is_already_ingested("email", "msg-123", h):
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
 
-A correction or forget affecting shared evidence rebuilds an existing
+**Learned preferences.** Agents can request the `preferences` block at
+warmup. Its generated entries cite shared facts. A correction or forget
+removes the affected citations in the same transaction. A preference
+remains if it has other current support. A contradictory fact backs only
+the warning. Withdrawing the last such fact clears that warning. A later
+extraction can publish the corrected preference. Reprocessing a cited
+fact alone cannot confirm the preference again.
+
+A fresh block read checks cited facts against their current validity
+windows, including preferences written in the older summary and JSON
+format. This costs one additional query for the block when it has
+citations. If that query fails during a batch read, Genus omits
+preferences and keeps the other blocks. Read-time filtering leaves
+the stored document untouched. A prompt already sent to a model does
+not change.
+
+Genus leaves unlinked entries and handwritten notes alone. It recognizes
+the original generated summary by matching it to the stored entries.
+Review older mismatched prose, uncited entries and references to facts
+edited before upgrade manually. A citation identifies a source but
+cannot verify the model's interpretation of it.
+
+**Working context.** A correction or forget affecting shared evidence rebuilds an existing
 generated `working_context` in the same transaction. A fresh engine read sees
 the new snapshot. This can delay the edit while another refresh finishes.
 The renderer reads current tasks, facts and intents without calling a model.

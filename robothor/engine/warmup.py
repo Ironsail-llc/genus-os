@@ -403,9 +403,8 @@ def _build_history_section(agent_id: str, tenant_id: str = DEFAULT_TENANT) -> st
 def _build_memory_blocks_section(block_names: list[str], tenant_id: str = DEFAULT_TENANT) -> str:
     """Read memory blocks and format them, flagging stale ones.
 
-    Every block is read in one SELECT (``read_blocks``) and the read
-    accounting is deferred to one batched write (``touch_blocks``), instead of
-    one ``UPDATE ... RETURNING`` per block.
+    Fetch the named blocks together. Cited preferences require one further
+    query. Batch the read accounting in a deferred ``touch_blocks`` call.
     """
     from robothor.engine.tools.handlers.memory import is_hidden_block
 

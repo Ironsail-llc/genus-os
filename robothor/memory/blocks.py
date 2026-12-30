@@ -85,7 +85,9 @@ def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, An
 def read_blocks(
     block_names: list[str], tenant_id: str = DEFAULT_TENANT
 ) -> dict[str, dict[str, Any]]:
-    """Read several named blocks in one SELECT, without touching their read count.
+    """Read named blocks in one batch without touching their read count.
+
+    A block with cited preferences needs one additional evidence query.
 
     ``read_block`` is an ``UPDATE ... RETURNING`` per block, so loading four
     blocks costs four write transactions. This is the read alone; call
