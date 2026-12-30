@@ -2634,7 +2634,9 @@ class WorkflowEngine:
             params: list[Any] = [
                 run.status.value,
                 run.completed_at,
-                run.duration_ms,
+                # A long approval wait can exceed the nullable int4 duration.
+                # Keep both exact timestamps and the terminal state in that case.
+                run.duration_ms if -(2**31) <= run.duration_ms < 2**31 else None,
                 completed,
                 failed,
                 skipped,

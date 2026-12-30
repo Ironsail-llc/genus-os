@@ -514,7 +514,9 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
             cur.execute(
                 "UPDATE workflow_runs SET status='timeout', "
                 "completed_at=NOW(), "
-                "duration_ms=EXTRACT(EPOCH FROM (NOW()-started_at))*1000, "
+                # A single wait beyond the int4 range must not abort the sweep.
+                "duration_ms=CASE WHEN NOW()-started_at <= INTERVAL '2147483647 milliseconds' "
+                "THEN EXTRACT(EPOCH FROM (NOW()-started_at))*1000 END, "
                 "error_message=CASE WHEN started_at IS NULL "
                 "THEN 'Reaped: engine restarted while queued' "
                 "ELSE 'Reaped: engine restarted mid-run' END "
