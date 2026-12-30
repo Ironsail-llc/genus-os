@@ -1,3 +1,9 @@
+## [1.163.0](https://github.com/Ironsail-llc/genus-os/compare/v1.162.1...v1.163.0) (2026-12-30)
+
+### Features
+
+* **core:** check saved guidance and retry summaries (GEN-1469) ([6890670](https://github.com/Ironsail-llc/genus-os/commit/689067015aaade1a74f6de4ae4182a50e76b7144))
+
 ## [1.162.1](https://github.com/Ironsail-llc/genus-os/compare/v1.162.0...v1.162.1) (2026-12-30)
 
 ### Bug Fixes
