@@ -29,12 +29,11 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
  * * `q` and `entity` **compose**, which means a searched page can come back
  *   shorter than `limit` for a reason that has nothing to do with how many
  *   facts match. Nothing on this page counts results or says "N of M".
- * * `POST …/forget` **bounds** a fact — `is_active=false`, `valid_to=now()` —
- *   on that row and no other. Nothing is deleted and supersession chains are
- *   not followed, so the confirmation says what it does and, more importantly,
- *   what it does NOT do: an always-in-context memory block that QUOTES the
- *   text still quotes it afterwards, and an agent carrying that block will keep
- *   repeating the fact. That warning is the reason the preview exists.
+ * * `POST …/forget` **bounds** the named fact — `is_active=false`,
+ *   `valid_to=now()` — and retires exact linked consolidation summaries.
+ *   Separately active facts and original history remain. Nothing is deleted. An
+ *   always-in-context memory block that QUOTES the text still quotes it
+ *   afterwards, so the preview keeps that warning visible.
  *
  * `references.blocks_scanned: false` is not "no blocks". Below twelve
  * characters the bridge skips the scan, because `strpos(content, '')` is 1 in
@@ -122,6 +121,7 @@ export function entityList(raw: string): string[] {
 interface References {
   entities: string[];
   episodes: number;
+  insights: number | null;
   blocks: string[];
   blocksScanned: boolean;
 }
@@ -188,6 +188,9 @@ function normalizePreview(body: unknown): Preview {
     references: {
       entities: strings(refs.entities),
       episodes: typeof refs.episodes === "number" ? refs.episodes : 0,
+      insights: Number.isSafeInteger(refs.insights) && (refs.insights as number) >= 0
+        ? (refs.insights as number)
+        : null,
       blocks: strings(refs.blocks),
       // Absent reads as NOT scanned, so an older bridge warns about nothing
       // rather than warning about everything.
@@ -195,6 +198,16 @@ function normalizePreview(body: unknown): Preview {
     },
     alreadyInactive: root.already_inactive === true,
   };
+}
+
+/** Absent or malformed fields in older replies do not prove a withdrawal. */
+function withdrawnIds(body: unknown): number[] | null {
+  if (!body || typeof body !== "object") return null;
+  const value = (body as Record<string, unknown>).withdrawn_summary_ids;
+  if (!Array.isArray(value) || !value.every((id) => Number.isSafeInteger(id) && id > 0)) {
+    return null;
+  }
+  return [...new Set<number>(value)];
 }
 
 function when(value: string | null): string {
@@ -275,6 +288,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
   const [limit, setLimit] = useState(PAGE_LIMIT);
 
   const [previews, setPreviews] = useState<Record<number, Preview>>({});
+  const [withdrawnReceipts, setWithdrawnReceipts] = useState<Record<number, number>>({});
   const [reasons, setReasons] = useState<Record<number, string>>({});
   const reasonRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const [drafts, setDrafts] = useState<Record<number, EditDraft>>({});
@@ -322,6 +336,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           ? body.facts.map(normalizeFact).filter((f): f is Fact => f !== null)
           : [];
         setFacts((previous) => (cursor ? [...previous, ...page] : page));
+        if (!cursor) setWithdrawnReceipts({});
         setNextCursor(typeof body.next_cursor === "string" ? body.next_cursor : null);
         setError(null);
       } catch {
@@ -342,6 +357,22 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
   /** The row as the SERVER last described it — never as this page hoped. */
   const replaceFact = useCallback((fact: Fact) => {
     setFacts((previous) => previous.map((row) => (row.id === fact.id ? fact : row)));
+  }, []);
+
+  /** Only a successful committed response can retire loaded rows. */
+  const applyWithdrawalReceipt = useCallback((id: number, body: unknown) => {
+    const ids = withdrawnIds(body);
+    if (ids === null) return;
+    const retired = new Set(ids);
+    setFacts((previous) =>
+      previous.map((row) => (retired.has(row.id) ? { ...row, isActive: false } : row))
+    );
+    setPreviews((previous) => {
+      const next = { ...previous };
+      for (const retiredId of ids) delete next[retiredId];
+      return next;
+    });
+    setWithdrawnReceipts((previous) => ({ ...previous, [id]: ids.length }));
   }, []);
 
   const openPreview = useCallback(
@@ -376,7 +407,10 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         { method: "POST", body: JSON.stringify({ reason }) },
         (body) => {
           const fact = normalizeFact((body as Record<string, unknown>)?.fact);
-          if (fact) replaceFact(fact);
+          if (fact) {
+            replaceFact(fact);
+            applyWithdrawalReceipt(id, body);
+          }
           setPreviews((previous) => without(previous, id));
           setReasons((previous) => ({ ...previous, [id]: "" }));
         },
@@ -400,7 +434,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         }
       );
     },
-    [act, reasons, replaceFact]
+    [act, reasons, replaceFact, applyWithdrawalReceipt]
   );
 
   const openEditor = useCallback(
@@ -446,7 +480,10 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         },
         (body) => {
           const fact = normalizeFact((body as Record<string, unknown>)?.fact);
-          if (fact) replaceFact(fact);
+          if (fact) {
+            replaceFact(fact);
+            applyWithdrawalReceipt(id, body);
+          }
           setDrafts((previous) => without(previous, id));
         },
         (res, message) => {
@@ -473,7 +510,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         }
       );
     },
-    [act, drafts, replaceFact]
+    [act, drafts, replaceFact, applyWithdrawalReceipt]
   );
 
   const searching = query.length > 0;
@@ -632,6 +669,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           const trimmed = reason.trim().length;
           const reasonOk = trimmed >= REASON_MIN && reason.length <= REASON_MAX;
           const draft = drafts[fact.id];
+          const withdrawnCount = withdrawnReceipts[fact.id];
 
           return (
             <div
@@ -719,6 +757,14 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                 </button>
               ) : null}
 
+              {withdrawnCount !== undefined ? (
+                <p data-testid={`memory-withdrawn-${fact.id}`} className="text-[11px] text-muted-foreground">
+                  {withdrawnCount === 0
+                    ? "No linked summaries were marked inactive."
+                    : `${withdrawnCount} linked ${withdrawnCount === 1 ? "summary" : "summaries"} marked inactive.`}
+                </p>
+              ) : null}
+
               {rowErrors[id] ? (
                 <p data-testid={`memory-error-${fact.id}`} className="text-[11px] text-destructive">
                   {rowErrors[id]}
@@ -753,6 +799,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                   id={fact.id}
                   draft={draft}
                   busy={busyRow === id}
+                  inactive={!fact.isActive}
                   onChange={(change) => updateDraft(fact.id, change)}
                   onSave={() => saveEdit(fact.id)}
                   onCancel={() => closeEditor(fact.id)}
@@ -774,17 +821,22 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                     Forget “{preview.fact?.factText ?? fact.factText}”?
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    This bounds the fact — it is marked inactive and given an end date. Nothing is
-                    deleted, and no other fact changes:{" "}
+                    This marks the fact inactive and gives it an end date. Nothing is deleted.
+                    Linked generated summaries and episodes may also become inactive. Insights can be
+                    withdrawn if the model saw this fact, even if they did not cite it.
+                    Separately active facts stay available. Earlier inputs folded into a
+                    withdrawn summary may stop appearing in current recall. The change would affect{" "}
                     {preview.wouldDeactivate.length === 1
-                      ? "one row"
-                      : `${preview.wouldDeactivate.length} rows`}{" "}
-                    would be deactivated.
+                      ? "one fact row"
+                      : `${preview.wouldDeactivate.length} fact rows`}.
                   </p>
                   <p className="text-[11px] text-muted-foreground">
                     Filed under {preview.references.entities.join(", ") || "no entity"} ·{" "}
                     {preview.references.episodes} episode
-                    {preview.references.episodes === 1 ? "" : "s"} cite it
+                    {preview.references.episodes === 1 ? "" : "s"} linked to this evidence
+                    {preview.references.insights !== null
+                      ? ` · ${preview.references.insights} active insight${preview.references.insights === 1 ? "" : "s"} linked to this evidence`
+                      : ""}
                   </p>
 
                   {preview.references.blocksScanned && preview.references.blocks.length > 0 ? (
@@ -896,6 +948,7 @@ interface FactEditorProps {
   id: number;
   draft: EditDraft;
   busy: boolean;
+  inactive: boolean;
   onChange: (change: Partial<EditDraft>) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -908,6 +961,7 @@ function FactEditor({
   id,
   draft,
   busy,
+  inactive,
   onChange,
   onSave,
   onCancel,
@@ -936,6 +990,11 @@ function FactEditor({
         The current text is kept in the fact&rsquo;s history before it changes, and the fact is
         marked operator-confirmed.
       </p>
+      {inactive ? (
+        <p data-testid={`memory-edit-inactive-${id}`} className="text-[11px] text-muted-foreground">
+          This fact became inactive. Your unsent draft remains for comparison.
+        </p>
+      ) : null}
       <textarea
         data-testid={`memory-edit-text-${id}`}
         aria-label="Fact text"
@@ -1011,7 +1070,7 @@ function FactEditor({
         <Button
           size="sm"
           data-testid={`memory-edit-save-${id}`}
-          disabled={!textOk || entitiesNote !== null || !reasonOk || busy}
+          disabled={!textOk || entitiesNote !== null || !reasonOk || busy || inactive}
           onClick={onSave}
         >
           {busy ? "Saving…" : "Save"}
