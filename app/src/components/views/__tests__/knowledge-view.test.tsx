@@ -269,6 +269,56 @@ describe("Knowledge", () => {
     expect(screen.getByLabelText("Title")).toHaveValue("Keep this title");
   });
 
+  it("keeps edits typed while a different document is loading", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    expect(await screen.findByLabelText("Body")).toHaveValue(taught.body);
+
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "My new unsaved draft" } });
+    await act(async () => finish({
+      ok: true,
+      json: async () => ({ item: { ...taught, id: "taught-2", title: "Second guide" } }),
+    } as Response));
+
+    expect(screen.getByLabelText("Body")).toHaveValue("My new unsaved draft");
+    expect(screen.getByLabelText("Title")).toHaveValue("Opening checklist");
+    expect(screen.getByText(/unsaved draft.*discard it/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and open" }));
+    expect(await screen.findByDisplayValue("Second guide")).toBeInTheDocument();
+  });
+
+  it("keeps edits typed after Save starts while advancing the saved version", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    fireEvent.change(await screen.findByLabelText("Body"), { target: { value: "Submitted draft" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce((url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Promise<Response>((resolve) => { finish = resolve; });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(calls.at(-1)?.body).toMatchObject({ body: "Submitted draft", expected_version: 2 });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Newer unsaved draft" } });
+    await act(async () => finish({
+      ok: true,
+      json: async () => ({ item: { ...taught, body: "Submitted draft", version: 3 } }),
+    } as Response));
+
+    expect(screen.getByLabelText("Body")).toHaveValue("Newer unsaved draft");
+    expect(screen.getByLabelText("Reason")).toHaveValue("Correction");
+    expect(screen.getByText(/Version 3/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls.at(-1)?.body).toMatchObject({
+      body: "Newer unsaved draft", expected_version: 3,
+    }));
+  });
+
 
   it("shows the staff name on both the list and history while keeping the ID off the page", async () => {
     render(<KnowledgeView role="admin" visible />);
