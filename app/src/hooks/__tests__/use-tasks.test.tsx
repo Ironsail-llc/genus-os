@@ -8,8 +8,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const stream = vi.hoisted(() => ({ events: [] as Array<{ id: string; type: string }> }));
 vi.mock("@/lib/event-bus/use-event-stream", () => ({
-  useEventStream: () => ({ events: [], connected: false, synced: false }),
+  useEventStream: () => ({ events: stream.events, connected: false, synced: false }),
 }));
 
 import { useTasks } from "../use-tasks";
@@ -90,6 +91,47 @@ describe("useTasks — shared data layer", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).params);
     expect(sent).toEqual([{ limit: "100" }, { excludeResolved: "true", limit: "500" }]);
+  });
+
+  it("names the task to resolve the way the action route reads it", async () => {
+    const fetchMock = mockTasks();
+    function Resolver() {
+      const { resolveTask } = useTasks();
+      return <button onClick={() => void resolveTask("1", "Paid")}>Resolve</button>;
+    }
+    render(withClient(<Resolver />));
+    fireEvent.click(screen.getByText("Resolve"));
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(sent).toContainEqual({ tool: "resolve_task", params: { task_id: "1", resolution: "Paid" } });
+  });
+
+  it("reads every task list again after a write, whichever one made it", async () => {
+    const fetchMock = mockTasks();
+    function Wide() {
+      useTasks({ openOnly: true, limit: 500 });
+      return null;
+    }
+    render(withClient(<><Reader id="plain" /><Wide /></>));
+    const lists = () =>
+      fetchMock.mock.calls
+        .map(([, init]) => JSON.parse(String(init?.body)))
+        .filter((body) => body.tool === "list_tasks")
+        .map((body) => body.params.limit);
+    await waitFor(() => expect(lists()).toEqual(["100", "500"]));
+    await waitFor(() => expect(screen.getByTestId("plain")).toHaveTextContent("1:REVIEW"));
+    fireEvent.click(screen.getByTestId("plain-approve"));
+    await waitFor(() => expect(lists().slice(2).sort()).toEqual(["100", "500"]));
+  });
+
+  it.each(["task.approved", "task.rejected"])("reads the list again on %s", async (type) => {
+    const fetchMock = mockTasks();
+    const { rerender } = render(withClient(<Reader id="live" live />));
+    await waitFor(() => expect(screen.getByTestId("live")).toHaveTextContent("1:REVIEW"));
+    const before = fetchMock.mock.calls.length;
+    stream.events = [{ id: "e1", type }];
+    rerender(withClient(<Reader id="live" live />));
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(before));
+    stream.events = [];
   });
 
   it("aborts the request in flight when the last reader unmounts", async () => {

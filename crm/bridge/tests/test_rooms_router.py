@@ -348,6 +348,25 @@ def test_list_counts_the_runs_that_failed_in_a_row(world) -> None:
     assert failed() == 0
 
 
+def test_list_mine_adds_the_callers_archived_rooms_only_when_asked(world) -> None:
+    from robothor.rooms import dal
+
+    w = world
+    room = _room(w)
+    dal.archive_room(w.db.tenant, room.id)
+
+    def listed(name: str, query: str = "") -> list[tuple[str, bool]]:
+        rooms = w.client(name).get(f"/api/rooms{query}").json()["rooms"]
+        return [(r["id"], r["archived"]) for r in rooms]
+
+    for name in ("alice", "bob", "vera"):
+        assert listed(name) == [], name
+        assert listed(name, "?archived=true") == [(room.id, True)], name
+    # Still the caller's own memberships and nothing else.
+    for name in ("carol", "dana", "eve"):
+        assert listed(name, "?archived=true") == [], name
+
+
 def test_list_all_needs_an_admin(world) -> None:
     w = world
     room = _room(w)

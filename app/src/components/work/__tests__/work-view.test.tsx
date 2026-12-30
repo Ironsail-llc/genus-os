@@ -7,7 +7,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AGENT_ID, REPORT_ID, TASK_ID, reply, room, summary } from "@/lib/rooms/__tests__/fixtures";
+import { AGENT_ID, ARCHIVED_ID, REPORT_ID, TASK_ID, reply, room, summary } from "@/lib/rooms/__tests__/fixtures";
 import { navigateTo } from "@/lib/rooms/navigate";
 import type { Access, RoomSummary } from "@/lib/rooms/types";
 
@@ -77,8 +77,20 @@ beforeEach(() => {
   fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/bridge/api/rooms") return reply({ rooms }, roomsStatus);
+    if (url === "/api/bridge/api/rooms?archived=true")
+      return reply({ rooms: [...rooms, summary({ id: ARCHIVED_ID, title: "Old pipeline", archived: true, mine: true })] });
     if (url === "/api/bridge/api/rooms?scope=all")
-      return reply({ rooms: [...rooms, summary({ id: COMPANY_ID, title: "Someone else's" })] });
+      return session.role === "admin" || session.role === "owner"
+        ? reply({
+            rooms: [
+              ...rooms.map((r) => ({ ...r, mine: false })),
+              {
+                ...summary({ id: COMPANY_ID, title: "Someone else's", mine: false }),
+                assigned: [{ userId: "u-bob", displayName: "Bob" }],
+              },
+            ],
+          })
+        : reply({ detail: "forbidden" }, 403);
     if (url === "/api/bridge/api/rooms/agents") return reply({ agents: [{ agentId: "main", name: "Main" }] });
     if (url.startsWith("/api/bridge/api/rooms/")) {
       if (init?.method === "POST") return reply({ ok: true });
@@ -215,6 +227,34 @@ describe("WorkView: workspaces", () => {
     expect(shown()).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(shown()).toHaveLength(3);
+  });
+
+  it("finds the archived ones the person can still open", async () => {
+    view();
+    await screen.findByTestId(`workspace-${REPORT_ID}`);
+    expect(screen.queryByText("Old pipeline")).toBeNull();
+    expect(asked("/api/bridge/api/rooms?archived=true")).toBe(0);
+    fireEvent.change(screen.getByLabelText("State"), { target: { value: "archived" } });
+    expect(await screen.findByTestId(`workspace-${ARCHIVED_ID}`)).toHaveTextContent("Archived");
+    expect(screen.getAllByTestId(/^workspace-[0-9a-f]{8}/)).toHaveLength(1);
+  });
+
+  it("lets an admin search every workspace of the company, and offers a member no such thing", async () => {
+    session.role = "admin";
+    const admin = view();
+    await screen.findByTestId(`workspace-${REPORT_ID}`);
+    fireEvent.change(screen.getByLabelText("Whose"), { target: { value: "company" } });
+    const theirs = await screen.findByTestId(`workspace-${COMPANY_ID}`);
+    expect(theirs).toHaveTextContent("Assigned: Bob");
+    expect(theirs).not.toHaveTextContent("Shared with you");
+    fireEvent.change(screen.getByLabelText("Search workspaces"), { target: { value: "someone" } });
+    expect(screen.getAllByTestId(/^workspace-[0-9a-f]{8}/)).toHaveLength(1);
+    admin.unmount();
+
+    session.role = "member";
+    view();
+    await screen.findByTestId(`workspace-${REPORT_ID}`);
+    expect(within(screen.getByLabelText("Whose")).queryByRole("option", { name: "Everyone in the company" })).toBeNull();
   });
 
   it("opens a workspace inside Work and comes back to the same filters", async () => {
