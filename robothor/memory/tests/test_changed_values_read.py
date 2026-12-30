@@ -372,3 +372,38 @@ def test_invalid_dispute_metadata_cannot_authorize_a_promotion(metadata):
     from robothor.memory.facts import _current_dispute_row
 
     assert not _current_dispute_row({"is_active": True, "valid_now": True, "metadata": metadata})
+
+
+@pytest.mark.asyncio
+async def test_an_already_leading_correction_keeps_both_original_receipts():
+    """Do not rewrite either citation when search already returned the correction first."""
+    from robothor.memory.facts import _place_missing_corrections
+    from robothor.memory.recall import pack_rows, row_chars
+
+    current = _cur(40, "Pack in the blue crate.", conflict_open=True, conflict_with=31)
+    passive = _cur(31, "Use linen.", conflict_open=True, conflict_with=40)
+    unrelated = _cur(8, "Bring a label.")
+    rows = [current, unrelated, passive]
+    before = [(r["id"], row_text(r), r["relevance"]) for r in rows]
+    live = {
+        40: dict(
+            current,
+            is_active=True,
+            valid_now=True,
+            metadata={"operator_confirmed": True, "conflict_open": [31]},
+        ),
+        31: dict(
+            passive,
+            source_type="conversation",
+            is_active=True,
+            valid_now=True,
+            metadata={"extraction": "conversation", "conflict_open": [40]},
+        ),
+    }
+    result = await _place_missing_corrections(rows, live, [], "packing", "local", 3, set())
+    assert [(r["id"], row_text(r), r["relevance"]) for r in result] == before
+    assert sum(map(row_chars, result)) == sum(len(text) for _, text, _ in before)
+    # The temporal path can invert the pair later. It must still prefer the edit.
+    repacked = pack_rows([passive, unrelated, current], None)
+    assert [r["id"] for r in repacked] == [40, 8, 31]
+    assert [r["id"] for r in pack_rows([unrelated, passive], None)] == [8]
