@@ -7,6 +7,7 @@ import { ComponentRenderer } from "@/components/component-renderer";
 import { DefaultDashboard } from "@/components/business/default-dashboard";
 import { Button } from "@/components/ui/button";
 import { useVisualState } from "@/hooks/use-visual-state";
+import { STORED_VIEW } from "@/lib/views/on-screen";
 
 // The generated canvas and everything it drags in (the srcdoc renderer, the
 // dashboard agent, the code validator) stay out of the Home bundle: they load
@@ -33,7 +34,9 @@ interface DashboardViewProps {
  */
 export function DashboardView({ visible }: DashboardViewProps) {
   const [aiCanvasOpen, setAiCanvasOpen] = useState(false);
-  const { currentView, viewStack, popView } = useVisualState();
+  const { currentView: onCanvas, popView } = useVisualState();
+  // A stored view is worked in beside the chat; home stays home.
+  const currentView = onCanvas?.toolName === STORED_VIEW ? null : onCanvas;
 
   return (
     <div
@@ -60,7 +63,7 @@ export function DashboardView({ visible }: DashboardViewProps) {
             <LiveCanvas />
           </div>
         </>
-      ) : currentView && viewStack.length > 0 ? (
+      ) : currentView ? (
         <>
           <div className="flex items-center gap-2 border-b border-border p-2">
             <Button variant="ghost" size="sm" onClick={popView} data-testid="dashboard-back">

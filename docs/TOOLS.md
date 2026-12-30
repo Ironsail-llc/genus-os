@@ -2194,8 +2194,8 @@ view may contain is [Views](VIEWS.md).
   another company, or another person privately, holds is "not found".
 - **How they reach an agent.** Opt-in (`VIEW_TOOLS` in `OPT_IN_TOOLS`), always
   given to the main agent, like the workspace tools. Migration 209 seeds the
-  roles: `member` and `user` allow `view_*`; `viewer` allows all but
-  `view_save`.
+  roles, tool by tool: `member` has all five and `viewer` all but `view_save`
+  (`user` already has every tool).
 
 ### Knowledge base (`kb_*`)
 

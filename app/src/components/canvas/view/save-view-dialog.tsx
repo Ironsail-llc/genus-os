@@ -34,8 +34,10 @@ export function SaveViewDialog({
   const id = useId();
   const client = useQueryClient();
   const copy = !view.canEdit;
+  // The server refuses these too: they were read once, with one person's access.
+  const figures = spec.blocks.some((b) => !b.source && b.component !== "render_markdown" && b.component !== "render_form");
   const [title, setTitle] = useState(copy ? `${view.title} (copy)`.slice(0, 200) : view.title);
-  const [shared, setShared] = useState(!copy && view.visibility === "shared");
+  const [shared, setShared] = useState(!copy && !figures && view.visibility === "shared");
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,10 +78,14 @@ export function SaveViewDialog({
             <Input id={`${id}-title`} value={title} required maxLength={200} onChange={(e) => setTitle(e.target.value)} />
           </div>
           <label className="flex items-start gap-2 text-sm">
-            <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={shared} onChange={(e) => setShared(e.target.checked)} />
+            <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={shared} disabled={figures} onChange={(e) => setShared(e.target.checked)} />
             <span>
               Share with everyone in your company
-              <span className="block text-xs text-muted-foreground">Each person sees only the records they already may see.</span>
+              <span className="block text-xs text-muted-foreground">
+                {figures
+                  ? "It holds fixed figures, which would show everyone the same whatever their access, so it stays private."
+                  : "Each person sees only the records they already may see. Text shows as written."}
+              </span>
             </span>
           </label>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

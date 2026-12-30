@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from "react";
+import dynamic from "next/dynamic";
+import { useState, useRef, useEffect, useEffectEvent, useCallback, useMemo, useSyncExternalStore } from "react";
 import { useRuntimeConfig } from "@/components/runtime-config";
 import { reloadPage } from "@/lib/reload-page";
 import { Button } from "@/components/ui/button";
@@ -12,7 +13,7 @@ import {
   TooltipProvider,
 } from "@/components/ui/tooltip";
 import { useVisualState } from "@/hooks/use-visual-state";
-import { STORED_VIEW, onScreen } from "@/lib/views/on-screen";
+import { STORED_VIEW, onScreen, takeLinkedView } from "@/lib/views/on-screen";
 import type { ShownView } from "@/components/canvas/view-pane";
 import { useThrottle } from "@/hooks/use-throttle";
 import { MarkerInterceptor, stripMarkers } from "@/lib/engine/marker-interceptor";
@@ -48,6 +49,8 @@ import type { OutboxState, SendResult } from "@/lib/chat/room-outbox";
 type RoomKit = typeof import("@/lib/chat/room-outbox");
 
 import { OUTCOME_UNKNOWN, requestFailure, terminalOutcome } from "@/lib/chat/terminal-outcome";
+
+const ShownViewDialog = dynamic(() => import("@/components/chat/shown-view").then((m) => m.ShownViewDialog), { ssr: false });
 
 interface ChatMessage {
   id: string;
@@ -218,6 +221,20 @@ export function ChatPanel({
   const renderOnCanvas = visualState.setRender;
   const showOnCanvas = visualState.showView;
   const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
+  // A link to a view, from the assistant or a colleague. The shell may draw its
+  // other layout first; the link waits for the panel that matches the window.
+  const [linkedView, setLinkedView] = useState<ShownView | null>(null);
+  const openLinkedView = useEffectEvent(() => {
+    if (roomId || mobile !== window.innerWidth < 768) return;
+    const view = takeLinkedView();
+    if (view) (mobile ? setLinkedView : showOnCanvas)(view);
+  });
+  useEffect(() => {
+    openLinkedView();
+    const follow = () => openLinkedView();
+    window.addEventListener("popstate", follow);
+    return () => window.removeEventListener("popstate", follow);
+  }, []);
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -1611,6 +1628,7 @@ export function ChatPanel({
 
   return (
     <div className="h-full w-full flex flex-col bg-background" data-testid="chat-panel">
+      {linkedView && <ShownViewDialog view={linkedView} onShow={setLinkedView} />}
       {/* Header — richer on mobile since there's no app header above. A room
           view draws its own header above the panel. */}
       {!roomId && (

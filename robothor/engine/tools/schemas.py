@@ -2941,8 +2941,9 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
         "view_save": _room_tool(
             "view_save",
             "Keep the view on screen under the person's saved views. Only when they ask. "
-            "visibility shared lets the whole company open it (each sees only the records "
-            "they may): confirm before sharing. replaces overwrites one of their saved views.",
+            "visibility shared lets the whole company open it: confirm before sharing. Live "
+            "blocks show each person only the records they may see; text shows as written, and "
+            "a view with fixed figures cannot be shared. replaces overwrites one of their saved views.",
             {
                 "view_id": _VIEW_ID,
                 "title": {"type": "string", "description": "The name to keep it under"},
