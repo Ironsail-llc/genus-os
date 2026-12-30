@@ -45,7 +45,7 @@ def current_preference_content(content: str, tenant_id: str) -> str:
     try:
         payload = json.loads(content)
     except (TypeError, ValueError):
-        return content  # Legacy or manually authored text is not structured evidence.
+        payload = _parse_legacy_block(content) if isinstance(content, str) else None
     if not isinstance(payload, dict) or not isinstance(payload.get("preferences"), list):
         return content
     prefs = payload["preferences"]
@@ -127,9 +127,16 @@ def _parse_legacy_block(content: str) -> Any | None:
     if start == -1:
         return None
     try:
-        return json.loads(content[start + 1 :])
+        data = json.loads(content[start + 1 :])
     except (json.JSONDecodeError, TypeError):
         return None
+    if isinstance(data, dict) and isinstance(data.get("preferences"), list):
+        # The old writer prepended the generated rollup. Preserve any other
+        # prose as a note when a later write converts the block to JSON.
+        prefix = content[:start].rstrip("\r\n")
+        if prefix and prefix != _format_summary(data["preferences"]):
+            data["legacy_note"] = [prefix, data["legacy_note"]] if "legacy_note" in data else prefix
+    return data
 
 
 def _save_preferences(prefs: list[dict[str, Any]], tenant_id: str) -> None:

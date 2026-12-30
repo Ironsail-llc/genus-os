@@ -119,9 +119,15 @@ def read_blocks(
     if "preferences" in result:
         from robothor.memory.preferences import current_preference_content
 
-        result["preferences"]["content"] = current_preference_content(
-            result["preferences"]["content"], tenant_id
-        )
+        try:
+            result["preferences"]["content"] = current_preference_content(
+                result["preferences"]["content"], tenant_id
+            )
+        except Exception as exc:
+            # Only this block needs the evidence query. Keep unrelated
+            # guidance available and never fall back to the unchecked text.
+            logger.warning("Preference evidence unavailable (%s)", type(exc).__name__)
+            del result["preferences"]
     return result
 
 
