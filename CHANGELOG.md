@@ -1,3 +1,9 @@
+## [1.162.1](https://github.com/Ironsail-llc/genus-os/compare/v1.162.0...v1.162.1) (2026-12-30)
+
+### Bug Fixes
+
+* **core:** preserve edits across reads and summaries (GEN-1469) ([7afdff2](https://github.com/Ironsail-llc/genus-os/commit/7afdff28847a385edb300299123e246f3346cfc5))
+
 ## [1.162.0](https://github.com/Ironsail-llc/genus-os/compare/v1.161.5...v1.162.0) (2026-12-30)
 
 ### Features
