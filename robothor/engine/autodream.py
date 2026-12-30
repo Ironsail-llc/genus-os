@@ -30,8 +30,11 @@ from typing import Any
 
 from robothor.db.connection import tenant_scope
 from robothor.memory.lifecycle import (
+    MAX_RETRY_GROUPS,
+    ConsolidationHint,
     active_tenant_ids,
     discover_cross_domain_insights,
+    finish_consolidation_attempts,
     prune_low_quality_facts,
     retry_failed_consolidation,
     run_intraday_consolidation,
@@ -95,7 +98,7 @@ _FAILED_GROUP_KEY = "robothor:autodream:failed_groups:"
 _FAILED_GROUP_TTL_SECONDS = 24 * 3600
 
 
-def _take_failed_group_hints(tenant_id: str) -> list[list[list[int | str]]]:
+def _take_failed_group_hints(tenant_id: str) -> list[ConsolidationHint]:
     """Consume the one-use hint before any generation can begin."""
     try:
         from robothor.events.bus import _get_redis
@@ -103,26 +106,31 @@ def _take_failed_group_hints(tenant_id: str) -> list[list[list[int | str]]]:
         r = _get_redis()
         raw = r.getdel(_FAILED_GROUP_KEY + tenant_id) if r is not None else None
         value = json.loads(raw) if raw else []
-        return value if isinstance(value, list) else []
+        return value[:MAX_RETRY_GROUPS] if isinstance(value, list) else []
     except Exception:
         logger.debug("Could not take failed consolidation hint")
         return []
 
 
-def _remember_failed_group_hints(tenant_id: str, hints: list[list[list[int | str]]]) -> None:
+def _remember_failed_group_hints(tenant_id: str, hints: list[ConsolidationHint]) -> bool:
     """Retain only attempted failed groups until the next scheduled opportunity."""
     if not hints:
-        return
+        return True
     try:
         from robothor.events.bus import _get_redis
 
         r = _get_redis()
         if r is not None:
-            r.set(
-                _FAILED_GROUP_KEY + tenant_id, json.dumps(hints[:8]), ex=_FAILED_GROUP_TTL_SECONDS
+            return bool(
+                r.set(
+                    _FAILED_GROUP_KEY + tenant_id,
+                    json.dumps(hints[:MAX_RETRY_GROUPS]),
+                    ex=_FAILED_GROUP_TTL_SECONDS,
+                )
             )
     except Exception:
         logger.debug("Could not remember failed consolidation hint")
+    return False
 
 
 def _validate_ts(ts: float) -> bool:
@@ -371,12 +379,31 @@ async def _run_light_maintenance(tid: str, results: dict[str, Any]) -> None:
     # Step 1: Consolidate similar facts
     hint = await asyncio.to_thread(_take_failed_group_hints, tid)
     consol = await run_intraday_consolidation(threshold=3, tenant_id=tid)
+    finished: list[ConsolidationHint] = []
     if consol.get("skipped") and hint:
         consol = await retry_failed_consolidation(hint, tenant_id=tid)
+        if consol.get("consolidation_failures") or consol.get("consolidation_deferred"):
+            finished = hint
     else:
-        failed = consol.get("failed_group_hints") or []
-        if failed:
-            await asyncio.to_thread(_remember_failed_group_hints, tid, failed)
+        # At or above threshold, normal discovery can itself be the retry.
+        # Compare members, not their order. An edit is a fresh attempt.
+        pending: list[ConsolidationHint] = []
+        for group in consol.get("failed_group_hints") or []:
+            repeated = any(
+                isinstance(old, list)
+                and len(group) == len(old)
+                and all(pair in old for pair in group)
+                for old in hint
+            )
+            if repeated:
+                finished.append(group)
+            else:
+                pending.append(group)
+        if pending and not await asyncio.to_thread(_remember_failed_group_hints, tid, pending):
+            # Without the one-use receipt we cannot bound repeat failures.
+            finished.extend(pending)
+    if finished:
+        await asyncio.to_thread(finish_consolidation_attempts, finished, tenant_id=tid)
     results["facts_consolidated"] += consol.get("consolidation_groups", 0)
     for key in ("consolidation_failures", "consolidation_deferred"):
         results[key] += consol.get(key, 0)

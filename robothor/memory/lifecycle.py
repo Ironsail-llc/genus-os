@@ -81,6 +81,9 @@ INSIGHT_SCHEMA = {
 #   - a chain-depth cap stops any single supersession chain from running deep.
 _MAX_CHAIN_DEPTH = 3
 _MAX_CONSOLIDATION_NEIGHBORS = 10
+MAX_RETRY_GROUPS = 8
+# JSON pairs of [source ID, evidence signature] for one attempted summary.
+ConsolidationHint = list[list[int | str]]
 
 
 def _consolidation_guard_enabled() -> bool:
@@ -366,7 +369,7 @@ async def find_consolidation_candidates(
         tenant_id: The tenant whose facts are grouped. A group never spans
             two tenants, because a consolidated fact is written to one.
         unmatched: If supplied, collect the id and row version for each seed
-            examined without a group. Group members stay pending until published.
+            examined without a group. Callers decide which group members are finished.
         versions_out: When requested, return the retry signatures of group members.
 
     Returns:
@@ -651,7 +654,7 @@ def _mark_facts_consolidated(
     Args:
         fact_ids: Specific fact IDs to mark. If None, marks all unconsolidated.
         tenant_id: The tenant whose facts are marked.
-        examined: Maintenance passes supply the exact unmatched row versions.
+        examined: Passes supply exact versions for unmatched or exhausted inputs.
             An empty pass marks nothing. An edit must stay eligible for retry.
 
     Returns:
@@ -705,12 +708,15 @@ class _ConsolidationPass:
     saved: int = 0
     deferred: int = 0
     failed: int = 0
-    failed_groups: list[list[list[int | str]]] = field(default_factory=list)
+    failed_groups: list[ConsolidationHint] = field(default_factory=list)
+    deferred_groups: list[ConsolidationHint] = field(default_factory=list)
     versions: dict[int, str] = field(default_factory=dict)
 
-    def remember_failed(self, group: list[dict[str, Any]], versions: dict[int, str]) -> None:
-        if len(group) >= 2 and all(f["id"] in versions for f in group):
-            self.failed_groups.append([[int(f["id"]), versions[f["id"]]] for f in group])
+    def record_attempt(
+        self, group: list[dict[str, Any]], attempts: list[ConsolidationHint]
+    ) -> None:
+        if len(group) >= 2 and all(f["id"] in self.versions for f in group):
+            attempts.append([[int(f["id"]), self.versions[f["id"]]] for f in group])
 
     async def drafts(
         self, tenant_id: str, unmatched: dict[int, str], *, intraday: bool
@@ -736,7 +742,7 @@ class _ConsolidationPass:
                 text = None
             if not text:
                 self.failed += 1
-                self.remember_failed(group, self.versions)
+                self.record_attempt(group, self.failed_groups)
                 logger.warning("Could not generate a consolidation draft")
                 continue
             yield group, text
@@ -748,9 +754,10 @@ class _ConsolidationPass:
             else:
                 # A duplicate or a change in evidence can prevent publication.
                 self.deferred += 1
+                self.record_attempt(group, self.deferred_groups)
         except Exception:
             self.failed += 1
-            self.remember_failed(group, self.versions)
+            self.record_attempt(group, self.failed_groups)
             logger.warning("Could not store a consolidation draft")
 
     def counts(self) -> dict[str, int]:
@@ -786,7 +793,10 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
     async for group, text in summaries.drafts(_tenant, unmatched, intraday=True):
         await summaries.publish(group, text)
 
-    # Never sweep new arrivals or results that failed to publish.
+    # Do not generate the same duplicate every half-hour. Failed groups
+    # beyond the retry budget wait for a new seed or nightly discovery.
+    for attempt in summaries.deferred_groups + summaries.failed_groups[MAX_RETRY_GROUPS:]:
+        _load_retry_group(attempt, _tenant, examined=unmatched)
     marked = _mark_facts_consolidated(examined=unmatched, tenant_id=_tenant)
 
     logger.info(
@@ -802,11 +812,13 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
         "facts_marked_consolidated": marked,
     }
     if summaries.failed_groups:
-        result["failed_group_hints"] = summaries.failed_groups[:8]
+        result["failed_group_hints"] = summaries.failed_groups[:MAX_RETRY_GROUPS]
     return result
 
 
-def _load_retry_group(hint: list[list[int | str]], tenant_id: str) -> list[dict[str, Any]] | None:
+def _load_retry_group(
+    hint: ConsolidationHint, tenant_id: str, *, examined: dict[int, str] | None = None
+) -> list[dict[str, Any]] | None:
     """Load the eligible sources of a failed attempt if the evidence still matches."""
     # Discovery includes the seed in addition to its nearest neighbors.
     if not isinstance(hint, list) or not 2 <= len(hint) <= 1 + _MAX_CONSOLIDATION_NEIGHBORS:
@@ -825,6 +837,7 @@ def _load_retry_group(hint: list[list[int | str]], tenant_id: str) -> list[dict[
             f"""
             SELECT id, fact_text, category, entities, embedding, tenant_id, origin,
                    scope_kind, scope_id,
+                   xmin::text || '/' || ctid::text AS sweep_version,
                    {_RETRY_SOURCE_SQL} AS retry_version
             FROM memory_facts
             WHERE tenant_id = %s AND id = ANY(%s) AND {_consolidation_input_sql(intraday=True)}
@@ -845,16 +858,34 @@ def _load_retry_group(hint: list[list[int | str]], tenant_id: str) -> list[dict[
     # publication retires the originals, so they cannot match above.
     if len(scopes) != 1:
         return None
+    for row in group:
+        version = row.pop("sweep_version", None)
+        if examined is not None and version is not None:
+            examined[row["id"]] = version
     return group
 
 
+def finish_consolidation_attempts(hints: list[ConsolidationHint], *, tenant_id: str) -> None:
+    """Stop re-triggering daytime work only for a fully unchanged group.
+
+    The evidence signature verifies the whole attempt. The tuple check
+    protects writes between that verification and the conditional sweep.
+    Originals remain searchable and can match new facts or a nightly pass.
+    """
+    examined: dict[int, str] = {}
+    for hint in hints[:MAX_RETRY_GROUPS]:
+        _load_retry_group(hint, tenant_id, examined=examined)
+    if examined:
+        _mark_facts_consolidated(examined=examined, tenant_id=tenant_id)
+
+
 async def retry_failed_consolidation(
-    hints: list[list[list[int | str]]], *, tenant_id: str = ""
+    hints: list[ConsolidationHint], *, tenant_id: str = ""
 ) -> dict[str, int]:
     """Consume one scheduled retry of attempted groups without discovering new ones."""
     _tenant = tenant_id or DEFAULT_TENANT
     summaries = _ConsolidationPass()
-    for hint in hints[:8]:
+    for hint in hints[:MAX_RETRY_GROUPS]:
         group = await asyncio.to_thread(_load_retry_group, hint, _tenant)
         if group is None:
             continue

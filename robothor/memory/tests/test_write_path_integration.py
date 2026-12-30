@@ -1924,6 +1924,30 @@ async def test_scheduled_retry_distinguishes_reads_from_changes(
     assert retry["consolidation_groups"] == int(change == "read")
 
 
+def _empty_maintenance_counts() -> dict[str, int]:
+    return dict.fromkeys(
+        [
+            "facts_consolidated",
+            "consolidation_failures",
+            "consolidation_deferred",
+            "facts_pruned",
+            "insights_discovered",
+        ],
+        0,
+    )
+
+
+def _use_in_memory_hints(monkeypatch: pytest.MonkeyPatch, pending: dict[str, Any]) -> None:
+    from robothor.engine import autodream
+
+    def save(tid: str, groups: Any) -> bool:
+        pending[tid] = groups
+        return True
+
+    monkeypatch.setattr(autodream, "_remember_failed_group_hints", save)
+    monkeypatch.setattr(autodream, "_take_failed_group_hints", lambda tid: pending.pop(tid, []))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", [False, True])
 async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_retries(
@@ -1937,8 +1961,7 @@ async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_ret
     group = await _review_group(world)
     _seed(world, "The cycling route is flat.", origin="external")
     pending: dict[str, Any] = {}
-    monkeypatch.setattr(autodream, "_remember_failed_group_hints", pending.__setitem__)
-    monkeypatch.setattr(autodream, "_take_failed_group_hints", lambda tid: pending.pop(tid, []))
+    _use_in_memory_hints(monkeypatch, pending)
     for module in (autodream, lifecycle):
         monkeypatch.setattr(module, "prune_low_quality_facts", AsyncMock(return_value={}))
         monkeypatch.setattr(module, "discover_cross_domain_insights", AsyncMock(return_value=[]))
@@ -1948,16 +1971,7 @@ async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_ret
     monkeypatch.setattr(conflicts, "sweep_open_conflicts", AsyncMock(return_value={}))
     draft = AsyncMock(side_effect=[TimeoutError(), "Prepare minutes for Wednesday's review."])
     monkeypatch.setattr(lifecycle.generation, "generate", draft)
-    results = dict.fromkeys(
-        [
-            "facts_consolidated",
-            "consolidation_failures",
-            "consolidation_deferred",
-            "facts_pruned",
-            "insights_discovered",
-        ],
-        0,
-    )
+    results = _empty_maintenance_counts()
     await autodream._run_light_maintenance(TENANT, results)
     assert results["consolidation_failures"] == 1 and len(pending[TENANT]) == 1
     night = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
@@ -1974,3 +1988,113 @@ async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_ret
     assert not pending
     assert draft.await_count == (1 if edit else 2)
     assert results["facts_consolidated"] == int(not edit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [("duplicate", 1), ("timeout", 2), ("write", 2), ("offline", 1), ("recover", 2)],
+)
+async def test_three_pending_inputs_cannot_trigger_the_same_summary_forever(
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: str, attempts: int
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from robothor.engine import autodream
+    from robothor.events import bus
+    from robothor.memory import lifecycle
+    from robothor.memory.drift import compute_fact_hash
+
+    group = await _review_group(world)
+    anchor = group[0]["fact_text"]
+    _seed(world, "The review also needs an agenda.", origin="external", anchor=anchor)
+    world.db.q(
+        "UPDATE memory_facts SET content_hash = %s WHERE id = %s",
+        (compute_fact_hash(anchor, tenant_id=TENANT, category="project"), group[0]["id"]),
+    )
+    cache: dict[str, str] = {}
+    redis = MagicMock()
+
+    def remember(key: str, value: str, *, ex: int) -> bool:
+        cache[key] = value
+        return True
+
+    redis.set.side_effect = remember
+    redis.getdel.side_effect = lambda k: cache.pop(k, None)
+    monkeypatch.setattr(bus, "_get_redis", lambda: None if failure == "offline" else redis)
+    monkeypatch.setattr(autodream, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(autodream, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    if failure == "write":
+        monkeypatch.setattr(lifecycle, "store_consolidated", AsyncMock(side_effect=OSError))
+    calls = 0
+
+    async def generate(**kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if failure == "duplicate":
+            return anchor
+        if failure in {"timeout", "offline"} or (failure == "recover" and calls == 1):
+            raise TimeoutError
+        return "Write the agenda and take minutes for Wednesday's review."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    results = _empty_maintenance_counts()
+    for _ in range(4):
+        await autodream._run_light_maintenance(TENANT, results)
+    assert calls == attempts
+    assert not cache
+    assert results["facts_consolidated"] == int(failure == "recover")
+    assert results["consolidation_deferred"] == int(failure == "duplicate")
+    assert results["consolidation_failures"] == attempts - int(failure in {"duplicate", "recover"})
+    assert lifecycle.get_unconsolidated_count(TENANT) == 0
+    assert sum(row["is_active"] for row in world.db.facts()) == (1 if failure == "recover" else 3)
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_skips_only_exhausted_evidence_and_not_a_new_arrival(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.engine import autodream
+    from robothor.memory import lifecycle
+
+    for index in range(9):
+        anchor = f"Project {index} has started."
+        _seed(world, anchor, origin="user_stated")
+        _seed(world, f"Project {index} needs a review.", origin="external", anchor=anchor)
+    hints: dict[str, Any] = {}
+    _use_in_memory_hints(monkeypatch, hints)
+    monkeypatch.setattr(autodream, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(autodream, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    generate = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    results = _empty_maintenance_counts()
+    await autodream._run_light_maintenance(TENANT, results)
+    assert len(hints[TENANT]) == 8 and generate.await_count == 9
+    assert lifecycle.get_unconsolidated_count(TENANT) == 16
+
+    # A different read order does not create a fresh attempt. A change does.
+    for hint in hints[TENANT]:
+        hint.reverse()
+    changed = hints[TENANT][0][0][0]
+    world.db.q("UPDATE memory_facts SET fact_text='Rescheduled for April.' WHERE id=%s", (changed,))
+    await autodream._run_light_maintenance(TENANT, results)
+    assert len(hints[TENANT]) == 1 and generate.await_count == 17
+    assert changed in {pair[0] for pair in hints[TENANT][0]}
+    assert lifecycle.get_unconsolidated_count(TENANT) == 2
+
+    # A fresh arrival during a failed extra attempt must remain pending.
+    async def timeout(**kwargs: Any) -> str:
+        _seed(world, "The community concert is on Thursday.", origin="external")
+        raise TimeoutError
+
+    monkeypatch.setattr(lifecycle.generation, "generate", timeout)
+    await autodream._run_light_maintenance(TENANT, results)
+    await autodream._run_light_maintenance(TENANT, results)
+    assert results["consolidation_failures"] == 18
+    assert not hints
+    assert world.db.q(
+        "SELECT fact_text FROM memory_facts WHERE is_active AND consolidated_at IS NULL"
+    ) == [("The community concert is on Thursday.",)]
+    assert sum(row["is_active"] for row in world.db.facts()) == 19

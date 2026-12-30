@@ -49,6 +49,7 @@ async def test_next_light_pass_consumes_failed_pair_once_without_a_second_normal
 
     def remember(_tenant, hints):
         saved.append(hints)
+        return True
 
     with (
         patch.object(
@@ -165,6 +166,7 @@ def test_retry_hint_is_tenant_scoped_expiring_and_consumed_once():
     def set_value(key, value, *, ex):
         assert ex == 24 * 3600
         store[key] = value
+        return True
 
     def take_value(key):
         return store.pop(key, None)
