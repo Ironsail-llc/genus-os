@@ -791,3 +791,29 @@ def _parse_sse(body: str) -> list[dict]:
                 data = line[6:]
             events.append({"event": current_event, "data": data})
     return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_early", [False, True])
+async def test_chat_reply_finishes_but_memory_waits_for_the_save(
+    client, mock_runner, monkeypatch, send_early
+):
+    from robothor.engine import chat
+    from robothor.engine.tests.pending_exchange import pending_exchange
+
+    async def execute(**kwargs):
+        run = AgentRun(
+            status=RunStatus.COMPLETED, output_text="Recorded.", trigger_type=TriggerType.WEBCHAT
+        )
+        if send_early:
+            await kwargs["on_complete"](run)
+        return run
+
+    mock_runner.execute = AsyncMock(side_effect=execute)
+    async with pending_exchange(monkeypatch, chat):
+        response = await client.post(
+            "/chat/send",
+            json={"session_key": "test:main:web", "message": "I prefer written updates."},
+        )
+        assert response.status_code == 200
+        assert "event: done" in response.text
