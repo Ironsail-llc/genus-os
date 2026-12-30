@@ -657,6 +657,13 @@ def api_create_room(request: Request, body: CreateRoomBody) -> Any:
                 "the company's agents could not be checked; try again in a moment",
                 field="agentId",
             )
+        extra_review_kwargs: dict[str, Any] = {}
+        if body.review_schema is not None:
+            extra_review_kwargs["review_schema"] = body.review_schema
+        if body.default_action_expiry_seconds is not None:
+            extra_review_kwargs["default_action_expiry_seconds"] = (
+                body.default_action_expiry_seconds
+            )
         room = definition.create_room_with_schedule(
             actor,
             kind=body.kind,
@@ -666,10 +673,9 @@ def api_create_room(request: Request, body: CreateRoomBody) -> Any:
             schedule_text=body.schedule_text,
             tz=body.tz,
             default_grain=body.default_grain,
-            review_schema=body.review_schema,
-            default_action_expiry_seconds=body.default_action_expiry_seconds,
             share_with=tuple(u for u in share_with if u != actor.user_id),
             agent_known=agents.__contains__,
+            **extra_review_kwargs,
         )
     except ValueError as exc:
         return _invalid(exc)
