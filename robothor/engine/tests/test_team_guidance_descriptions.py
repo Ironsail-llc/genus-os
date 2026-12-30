@@ -41,7 +41,7 @@ async def test_mcp_search_memory_returns_shared_team_guidance() -> None:
         result = await handle_tool_call("search_memory", {"query": "winter shipment rules"})
 
     search_mock.assert_called_once_with(
-        tenant_id="tenant-a", query="winter shipment rules", limit=1
+        tenant_id="tenant-a", query="winter shipment rules", limit=1, purpose="guidance"
     )
     assert len(result["results"]) == 1
     first = result["results"][0]

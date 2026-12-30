@@ -59,7 +59,9 @@ def test_current_guidance_precedes_inference_on_both_deep_reads(teaching, surfac
     output = _read(surface)
     assert ITEM["title"] in output and ITEM["body"] in output and "v3" in output
     assert output.index(ITEM["body"]) < output.index(FACT["fact_text"])
-    search.assert_called_once_with(tenant_id=TENANT, query="Project review", limit=1)
+    search.assert_called_once_with(
+        tenant_id=TENANT, query="Project review", limit=1, purpose="guidance"
+    )
     assert facts.await_args.kwargs["tenant_id"] == TENANT
     if surface == "repl":
         rows = json.loads(output)
@@ -90,7 +92,9 @@ def test_installed_provider_keeps_priority_over_core_guidance(teaching, monkeypa
 def test_deep_read_does_not_take_tenant_or_role_from_inner_model(teaching, surface):
     _read(surface, tenant_id="test-team-b")
     search, facts = teaching
-    search.assert_called_once_with(tenant_id="test-team-b", query="Project review", limit=1)
+    search.assert_called_once_with(
+        tenant_id="test-team-b", query="Project review", limit=1, purpose="guidance"
+    )
     assert facts.await_args.kwargs["tenant_id"] == "test-team-b"
     if surface == "repl":
         parameters = inspect.signature(rlm_tool._make_search_memory_fn(tenant_id=TENANT)).parameters
@@ -101,7 +105,7 @@ def test_deep_read_does_not_take_tenant_or_role_from_inner_model(teaching, surfa
 def test_only_current_public_guidance_from_the_bound_tenant_reaches_deep_reads(
     scratch_db, monkeypatch
 ):
-    db, _dsn = scratch_db(through="208_team_knowledge")
+    db, _dsn = scratch_db(through="207_team_knowledge")
     a, b = (f"test-teaching-{uuid4().hex}" for _ in range(2))
     with db.cursor() as cur:
         for tenant in (a, b):

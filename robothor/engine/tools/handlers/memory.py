@@ -173,38 +173,68 @@ def _schedule_access_recording(results: list[dict[str, Any]], tenant_id: str) ->
 
 
 def _with_team_guidance(
-    tenant_id: str, args: dict[str, Any], results: list[dict[str, Any]]
+    tenant_id: str,
+    args: dict[str, Any],
+    results: list[dict[str, Any]],
+    *,
+    deep: bool = False,
 ) -> list[dict[str, Any]]:
-    """Include one current staff article, whole and inside the same recall budget."""
+    """Keep ordinary recall precise. An explicit document search returns references only."""
     from robothor.engine import services
     from robothor.knowledge import team
     from robothor.memory.recall import pack_rows, recall_context_chars
 
     query = args.get("query")
+    source = args.get("source")
+    if source is not None and source != "team_knowledge":
+        return []
+    references = source == "team_knowledge"
+    if references:
+        results = []
     if not tenant_id or not isinstance(query, str) or not query.strip():
         return results
+    limit = _recall_limit(args)
     try:
         if services.get_service("team_knowledge_v1") is not team.team_knowledge:
             return results
-        items = team.search_team_knowledge(tenant_id=tenant_id, query=query, limit=1)
+        items = team.search_team_knowledge(
+            tenant_id=tenant_id,
+            query=query,
+            limit=min(limit, 3) if references else 1,
+            purpose="references" if references else "guidance",
+        )
     except Exception as exc:
         logger.warning("Team knowledge lookup unavailable (%s)", type(exc).__name__)
         return results
-    if not items:
+
+    label = (
+        "Related staff reference (check that it answers the question)"
+        if references
+        else "Current staff guidance"
+    )
+    remaining = recall_context_chars()
+    articles = []
+    for item in items:
+        text = f"{label} — {item['title']} (v{item['version']})\n{item['body']}"
+        if len(text) > remaining:
+            continue  # do not lose a restriction or exception by cutting an article
+        articles.append(
+            {
+                "source": "team_knowledge",
+                "kind": "team_knowledge",
+                "knowledge_id": item["id"],
+                "version": item["version"],
+                "fact_text": text,
+                "confidence": 0,
+            }
+        )
+        remaining -= len(text)
+    if not articles:
         return results
-    item = items[0]
-    text = f"Current staff guidance — {item['title']} (v{item['version']})\n{item['body']}"
-    remaining = recall_context_chars() - len(text)
-    if remaining < 0:
-        return results  # a cut instruction could omit a restriction or exception
-    entry = {
-        "source": "team_knowledge",
-        "kind": "team_knowledge",
-        "knowledge_id": item["id"],
-        "version": item["version"],
-        "fact_text": text,
-    }
-    return [entry, *pack_rows(results, remaining)][: _recall_limit(args)]
+    # Deep reasoning already has its own fact budget. Never clip that input
+    # merely because an article matched as well.
+    facts = results if deep else pack_rows(results, remaining)
+    return [*articles, *facts][:limit]
 
 
 @_handler("search_memory")
@@ -224,6 +254,10 @@ async def _search_memory(
     through the primary memory read tool. Hoisting it makes the shape of the
     code enforce the invariant rather than a reviewer's memory.
     """
+    if args.get("source") is not None:
+        articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
+        return _format_results(articles, "team_knowledge")
+
     from robothor.engine.feature_flags import data_scoping_mode, is_rip_enabled
     from robothor.identity.scope import (
         log_would_drop,

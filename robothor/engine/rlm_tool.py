@@ -104,14 +104,21 @@ def _as_tenant(tenant_id: str, call: Callable[[], _T]) -> _T:
         return call()
 
 
-def _search_memory_rows(query: str, limit: int, *, tenant_id: str) -> list[dict[str, Any]]:
+def _search_memory_rows(
+    query: str, limit: int, *, tenant_id: str, source: str | None = None
+) -> list[dict[str, Any]]:
     """Search and add current shared guidance inside the host-bound tenant scope."""
     from robothor.engine.tools.handlers.memory import _with_team_guidance
     from robothor.memory.facts import search_facts
 
     def read() -> list[dict[str, Any]]:
-        rows = asyncio.run(search_facts(query, limit=limit, tenant_id=tenant_id))
-        return _with_team_guidance(tenant_id, {"query": query, "limit": limit}, rows)
+        rows = (
+            asyncio.run(search_facts(query, limit=limit, tenant_id=tenant_id))
+            if source is None
+            else []
+        )
+        args = {"query": query, "limit": limit, "source": source}
+        return _with_team_guidance(tenant_id, args, rows, deep=True)
 
     return _as_tenant(tenant_id, read)
 
@@ -119,11 +126,11 @@ def _search_memory_rows(query: str, limit: int, *, tenant_id: str) -> list[dict[
 def _make_search_memory_fn(*, tenant_id: str) -> Callable[..., str]:
     """Return a sync wrapper around ``search_facts``, bound to ``tenant_id``."""
 
-    def search_memory(query: str, limit: int = 10) -> str:
+    def search_memory(query: str, limit: int = 10, source: str | None = None) -> str:
         """Search remembered facts and built-in shared guidance. Returns JSON results."""
         from robothor.memory.recall import row_text
 
-        results = _search_memory_rows(query, limit, tenant_id=tenant_id)
+        results = _search_memory_rows(query, limit, tenant_id=tenant_id, source=source)
         return json.dumps(
             [
                 {
@@ -217,7 +224,7 @@ def _load_context_source(src: dict[str, Any], workspace: str, *, tenant_id: str)
             return None
         from robothor.memory.recall import row_text
 
-        results = _search_memory_rows(query, limit, tenant_id=tenant_id)
+        results = _search_memory_rows(query, limit, tenant_id=tenant_id, source=src.get("source"))
         if not results:
             return None
         lines = [f"## Memory search: {query}"]
@@ -397,7 +404,9 @@ def _build_custom_tools(workspace: str, *, tenant_id: str) -> dict[str, dict[str
                 "Search remembered facts and, when the built-in knowledge service is active, "
                 "current shared team guidance matching a query. Built-in staff-only "
                 "documents are excluded from general search. "
-                "Returns JSON results with category, confidence, similarity."
+                "Set source='team_knowledge' to search related staff references alone. "
+                "Check that the text answers the question. Returns JSON results with category, "
+                "confidence, similarity."
             ),
         },
         "get_entity": {

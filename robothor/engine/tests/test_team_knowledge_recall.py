@@ -57,7 +57,9 @@ async def test_taught_content_precedes_inference_in_both_paths(teaching, monkeyp
     assert first["knowledge_id"] == ITEM["id"] and first["version"] == 3
     assert ITEM["body"] in first["fact"] and ITEM["title"] in first["fact"]
     assert "staff" in first["fact"].lower()
-    teaching.assert_called_once_with(tenant_id="test-team", query="Project review", limit=1)
+    teaching.assert_called_once_with(
+        tenant_id="test-team", query="Project review", limit=1, purpose="guidance"
+    )
     assert [r["id"] for r in record.call_args.args[0] if r.get("id")] == [213]
     assert [r["source"] for r in (await ask(limit=1))["results"]] == ["team_knowledge"]
     assert all(r.get("id") != 213 for r in record.call_args.args[0])

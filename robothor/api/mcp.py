@@ -103,6 +103,15 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "The search query"},
+                    "source": {
+                        "type": "string",
+                        "enum": ["team_knowledge"],
+                        "description": (
+                            "Use team_knowledge to find related shared staff documents by topic. "
+                            "Check that the text answers the question. Omit for remembered facts "
+                            "and direct matches."
+                        ),
+                    },
                     "limit": {
                         "type": "integer",
                         "description": (
@@ -1063,13 +1072,15 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
 
         # The tool's rule (recall.py): fill the recall context cap unless the
         # client names a limit.
-        results = within_context_cap(
-            await search_facts(
-                arguments.get("query", ""),
-                limit=recall_limit(arguments.get("limit")),
-                tenant_id=tenant,
+        results = []
+        if arguments.get("source") is None:
+            results = within_context_cap(
+                await search_facts(
+                    arguments.get("query", ""),
+                    limit=recall_limit(arguments.get("limit")),
+                    tenant_id=tenant,
+                )
             )
-        )
         results = await asyncio.to_thread(_with_team_guidance, tenant, arguments, results)
         return {
             "results": [
