@@ -2788,7 +2788,16 @@ to a newer fact is a reason to ask. It does not prove a contradiction.
 A correction or forget removes the affected citations in the same
 transaction. A preference remains if it has other current support.
 Withdrawing the last source of a reminder clears that warning.
-A later extraction can publish the corrected preference.
+Changing only the indexing tags preserves the original statement.
+Automatic consolidation also keeps the original citation when its
+recorded links lead to a current shared summary. The summary cannot
+independently reinforce that preference. An ordinary replacement or an
+expired link does not carry this support forward.
+
+A later extraction can propose a corrected preference only while the
+source qualifies. The scan uses the original creation date, so editing
+an older fact does not reopen its scan window. Staff can write an
+explicit note if guidance needs to take effect immediately.
 
 The scan considers up to 80 recent candidates. It checks for current
 sources and gives uncited facts priority. A fact already credited as
@@ -2801,9 +2810,15 @@ A fresh block read checks cited facts against their current validity
 windows, including preferences written in the older summary and JSON
 format. This costs one additional query for the block when it has
 citations. If that query fails during a batch read, Genus omits
-preferences and keeps the other blocks. Read-time filtering leaves
-the stored document untouched. A prompt already sent to a model does
-not change.
+preferences and keeps the other blocks. A single read returns an error
+without the unchecked preference text. A prompt already sent to a model
+does not change.
+
+Read-time filtering leaves the stored document untouched. The block
+tool marks a changed view with `filtered: true`. Treat this as read-only.
+Replacing the block with that view would discard hidden entries.
+A portable export that includes memory uses the full stored document,
+including entries outside their current validity windows.
 
 Genus leaves unlinked entries and handwritten notes alone. It recognizes
 the original generated summary by matching it to the stored entries.
