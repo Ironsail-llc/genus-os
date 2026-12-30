@@ -1101,6 +1101,7 @@ def upsert_item(
     operation_action_id: str | None | Any = _UNSET,
     preserve_human_fields: bool = True,
     allow_editable_fields: bool = False,
+    allow_terminal_status: bool = False,
 ) -> ReviewItem:
     """Create or refresh an item in a review workspace.
 
@@ -1149,8 +1150,9 @@ def upsert_item(
             else:
                 effective_status = str(status).strip()
             needs_decision = _status_needs_decision(schema, effective_status)
-            if not needs_decision or (
-                effective_status in decision_targets and effective_status != initial_status
+            if not allow_terminal_status and (
+                not needs_decision
+                or (effective_status in decision_targets and effective_status != initial_status)
             ):
                 raise ValueError(
                     f"agents cannot set decision status {effective_status!r}; "

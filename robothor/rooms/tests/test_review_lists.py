@@ -832,6 +832,7 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
         priority_score=88.0,
         fields={"score": 88.0, "channel": "Instagram", "fit_rating": 75, "quality_rating": 100},
         operation_action_id=action_1,
+        allow_editable_fields=True,
     )
     item_stale = review.upsert_item(
         TENANT,
@@ -842,6 +843,7 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
         priority_score=76.0,
         fields={"score": 76.0, "channel": "TikTok", "fit_rating": 50, "quality_rating": 50},
         operation_action_id=action_2,
+        allow_editable_fields=True,
     )
     item_missing_fields = review.upsert_item(
         TENANT,
