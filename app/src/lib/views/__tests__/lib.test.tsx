@@ -1,0 +1,123 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { draftSince, queryView, ViewError } from "../api";
+import { useViewEdits } from "../edits";
+import { filterText, formatCell, opsFor } from "../format";
+import { recordLink } from "../record";
+import { leaveScreen, reportScreen, screenContext } from "../screen";
+import type { ViewSpec } from "../types";
+import { mockViews, refusal, savedView, TASK_SPEC, tasks } from "./fixtures";
+
+afterEach(() => vi.unstubAllGlobals());
+
+const withParams = (params: Record<string, unknown>): ViewSpec => ({
+  ...TASK_SPEC,
+  blocks: [{ ...TASK_SPEC.blocks[0], source: { name: "tasks", params: { ...TASK_SPEC.blocks[0].source!.params, ...params } } }],
+});
+const paramsOf = (spec: ViewSpec) => spec.blocks[0].source!.params!;
+
+describe("a person's own changes to a view", () => {
+  const byTitle = [{ field: "title", dir: "asc" as const }];
+  const high = [{ field: "status", op: "eq" as const, value: "TODO" }];
+
+  it("keeps a sort chosen by hand when the assistant narrows the list", () => {
+    const { result, rerender } = renderHook(({ spec }) => useViewEdits(spec), { initialProps: { spec: TASK_SPEC } });
+    act(() => result.current.change("b1", { params: { sort: byTitle } }));
+    expect(result.current.dirty).toBe(true);
+    rerender({ spec: withParams({ filters: high }) });
+    expect(paramsOf(result.current.spec)).toMatchObject({ sort: byTitle, filters: high });
+  });
+
+  it("gives way where the assistant changed the same thing", () => {
+    const { result, rerender } = renderHook(({ spec }) => useViewEdits(spec), { initialProps: { spec: TASK_SPEC } });
+    act(() => result.current.change("b1", { params: { filters: [{ field: "owner", op: "eq", value: "x" }], offset: 50 } }));
+    rerender({ spec: withParams({ filters: high }) });
+    expect(paramsOf(result.current.spec)).toMatchObject({ filters: high, offset: 0 });
+  });
+
+  it("never keeps the page somebody was on", () => {
+    const { result } = renderHook(() => useViewEdits(TASK_SPEC));
+    act(() => result.current.change("b1", { params: { offset: 50 } }));
+    expect(paramsOf(result.current.spec).offset).toBe(50);
+    expect(paramsOf(result.current.toSave).offset).toBe(0);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("is clean again once put back, or reset", () => {
+    const { result } = renderHook(() => useViewEdits(TASK_SPEC));
+    act(() => result.current.change("b1", { columns: ["title"] }));
+    expect(result.current.dirty).toBe(true);
+    act(() => result.current.reset());
+    expect(result.current.dirty).toBe(false);
+    act(() => result.current.change("b1", { params: { search: "a" } }));
+    act(() => result.current.change("b1", { params: { search: "" } }));
+    expect(result.current.dirty).toBe(false);
+  });
+});
+
+describe("what a chat message says about the screen", () => {
+  beforeEach(() => window.history.replaceState(null, "", "/?v=work"));
+
+  it("carries ids only, each record once, at most fifty", () => {
+    const ref = { type: "task" as const, id: "t1", name: "secret" };
+    reportScreen("a", { viewId: "v1", selection: [ref, ref] });
+    expect(screenContext("r1")).toEqual({ place: "work", roomId: "r1", viewId: "v1", selection: [{ type: "task", id: "t1" }] });
+    reportScreen("a", { selection: Array.from({ length: 80 }, (_, i) => ({ type: "task" as const, id: `t${i}` })) });
+    expect(screenContext()?.selection).toHaveLength(50);
+    leaveScreen("a");
+  });
+
+  it("is absent when nothing is on screen, and names the view last worked in", () => {
+    expect(screenContext()).toBeUndefined();
+    reportScreen("a", { viewId: "v1", selection: [] });
+    reportScreen("b", { viewId: "v2", selection: [] });
+    expect(screenContext()?.viewId).toBe("v2");
+    leaveScreen("b");
+    expect(screenContext()?.viewId).toBe("v1");
+    leaveScreen("a");
+  });
+});
+
+describe("the views API", () => {
+  it("keeps the server's words, status and revision", async () => {
+    mockViews({ "POST /query": () => refusal(409, "It changed", { currentRev: 7 }) });
+    const err = await queryView("tasks", {}).catch((e) => e);
+    expect(err).toBeInstanceOf(ViewError);
+    expect(err).toMatchObject({ message: "It changed", status: 409, currentRev: 7, stale: true });
+  });
+
+  it("says so when no answer comes", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
+    await expect(queryView("tasks", {})).rejects.toMatchObject({ status: 0 });
+  });
+
+  it("finds the view a lost reply drew, and not an older one", async () => {
+    mockViews({ "GET /current": { view: savedView() } });
+    const drawn = Date.parse(savedView().updatedAt);
+    expect(await draftSince(new Date(drawn - 1000))).toEqual({ viewId: "v1", rev: 1, title: "Open tasks" });
+    expect(await draftSince(new Date(drawn + 60_000))).toBeNull();
+  });
+});
+
+describe("words", () => {
+  const { columns } = tasks();
+  it("shows a value the way its column says", () => {
+    expect(formatCell(columns[1], "IN_PROGRESS")).toBe("In progress");
+    expect(formatCell(columns[0], null)).toBe("");
+    expect(formatCell({ ...columns[0], type: "boolean" }, false)).toBe("No");
+    expect(formatCell({ ...columns[0], type: "date" }, "not a date")).toBe("not a date");
+  });
+  it("reads a filter back in plain words", () => {
+    expect(filterText({ field: "status", op: "in", value: ["TODO", "DONE"] }, columns)).toBe("Status is one of To do, Done");
+    expect(filterText({ field: "owner", op: "is_null", value: true }, columns)).toBe("Owner is empty");
+  });
+  it("offers only operators a column can take", () => {
+    expect(opsFor(columns[1])).not.toContain("contains");
+    expect(opsFor(columns[3])).toContain("gte");
+  });
+  it("links a record to its own page, with its id escaped", () => {
+    expect(recordLink({ type: "person", id: "a&b" })).toBe("/?v=records&type=person&id=a%26b");
+    expect(recordLink({ type: "run", id: "r" })).toBe("/?v=admin&tab=runs&run=r");
+    expect(recordLink({ type: "review_item", id: "r" })).toBeNull();
+  });
+});
