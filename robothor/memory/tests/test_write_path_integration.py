@@ -387,6 +387,7 @@ def world(database: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         "robothor.memory.bitemporal",
         "robothor.memory.ingestion",
         "robothor.memory.lifecycle",
+        "robothor.memory.preferences",
         "robothor.memory.working_context",
         "robothor.memory.blocks",
         "robothor.memory.episodes",
@@ -2797,3 +2798,828 @@ def test_background_creation_keeps_a_manual_block_created_during_render(
         result = background.result(timeout=10)
     assert blocks.read_block("working_context", TENANT)["content"] == "Manual staff checklist"
     assert not result["refreshed"]
+
+
+def test_correction_withdraws_only_unsupported_preference_evidence_for_fresh_reader(
+    world: World,
+) -> None:
+    import subprocess
+    import sys
+
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    first = _seed(world, "The owner prefers paper reports.", origin="user_stated")
+    second = _seed(world, "The owner prefers paper reports for planning.", origin="user_stated")
+    independent = _seed(world, "The owner prefers tea.", origin="user_stated")
+    prefs = {
+        "preferences": [
+            {
+                "preference": "Prefers paper reports",
+                "confidence": 0.9,
+                "evidence_fact_ids": [first, second],
+            },
+            {"preference": "Prefers tea", "confidence": 0.8, "evidence_fact_ids": [independent]},
+            {"preference": "Staff-authored note", "confidence": "manual"},
+        ],
+        "summary": "Old summary",
+    }
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id,block_name,content) "
+        "VALUES (%s,'preferences',%s)",
+        (TENANT, json.dumps(prefs)),
+    )
+    params = world.db.conn.info
+    env = dict(os.environ)
+    env.update(
+        {
+            "ROBOTHOR_DB_HOST": params.host,
+            "ROBOTHOR_DB_PORT": str(params.port),
+            "ROBOTHOR_DB_NAME": params.dbname,
+            "ROBOTHOR_DB_USER": params.user,
+            "ROBOTHOR_TEST_DB_ALLOW": params.dbname,
+        }
+    )
+    code = """from robothor.engine import warmup
+warmup._defer_write = lambda *args, **kwargs: None
+print(warmup._build_memory_blocks_section(['preferences'], 'test-tenant'))
+"""
+
+    def fresh() -> str:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr[-800:]
+        return result.stdout
+
+    assert "Prefers paper reports" in fresh()
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The owner prefers digital reports.' "
+                "WHERE id = %s",
+                (first,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=first)
+    after_first = json.loads(
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+    )
+    assert after_first["preferences"][0]["evidence_fact_ids"] == [second]
+    assert "Prefers paper reports" in fresh()
+
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = 'The owner prefers digital planning.' "
+                "WHERE id = %s",
+                (second,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=second)
+    after_second = json.loads(
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+    )
+    assert {p["preference"] for p in after_second["preferences"]} == {
+        "Prefers tea",
+        "Staff-authored note",
+    }
+    delivered = fresh()
+    assert "Prefers paper reports" not in delivered
+    assert "Prefers tea" in delivered and "Staff-authored note" in delivered
+    assert world.db.one("SELECT is_active FROM memory_facts WHERE id=%s", (independent,))
+
+
+@pytest.mark.asyncio
+async def test_delayed_preference_extraction_cannot_republish_a_corrected_source(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    source = _seed(world, "The owner prefers paper reports.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    manual = json.dumps({"preferences": [{"preference": "Manual staff note"}]})
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id,block_name,content) "
+        "VALUES (%s,'preferences',%s)",
+        (TENANT, manual),
+    )
+    selected, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args: Any, **kwargs: Any) -> str:
+        selected.set()
+        await release.wait()
+        return json.dumps({"preference": "Prefers paper reports", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", delayed)
+    pending = asyncio.create_task(preferences.extract_preferences_from_facts(tenant_id=TENANT))
+    await asyncio.wait_for(selected.wait(), 5)
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text='The owner prefers digital reports.' "
+                "WHERE id=%s",
+                (source,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    release.set()
+    result = await asyncio.wait_for(pending, 5)
+    assert result["new"] == result["reinforced"] == 0
+    assert result["skipped"] == 1
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+        == manual
+    )
+
+
+@pytest.mark.asyncio
+async def test_extraction_does_not_turn_matching_manual_preference_into_cited_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    source = _seed(world, "The owner prefers paper reports.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    manual = json.dumps(
+        {"preferences": [{"preference": "Prefers paper reports", "confidence": "staff"}]}
+    )
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id,block_name,content) "
+        "VALUES (%s,'preferences',%s)",
+        (TENANT, manual),
+    )
+
+    async def proposal(*args: Any, **kwargs: Any) -> str:
+        return json.dumps({"preference": "Prefers paper reports", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result["candidates"] == result["skipped"] == 1
+    assert result["new"] == result["reinforced"] == 0
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text='The owner prefers digital reports.' "
+                "WHERE id=%s",
+                (source,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=source)
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+        == manual
+    )
+
+
+def _preference_record(world: World, entry: dict[str, Any]) -> str:
+    payload = json.dumps({"preferences": [entry]})
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id,block_name,content) "
+        "VALUES (%s,'preferences',%s)",
+        (TENANT, payload),
+    )
+    return payload
+
+
+def _stored_preferences(world: World) -> str:
+    return world.db.one(
+        "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wording", ["Prefers tea", "Usually drinks tea"])
+async def test_one_source_never_reconfirms_itself_or_overrules_a_warning(
+    world: World, monkeypatch: pytest.MonkeyPatch, wording: str
+) -> None:
+    from robothor.memory import preferences
+
+    source = _seed(world, "The owner prefers tea.", origin="user_stated")
+    newer = _seed(world, "The owner stopped drinking tea.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    before = _preference_record(
+        world,
+        {
+            "preference": "Prefers tea",
+            "confidence": 0.7,
+            "evidence_fact_ids": [source],
+            "stale": True,
+            "stale_evidence_fact_ids": [newer],
+        },
+    )
+
+    async def proposal(**kwargs: Any) -> str:
+        return json.dumps({"preference": wording, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result == {"candidates": 1, "skipped": 1, "new": 0, "reinforced": 0}
+    assert _stored_preferences(world) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wording", ["Prefers tea", "prefers TEA without sugar"])
+async def test_new_evidence_only_reinforces_the_words_it_supports(
+    world: World, monkeypatch: pytest.MonkeyPatch, wording: str
+) -> None:
+    from robothor.memory import preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    first = _seed(world, "The owner prefers tea without sugar.", origin="user_stated")
+    second = _seed(world, f"Owner statement: {wording}.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (second,),
+    )
+    _preference_record(
+        world,
+        {
+            "preference": "Prefers tea without sugar",
+            "confidence": 0.7,
+            "evidence_fact_ids": [first],
+            "stale": True,
+            "stale_evidence_fact_ids": [second],
+        },
+    )
+
+    async def proposal(**kwargs: Any) -> str:
+        return json.dumps({"preference": wording, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (first,))
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=first)
+    (surviving,) = json.loads(_stored_preferences(world))["preferences"]
+    assert surviving["preference"].casefold() == wording.casefold()
+    assert surviving["evidence_fact_ids"] == [second]
+    assert not surviving["stale"] and "stale_evidence_fact_ids" not in surviving
+    assert result["reinforced"] == int("sugar" in wording)
+    assert result["new"] == int("sugar" not in wording)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["changed", "segment", "stable"])
+async def test_drift_requires_the_same_fact_words_at_publication(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from robothor.memory import preferences
+
+    first = _seed(world, "The owner prefers tea.", origin="user_stated")
+    claim = "The owner stopped drinking tea."
+    later = _seed(world, claim, origin="user_stated")
+    before = _preference_record(
+        world,
+        {
+            "preference": "Prefers tea",
+            "confidence": 0.7,
+            "evidence_fact_ids": [first],
+        },
+    )
+
+    async def search(query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        if case == "changed":
+            world.db.q(
+                "UPDATE memory_facts SET fact_text='The owner drinks tea daily.' WHERE id=%s",
+                (later,),
+            )
+        return [
+            {
+                "id": later,
+                "created_at": datetime.now(UTC),
+                "fact_text": claim,
+                "similarity": 0.9,
+                "kind": "segment" if case == "segment" else "fact",
+            }
+        ]
+
+    monkeypatch.setattr("robothor.memory.facts.search_facts", search)
+    result = await preferences.detect_drift(tenant_id=TENANT)
+    if case == "stable":
+        assert result == {"checked": 1, "marked_stale": 1}
+        (saved,) = json.loads(_stored_preferences(world))["preferences"]
+        assert saved["stale"] and saved["stale_evidence_fact_ids"] == [later]
+    else:
+        assert result == {"checked": 1, "marked_stale": 0}
+        assert _stored_preferences(world) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["seed", "manual", "concurrent"])
+async def test_preference_first_publication_preserves_existing_and_concurrent_staff_notes(
+    world: World, monkeypatch: pytest.MonkeyPatch, initial: str
+) -> None:
+    from robothor.memory import block_budget, blocks, preferences
+
+    source = _seed(world, "The owner prefers tea.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    note = "Staff wrote this before the generated preference arrived."
+
+    def add_note() -> None:
+        world.db.q(
+            "INSERT INTO agent_memory_blocks (tenant_id,block_name,content) "
+            "VALUES (%s,'preferences',%s)",
+            (TENANT, note),
+        )
+
+    if initial == "seed":
+        (seed,) = [row for row in blocks.DEFAULT_BLOCK_SEEDS if row[0] == "preferences"]
+        world.db.q(
+            "INSERT INTO agent_memory_blocks (tenant_id,block_name,block_type,max_chars) "
+            "VALUES (%s,%s,%s,%s)",
+            (TENANT, *seed),
+        )
+    elif initial == "manual":
+        add_note()
+    else:
+
+        def after_initial_read() -> str:
+            add_note()
+            return "off"
+
+        monkeypatch.setattr(block_budget, "budget_mode", after_initial_read)
+
+    async def proposal(**kwargs: Any) -> str:
+        return json.dumps({"applies": True, "preference": "Prefers tea"})
+
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    if initial == "seed":
+        assert result["new"] == 1
+        (saved,) = json.loads(_stored_preferences(world))["preferences"]
+        assert saved["preference"] == "Prefers tea"
+        assert saved["evidence_fact_ids"] == [source]
+    else:
+        assert result == {"candidates": 1, "new": 0, "reinforced": 0, "skipped": 1}
+        assert _stored_preferences(world) == note
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("reader", ["one", "batch", "warmup", "warnings"])
+def test_preference_reader_rechecks_its_evidence_without_rewriting_notes(
+    world: World, reader: str, legacy: bool
+) -> None:
+    from robothor.engine.warmup import _build_memory_blocks_section
+    from robothor.memory import blocks, preferences
+
+    ended = _seed(world, "Brief audio updates.", origin="user_stated")
+    later = _seed(world, "Printed copies next month.", origin="user_stated")
+    live = _seed(world, "Plain text please.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET valid_from=NOW()-INTERVAL '2 days', "
+        "valid_to=NOW()-INTERVAL '1 day' WHERE id=%s",
+        (ended,),
+    )
+    world.db.q("UPDATE memory_facts SET valid_from=NOW()+INTERVAL '1 day' WHERE id=%s", (later,))
+    hand = {"preference": "Staff reminder", "confidence": "manual"}
+    prefs = [
+        {"preference": "Brief audio", "evidence_fact_ids": [ended]},
+        {"preference": "Printed copies", "evidence_fact_ids": [later]},
+        {
+            "preference": "Plain text",
+            "evidence_fact_ids": [ended, live],
+            "stale": True,
+            "stale_evidence_fact_ids": [ended],
+        },
+        hand,
+    ]
+    raw = json.dumps({"summary": "Brief audio and Printed copies", "preferences": prefs})
+    if legacy:
+        # Historical writer put the generated summary before the JSON.
+        raw = preferences._format_summary(prefs) + "\n\n" + json.dumps({"preferences": prefs})
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
+        "VALUES (%s, 'preferences', %s)",
+        (TENANT, raw),
+    )
+    if reader == "warnings":
+        assert preferences.get_stale_preferences(tenant_id=TENANT) == []
+    else:
+        if reader == "warmup":
+            shown = _build_memory_blocks_section(["preferences"], tenant_id=TENANT)
+        else:
+            if reader == "one":
+                shown = blocks.read_block("preferences", tenant_id=TENANT)["content"]
+            else:
+                shown = blocks.read_blocks(["preferences"], tenant_id=TENANT)["preferences"][
+                    "content"
+                ]
+            assert json.loads(shown)["preferences"] == [
+                {"preference": "Plain text", "evidence_fact_ids": [live]},
+                hand,
+            ]
+        assert "Brief audio" not in shown and "Printed copies" not in shown
+        assert "Plain text" in shown and "Staff reminder" in shown
+        assert "[STALE]" not in shown
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+        == raw
+    )
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_spends_calls_only_on_uncredited_current_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    ended = _seed(world, "Usually reads on paper.", origin="user_stated")
+    later = _seed(world, "Usually reads on a tablet.", origin="user_stated")
+    current = _seed(world, "Usually reads on a phone.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=ANY(%s)",
+        ([ended, later, current],),
+    )
+    world.db.q(
+        "UPDATE memory_facts SET valid_from=NOW()-INTERVAL '2 days', "
+        "valid_to=NOW()-INTERVAL '1 day' WHERE id=%s",
+        (ended,),
+    )
+    world.db.q("UPDATE memory_facts SET valid_from=NOW()+INTERVAL '1 day' WHERE id=%s", (later,))
+    _preference_record(world, {"preference": "Staff reminder"})
+    prompts: list[str] = []
+
+    async def propose(**kwargs: Any) -> str:
+        prompts.append(kwargs["prompt"])
+        choice = "phone" if "phone" in prompts[-1] else "laptop"
+        return json.dumps({"preference": "Prefers a " + choice, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 1
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 0
+    assert len(prompts) == 1 and "phone" in prompts[0]
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text='Usually reads on a laptop.' WHERE id=%s",
+                (current,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=current)
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 1
+    assert len(prompts) == 2 and "laptop" in prompts[1]
+    assert "laptop" in _stored_preferences(world) and "phone" not in _stored_preferences(world)
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_keeps_the_window_open_for_new_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+
+    credited = world.db.q(
+        "INSERT INTO memory_facts (tenant_id, fact_text, category, importance_score, origin) "
+        "SELECT %s, 'Prefers paper, statement ' || s, 'preference', 0.9, 'user_stated' "
+        "FROM generate_series(1, 80) AS s RETURNING id",
+        (TENANT,),
+    )
+    _preference_record(
+        world, {"preference": "Prefers paper", "evidence_fact_ids": [r[0] for r in credited]}
+    )
+    source = _seed(world, "Usually reads by daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.6 WHERE id=%s",
+        (source,),
+    )
+    prompts: list[str] = []
+
+    async def propose(**kwargs: Any) -> str:
+        prompts.append(kwargs["prompt"])
+        return json.dumps({"preference": "Prefers daylight", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert len(prompts) == 1 and "daylight" in prompts[0]
+    assert result["new"] == 1
+    assert json.loads(_stored_preferences(world))["preferences"][-1]["evidence_fact_ids"] == [
+        source
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", ["Prefers", " avoids. ", "Always:"])
+async def test_preference_scan_rejects_a_label_without_a_claim(
+    world: World, monkeypatch: pytest.MonkeyPatch, empty: str
+) -> None:
+    from robothor.memory import preferences
+
+    source = _seed(world, "The reader prefers daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    before = _preference_record(world, {"preference": "Staff reminder"})
+
+    async def incomplete(**kwargs: Any) -> str:
+        return json.dumps({"preference": empty, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", incomplete)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result == {"candidates": 1, "skipped": 1, "new": 0, "reinforced": 0}
+    assert _stored_preferences(world) == before
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_can_replace_a_cited_empty_label(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import blocks, preferences
+
+    source = _seed(world, "Prefers daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    manual = {"preference": "Always"}
+    old = {"preference": "Prefers", "evidence_fact_ids": [source]}
+    _preference_record(world, old)
+    before = json.dumps({"preferences": [manual, old], "summary": "Prefers"})
+    world.db.q(
+        "UPDATE agent_memory_blocks SET content=%s WHERE tenant_id=%s AND block_name='preferences'",
+        (before, TENANT),
+    )
+
+    async def proposal(**kwargs: Any) -> str:
+        return json.dumps({"preference": "Prefers daylight", "applies": True})
+
+    visible = json.loads(blocks.read_block("preferences", tenant_id=TENANT)["content"])
+    assert visible["preferences"] == [manual] and "Prefers" not in visible["summary"]
+    assert _stored_preferences(world) == before
+    monkeypatch.setattr(preferences.generation, "generate", proposal)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result["new"] == 1
+    note, learned = json.loads(_stored_preferences(world))["preferences"]
+    assert note == manual
+    assert learned["preference"] == "Prefers daylight"
+    assert learned["evidence_fact_ids"] == [source]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["real", "legacy", "ordinary", "mismatch", "expired"])
+async def test_preference_retains_only_verified_consolidated_evidence(
+    world: World, case: str
+) -> None:
+    from robothor.memory import lifecycle, preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    anchor = "The reader prefers paper."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(
+        world, "The reader chooses paper for drafts.", origin="user_stated", anchor=anchor
+    )
+    world.db.q("UPDATE memory_facts SET category='preference' WHERE id=ANY(%s)", ([first, second],))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    learned = {
+        "preference": "Prefers paper",
+        "confidence": 0.75,
+        "evidence_fact_ids": [first],
+        "last_confirmed": "2026-01-01",
+    }
+    standalone = _seed(world, "Another request for paper.", origin="user_stated")
+    _preference_record(world, dict(learned, evidence_fact_ids=[first, standalone]))
+    summary = await lifecycle.store_consolidated(group, "The reader prefers paper for drafts.")
+    assert summary
+    if case == "legacy":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata-'source_fact_ids' WHERE id=%s", (summary,)
+        )
+    elif case == "ordinary":
+        world.db.q("UPDATE memory_facts SET source_type='manual' WHERE id=%s", (summary,))
+    elif case == "mismatch":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata || "
+            "jsonb_build_object('source_fact_ids',jsonb_build_array(%s::int)) WHERE id=%s",
+            (second, summary),
+        )
+    elif case == "expired":
+        world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (first,))
+
+    backed = case in {"real", "legacy"}
+    (shown,) = preferences._load_preferences(TENANT)
+    assert shown["evidence_fact_ids"] == ([first, standalone] if backed else [standalone])
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (standalone,))
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=standalone)
+    expected = [learned] if backed else []
+    assert preferences._load_preferences(TENANT) == expected
+    assert json.loads(_stored_preferences(world))["preferences"] == expected
+    if backed:
+        with psycopg2.connect(world.db.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (summary,))
+            invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=summary)
+        assert preferences._load_preferences(TENANT) == []
+        assert "Prefers paper" not in _stored_preferences(world)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "replace", "expire"])
+async def test_drift_matches_visible_support_without_removing_the_rest(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from robothor.memory import preferences
+
+    ended = _seed(world, "Earlier preference for tea.", origin="user_stated")
+    live = _seed(world, "Prefers tea.", origin="user_stated")
+    other = _seed(world, "Now drinks water.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (ended,))
+    entry = {"preference": "Prefers tea", "evidence_fact_ids": [ended, live]}
+    _preference_record(world, entry)
+
+    async def search(query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        if change == "replace":
+            _preference_record(world, dict(entry, evidence_fact_ids=[other]))
+        if change == "expire":
+            world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (live,))
+        return [
+            {
+                "id": other,
+                "created_at": datetime.now(UTC),
+                "fact_text": "Now drinks water.",
+                "similarity": 0.9,
+                "kind": "fact",
+            }
+        ]
+
+    monkeypatch.setattr("robothor.memory.facts.search_facts", search)
+    result = await preferences.detect_drift(tenant_id=TENANT)
+    assert result == {"checked": 1, "marked_stale": int(change == "same")}
+    (saved,) = json.loads(_stored_preferences(world))["preferences"]
+    if change == "same":
+        assert saved == dict(entry, stale=True, stale_evidence_fact_ids=[other])
+    else:
+        assert "stale" not in saved
+
+
+@pytest.mark.asyncio
+async def test_a_consolidation_cannot_reconfirm_its_own_preference(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle, preferences
+
+    anchor = "The reader prefers tea."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(world, "The reader chooses tea.", origin="user_stated", anchor=anchor)
+    world.db.q("UPDATE memory_facts SET category='preference' WHERE id=ANY(%s)", ([first, second],))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    original = _preference_record(
+        world,
+        {
+            "preference": "Prefers tea",
+            "confidence": 0.75,
+            "evidence_fact_ids": [first, second],
+            "last_confirmed": "2026-01-01",
+        },
+    )
+    summary = await lifecycle.store_consolidated(group, "The reader likes tea best.")
+    assert summary
+    world.db.q("UPDATE memory_facts SET importance_score=0.9 WHERE id=%s", (summary,))
+
+    async def propose(**kwargs: Any) -> str:
+        return json.dumps({"preference": "Prefers tea", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert not result["reinforced"] and not result["new"]
+    assert _stored_preferences(world) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["own", "legacy", "independent", "mixed", "nested"])
+@pytest.mark.parametrize("already_saved", [False, True])
+async def test_drift_requires_evidence_outside_the_cited_summary(
+    world: World, monkeypatch: pytest.MonkeyPatch, source: str, already_saved: bool
+) -> None:
+    from datetime import UTC, datetime
+
+    from robothor.memory import lifecycle, preferences
+
+    anchor = "The reader prefers paper."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(world, "The reader likes paper for drafts.", origin="user_stated", anchor=anchor)
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    words = "The reader prefers paper for drafts."
+    summary = await lifecycle.store_consolidated(group, words)
+    assert summary
+    evidence = [first, second]
+    if source == "legacy":
+        world.db.q(
+            "UPDATE memory_facts SET metadata=metadata-'source_fact_ids' WHERE id=%s", (summary,)
+        )
+    elif source == "nested":
+        other = _seed(world, "The reader uses paper.", origin="user_stated")
+        evidence.append(other)
+        combined = _seed(world, words, origin="user_stated")
+        world.db.q(
+            "UPDATE memory_facts SET source_type='consolidation', "
+            "source_content='[consolidated from similar facts]', "
+            "metadata=jsonb_build_object('source_fact_ids',%s::int[]) WHERE id=%s",
+            ([summary, other], combined),
+        )
+        world.db.q(
+            "UPDATE memory_facts SET is_active=false,superseded_by=%s WHERE id=ANY(%s)",
+            (combined, [summary, other]),
+        )
+        summary = combined
+    candidates = [(summary, words)]
+    expected = []
+    if source == "mixed":
+        evidence = [first]
+        expected = [summary]
+    if source == "independent":
+        change = "The reader now prefers electronic drafts."
+        newer = _seed(world, change, origin="user_stated")
+        candidates.append((newer, change))
+        expected = [newer]
+
+    entry = {"preference": "Prefers paper", "evidence_fact_ids": evidence}
+    if already_saved:
+        entry.update(stale=True, stale_evidence_fact_ids=[fid for fid, _ in candidates])
+    original = _preference_record(world, entry)
+    if not already_saved:
+
+        async def search(query: str, **kwargs: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": fid,
+                    "created_at": datetime.now(UTC),
+                    "kind": "fact",
+                    "similarity": 0.9,
+                    "fact_text": text,
+                }
+                for fid, text in candidates
+            ]
+
+        monkeypatch.setattr("robothor.memory.facts.search_facts", search)
+        result = await preferences.detect_drift(tenant_id=TENANT)
+        assert result == {"checked": 1, "marked_stale": int(bool(expected))}
+    (visible,) = preferences._load_preferences(TENANT)
+    assert visible["evidence_fact_ids"] == evidence
+    assert bool(visible.get("stale")) == bool(expected)
+    assert visible.get("stale_evidence_fact_ids", []) == expected
+    if already_saved or not expected:
+        assert _stored_preferences(world) == original
+    else:
+        (saved,) = json.loads(_stored_preferences(world))["preferences"]
+        assert saved["stale_evidence_fact_ids"] == expected

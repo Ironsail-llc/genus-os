@@ -126,3 +126,16 @@ def test_touch_is_one_batched_update() -> None:
     assert "last_read_at = NOW()" in sql
     assert "pruned_at IS NULL" in sql
     assert list(next(p for p in params if isinstance(p, list | tuple))) == NAMES
+
+
+def test_unavailable_preference_evidence_does_not_hide_other_blocks() -> None:
+    raw = '{"preferences": [{"preference": "Use paper", "evidence_fact_ids": [7]}]}'
+    _, patcher = _fake_db([*ROWS, ("preferences", raw, WRITTEN)])
+    with (
+        patcher,
+        patch("robothor.memory.preferences.get_connection", side_effect=ConnectionError("offline")),
+    ):
+        result = read_blocks([*NAMES, "preferences"], tenant_id="test-tenant")
+    assert set(result) == set(NAMES)
+    assert result["persona"]["content"] == ROWS[0][1]
+    assert result["working_context"]["content"] == ROWS[3][1]
