@@ -3203,3 +3203,69 @@ async def test_preference_first_publication_preserves_existing_and_concurrent_st
     else:
         assert result == {"candidates": 1, "new": 0, "reinforced": 0, "skipped": 1}
         assert _stored_preferences(world) == note
+
+
+@pytest.mark.parametrize("reader", ["one", "batch", "warmup", "warnings"])
+def test_preference_reader_rechecks_its_evidence_without_rewriting_notes(
+    world: World, reader: str
+) -> None:
+    from robothor.engine.warmup import _build_memory_blocks_section
+    from robothor.memory import blocks, preferences
+
+    ended = _seed(world, "Brief audio updates.", origin="user_stated")
+    later = _seed(world, "Printed copies next month.", origin="user_stated")
+    live = _seed(world, "Plain text please.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET valid_from=NOW()-INTERVAL '2 days', "
+        "valid_to=NOW()-INTERVAL '1 day' WHERE id=%s",
+        (ended,),
+    )
+    world.db.q("UPDATE memory_facts SET valid_from=NOW()+INTERVAL '1 day' WHERE id=%s", (later,))
+    hand = {"preference": "Staff reminder", "confidence": "manual"}
+    prefs = [
+        {"preference": "Brief audio", "evidence_fact_ids": [ended]},
+        {"preference": "Printed copies", "evidence_fact_ids": [later]},
+        {
+            "preference": "Plain text",
+            "evidence_fact_ids": [ended, live],
+            "stale": True,
+            "stale_evidence_fact_ids": [ended],
+        },
+        hand,
+    ]
+    raw = json.dumps({"summary": "Brief audio and Printed copies", "preferences": prefs})
+    world.db.q(
+        "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+        (TENANT,),
+    )
+    world.db.q(
+        "INSERT INTO agent_memory_blocks (tenant_id, block_name, content) "
+        "VALUES (%s, 'preferences', %s)",
+        (TENANT, raw),
+    )
+    if reader == "warnings":
+        assert preferences.get_stale_preferences(tenant_id=TENANT) == []
+    else:
+        if reader == "warmup":
+            shown = _build_memory_blocks_section(["preferences"], tenant_id=TENANT)
+        else:
+            if reader == "one":
+                shown = blocks.read_block("preferences", tenant_id=TENANT)["content"]
+            else:
+                shown = blocks.read_blocks(["preferences"], tenant_id=TENANT)["preferences"][
+                    "content"
+                ]
+            assert json.loads(shown)["preferences"] == [
+                {"preference": "Plain text", "evidence_fact_ids": [live]},
+                hand,
+            ]
+        assert "Brief audio" not in shown and "Printed copies" not in shown
+        assert "Plain text" in shown and "Staff reminder" in shown
+        assert "[STALE]" not in shown
+    assert (
+        world.db.one(
+            "SELECT content FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
+            (TENANT,),
+        )
+        == raw
+    )
