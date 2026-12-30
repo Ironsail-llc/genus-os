@@ -79,10 +79,13 @@ _INNER = (
 )
 
 #: A proposal made in a review list belongs to that list, which shows its own
-#: one line here (``SUMMARY_SOURCES`` in the bridge router).
+#: one line here (``SUMMARY_SOURCES`` in the bridge router). So does one made
+#: elsewhere while it is what an item of a live list waits on.
 _IN_REVIEW_LIST = (
-    "EXISTS (SELECT 1 FROM rooms r WHERE r.tenant_id = a.tenant_id AND r.id = a.room_id "
-    "AND r.kind = 'review')"
+    "(EXISTS (SELECT 1 FROM rooms r WHERE r.tenant_id = a.tenant_id AND r.id = a.room_id "
+    "AND r.kind = 'review') OR EXISTS (SELECT 1 FROM room_review_items i JOIN rooms r "
+    "ON r.tenant_id = i.tenant_id AND r.id = i.room_id WHERE i.tenant_id = a.tenant_id "
+    "AND i.operation_action_id = a.id AND i.needs_decision AND r.archived_at IS NULL))"
 )
 
 _WHERE: dict[str, dict[str, str]] = {

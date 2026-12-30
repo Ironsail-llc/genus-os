@@ -91,7 +91,7 @@ def test_a_member_creates_a_scheduled_report_she_is_assigned_to_and_runs_as(staf
     assert room.rev == 1
     assert room.settings["schedule_text"] == "0 8 * * *"
     assert room.settings["tz"] == "Europe/London"
-    assert room.link == f"/?v=chat&room={room.id}"
+    assert room.link == f"/?v=work&room={room.id}"
     members = dal.list_members(db.tenant, room.id)
     assert [(m.user_id, m.assigned) for m in members] == [(db.alice, True)]
     assert [r.rev for r in dal.list_revisions(db.tenant, room.id)] == [1]

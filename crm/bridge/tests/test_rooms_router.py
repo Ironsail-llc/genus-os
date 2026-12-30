@@ -855,7 +855,7 @@ def test_share_with_a_colleague_notifies_them_and_puts_it_in_their_rail(world) -
     assert notice["to_agent"] == w.ids.carol
     assert notice["tenant_id"] == w.db.tenant
     assert notice["metadata"]["room_id"] == room.id
-    assert notice["metadata"]["link"] == f"/?v=chat&room={room.id}"
+    assert notice["metadata"]["link"] == f"/?v=work&room={room.id}"
     assert room.session_key not in str(notice)
     share = _audits(w, "room.share")[0]
     assert share["actor"] == w.ids.alice

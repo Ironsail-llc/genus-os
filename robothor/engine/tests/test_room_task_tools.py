@@ -145,7 +145,7 @@ def test_accept_returns_the_task_who_has_it_and_the_link(monkeypatch):
     assert (room_id, task_id) == (ROOM_ID, TASK_ID)
     assert result["task"]["task_id"] == TASK_ID
     assert result["task"]["assignee"] == {"user_id": USER, "display_name": "Bob"}
-    assert result["link"] == f"/?v=chat&room={ROOM_ID}"
+    assert result["link"] == f"/?v=work&room={ROOM_ID}"
 
 
 def test_a_second_accept_says_who_has_it(monkeypatch):
@@ -191,7 +191,7 @@ def test_dismiss_reports_the_dismissal(monkeypatch):
     result = _call("room_task_dismiss", {"room_id": ROOM_ID, "task_id": TASK_ID})
 
     assert result["task"]["dismissed"] is True
-    assert result["link"] == f"/?v=chat&room={ROOM_ID}"
+    assert result["link"] == f"/?v=work&room={ROOM_ID}"
 
 
 def test_open_task_returns_the_workspace_and_its_link(monkeypatch):
@@ -203,7 +203,7 @@ def test_open_task_returns_the_workspace_and_its_link(monkeypatch):
 
     assert result["room"]["id"] == ROOM_ID
     assert result["room"]["task_id"] == TASK_ID
-    assert result["link"] == f"/?v=chat&room={ROOM_ID}"
+    assert result["link"] == f"/?v=work&room={ROOM_ID}"
     assert "session_key" not in result["room"]
 
 
@@ -342,7 +342,7 @@ def test_the_email_tool_proposes_for_the_person_in_their_own_run(monkeypatch):
     assert result["proposed"] is True and result["action_id"] == "a-1"
     assert result["sent"] is False
     assert "approve" in result["note"].lower()
-    assert result["link"] == f"/?v=chat&room={ROOM_ID}"
+    assert result["link"] == f"/?v=work&room={ROOM_ID}"
 
 
 @pytest.mark.parametrize("error", ["refused", "not_permitted"])

@@ -34,6 +34,7 @@ from robothor.decisions.store import MAX_PAGE, STATES, Decisions, NotFound, Refu
 from robothor.operations.store import Conflict
 from robothor.rooms.access import Actor
 from robothor.rooms.approvals import list_member_actions, member_actor_id
+from robothor.rooms.review import inbox_summaries
 from routers._audit import audited
 from routers._operator import is_tenant_operator, require_tenant_member, require_tenant_operator
 from routers.approvals import _action_item
@@ -49,7 +50,7 @@ router = APIRouter(prefix="/api/decisions", tags=["decisions"])
 #: called with the caller and returns rows ``{kind, id, question, link,
 #: pending_count, room_id?, created_at?, expires_at?}`` they may see. The line
 #: is counted once, and opened rather than answered.
-SUMMARY_SOURCES: list[Callable[[Actor], list[dict[str, Any]]]] = []
+SUMMARY_SOURCES: list[Callable[[Actor], list[dict[str, Any]]]] = [inbox_summaries]
 
 
 class Party(BaseModel):
@@ -206,14 +207,14 @@ def _summary_json(line: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _summaries(actor: Actor, q: str) -> list[dict[str, Any]]:
+def _summaries(actor: Actor) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for source in SUMMARY_SOURCES:
         try:
             out.extend(_summary_json(line) for line in source(actor))
         except Exception:
             logger.exception("an Inbox summary could not be read")
-    return [s for s in out if q.lower() in s["title"].lower()] if q else out
+    return out
 
 
 # ─── who is asking ───────────────────────────────────────────────────────
@@ -274,13 +275,12 @@ def list_decisions(
     decisions = Decisions(who.tenant_id)
     with tenant_scope(who.tenant_id):
         lines = (
-            _summaries(
-                Actor(user_id=me, role=request.state.auth.role, tenant_id=who.tenant_id), q.strip()
-            )
+            _summaries(Actor(user_id=me, role=request.state.auth.role, tenant_id=who.tenant_id))
             if state == "open"
             else []
         )
         shown = lines if owner == "all" and group in (None, "", "review_summary") else []
+        shown = [s for s in shown if q.strip().lower() in s["title"].lower()]
         first = shown[offset : offset + limit]
         try:
             page = decisions.page(
@@ -322,7 +322,7 @@ def _list_own(me: Actor, state: str, q: str, limit: int, offset: int) -> Any:
     try:
         with tenant_scope(me.tenant_id):
             rows = [decision_json(r) for r in _own_rows(me, state)]
-            lines = _summaries(me, "") if state == "open" else []
+            lines = _summaries(me) if state == "open" else []
             waiting = rows if state == "open" else _own_rows(me, "open")
             expired = rows if state == "expired" else _own_rows(me, "expired")
     except Exception:

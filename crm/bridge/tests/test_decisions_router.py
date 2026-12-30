@@ -292,7 +292,7 @@ def test_a_review_summary_has_a_place(admin, monkeypatch):
         "id": room,
         "room_id": room,
         "question": "Vendors: 12 items need a decision",
-        "link": f"/?v=chat&room={room}",
+        "link": f"/?v=work&room={room}",
         "pending_count": 12,
         "created_at": None,
         "expires_at": None,
@@ -309,3 +309,46 @@ def test_a_review_summary_has_a_place(admin, monkeypatch):
     )
     assert row["link"] == line["link"]
     assert admin.get("/api/decisions?offset=1").json()["decisions"][0]["kind"] == "action"
+
+
+def test_a_review_workspace_is_one_line_and_its_proposals_are_not_counted_again(
+    admin, member, db_conn
+):
+    """Two of three items need a decision; the action behind one is not a second entry."""
+    room, action = str(uuid.uuid4()), _action()
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO rooms (tenant_id, id, kind, title, agent_id, session_key, created_by) "
+            "VALUES (%s, %s, 'review', 'Vendors', 'main', %s, %s)",
+            (CHILD, room, f"room:{room}", ALICE),
+        )
+        for key, needs, linked in (("a", True, action), ("b", True, None), ("c", False, None)):
+            cur.execute(
+                "INSERT INTO room_review_items (tenant_id, id, room_id, external_key, item_kind, "
+                "title, status, needs_decision, operation_action_id) "
+                "VALUES (%s, %s, %s, %s, 'example.candidate', %s, 'new', %s, %s)",
+                (CHILD, str(uuid.uuid4()), room, key, f"Vendor {key}", needs, linked),
+            )
+    other = _action()
+
+    body = admin.get("/api/decisions").json()
+    assert [(d["kind"], d["id"]) for d in body["decisions"]] == [
+        ("review_summary", room),
+        ("action", other),
+    ]
+    assert body["decisions"][0]["title"] == "Vendors: 2 items need a decision"
+    assert body["decisions"][0]["link"] == f"/?v=work&room={room}"
+    assert (body["total"], body["counts"]["open"]) == (2, 2)
+
+    # The badge is what waits, not what a search happens to find.
+    found = admin.get("/api/decisions?q=no-such-thing").json()
+    assert (found["total"], found["counts"]["open"]) == (0, 2)
+
+    # Bob is not in that workspace, then he is.
+    assert member.get("/api/decisions").json()["counts"]["open"] == 0
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO room_members (tenant_id, room_id, user_id, assigned) VALUES (%s, %s, %s, TRUE)",
+            (CHILD, room, BOB),
+        )
+    assert member.get("/api/decisions").json()["counts"]["open"] == 1

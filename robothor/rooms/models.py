@@ -42,7 +42,7 @@ ALLOWED_COMPONENTS = frozenset(
 
 def room_link(room_id: str) -> str:
     """The dashboard link every result that names a room carries."""
-    return f"/?v=chat&room={room_id}"
+    return f"/?v=work&room={room_id}"
 
 
 @dataclass(frozen=True)

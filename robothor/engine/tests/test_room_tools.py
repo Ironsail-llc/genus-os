@@ -277,7 +277,7 @@ def test_an_unverified_identity_is_not_trusted():
 
 
 def test_the_link_is_the_contract_link():
-    assert room_tools._link("abc") == "/?v=chat&room=abc"
+    assert room_tools._link("abc") == "/?v=work&room=abc"
 
 
 # ─── A1 / F1: create ─────────────────────────────────────────────────────
@@ -293,7 +293,7 @@ def test_room_create_returns_the_room_and_its_link(staff_db):
     assert room["kind"] == "report"
     assert room["rev"] == 1
     assert room["run_as_user_id"] == db.alice
-    assert result["link"] == f"/?v=chat&room={room['id']}"
+    assert result["link"] == f"/?v=work&room={room['id']}"
     assert room["link"] == result["link"]
     assert result["schedule"]["enabled"] is True
     assert result["schedule"]["next_run_at"]
@@ -417,7 +417,7 @@ def test_a_shared_user_duplicates_through_the_tool(staff_db, report):
     assert copy["id"] != report["id"]
     assert copy["run_as_user_id"] == db.bob
     assert copy["paused"] is True
-    assert result["link"] == f"/?v=chat&room={copy['id']}"
+    assert result["link"] == f"/?v=work&room={copy['id']}"
     assert "paused" in result["note"]
 
 

@@ -17,7 +17,7 @@ preferences (``robothor.rooms.notify``, the shape the bridge stores):
 - unless they turned in-app notes off, a note in their MAIN conversation and
   inbox, through the webchat channel:
   the edition's title, a summary cut to :data:`MAX_NOTE_CHARS`, and the
-  markdown link ``[room title](/?v=chat&room=<id>)``. Never the edition's
+  markdown link ``[room title](/?v=work&room=<id>)``. Never the edition's
   blocks or full text: people open the workspace for that, through the access
   check. The inbox row is type ``info``, addressed to the user id, and its
   ``metadata`` carries ``room_id`` and ``edition_id``, never the session key;

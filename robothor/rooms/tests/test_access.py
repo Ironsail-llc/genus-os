@@ -355,4 +355,4 @@ def test_room_busy_names_who_is_answering() -> None:
 
 
 def test_a_room_carries_its_link() -> None:
-    assert _room().link == f"/?v=chat&room={ROOM_ID}"
+    assert _room().link == f"/?v=work&room={ROOM_ID}"
