@@ -51,6 +51,7 @@ from robothor.engine.session import ENGINE_CONTEXT_ROLE
 from robothor.engine.tool_outcome import error_text, record_tool_outcome
 from robothor.engine.tool_turn_context import tool_turn_context
 from robothor.engine.tools.read_only import declared_read_only_tools
+from robothor.engine.view_events import emit_view
 from robothor.engine.wrapped_call import inner_call
 from robothor.secrets.redaction import redact_tool_arguments, redact_tool_result
 
@@ -415,6 +416,7 @@ class ToolTurnMixin:
 
         self._after_todo_write(call, req, result, error_msg)
         await self._emit_todo_event(call, req, result, error_msg)
+        await emit_view(call.inner[0], result, error_msg, req.on_tool)
 
         # ── [ESCALATION] Record error/success ──
         # A refusal is neither: the tool never ran (see repeat_guard).
