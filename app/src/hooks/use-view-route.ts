@@ -68,8 +68,11 @@ const RECORD_PARAMS: Readonly<Record<string, readonly PlaceId[]>> = {
 };
 
 const RUN_ID = /^[\w-]{1,64}$/;
-/** Announces a navigation made through the hook; the browser's own is `popstate`. */
-const ROUTE_EVENT = "genus:route";
+/**
+ * Announces an address changed from code the way the browser announces Back, so
+ * a view that reads the address itself needs to listen for one event only.
+ */
+const announce = () => window.dispatchEvent(new PopStateEvent("popstate"));
 
 function toParams(search: string): URLSearchParams {
   return new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
@@ -162,11 +165,7 @@ export interface ViewRouteApi extends ViewRoute {
 
 function subscribe(onChange: () => void): () => void {
   window.addEventListener("popstate", onChange);
-  window.addEventListener(ROUTE_EVENT, onChange);
-  return () => {
-    window.removeEventListener("popstate", onChange);
-    window.removeEventListener(ROUTE_EVENT, onChange);
-  };
+  return () => window.removeEventListener("popstate", onChange);
 }
 
 const readSearch = () => window.location.search;
@@ -183,7 +182,7 @@ function go(next: ViewRoute) {
   // otherwise Back does nothing visible for several presses.
   if (search === window.location.search) return;
   window.history.pushState(null, "", `${window.location.pathname}${search}`);
-  window.dispatchEvent(new Event(ROUTE_EVENT));
+  announce();
 }
 
 export function useViewRoute(): ViewRouteApi {
@@ -201,7 +200,7 @@ export function useViewRoute(): ViewRouteApi {
     // Compared as parameters: another encoding of the same link is not a wrong link.
     if (canonical !== `?${params.toString()}`) {
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${canonical}`);
-      window.dispatchEvent(new Event(ROUTE_EVENT));
+      announce();
     }
   }, [search]);
 

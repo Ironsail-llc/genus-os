@@ -56,4 +56,28 @@ describe("the room parameter", () => {
     renderHook(() => useViewRoute());
     await waitFor(() => expect(window.location.search).toBe("?v=chat"));
   });
+
+  it("follows an old workspace link opened inside the app, keeping the item it names", async () => {
+    window.history.replaceState(null, "", "/?v=work&tab=goals");
+    const { result } = renderHook(() => useViewRoute());
+    act(() => {
+      window.history.pushState(null, "", `/?v=chat&room=${ROOM}&item=i1`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(result.current).toMatchObject({ place: "work", tab: "workspaces", room: ROOM });
+    await waitFor(() => expect(window.location.search).toBe(`?v=work&room=${ROOM}&item=i1`));
+    act(() => result.current.navigate("inbox"));
+    expect(window.location.search).toBe("?v=inbox");
+  });
+
+  it("tells a view that reads the address itself about every navigation", () => {
+    const { result } = renderHook(() => useViewRoute());
+    const seen: string[] = [];
+    const read = () => seen.push(window.location.search);
+    window.addEventListener("popstate", read);
+    act(() => result.current.openRoom(ROOM));
+    act(() => result.current.navigate("work", "tasks"));
+    window.removeEventListener("popstate", read);
+    expect(seen).toEqual([`?v=work&room=${ROOM}`, "?v=work&tab=tasks"]);
+  });
 });
