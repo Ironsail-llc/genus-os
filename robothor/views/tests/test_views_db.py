@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 
@@ -86,6 +87,11 @@ def test_filters_sort_search_and_paging(ours):
     assert tasks(filters=[{"field": "person", "op": "is_null", "value": True}])["total"] == 1
     assert tasks(filters=[{"field": "created_at", "op": "gte", "value": "today-1d"}])["total"] == 5
     assert tasks(filters=[{"field": "created_at", "op": "gt", "value": "now+1d"}])["total"] == 0
+    today = datetime.now(UTC).date().isoformat()
+    for op, total in (("eq", 5), ("lte", 5), ("gte", 5), ("lt", 0), ("gt", 0), ("neq", 0)):
+        found = tasks(filters=[{"field": "created_at", "op": op, "value": today}])
+        assert found["total"] == total, op
+    assert tasks(filters=[{"field": "created_at", "op": "in", "value": ["today"]}])["total"] == 5
     assert tasks(search="NEEDS a")["total"] == 1
     assert tasks(search="%")["total"] == 0
     first = tasks(limit=2, sort=[{"field": "title", "dir": "asc"}])

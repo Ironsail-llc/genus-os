@@ -49,6 +49,7 @@ def test_every_filter_value_is_a_parameter():
         {"filters": [{"field": "name", "op": "eq", "value": "x", "raw": "1"}]},
         {"filters": [{"field": "name", "op": "gt", "value": "x"}]},
         {"filters": [{"field": "created_at", "op": "gt", "value": "yesterday; --"}]},
+        {"filters": [{"field": "created_at", "op": "lte", "value": "9999-12-31"}]},
         {"filters": [{"field": "do_not_contact", "op": "eq", "value": "true"}]},
         {"filters": [{"field": "id", "op": "eq", "value": "not-an-id"}]},
         {"filters": [{"field": "name", "op": "in", "value": []}]},
