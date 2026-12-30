@@ -585,3 +585,83 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     assert review.get_suggested_view(alice, room_a.id) is None
     review.clear_suggested_view(bob, room_a.id)
     assert review.get_suggested_view(bob, room_a.id) is None
+
+
+def test_bulk_decide_items_and_sales_workspace_adapter_on_postgres(rooms_db, monkeypatch) -> None:
+    from robothor.events import bus
+    from robothor.rooms.tests.conftest import committed_connection
+    from robothor.sales import review_workspace as sales_rw
+
+    monkeypatch.setattr(review, "get_connection", committed_connection)
+    monkeypatch.setattr(bus, "publish", lambda *a, **k: "1-0")
+
+    tenant = rooms_db.tenant
+    alice = Actor(user_id=rooms_db.alice, role="admin", tenant_id=tenant)
+    bob = Actor(user_id=rooms_db.bob, role="member", tenant_id=tenant)
+    carol = Actor(user_id=rooms_db.carol, role="viewer", tenant_id=tenant)
+    svc = Actor(user_id="service:agent", role="member", tenant_id=tenant, is_service=True)
+
+    sales_room = dal.create_room(
+        tenant,
+        kind="review",
+        title="Sales prospects",
+        agent_id="main",
+        created_by=alice.user_id,
+        settings={"review_schema": sales_rw.build_sales_review_schema()},
+    )
+    dal.add_member(tenant, sales_room.id, bob.user_id, assigned=False, added_by=alice.user_id)
+    dal.add_member(tenant, sales_room.id, carol.user_id, assigned=False, added_by=alice.user_id)
+
+    p1 = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "p-1",
+            "name": "Acme Bio",
+            "domain": "acme.example",
+            "industry": "Biotech",
+            "fit_score": 88,
+        },
+        contacts=[{"name": "Jane Doe", "email": "jane@acme.example"}],
+    )
+    p2 = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "p-2",
+            "name": "Beta Health",
+            "domain": "beta.example",
+            "industry": "Wellness",
+            "fit_score": 76,
+        },
+        contacts=[{"name": "Sam Lee", "email": "sam@beta.example"}],
+    )
+
+    with pytest.raises(RoomForbidden):
+        review.bulk_decide_items(
+            carol,
+            sales_room.id,
+            items=[{"item_id": p1.id, "expected_rev": p1.rev}],
+            action_id="hold",
+        )
+    with pytest.raises(RoomForbidden):
+        review.bulk_decide_items(
+            svc, sales_room.id, items=[{"item_id": p1.id, "expected_rev": p1.rev}], action_id="hold"
+        )
+
+    res = review.bulk_decide_items(
+        bob,
+        sales_room.id,
+        items=[
+            {"item_id": p1.id, "expected_rev": p1.rev},
+            {"item_id": p2.id, "expected_rev": 999},
+        ],
+        action_id="hold",
+        reason="Batch hold",
+    )
+    assert len(res["decided"]) == 1
+    assert res["decided"][0]["item"].id == p1.id
+    assert res["decided"][0]["item"].status == "hold"
+    assert len(res["conflicts"]) == 1
+    assert res["conflicts"][0]["item_id"] == p2.id
+    assert res["errors"] == []
