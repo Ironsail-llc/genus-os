@@ -960,6 +960,23 @@ def test_bulk_decide_items_and_sales_workspace_adapter_on_postgres(rooms_db, mon
     assert p1_refreshed.status == "hold"
     assert p1_refreshed.decided_by == bob.user_id
 
+    # If the held prospect is later accepted directly in Sales, re-projection advances it to
+    # 'approved' (needs_decision=False) so it clears from the pending queue & Inbox rollup.
+    p1_settled = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "p-1",
+            "name": "Acme Bio (accepted in Sales)",
+            "domain": "acme.example",
+            "status": "accepted",
+            "fit_score": 91.0,
+        },
+    )
+    assert p1_settled.id == p1.id
+    assert p1_settled.status == "approved"
+    assert p1_settled.needs_decision is False
+
     # Already-accepted sales prospect projects as 'approved' with needs_decision=False.
     p3 = sales_rw.project_prospect_to_review_room(
         tenant,
