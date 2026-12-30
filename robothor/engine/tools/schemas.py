@@ -2961,9 +2961,12 @@ _ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "description": "The review workspace id; omit when inside that workspace",
             },
-            "item_id": {"type": "string", "description": "UUID of the review item"},
+            "item_id": {
+                "type": "string",
+                "description": "UUID of the review item; omit to read the item currently selected in the review UI",
+            },
         },
-        ["item_id"],
+        [],
     ),
     "room_review_upsert_item": _room_tool(
         "room_review_upsert_item",

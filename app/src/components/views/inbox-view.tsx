@@ -9,6 +9,7 @@ import type { AnswerBody, AnswerOutcome, PendingItem, PendingKind } from "@/lib/
 
 import { InboxCard } from "./inbox/inbox-card";
 import { InboxNotifications } from "./inbox/inbox-notifications";
+import { ReviewSummaryCard } from "@/components/rooms/review/review-summary-card";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 
 /**
@@ -155,15 +156,19 @@ export function InboxView({
 
         {items.length > 0 ? (
           <div className="flex flex-col gap-2">
-            {items.map((item) => (
-              <InboxCard
-                key={`${item.kind}-${item.id}`}
-                item={item}
-                canWrite={canWrite || item.mine === true}
-                onAnswer={onAnswer}
-                onOpenRuns={onOpenRuns}
-              />
-            ))}
+            {items.map((item) =>
+              item.kind === "review_summary" ? (
+                <ReviewSummaryCard key={`${item.kind}-${item.id}`} item={item} />
+              ) : (
+                <InboxCard
+                  key={`${item.kind}-${item.id}`}
+                  item={item}
+                  canWrite={canWrite || item.mine === true}
+                  onAnswer={onAnswer}
+                  onOpenRuns={onOpenRuns}
+                />
+              ),
+            )}
           </div>
         ) : null}
 

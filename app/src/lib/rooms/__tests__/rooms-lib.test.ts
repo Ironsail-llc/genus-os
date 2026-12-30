@@ -116,6 +116,11 @@ describe("the user-facing name", () => {
   it("says Workspaces, from one place", () => {
     expect(ROOM_LABEL.plural).toBe("Workspaces");
     expect(ROOM_LABEL.singular).toBe("workspace");
-    expect(ROOM_GROUP_LABELS).toEqual({ report: "Reports", agent: "Agents", task: "Tasks" });
+    expect(ROOM_GROUP_LABELS).toEqual({
+      review: "Review lists",
+      report: "Reports",
+      agent: "Agents",
+      task: "Tasks",
+    });
   });
 });

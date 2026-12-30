@@ -92,11 +92,25 @@ async def _room_review_list_items(args: dict[str, Any], ctx: ToolContext) -> dic
     }
 
 
+def _resolve_item_id(args: dict[str, Any], ctx: ToolContext) -> str | None:
+    raw = args.get("item_id")
+    if isinstance(raw, str) and raw.strip():
+        return canonical_uuid(raw.strip())
+    from robothor.rooms.run_context import current_room_run
+
+    run = current_room_run()
+    if run is not None and run.tenant_id == ctx.tenant_id:
+        selected = run.ui_context.get("selected_item_id")
+        if isinstance(selected, str) and selected.strip():
+            return canonical_uuid(selected.strip())
+    return None
+
+
 async def _room_review_get_item(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if _unverified(ctx):
         return _UNVERIFIED
     room_id = _resolve_room_id(args, ctx)
-    item_id = canonical_uuid(args.get("item_id"))
+    item_id = _resolve_item_id(args, ctx)
     if room_id is None or item_id is None:
         return _NOT_FOUND
     actor = _actor(ctx)

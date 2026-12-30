@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { BarChart3, Bot, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
+import { BarChart3, Bot, ClipboardCheck, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
 import { ChatPanel } from "@/components/chat-panel";
 import { EditionCard } from "@/components/rooms/edition-card";
+import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
 import { DEFAULT_ROOM_SLOTS, type RoomSlotContext, type RoomViewSlots } from "@/components/rooms/room-slots";
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { can, type RoomAction } from "@/lib/rooms/access";
@@ -16,7 +17,7 @@ import type { Access, Edition, Room } from "@/lib/rooms/types";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useAppQueryClient } from "@/lib/query/query-client";
 
-const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks } as const;
+const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ClipboardCheck } as const;
 
 export interface RoomViewProps {
   roomId: string;
@@ -156,6 +157,7 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
     showEdition: (edition) => setPickedId(edition.id === latest?.id ? null : edition.id),
     refresh,
   };
+  const isReview = room.kind === "review";
   const isReport = room.kind === "report";
   const sections = slots.sections?.(ctx) ?? null;
   const showPane = isReport || published.length > 0 || sections !== null;
@@ -164,6 +166,16 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
   return (
     <section className="flex h-full min-h-0 w-full flex-col bg-background" data-testid="room-view" aria-label={room.title}>
       <RoomHeader room={room} actions={slots.headerActions?.(ctx)} />
+      {isReview ? (
+        <ReviewWorkspace
+          room={room}
+          canPost={canPost}
+          canDecide={can(access, "decide_review", archived)}
+          archived={archived}
+          chatRefresh={chatRefresh}
+          onActivityRead={read}
+        />
+      ) : (
       <div className={`flex min-h-0 flex-1 flex-col ${showPane ? "xl:flex-row" : ""}`}>
         {showPane && (
           <div
@@ -223,6 +235,7 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
           </div>
         </div>
       </div>
+      )}
     </section>
   );
 }

@@ -26,6 +26,8 @@ interface SendBody {
   room?: string;
   /** A room message's outbox entry (a UUID), for the stored row to name. */
   client_id?: string;
+  /** Optional read-only UI focus from a workspace (selected item, view, filters). */
+  ui_context?: Record<string, unknown>;
   join_running?: boolean;
   attachments?: AttachmentPayload[];
 }
@@ -146,13 +148,23 @@ export async function POST(req: Request) {
       return json(502, { error: ROOM_NOT_CONFIRMED, request_admitted: false });
     }
 
+    const uiContext =
+      roomId && body.ui_context && typeof body.ui_context === "object" && !Array.isArray(body.ui_context)
+        ? body.ui_context
+        : undefined;
+
     // Only a literal `true`: this changes what the request does (offer the text to
     // the running turn; never start one), so nothing merely truthy may turn it on.
     const engineRes = await (roomId
-      ? client.chatSend(
-          message, "", body.request_id, body.join_running === true, hasFiles ? attachments : undefined, roomId,
-          ...(clientId ? [clientId] : []),
-        )
+      ? uiContext
+        ? client.chatSend(
+            message, "", body.request_id, body.join_running === true, hasFiles ? attachments : undefined, roomId,
+            clientId, uiContext,
+          )
+        : client.chatSend(
+            message, "", body.request_id, body.join_running === true, hasFiles ? attachments : undefined, roomId,
+            ...(clientId ? [clientId] : []),
+          )
       : body.join_running === true
       ? client.chatSend(message, sessionKey, body.request_id, true)
       : hasFiles
