@@ -1707,12 +1707,32 @@ slot lock and re-read). Every database step runs off the event loop.
 What people tell the assistant about themselves names no entity ("I prefer dark
 roast", "I bought a road bike yesterday"), and the default extraction, which
 requires a named entity, drops it. Conversation ingest
-(`robothor/memory/conversation_ingest.py`, after every Telegram and webchat
-exchange) uses its own mode instead (`robothor/memory/conversation_facts.py`).
-Other callers of extraction are unchanged.
+(`robothor/memory/conversation_ingest.py`) uses its own extraction mode
+(`robothor/memory/conversation_facts.py`).
 
-**What it reads.** The stored conversation (`chat_sessions`, `chat_messages`),
-not the in-memory history: every turn has its message id and its time. Turns
+**When it runs.** After an ordinary web chat or Telegram exchange,
+the background reader waits for that exchange's pending save. A final
+turn can reach the reader even if the save outlasts the usual retry.
+Reply delivery still runs independently of extraction. Cancelling the
+reader leaves the save alone.
+
+On one engine event loop, exchanges, individual messages, channel
+updates and history clears for the same tenant and conversation run
+in the order they reach the asynchronous store. For example, a slow
+write finishes before a clear queued behind it. Clearing conversation
+history does not withdraw previously learned facts. Use the Memory
+page to review or forget those facts.
+
+Separate processes and synchronous writers do not share this queue.
+A cancelled wait or shutdown can leave a committed turn without an
+immediate read. The next exchange can pick up turns past the watermark.
+A pending write can be lost at exit. Plan-only turns, jobs, workflows
+and subagents do not start this reader themselves.
+
+**What it reads.** Only stored messages in `chat_sessions` and
+`chat_messages` supply evidence. The history snapshot provides a hint
+about the expected last message. Unsaved text cannot become evidence
+through this reader. Each turn has its own message ID and time. Turns
 are read in the instance's timezone (`ROBOTHOR_TIMEZONE`, falling back to UTC
 if it is not a zone; no per-person timezone is stored). Sessions of any length
 are extracted, the first exchange included. Workspace rooms are not extracted

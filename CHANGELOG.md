@@ -1,3 +1,9 @@
+## [1.163.3](https://github.com/Ironsail-llc/genus-os/compare/v1.163.2...v1.163.3) (2026-12-30)
+
+### Bug Fixes
+
+* **memory:** read chat turns after ordered saves (GEN-1501) ([44ed0cb](https://github.com/Ironsail-llc/genus-os/commit/44ed0cbac010a14a2f83c2813cc1d2be72c0d166))
+
 ## [1.163.2](https://github.com/Ironsail-llc/genus-os/compare/v1.163.1...v1.163.2) (2026-12-30)
 
 ### Bug Fixes
