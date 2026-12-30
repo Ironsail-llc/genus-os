@@ -1,3 +1,9 @@
+## [1.161.4](https://github.com/Ironsail-llc/genus-os/compare/v1.161.3...v1.161.4) (2026-12-30)
+
+### Bug Fixes
+
+* **crm:** verify live editor assignments across teaching and memory routes (GEN-1526) ([#1097](https://github.com/Ironsail-llc/genus-os/issues/1097)) ([ea68b62](https://github.com/Ironsail-llc/genus-os/commit/ea68b623b7cbfc88f0430edf904349582f9df3f4))
+
 ## [1.161.3](https://github.com/Ironsail-llc/genus-os/compare/v1.161.2...v1.161.3) (2026-12-30)
 
 ### Bug Fixes
