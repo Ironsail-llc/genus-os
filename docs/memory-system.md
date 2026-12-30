@@ -2791,8 +2791,10 @@ Withdrawing the last source of a reminder clears that warning.
 Changing only the indexing tags preserves the original statement.
 Automatic consolidation also keeps the original citation when its
 recorded links lead to a current shared summary. The summary cannot
-independently reinforce that preference. An ordinary replacement or an
-expired link does not carry this support forward.
+independently reinforce that preference. If it repeats only the cited
+sources, it cannot flag the preference as stale either. A summary with
+an additional source can still prompt a check. An ordinary replacement
+or an expired link does not carry support forward.
 
 A later extraction can propose a corrected preference only while the
 source qualifies. The scan uses the original creation date, so editing
@@ -2808,8 +2810,10 @@ attempts can still use inference capacity.
 
 A fresh block read checks cited facts against their current validity
 windows, including preferences written in the older summary and JSON
-format. This costs one additional query for the block when it has
-citations. If that query fails during a batch read, Genus omits
+format. This takes one additional query for a block with citations.
+If a saved warning points at its own supporting summary, Genus also
+checks the inputs behind that summary. If an evidence query fails
+during a batch read, Genus omits
 preferences and keeps the other blocks. A single read returns an error
 without the unchecked preference text. A prompt already sent to a model
 does not change.

@@ -109,7 +109,8 @@ def read_blocks(
 ) -> dict[str, dict[str, Any]]:
     """Read named blocks in one batch without touching their read count.
 
-    A block with cited preferences needs one additional evidence query.
+    A cited preference block needs an evidence query. A warning about its
+    own supporting summary also requires a check of that summary's inputs.
 
     ``read_block`` is an ``UPDATE ... RETURNING`` per block, so loading four
     blocks costs four write transactions. This is the read alone; call
