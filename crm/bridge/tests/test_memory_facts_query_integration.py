@@ -1157,3 +1157,74 @@ def test_fresh_ordinary_lexical_reader_skips_withdrawn_summary(
 
     assert summary not in {row["id"] for row in read("review Wednesday")}
     assert independent in {row["id"] for row in read("checklist cabinet")}
+
+
+def test_a_stale_edit_and_forget_cannot_replace_a_newer_decision(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    from routers import memory_facts
+
+    platform, _ = tenants
+    edit_id = make_fact("The project review is on Wednesday.", tenant=platform)
+    forget_id = make_fact("The packing checklist has twelve steps.", tenant=platform)
+
+    def stamp(identifier: int) -> str:
+        with db_conn.cursor() as cur:
+            return memory_facts._load(cur, identifier, platform).get("read_stamp") or ""
+
+    before_edit = stamp(edit_id)
+    first = controls_client_as_operator.patch(
+        f"{FACTS}/{edit_id}",
+        json={
+            "entities": ["Project", "Review"],
+            "reason": "Staff corrected the names",
+            "read_stamp": before_edit,
+        },
+    )
+    assert first.status_code == 200, first.text
+    stale_edit = controls_client_as_operator.patch(
+        f"{FACTS}/{edit_id}",
+        json={
+            "entities": ["Project", "Archive"],
+            "reason": "Earlier draft arrived late",
+            "read_stamp": before_edit,
+        },
+    )
+    assert stale_edit.status_code == 412, stale_edit.text
+    with db_conn.cursor() as cur:
+        assert memory_facts._load(cur, edit_id, platform)["entities"] == ["Project", "Review"]
+
+    before_forget = stamp(forget_id)
+    newer = controls_client_as_operator.patch(
+        f"{FACTS}/{forget_id}",
+        json={
+            "entities": ["Checklist", "Current"],
+            "reason": "Staff revised the source",
+            "read_stamp": before_forget,
+        },
+    )
+    assert newer.status_code == 200, newer.text
+    stale_forget = controls_client_as_operator.post(
+        f"{FACTS}/{forget_id}/forget",
+        json={"reason": "Earlier preview arrived late", "read_stamp": before_forget},
+    )
+    assert stale_forget.status_code == 412, stale_forget.text
+    with db_conn.cursor() as cur:
+        row = memory_facts._load(cur, forget_id, platform)
+        assert row["is_active"] is True
+        assert row["entities"] == ["Checklist", "Current"]
+
+
+def test_older_direct_client_without_a_stamp_keeps_its_existing_write_contract(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    from routers import memory_facts
+
+    platform, _ = tenants
+    identifier = make_fact("The project review has an agenda.", tenant=platform)
+    result = controls_client_as_operator.patch(
+        f"{FACTS}/{identifier}", json={"entities": ["Project"], "reason": "Ordinary older client"}
+    )
+    assert result.status_code == 200, result.text
+    with db_conn.cursor() as cur:
+        assert memory_facts._load(cur, identifier, platform)["entities"] == ["Project"]

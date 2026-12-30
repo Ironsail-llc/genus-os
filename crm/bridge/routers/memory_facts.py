@@ -71,8 +71,10 @@ the older one is the one that is wrong.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -186,6 +188,7 @@ class ForgetRequest(BaseModel):
     """
 
     reason: Any = None
+    read_stamp: Any = None
 
 
 def _fact_id(value: str, *, field: str = "fact id") -> int:
@@ -213,6 +216,7 @@ class EditRequest(BaseModel):
     fact_text: Any = None
     entities: Any = None
     reason: Any = None
+    read_stamp: Any = None
 
 
 def _reason(body: ForgetRequest | EditRequest | None, *, verb: str = "forget") -> str:
@@ -255,7 +259,7 @@ def _payload(row: tuple[Any, ...]) -> dict[str, Any]:
     """
     record = dict(zip(_COLUMNS, row, strict=True))
     confirmed = record["operator_confirmed"]
-    return {
+    fact = {
         "id": int(record["id"]),
         "fact_text": record["fact_text"],
         "entities": list(record["entities"] or []),
@@ -271,6 +275,23 @@ def _payload(row: tuple[Any, ...]) -> dict[str, Any]:
         # ranks this fact by its previous wording (rule 5 in the header).
         "embedding_stale": bool(record["embedding_stale"]),
     }
+    # Reconfirming the same words is a new decision. An access, a new
+    # importance score or a repaired embedding is not.
+    revision = [
+        fact[key]
+        for key in (
+            "id",
+            "fact_text",
+            "entities",
+            "is_active",
+            "valid_from",
+            "valid_to",
+            "superseded_by",
+            "operator_confirmed",
+        )
+    ]
+    fact["read_stamp"] = hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()
+    return fact
 
 
 def _active_predicate(active: str) -> tuple[str, list[Any]]:
@@ -446,6 +467,22 @@ def _load(cur: Any, fact_id: int, tenant_id: str) -> dict[str, Any]:
     return _payload(row)
 
 
+def _check_read_stamp(
+    cur: Any, fact_id: int, tenant_id: str, body: EditRequest | ForgetRequest | None
+) -> None:
+    """Compare the displayed decision under the writer's existing row lock."""
+    if body is None or "read_stamp" not in body.model_fields_set:
+        return  # Older clients issue unconditional writes.
+    stamp = body.read_stamp
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{64}", stamp):
+        raise HTTPException(status_code=422, detail="Invalid fact revision. Refresh and try again.")
+    if stamp != _load(cur, fact_id, tenant_id)["read_stamp"]:
+        raise HTTPException(
+            status_code=412,
+            detail="This fact changed after you read it. Review the current fact before trying again.",
+        )
+
+
 @router.post("/facts/{fact_id}/forget/preview")
 def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     """What forgetting this fact would do. Writes nothing.
@@ -573,6 +610,7 @@ def forget_fact(
                 status_code=409,
                 detail="that fact is already inactive; there is nothing left to forget.",
             )
+        _check_read_stamp(cur, identifier, tenant_id, body)
         cur.execute(
             "UPDATE memory_facts SET is_active = false, valid_to = COALESCE(valid_to, now()), "
             "metadata = COALESCE(metadata, '{}'::jsonb) "
@@ -753,6 +791,7 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
                 detail="that fact is inactive; only a fact still believed can be edited.",
             )
 
+        _check_read_stamp(cur, identifier, tenant_id, body)
         old_entities = list(old_entities or [])
         # Compared trimmed, as the new text was: saving the same words is not
         # a text edit, keeps the stored text byte for byte, and keeps its vector.

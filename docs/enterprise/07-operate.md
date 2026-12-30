@@ -125,6 +125,13 @@ duplicate another active fact is refused, and so is a text under 15
 characters for most facts, because the nightly quality prune would retire it.
 Changing the text or entities also retires linked generated content under
 the same rules as forgetting.
+
+The Memory page checks the version shown when you opened an edit or a Forget
+preview. If someone changes that decision, refresh the list, compare the
+current fact with your draft and select **Review current fact** before
+retrying. Forget requires a new preview. Older clients that omit the version
+can still make unconditional changes.
+
 Changing the text refreshes the fact's search vector when the bridge can reach
 the embedding provider; when it cannot, the card says **search index pending**
 and search ranks the fact by its previous wording until it is re-indexed.
