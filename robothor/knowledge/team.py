@@ -21,6 +21,10 @@ _ITEM_COLUMNS = "id, version, title, body, staff_only, removed, updated_by, upda
 _WRITES = frozenset({"create", "update", "remove", "restore"})
 _EMBED_TIMEOUT_S = 5.0
 _MIN_VECTOR_SIMILARITY = 0.45
+# A shortlist may contain weak matches. A single article is delivered to an
+# agent as staff guidance, so it must also stand out from the runner-up.
+_GUIDANCE_SIMILARITY = 0.60
+_GUIDANCE_LEAD = 0.05
 
 
 def _embed_text(text: str, *, warn_on_failure: bool = False) -> list[float] | None:
@@ -396,8 +400,42 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
 
     with tenant_scope(tenant_id), get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        # Prefer a named document. Conversational wording may reorder its
-        # words, but never guess between multiple visible title matches.
+        # A complete named title takes precedence over reciprocal-rank fusion.
+        # A longer title contains its shorter phrase; two independently named
+        # articles have no unique winner. Duplicate visible titles must not
+        # choose an arbitrary article for the one-item agent result.
+        cur.execute(
+            """
+            WITH q AS (SELECT to_tsvector('english', %(text)s) AS words),
+            named AS MATERIALIZED (
+                SELECT k.id, k.title, phraseto_tsquery('english', k.title) AS phrase
+                FROM team_knowledge_items k CROSS JOIN q
+                JOIN crm_tenants t ON t.id = k.tenant_id AND t.active
+                WHERE k.tenant_id = %(tenant)s AND NOT k.removed AND NOT k.staff_only
+                  AND length(to_tsvector('english', k.title)) >= 2
+                  AND q.words @@ phraseto_tsquery('english', k.title)
+            ),
+            dominant AS (
+                SELECT n.id FROM named n
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM named other WHERE other.id <> n.id
+                      AND NOT (
+                          numnode(n.phrase) > numnode(other.phrase)
+                          AND to_tsvector('english', n.title) @@ other.phrase
+                      )
+                )
+            )
+            SELECT (SELECT id FROM dominant LIMIT 1) AS named_id,
+                   EXISTS (SELECT 1 FROM named) AS has_named
+            """,
+            {"text": query[:200], "tenant": tenant_id},
+        )
+        selection_rows = cur.fetchall()
+        selection = selection_rows[0] if selection_rows else {}
+        named_id = selection.get("named_id")
+        if count == 1 and named_id is None and selection.get("has_named"):
+            return []
+        # Preserve ordinary full-text hits when no complete title is unique.
         cur.execute(
             """
             WITH q AS (
@@ -419,11 +457,12 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
                                    AND length(to_tsvector('english', other.title)) >= 2
                                    AND q.words @@ plainto_tsquery('english', other.title)
                              )))))
-            ORDER BY (q.words @@ phraseto_tsquery('english', k.title)) DESC,
+            ORDER BY (k.id = %(named_id)s) DESC,
+                     (q.words @@ phraseto_tsquery('english', k.title)) DESC,
                      ts_rank_cd(k.search_tsv, q.terms) DESC, k.updated_at DESC, k.id
             LIMIT %(limit)s
             """,
-            {"text": query[:200], "tenant": tenant_id, "limit": fetch_limit},
+            {"text": query[:200], "tenant": tenant_id, "limit": fetch_limit, "named_id": named_id},
         )
         keyword_hits = [_format_hit(row) for row in cur.fetchall()]
 
@@ -450,8 +489,21 @@ def search_team_knowledge(*, tenant_id: str, query: str, limit: int = 3) -> list
                     "limit": fetch_limit,
                 },
             )
-            vector_hits = [_format_hit(row) for row in cur.fetchall()]
+            ranked = cur.fetchall()
+            if count == 1 and not keyword_hits and ranked:
+                best = ranked[0]["similarity"]
+                if best < _GUIDANCE_SIMILARITY or (
+                    len(ranked) > 1 and best - ranked[1]["similarity"] < _GUIDANCE_LEAD
+                ):
+                    return []
+            vector_hits = [_format_hit(row) for row in ranked]
 
+    if named_id is not None:
+        named = next((row for row in keyword_hits if row["id"] == str(named_id)), None)
+        if named is not None:
+            fused = rrf_fuse([keyword_hits, vector_hits], key=lambda row: row["id"])
+            ordered = [named, *[row for row in fused if row["id"] != named["id"]]]
+            return [_format_hit(row) for row in ordered[:count]]
     if not vector_hits:
         return keyword_hits[:count]
     if not keyword_hits:
