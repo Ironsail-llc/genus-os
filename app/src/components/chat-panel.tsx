@@ -127,6 +127,8 @@ export interface ChatRoomTarget {
    * queued message again).
    */
   refreshKey?: number;
+  /** Optional read-only workspace UI state (selected item, active view/filters) shared with the agent. */
+  uiContext?: Record<string, unknown>;
 }
 
 interface ActivePlan {
@@ -1117,7 +1119,8 @@ export function ChatPanel({
         body: JSON.stringify({
           message: text, request_id: requestIdRef.current, ...target, ...(files.length ? { attachments: files } : {}),
           // Ids of what is open and selected; the engine reads them again as this person.
-          ...(uiContext ? { ui_context: uiContext } : {}),
+          // A review list adds its own keys to the same object.
+          ...(uiContext || room?.uiContext ? { ui_context: { ...uiContext, ...room?.uiContext } } : {}),
           // A room message names its outbox entry, so its stored copy can be matched to its bubble.
           ...(roomId && flushing?.length === 1 ? { client_id: flushing[0].id } : {}),
         }),
@@ -1342,7 +1345,7 @@ export function ChatPanel({
       if (!streamSettled) noteMessages(joinedFollowups.current.map((f) => f.id), DROPPED_NOTE);
       joinedFollowups.current = [];
     }
-  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, canvasHasView, agent, roomId, target, recoveryFor, outbox, roomKit]);
+  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, canvasHasView, agent, roomId, room?.uiContext, target, recoveryFor, outbox, roomKit]);
 
   // Another agent is another conversation: what waited for this one is not sent there.
   useEffect(() => {

@@ -316,6 +316,11 @@ ROOM_TOOLS = frozenset(
         "room_open_task",
         # Proposes an email for the person to approve; never sends.
         "room_propose_email",
+        # Review list workspaces (handlers/room_review.py); never exposes decide.
+        "room_review_list_items",
+        "room_review_get_item",
+        "room_review_upsert_item",
+        "room_review_set_view",
     }
 )
 
@@ -660,6 +665,8 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # Views: likewise.
         "view_list",
         "view_read",
+        "room_review_list_items",
+        "room_review_get_item",
     }
 )
 

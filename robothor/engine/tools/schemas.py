@@ -3032,6 +3032,103 @@ _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
 }
 
+# Rooms (workspaces): review lists. Handler: handlers/room_review.py.
+# Deliberately omits any decision tool: only humans click fixed decision buttons.
+_ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_review_list_items": _room_tool(
+        "room_review_list_items",
+        "List items in a review list workspace with optional schema-validated filters, "
+        "search, and sort order. Read-only." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "filters": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string"},
+                        "op": {"type": "string"},
+                        "value": {},
+                    },
+                    "required": ["field", "op"],
+                },
+            },
+            "sort": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string"},
+                        "dir": {"type": "string", "enum": ["asc", "desc"]},
+                    },
+                    "required": ["field"],
+                },
+            },
+            "search": {"type": "string"},
+            "limit": {"type": "integer"},
+        },
+        [],
+    ),
+    "room_review_get_item": _room_tool(
+        "room_review_get_item",
+        "Read one review item's full fields, AI suggestions, structured evidence sections, "
+        "linked draft, and human decision history. Read-only." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "item_id": {
+                "type": "string",
+                "description": "UUID of the review item; omit to read the item currently selected in the review UI",
+            },
+        },
+        [],
+    ),
+    "room_review_upsert_item": _room_tool(
+        "room_review_upsert_item",
+        "Create or refresh an item in a review list workspace. Keeps AI-suggested fields "
+        "separate from human-confirmed fields and cancels superseded draft actions. "
+        "Never decides an item." + _ROOM_LINK_RULE,
+        {
+            "room_id": {"type": "string", "description": "The review workspace id"},
+            "external_key": {"type": "string", "description": "Stable unique key per item"},
+            "title": {"type": "string"},
+            "subtitle": {"type": "string"},
+            "status": {"type": "string"},
+            "priority_score": {"type": "number"},
+            "fields": {"type": "object"},
+            "suggested_fields": {"type": "object"},
+            "sections": {"type": "array", "items": {"type": "object"}},
+            "crm_person_id": {"type": "string"},
+            "crm_company_id": {"type": "string"},
+            "operation_action_id": {"type": "string"},
+        },
+        ["external_key", "title"],
+    ),
+    "room_review_set_view": _room_tool(
+        "room_review_set_view",
+        "Dynamically filter, sort, search, or highlight an item in the user's currently "
+        "open review list workspace when they ask in chat (e.g. 'only show items over 75'). "
+        "Display-only: never changes decision buttons or takes a decision." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "filters": {"type": "array", "items": {"type": "object"}},
+            "sort": {"type": "array", "items": {"type": "object"}},
+            "search": {"type": "string"},
+            "select_item_id": {"type": "string"},
+            "label": {"type": "string", "description": "Short label describing the applied filter"},
+        },
+        [],
+    ),
+}
+
 
 def _contact_360_schemas() -> dict[str, dict[str, Any]]:
     """Contact 360: the agent-facing holistic CRM lookup and a person's messages."""
@@ -6467,7 +6564,14 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
-    return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS | _view_schemas()
+    return (
+        schemas
+        | SALES_SCHEMAS
+        | _ROOM_SCHEMAS
+        | _ROOM_TASK_SCHEMAS
+        | _ROOM_REVIEW_SCHEMAS
+        | _view_schemas()
+    )
 
 
 _A2A_SCHEMAS: dict[str, dict[str, Any]] = {

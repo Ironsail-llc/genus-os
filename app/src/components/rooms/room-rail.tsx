@@ -1,13 +1,13 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { BarChart3, Bot, ChevronDown, ListChecks, MessageSquare, PauseCircle } from "lucide-react";
+import { BarChart3, Bot, ChevronDown, ClipboardCheck, ListChecks, MessageSquare, PauseCircle } from "lucide-react";
 import { RailAdminEntry } from "@/components/rooms/room-controls-lazy";
 import { ROOM_GROUP_LABELS, ROOM_LABEL } from "@/lib/rooms/labels";
 import type { RoomKind, RoomSummary } from "@/lib/rooms/types";
 
-const GROUP_ORDER: RoomKind[] = ["report", "agent", "task"];
-const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks } as const;
+const GROUP_ORDER: RoomKind[] = ["review", "report", "agent", "task"];
+const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ClipboardCheck } as const;
 
 export interface RoomRailProps {
   rooms: RoomSummary[];

@@ -561,6 +561,7 @@ class Operations:
         actor: str,
         *,
         member_check: Callable[[Any, dict[str, Any]], dict[str, Any] | bool | None] | None = None,
+        shared_workspace_member: bool = False,
     ) -> None:
         """Persist a decision by an operator, a member, or the proposing plugin's policy.
 
@@ -597,7 +598,7 @@ class Operations:
                 raise Conflict("A practice draft is not a decision")
             detail: dict[str, Any] | None = None
             if member is not None and member_check is not None:
-                if str(row["proposed_for_user_id"] or "") != member:
+                if not shared_workspace_member and str(row["proposed_for_user_id"] or "") != member:
                     raise NotPermitted("A member may decide only an action proposed for them")
                 checked = member_check(cur, dict(row))
                 if not checked:

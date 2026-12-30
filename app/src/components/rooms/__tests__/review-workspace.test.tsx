@@ -1,0 +1,634 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+import { ReviewBoardPane } from "@/components/rooms/review/review-board-pane";
+import { ReviewBulkBar } from "@/components/rooms/review/review-bulk-bar";
+import { ReviewComparePane } from "@/components/rooms/review/review-compare-pane";
+import { ReviewItemPane } from "@/components/rooms/review/review-item-pane";
+import { ReviewListPane } from "@/components/rooms/review/review-list-pane";
+import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
+import { InboxView } from "@/components/views/inbox-view";
+import { normalizePending } from "@/lib/inbox/pending";
+import { can } from "@/lib/rooms/access";
+import { ROOM_GROUP_LABELS, ROOM_KIND_LABELS } from "@/lib/rooms/labels";
+import type { ReviewItem, ReviewSchema, ReviewView } from "@/lib/rooms/review";
+import type { Room } from "@/lib/rooms/types";
+
+vi.mock("@/lib/event-bus/use-event-stream", () => ({
+  useEventStream: () => ({ events: [], connected: true, synced: true }),
+}));
+
+vi.mock("@/components/chat-panel", () => ({
+  ChatPanel: () => <div data-testid="mock-chat-panel" />,
+}));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const SCHEMA: ReviewSchema = {
+  item_kind: "example.candidate",
+  columns: [
+    { key: "score", label: "Score", type: "number", sortable: true, filterable: true },
+    { key: "channel", label: "Channel", type: "text", sortable: true, filterable: true },
+  ],
+  statuses: [
+    { id: "new", label: "New", needs_decision: true },
+    { id: "hold", label: "Hold", needs_decision: true },
+    { id: "approved", label: "Approved", needs_decision: false },
+    { id: "rejected", label: "Rejected", needs_decision: false },
+  ],
+  editable_fields: [
+    { key: "fit_rating", label: "Fit rating", type: "select", options: [0, 25, 50, 75, 100] },
+    { key: "quality_rating", label: "Quality rating", type: "select", options: [0, 50, 100] },
+  ],
+  actions: [
+    {
+      id: "approve",
+      label: "Approve",
+      style: "primary",
+      next_status: "approved",
+      requires_reason: false,
+      requires_fields: ["fit_rating", "quality_rating"],
+      approves_action: true,
+    },
+    {
+      id: "hold",
+      label: "Hold",
+      style: "secondary",
+      next_status: "hold",
+      requires_reason: true,
+    },
+    {
+      id: "reject",
+      label: "Reject",
+      style: "destructive",
+      next_status: "rejected",
+      requires_reason: true,
+      cancels_action: true,
+    },
+  ],
+};
+
+const ITEMS: ReviewItem[] = [
+  {
+    id: "item-1",
+    roomId: "room-1",
+    externalKey: "cand-1",
+    itemKind: "example.candidate",
+    title: "Alice Smith",
+    subtitle: "Instagram",
+    status: "new",
+    needsDecision: true,
+    priorityScore: 84,
+    fields: { score: 84, channel: "Instagram" },
+    suggestedFields: { fit_rating: 75, quality_rating: 100 },
+    sections: [
+      { kind: "summary", title: "Overview", text: "Strong campaign match." },
+      { kind: "reasons", title: "Why", items: ["Engagement 3.8%", "US audience 74%"] },
+      {
+        kind: "evidence_links",
+        title: "Evidence",
+        links: [{ label: "Recent post", url: "https://example.com/posts/1" }],
+      },
+      {
+        kind: "draft_email",
+        title: "Outreach draft",
+        from: "assistant@example.com",
+        reply_to: "reviewer@example.com",
+        to: ["alice@example.com"],
+        subject: "Partnership idea",
+        body: "Hi Alice, we loved your recent post.",
+      },
+    ],
+    crmPersonId: "person-1",
+    crmCompanyId: null,
+    operationActionId: "action-1",
+    rev: 1,
+    decidedBy: null,
+    decidedAt: null,
+    createdAt: "2026-12-30T10:00:00Z",
+    updatedAt: "2026-12-30T10:00:00Z",
+  },
+  {
+    id: "item-2",
+    roomId: "room-1",
+    externalKey: "cand-2",
+    itemKind: "example.candidate",
+    title: "Bob Lee",
+    subtitle: "TikTok",
+    status: "hold",
+    needsDecision: true,
+    priorityScore: 71,
+    fields: { score: 71, channel: "TikTok" },
+    suggestedFields: {},
+    sections: [],
+    crmPersonId: null,
+    crmCompanyId: null,
+    operationActionId: null,
+    rev: 1,
+    decidedBy: null,
+    decidedAt: null,
+    createdAt: "2026-12-30T09:00:00Z",
+    updatedAt: "2026-12-30T09:00:00Z",
+  },
+];
+
+const VIEWS: ReviewView[] = [
+  {
+    id: "view-1",
+    roomId: "room-1",
+    name: "Needs a decision",
+    filters: [{ field: "needs_decision", op: "eq", value: true }],
+    sort: [{ field: "score", dir: "desc" }],
+    columns: ["score", "channel"],
+    shared: true,
+    isDefault: true,
+    createdBy: "user-1",
+  },
+];
+
+describe("Review list workspace access & labels", () => {
+  it("registers review kind labels and decide_review permissions", () => {
+    expect(ROOM_GROUP_LABELS.review).toBe("Review lists");
+    expect(ROOM_KIND_LABELS.review).toBe("Review list");
+    expect(can("shared", "decide_review")).toBe(true);
+    expect(can("viewer", "decide_review")).toBe(false);
+    expect(can("assigned", "decide_review", true)).toBe(false);
+  });
+});
+
+describe("ReviewListPane", () => {
+  it("renders items, saved views, search filter, and selection", () => {
+    const onSelect = vi.fn();
+    render(
+      <ReviewListPane
+        schema={SCHEMA}
+        items={ITEMS}
+        views={VIEWS}
+        activeViewId="view-1"
+        selectedItemId="item-1"
+        search=""
+        onSearchChange={vi.fn()}
+        onSelectView={vi.fn()}
+        onSelectItem={onSelect}
+        onSaveView={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Alice Smith")).toBeTruthy();
+    expect(screen.getByText("Bob Lee")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("review-row-item-2"));
+    expect(onSelect).toHaveBeenCalledWith("item-2");
+  });
+});
+
+describe("ReviewItemPane", () => {
+  it("requires human acceptance of suggested fields before enabling Approve and submits decision", async () => {
+    const onDecide = vi.fn().mockResolvedValue({ ok: true });
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        canDecide={true}
+        onDecide={onDecide}
+      />,
+    );
+
+    // Structured sections render cleanly (no raw JSON).
+    expect(screen.getByText("Strong campaign match.")).toBeTruthy();
+    expect(screen.getByText("Engagement 3.8%")).toBeTruthy();
+    expect(screen.getByText("Hi Alice, we loved your recent post.")).toBeTruthy();
+
+    // Approve button is disabled until required fields are human-confirmed.
+    const approveBtn = screen.getByTestId("review-action-approve") as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(true);
+
+    // Accept both AI-suggested values via 1-click controls.
+    fireEvent.click(screen.getByTestId("accept-suggestion-fit_rating"));
+    fireEvent.click(screen.getByTestId("accept-suggestion-quality_rating"));
+
+    expect(approveBtn.disabled).toBe(false);
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(onDecide).toHaveBeenCalledWith({
+        actionId: "approve",
+        expectedRev: 1,
+        reason: "",
+        fields: { fit_rating: 75, quality_rating: 100 },
+      });
+    });
+  });
+
+  it("enforces reason for Hold and disables controls for read-only viewers", () => {
+    const onDecide = vi.fn();
+    const { rerender } = render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        canDecide={true}
+        onDecide={onDecide}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("review-action-hold"));
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(screen.getByTestId("review-decision-error")).toBeTruthy();
+
+    rerender(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        canDecide={false}
+        onDecide={onDecide}
+      />,
+    );
+    expect((screen.getByTestId("review-action-hold") as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("Inbox review_summary rollup", () => {
+  it("normalizes and renders a single-line workspace summary card in InboxView", () => {
+    const pending = normalizePending({
+      scope: "own",
+      count: 1,
+      pending: [
+        {
+          kind: "review_summary",
+          id: "room-1",
+          room_id: "room-1",
+          question: "Creators to review: 12 items need a decision",
+          detail: "/?v=chat&room=room-1",
+          pending_count: 12,
+          link: "/?v=chat&room=room-1",
+          mine: true,
+        },
+      ],
+    });
+    expect(pending).toHaveLength(1);
+    expect(pending[0].kind).toBe("review_summary");
+
+    render(
+      <InboxView
+        visible={true}
+        items={pending}
+        isLoading={false}
+        error={null}
+        unrenderable={0}
+        refusedAsNonOperator={false}
+        onRefresh={vi.fn()}
+        onAnswer={vi.fn()}
+        onOpenRuns={vi.fn()}
+        role="member"
+      />,
+    );
+
+    expect(screen.getByText("Creators to review: 12 items need a decision")).toBeTruthy();
+    expect(screen.getByTestId("inbox-review-open-room-1")).toBeTruthy();
+  });
+});
+
+const ITEM_3: ReviewItem = {
+  id: "item-3",
+  roomId: "room-1",
+  externalKey: "cand-3",
+  itemKind: "example.candidate",
+  title: "Carol Cruz",
+  subtitle: "YouTube",
+  status: "approved",
+  needsDecision: false,
+  priorityScore: 92,
+  fields: { score: 92, channel: "YouTube", fit_rating: 100, quality_rating: 100 },
+  suggestedFields: { fit_rating: 75, quality_rating: 100 },
+  sections: [
+    {
+      kind: "evidence_links",
+      title: "Evidence",
+      links: [{ label: "Channel review", url: "https://example.com/channels/carol", note: "Verified" }],
+    },
+  ],
+  crmPersonId: null,
+  crmCompanyId: null,
+  operationActionId: null,
+  rev: 3,
+  decidedBy: "user-1",
+  decidedAt: "2026-12-30T11:00:00Z",
+  createdAt: "2026-12-30T08:00:00Z",
+  updatedAt: "2026-12-30T11:00:00Z",
+};
+
+const ALL_ITEMS: ReviewItem[] = [...ITEMS, ITEM_3];
+
+function reviewRoom(schema: ReviewSchema = SCHEMA): Room {
+  return {
+    id: "room-1",
+    kind: "review",
+    title: "Candidates to review",
+    agentId: "main",
+    instructions: "",
+    paused: false,
+    archived: false,
+    unread: 0,
+    lastActivityAt: "2026-12-30T11:00:00Z",
+    rev: 1,
+    access: "assigned",
+    members: [],
+    settings: { review_schema: schema },
+  };
+}
+
+describe("ReviewListPane bulk checkboxes", () => {
+  it("supports per-row selection and select-all visible toggling", () => {
+    const onToggleCheck = vi.fn();
+    const onToggleCheckAll = vi.fn();
+    render(
+      <ReviewListPane
+        schema={SCHEMA}
+        items={ITEMS}
+        views={VIEWS}
+        activeViewId="view-1"
+        selectedItemId="item-1"
+        search=""
+        checkedIds={new Set(["item-1"])}
+        onToggleCheck={onToggleCheck}
+        onToggleCheckAll={onToggleCheckAll}
+        onSearchChange={vi.fn()}
+        onSelectView={vi.fn()}
+        onSelectItem={vi.fn()}
+      />,
+    );
+
+    const row1Check = screen.getByTestId("review-check-item-1") as HTMLInputElement;
+    const row2Check = screen.getByTestId("review-check-item-2") as HTMLInputElement;
+    expect(row1Check.checked).toBe(true);
+    expect(row2Check.checked).toBe(false);
+
+    fireEvent.click(row2Check);
+    expect(onToggleCheck).toHaveBeenCalledWith("item-2");
+
+    fireEvent.click(screen.getByTestId("review-select-all"));
+    expect(onToggleCheckAll).toHaveBeenCalledWith(["item-1", "item-2"], true);
+  });
+});
+
+describe("ReviewBulkBar", () => {
+  it("filters out actions requiring per-item fields, prompts for shared reason, and shows Compare (N) for 2-3 items", async () => {
+    const onBulkDecide = vi.fn().mockResolvedValue(undefined);
+    const onCompare = vi.fn();
+    const { rerender } = render(
+      <ReviewBulkBar
+        schema={SCHEMA}
+        selectedItems={[ITEMS[0]]}
+        canDecide={true}
+        onClear={vi.fn()}
+        onCompare={onCompare}
+        onBulkDecide={onBulkDecide}
+      />,
+    );
+
+    expect(screen.getByTestId("review-bulk-count")).toHaveTextContent("1 selected");
+    // Only 1 selected -> Compare hidden.
+    expect(screen.queryByTestId("review-bulk-compare")).toBeNull();
+    // Approve requires per-item fields (fit_rating, quality_rating) -> excluded from bulk bar.
+    expect(screen.queryByTestId("review-bulk-action-approve")).toBeNull();
+    expect(screen.getByTestId("review-bulk-action-hold")).toBeTruthy();
+    expect(screen.getByTestId("review-bulk-action-reject")).toBeTruthy();
+
+    rerender(
+      <ReviewBulkBar
+        schema={SCHEMA}
+        selectedItems={ITEMS}
+        canDecide={true}
+        onClear={vi.fn()}
+        onCompare={onCompare}
+        onBulkDecide={onBulkDecide}
+      />,
+    );
+
+    const compareBtn = screen.getByTestId("review-bulk-compare");
+    expect(compareBtn).toHaveTextContent("Compare (2)");
+    fireEvent.click(compareBtn);
+    expect(onCompare).toHaveBeenCalledTimes(1);
+
+    // Hold requires a shared reason.
+    fireEvent.click(screen.getByTestId("review-bulk-action-hold"));
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+    expect(onBulkDecide).not.toHaveBeenCalled();
+    expect(screen.getByTestId("review-bulk-error")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("review-bulk-reason-input"), {
+      target: { value: "Need additional examples" },
+    });
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+    await waitFor(() => {
+      expect(onBulkDecide).toHaveBeenCalledWith("hold", "Need additional examples");
+    });
+  });
+
+  it("hides bulk decision buttons for read-only viewers while still allowing Compare", () => {
+    render(
+      <ReviewBulkBar
+        schema={SCHEMA}
+        selectedItems={ITEMS}
+        canDecide={false}
+        onClear={vi.fn()}
+        onCompare={vi.fn()}
+        onBulkDecide={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("review-bulk-compare")).toHaveTextContent("Compare (2)");
+    expect(screen.queryByTestId("review-bulk-action-hold")).toBeNull();
+    expect(screen.queryByTestId("review-bulk-action-reject")).toBeNull();
+  });
+});
+
+describe("ReviewComparePane", () => {
+  it("renders side-by-side columns with schema columns, confirmed vs suggested fields, evidence links, and actions", () => {
+    const onOpenItem = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <ReviewComparePane
+        schema={SCHEMA}
+        items={[ITEMS[0], ITEM_3]}
+        onOpenItem={onOpenItem}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByTestId("review-compare-pane")).toBeTruthy();
+    const col1 = screen.getByTestId("review-compare-col-item-1");
+    const col3 = screen.getByTestId("review-compare-col-item-3");
+
+    expect(within(col1).getByText("Alice Smith")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-columns-item-1")).getByText("Instagram")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-evidence-item-1")).getByText("Recent post")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-fields-item-1")).getByText(/Suggested: 75/)).toBeTruthy();
+
+    expect(within(col3).getByText("Carol Cruz")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-columns-item-3")).getByText("YouTube")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-evidence-item-3")).getByText("Channel review")).toBeTruthy();
+    expect(within(screen.getByTestId("review-compare-fields-item-3")).getAllByText(/Confirmed: 100/)).toHaveLength(2);
+
+    fireEvent.click(screen.getByTestId("review-compare-open-item-3"));
+    expect(onOpenItem).toHaveBeenCalledWith("item-3");
+
+    fireEvent.click(screen.getByTestId("review-compare-close"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ReviewBoardPane", () => {
+  it("groups items into schema status columns with counts, scores, checkboxes, and card click", () => {
+    const onSelectItem = vi.fn();
+    const onToggleCheck = vi.fn();
+    render(
+      <ReviewBoardPane
+        schema={SCHEMA}
+        items={ALL_ITEMS}
+        selectedItemId="item-1"
+        checkedIds={new Set(["item-1"])}
+        onSelectItem={onSelectItem}
+        onToggleCheck={onToggleCheck}
+      />,
+    );
+
+    expect(screen.getByTestId("review-board-count-new")).toHaveTextContent("1");
+    expect(screen.getByTestId("review-board-count-hold")).toHaveTextContent("1");
+    expect(screen.getByTestId("review-board-count-approved")).toHaveTextContent("1");
+    expect(screen.getByTestId("review-board-count-rejected")).toHaveTextContent("0");
+
+    expect(within(screen.getByTestId("review-board-col-new")).getByText("Alice Smith")).toBeTruthy();
+    expect(within(screen.getByTestId("review-board-col-hold")).getByText("Bob Lee")).toBeTruthy();
+    expect(screen.getByTestId("review-board-score-item-1")).toHaveTextContent("84");
+
+    fireEvent.click(screen.getByTestId("review-board-check-item-2"));
+    expect(onToggleCheck).toHaveBeenCalledWith("item-2");
+
+    fireEvent.click(screen.getByTestId("review-board-open-item-2"));
+    expect(onSelectItem).toHaveBeenCalledWith("item-2");
+  });
+});
+
+describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
+  function setupWorkspaceFetch() {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/review/views")) {
+        return new Response(JSON.stringify({ views: VIEWS }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items/bulk-decide") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            decided: [
+              {
+                itemId: "item-1",
+                item: { ...ITEMS[0], status: "hold", rev: 2 },
+                decision: {
+                  id: "dec-1",
+                  itemId: "item-1",
+                  itemRev: 2,
+                  actionId: "hold",
+                  fromStatus: "new",
+                  toStatus: "hold",
+                  decidedBy: "user-1",
+                  reason: "Check next week",
+                  fieldChanges: {},
+                  operationActionId: "action-1",
+                  createdAt: "2026-12-30T12:00:00Z",
+                },
+              },
+            ],
+            conflicts: [{ itemId: "item-2", expectedRev: 1, currentRev: 2 }],
+            errors: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.match(/\/review\/items\/item-\d+$/)) {
+        const id = url.split("/").pop();
+        const found = ALL_ITEMS.find((i) => i.id === id) ?? ALL_ITEMS[0];
+        return new Response(JSON.stringify({ item: found, decisions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items")) {
+        return new Response(JSON.stringify({ items: ALL_ITEMS }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("switches between List and Board views, opens card detail with fixed buttons, compares 2 items, and runs bulk decide", async () => {
+    const fetchMock = setupWorkspaceFetch();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={client}>
+        <ReviewWorkspace
+          room={reviewRoom()}
+          canPost={true}
+          canDecide={true}
+          archived={false}
+          chatRefresh={0}
+          onActivityRead={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // List mode loads items.
+    await screen.findByTestId("review-row-item-1");
+
+    // Check two items -> bulk bar appears with Compare (2).
+    fireEvent.click(screen.getByTestId("review-check-item-1"));
+    fireEvent.click(screen.getByTestId("review-check-item-2"));
+    expect(screen.getByTestId("review-bulk-compare")).toHaveTextContent("Compare (2)");
+
+    // Open Compare mode -> shows ReviewComparePane, jumping to item-2 returns to ReviewItemPane.
+    fireEvent.click(screen.getByTestId("review-bulk-compare"));
+    expect(screen.getByTestId("review-compare-pane")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("review-compare-open-item-2"));
+    expect(screen.queryByTestId("review-compare-pane")).toBeNull();
+    expect(screen.getByTestId("review-item-pane")).toBeTruthy();
+
+    // Run bulk Hold with shared reason -> calls POST /review/items/bulk-decide and shows conflict feedback.
+    fireEvent.click(screen.getByTestId("review-bulk-action-hold"));
+    fireEvent.change(screen.getByTestId("review-bulk-reason-input"), {
+      target: { value: "Check next week" },
+    });
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+
+    await screen.findByTestId("review-bulk-result");
+    expect(screen.getByTestId("review-bulk-result")).toHaveTextContent(/1 updated/i);
+    expect(screen.getByTestId("review-bulk-result")).toHaveTextContent(/1 conflict/i);
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).includes("/review/items/bulk-decide") && init?.method === "POST",
+      ),
+    ).toBe(true);
+
+    // Toggle to Board view -> groups items by status, clicking a card opens ReviewItemPane with fixed buttons.
+    fireEvent.click(screen.getByTestId("review-mode-board"));
+    expect(screen.getByTestId("review-board-pane")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("review-board-open-item-1"));
+    expect(screen.getByTestId("review-item-pane")).toBeTruthy();
+    expect(screen.getByTestId("review-action-approve")).toBeTruthy();
+    expect(screen.getByTestId("review-action-hold")).toBeTruthy();
+    expect(screen.getByTestId("review-action-reject")).toBeTruthy();
+  });
+});

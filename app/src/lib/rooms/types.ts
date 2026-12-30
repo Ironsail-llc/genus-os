@@ -7,7 +7,7 @@
  */
 
 export type Access = "viewer" | "shared" | "assigned" | "admin";
-export type RoomKind = "report" | "agent" | "task";
+export type RoomKind = "report" | "agent" | "task" | "review";
 
 export interface EditionHeadline {
   id: string;
