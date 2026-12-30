@@ -266,9 +266,9 @@ def get_person(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             f"""
-            SELECT p.*, c.name AS company_name
+            SELECT p.*, c.id AS company_id, c.name AS company_name
             FROM crm_people p
-            LEFT JOIN crm_companies c ON c.id = p.company_id
+            LEFT JOIN crm_companies c ON c.id = p.company_id AND c.tenant_id = p.tenant_id
             WHERE p.id = %s AND p.deleted_at IS NULL AND p.tenant_id = %s{own_row_clause}
         """,
             params,
@@ -277,8 +277,29 @@ def get_person(
         return person_to_dict(row) if row else None
 
 
-def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a person's fields. Only sets non-None fields."""
+#: Columns an edit clears by sending "": stored as NULL, never as an empty string.
+_CLEARED_TO_NULL = frozenset(
+    {"email", "phone", "linkedin_url", "company_id", "domain_name", "employees"}
+)
+
+
+def _column_value(column: str, value: Any) -> Any:
+    return None if value == "" and column in _CLEARED_TO_NULL else value
+
+
+def update_person(
+    person_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_updated_at: datetime | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a person's fields. Only sets non-None fields; ``""`` clears one.
+
+    With ``expected_updated_at`` (the ``updatedAt`` the editor was looking at)
+    the write happens only if the row has not changed since; the check and the
+    write are one statement, so two editors cannot both win.
+    """
     for key in ("job_title", "city", "first_name", "last_name"):
         if key in fields and fields[key] is not None:
             fields[key] = scrub_null_string(fields[key])
@@ -303,7 +324,7 @@ def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any
     for key, col in col_map.items():
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
-            vals.append(fields[key])
+            vals.append(_column_value(col, fields[key]))
 
     for jsonb_field in ("additional_emails", "additional_phones"):
         if jsonb_field in fields and fields[jsonb_field] is not None:
@@ -315,12 +336,17 @@ def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any
 
     sets.append("updated_at = NOW()")
     vals.extend([person_id, tenant_id])
+    unchanged = ""
+    if expected_updated_at is not None:
+        unchanged = " AND updated_at = %s"
+        vals.append(expected_updated_at)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s "
+                f"AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
                 vals,
             )
             ok: bool = cur.rowcount > 0
@@ -931,8 +957,15 @@ def get_company(company_id: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, A
         return company_to_dict(row) if row else None
 
 
-def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a company's fields. Only sets non-None fields."""
+def update_company(
+    company_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_updated_at: datetime | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a company's fields; see :func:`update_person` for ``""`` and
+    ``expected_updated_at``."""
     col_map = {
         "domain_name": "domain_name",
         "employees": "employees",
@@ -952,19 +985,24 @@ def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: A
     for key, col in col_map.items():
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
-            vals.append(fields[key])
+            vals.append(_column_value(col, fields[key]))
 
     if not sets:
         return False
 
     sets.append("updated_at = NOW()")
     vals.extend([company_id, tenant_id])
+    unchanged = ""
+    if expected_updated_at is not None:
+        unchanged = " AND updated_at = %s"
+        vals.append(expected_updated_at)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s "
+                f"AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
                 vals,
             )
             ok: bool = cur.rowcount > 0
@@ -6115,15 +6153,29 @@ def get_review_summary(
 # ═════════════════════════════════════════════════════════════════════════════
 
 
+# What of a person's record is contact with them, for a reader who may see the CRM
+# but not the assistant's own records. Named one by one, so a new channel or a new
+# kind of activity starts out hidden: the channel bus files every assistant chat it
+# has no name for as ``conversation_message``, the type old CRM conversations use too.
+_CONTACT_CHANNELS = ("email", "sms")
+CONTACT_ACTIVITY = """(activity_type IN ('email', 'sms', 'voice_call', 'calendar_event',
+                          'note', 'task', 'task_status_change')
+       OR (activity_type = 'conversation_message' AND source_table = 'crm_messages'))"""
+
+
 def get_person_timeline(
     person_id: str,
     *,
     limit: int = 50,
     before: Any = None,
     channels: list[str] | None = None,
+    contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
 ) -> list[dict[str, Any]]:
-    """Merged chronological feed for a contact (one indexed scan)."""
+    """Merged chronological feed for a contact (one indexed scan).
+
+    ``contact_only`` leaves out agent runs, remembered facts and assistant chats.
+    """
     where = ["tenant_id = %s", "person_id = %s"]
     params: list[Any] = [tenant_id, person_id]
     if before is not None:
@@ -6132,6 +6184,8 @@ def get_person_timeline(
     if channels:
         where.append("channel = ANY(%s)")
         params.append(list(channels))
+    if contact_only:
+        where.append(CONTACT_ACTIVITY)
     params.append(limit)
     sql = f"""
         SELECT id, occurred_at, activity_type, source_table, source_id,
@@ -6150,28 +6204,32 @@ def get_person_timeline(
 def get_person_summary(
     person_id: str,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    contact_only: bool = False,
 ) -> dict[str, Any]:
-    """Count per activity_type + last touch across all channels."""
+    """Count per activity_type + last touch; ``contact_only`` as in the timeline."""
+    params = (tenant_id, person_id)
+    kept = f"AND {CONTACT_ACTIVITY}" if contact_only else ""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            """
+            f"""
             SELECT activity_type, COUNT(*) AS n
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
+             WHERE tenant_id = %s AND person_id = %s {kept}
              GROUP BY activity_type
-            """,
-            (tenant_id, person_id),
+            """,  # noqa: S608 - constants only
+            params,
         )
         counts = {r["activity_type"]: r["n"] for r in cur.fetchall()}
 
         cur.execute(
-            """
+            f"""
             SELECT MAX(occurred_at) AS last_touched_at
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
-            """,
-            (tenant_id, person_id),
+             WHERE tenant_id = %s AND person_id = %s {kept}
+            """,  # noqa: S608 - constants only
+            params,
         )
         row = cur.fetchone()
         last_touched_at = row["last_touched_at"] if row else None
@@ -6183,11 +6241,14 @@ def get_person_messages(
     person_id: str,
     *,
     channel: str | None = None,
+    contact_only: bool = False,
     limit: int = 100,
     tenant_id: str = DEFAULT_TENANT,
     scope: DataScope | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    """Full message bodies joined via message_participant.
+    """The newest full message bodies, newest first, joined via message_participant.
+
+    ``contact_only`` keeps email and text messages, and no assistant chat.
 
     ``scope``: a caller-supplied ``person_id`` with no ownership check is an
     IDOR — a restricted caller could read anyone's message bodies by
@@ -6204,16 +6265,22 @@ def get_person_messages(
     if channel:
         where.append("m.channel = %s")
         params.append(channel)
+    if contact_only:
+        where.append("m.channel = ANY(%s)")
+        params.append(list(_CONTACT_CHANNELS))
     params.append(limit)
     sql = f"""
-        SELECT DISTINCT ON (m.id)
-               m.id, m.thread_id, m.channel, m.direction,
-               m.external_message_id, m.subject, m.body_text, m.snippet,
-               m.occurred_at, m.created_at, mp.role
-          FROM message m
-          JOIN message_participant mp ON mp.message_id = m.id
-         WHERE {" AND ".join(where)}
-         ORDER BY m.id, m.occurred_at DESC
+        SELECT * FROM (
+            SELECT DISTINCT ON (m.id)
+                   m.id, m.thread_id, m.channel, m.direction,
+                   m.external_message_id, m.subject, m.body_text, m.snippet,
+                   m.occurred_at, m.created_at, mp.role
+              FROM message m
+              JOIN message_participant mp ON mp.message_id = m.id
+             WHERE {" AND ".join(where)}
+             ORDER BY m.id
+        ) found
+         ORDER BY occurred_at DESC, id
          LIMIT %s
     """
     with get_connection() as conn:
