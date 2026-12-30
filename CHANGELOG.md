@@ -1,3 +1,9 @@
+## [1.161.3](https://github.com/Ironsail-llc/genus-os/compare/v1.161.2...v1.161.3) (2026-12-30)
+
+### Bug Fixes
+
+* **memory:** keep facts when a summary is cut short (GEN-1559) ([#1096](https://github.com/Ironsail-llc/genus-os/issues/1096)) ([59426da](https://github.com/Ironsail-llc/genus-os/commit/59426da138437d738e9a0e6d3f6034a7e5a92aef))
+
 ## [1.161.2](https://github.com/Ironsail-llc/genus-os/compare/v1.161.1...v1.161.2) (2026-12-29)
 
 ### Performance Improvements
