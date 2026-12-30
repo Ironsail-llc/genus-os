@@ -2304,6 +2304,10 @@ async def _place_missing_corrections(
             # Already ranked. Keep its evidence and scores. The final ordering
             # step below also applies after a later temporal sort.
             edit = original
+            if any(kept is original for kept in out):
+                # Preserve an already correctly ordered result byte for byte.
+                # Pair metadata still protects it on later sorting or truncation.
+                edit["keep_dispute_text"] = row["keep_dispute_text"] = True
         else:
             # Do not transfer the extraction's vector or reranker scores.
             edit = dict(pool_rows.get(correction["id"]) or correction)

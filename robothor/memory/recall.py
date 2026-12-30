@@ -178,7 +178,9 @@ _DISPUTE_LABELS = {
 def _dispute_prefix(row: Mapping[str, Any]) -> str:
     if not row.get("conflict_open") or row.get("superseded"):
         return ""
-    label = _DISPUTE_LABELS.get(row.get("dispute_source", ""))
+    label = (
+        None if row.get("keep_dispute_text") else _DISPUTE_LABELS.get(row.get("dispute_source", ""))
+    )
     return "Conflicting value, unresolved: " + (f"{label} — " if label else "")
 
 
