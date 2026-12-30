@@ -23,6 +23,11 @@ class Change(BaseModel):
     reason: str = Field(min_length=1, max_length=200)
 
 
+class SearchPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    query: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00]+$")
+
+
 class NewEntry(Change):
     title: str = Field(min_length=1, max_length=80)
     body: str = Field(min_length=1, max_length=3000)
@@ -82,6 +87,12 @@ async def list_entries(
     return await _forward(
         request, operator, "list", q=q, include_removed=include_removed, cursor=cursor, limit=limit
     )
+
+
+@router.post("/search-preview")
+async def preview_search(check: SearchPreview, request: Request) -> JSONResponse:
+    """Check saved shared search terms without putting them in a URL."""
+    return await _forward(request, require_tenant_admin(request), "preview", query=check.query)
 
 
 @router.get("/{entry_id}")

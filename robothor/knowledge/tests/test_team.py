@@ -336,3 +336,44 @@ def test_entry_survives_commit_and_pool_restart(db_conn):
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM team_knowledge_items WHERE tenant_id = %s", (name,))
                 cur.execute("DELETE FROM crm_tenants WHERE id = %s", (name,))
+
+
+def test_check_tracks_the_saved_version_across_edit_removal_and_restore(tenant, monkeypatch):
+    from robothor.engine import services
+    from robothor.engine.tools.handlers.memory import _with_team_guidance
+
+    monkeypatch.setattr(services, "get_service", lambda key: team.team_knowledge)
+    monkeypatch.setattr(team, "_embed_text", lambda *args, **kwargs: None)
+    terms = "Workshop closing checklist"
+
+    def check(version: int | None, wording: str = "") -> None:
+        preview = call(tenant, "preview", query=terms)
+        assert preview["status"] == 200
+        saved = _with_team_guidance(tenant, {"query": terms}, [])
+        if version is None:
+            assert preview["body"] == {"match": None, "suggestions": [], "related_only": False}
+            assert saved == []
+        else:
+            assert preview["body"]["match"] == {"title": terms, "version": version, "fits": True}
+            assert len(saved) == 1 and saved[0]["version"] == version
+            assert wording in saved[0]["fact_text"]
+
+    entry = call(
+        tenant, "create", title=terms, body="Lock the cabinet.", reason="Opening", staff_only=False
+    )["body"]["item"]["id"]
+    check(1, "Lock the cabinet.")
+    call(
+        tenant,
+        "update",
+        id=entry,
+        expected_version=1,
+        title=terms,
+        body="Lock both cabinets.",
+        reason="Second cabinet",
+        staff_only=False,
+    )
+    check(2, "Lock both cabinets.")
+    call(tenant, "remove", id=entry, expected_version=2, reason="Move out")
+    check(None)
+    call(tenant, "restore", id=entry, expected_version=3, version=1, reason="Return")
+    check(4, "Lock the cabinet.")

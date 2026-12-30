@@ -145,6 +145,48 @@ describe("Knowledge", () => {
     expect(within(panel).getByText(/related suggestions only/i)).toBeInTheDocument();
   });
 
+  it("discards replies for earlier terms without changing the unsaved document", async () => {
+    builtInRecall = true;
+    render(<KnowledgeView role="owner" />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    fireEvent.change(await screen.findByLabelText("Body"), { target: { value: "Work in progress" } });
+    const panel = await screen.findByRole("region", { name: "Check agent search" });
+    const input = within(panel).getByRole("searchbox");
+    const button = within(panel).getByRole("button", { name: "Check" });
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    fetchMock.mockImplementationOnce(() => pending);
+    fireEvent.change(input, { target: { value: "Initial terms" } });
+    fireEvent.click(button);
+    fireEvent.change(input, { target: { value: "Newer terms" } });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      match: null, suggestions: [], related_only: false,
+    })));
+    fireEvent.click(button);
+    await within(panel).findByText(/no current shared article/i);
+    await act(async () => {
+      finish(new Response(JSON.stringify({
+        match: { title: "Earlier match", version: 2, fits: true },
+        suggestions: [], related_only: false,
+      })));
+      await pending;
+    });
+    expect(within(panel).queryByText(/earlier match/i)).toBeNull();
+    expect(within(panel).getByText(/no current shared article/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Body")).toHaveValue("Work in progress");
+  });
+
+  it("distinguishes an invalid reply from a checked miss", async () => {
+    builtInRecall = true;
+    render(<KnowledgeView role="owner" />);
+    const panel = await screen.findByRole("region", { name: "Check agent search" });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ suggestions: [] })));
+    fireEvent.change(within(panel).getByRole("searchbox"), { target: { value: "Any terms" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(/unavailable/i);
+    expect(within(panel).queryByText(/no current shared article/i)).toBeNull();
+  });
+
   it("does not offer built-in search preview for an unspecified provider", async () => {
     render(<KnowledgeView role="owner" visible />);
     await screen.findByText("Opening checklist");

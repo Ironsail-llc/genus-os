@@ -60,9 +60,16 @@ documents stay out of agent searches. Use a distinctive title and put the
 rule and its exceptions together. Keep the document short enough to fit in
 the agent's recall budget. An article that cannot fit in full is skipped.
 
-Try the exact title and then a question in your own words. An agent that
-searches remembered facts may see one direct match. When it looks for team
-documents by topic, it can see up to three related references. A reference
+For the built-in collection, use **Check agent search**. Try the title
+and then a question in your own words. The check uses saved shared text.
+It shows the matching version and whether the whole article fits. When
+there is no direct match, it checks a document search with room for three
+suggestions. Asking for a single result can leave an ambiguous match out.
+Give documents distinct titles if several have the same name.
+
+An agent that searches remembered facts may see one direct match. When
+it looks for team documents by topic, it can see up to three related
+references. A reference
 may cover a similar topic without answering the question. Check the wording
 and version. Saving an article does not force an agent to search for it.
 
