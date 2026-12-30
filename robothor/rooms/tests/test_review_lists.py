@@ -807,6 +807,176 @@ def test_review_room_default_action_expiry_helper() -> None:
     assert review.action_expiry_seconds(room_custom) == 604800
 
 
+def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.rooms import review
+
+    assert "bulk_decide_items" in review.__all__
+
+    room = _review_room()
+    members = {
+        ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False),
+    }
+    store = _FakeReviewStore(room, members)
+    _patch_review_deps(monkeypatch, store)
+
+    action_1 = str(uuid.uuid4())
+    action_2 = str(uuid.uuid4())
+    item_ok = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-1",
+        title="Alice Example",
+        status="new",
+        priority_score=88.0,
+        fields={"score": 88.0, "channel": "Instagram", "fit_rating": 75, "quality_rating": 100},
+        operation_action_id=action_1,
+    )
+    item_stale = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-2",
+        title="Bob Example",
+        status="new",
+        priority_score=76.0,
+        fields={"score": 76.0, "channel": "TikTok", "fit_rating": 50, "quality_rating": 50},
+        operation_action_id=action_2,
+    )
+    item_missing_fields = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-3",
+        title="Carol Example",
+        status="new",
+        priority_score=64.0,
+        fields={"score": 64.0, "channel": "YouTube"},
+        suggested_fields={"fit_rating": 75, "quality_rating": 100},
+    )
+
+    alice = Actor(user_id=ALICE, role="member", tenant_id=TENANT)
+    result = review.bulk_decide_items(
+        alice,
+        ROOM_ID,
+        items=[
+            {"item_id": item_ok.id, "expected_rev": 1},
+            {"item_id": item_stale.id, "expected_rev": 99},
+            {"item_id": item_missing_fields.id, "expected_rev": 1},
+            {"item_id": str(uuid.uuid4()), "expected_rev": 1},
+        ],
+        action_id="approve",
+        reason="Batch verified",
+    )
+
+    assert len(result["decided"]) == 1
+    assert result["decided"][0]["item_id"] == item_ok.id
+    assert result["decided"][0]["item"].status == "approved"
+    assert result["decided"][0]["item"].rev == 2
+    assert result["decided"][0]["decision"]["action_id"] == "approve"
+    assert store.action_decisions == [(action_1, True, f"member:{ALICE}")]
+    assert len(store.decisions) == 1
+
+    assert len(result["conflicts"]) == 1
+    assert result["conflicts"][0]["item_id"] == item_stale.id
+    assert result["conflicts"][0]["expected_rev"] == 99
+    assert result["conflicts"][0]["current_rev"] == 1
+
+    assert len(result["errors"]) == 2
+    error_ids = {e["item_id"] for e in result["errors"]}
+    assert item_missing_fields.id in error_ids
+    assert all(e["error"] for e in result["errors"])
+
+
+def test_bulk_decide_items_rejects_service_viewer_archived_and_invalid_batch_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.rooms import review
+
+    room = _review_room()
+    members = {
+        ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False),
+        VERA: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=VERA, assigned=False),
+    }
+    store = _FakeReviewStore(room, members)
+    _patch_review_deps(monkeypatch, store)
+
+    item = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-guard-1",
+        title="Alice Guard",
+        status="new",
+        fields={"score": 80.0},
+    )
+    payload = [{"item_id": item.id, "expected_rev": 1}]
+
+    # Service and agent identities are refused with RoomForbidden.
+    service_actor = Actor(user_id=ALICE, role="admin", tenant_id=TENANT, is_service=True)
+    with pytest.raises(RoomForbidden):
+        review.bulk_decide_items(
+            service_actor, ROOM_ID, items=payload, action_id="hold", reason="No agents"
+        )
+
+    # Viewer is refused with RoomForbidden.
+    viewer = Actor(user_id=VERA, role="viewer", tenant_id=TENANT)
+    with pytest.raises(RoomForbidden):
+        review.bulk_decide_items(
+            viewer, ROOM_ID, items=payload, action_id="hold", reason="Viewers read only"
+        )
+
+    # Non-member is refused with RoomNotFound.
+    outsider = Actor(user_id=BOB, role="member", tenant_id=TENANT)
+    with pytest.raises(RoomNotFound):
+        review.bulk_decide_items(
+            outsider, ROOM_ID, items=payload, action_id="hold", reason="Outsider"
+        )
+
+    # Empty list and >100 items raise ValueError.
+    alice = Actor(user_id=ALICE, role="member", tenant_id=TENANT)
+    with pytest.raises(ValueError, match="empty|non-empty"):
+        review.bulk_decide_items(alice, ROOM_ID, items=[], action_id="hold", reason="Empty")
+
+    too_many = [{"item_id": str(uuid.uuid4()), "expected_rev": 1} for _ in range(101)]
+    with pytest.raises(ValueError, match="100"):
+        review.bulk_decide_items(alice, ROOM_ID, items=too_many, action_id="hold", reason="Too big")
+
+    # Shared reason and field_updates apply across all items in a valid batch.
+    second = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-guard-2",
+        title="Bob Guard",
+        status="new",
+        fields={"score": 70.0},
+        operation_action_id=ACTION_ID,
+    )
+    res = review.bulk_decide_items(
+        alice,
+        ROOM_ID,
+        items=[
+            {"item_id": item.id, "expected_rev": 1},
+            {"item_id": second.id, "expected_rev": 1},
+        ],
+        action_id="reject",
+        reason="Out of scope",
+    )
+    assert len(res["decided"]) == 2
+    assert res["conflicts"] == []
+    assert res["errors"] == []
+    assert store.action_cancels == [(ACTION_ID, "Out of scope", f"member:{ALICE}")]
+
+    # Archived room refuses bulk decisions with RoomForbidden.
+    store.room = _review_room(archived_at=datetime.now(UTC))
+    with pytest.raises(RoomForbidden):
+        review.bulk_decide_items(
+            alice,
+            ROOM_ID,
+            items=[{"item_id": item.id, "expected_rev": 2}],
+            action_id="hold",
+            reason="Archived",
+        )
+
+
 # ─── agent tools (no decide tool exposed!) ───────────────────────────────
 
 
