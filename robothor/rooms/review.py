@@ -1185,9 +1185,22 @@ def upsert_item(
         existing = _fetch_item_by_key(tenant_id, room.id, external_key.strip())
 
         if existing is not None and existing.decided_at is not None:
-            # Preserve the human reviewer's recorded decision across agent refreshes.
-            effective_status = existing.status
-            needs_decision = existing.needs_decision
+            # Preserve the human reviewer's recorded decision across automated refreshes,
+            # except when a trusted adapter (`allow_terminal_status=True`) projects a terminal
+            # upstream outcome (needs_decision=False) over a non-terminal Hold so settled
+            # records clear from "Needs decision" and the Inbox rollup.
+            incoming_status = str(status).strip() if status is not None and str(status).strip() else None
+            if (
+                allow_terminal_status
+                and existing.needs_decision
+                and incoming_status is not None
+                and not _status_needs_decision(schema, incoming_status)
+            ):
+                effective_status = incoming_status
+                needs_decision = False
+            else:
+                effective_status = existing.status
+                needs_decision = existing.needs_decision
         else:
             if status is None or not str(status).strip():
                 effective_status = existing.status if existing is not None else initial_status
