@@ -98,6 +98,10 @@ class RoomSummary:
     #: ``{id, seq, published_seq, title, period_start, period_end}`` of the latest published
     #: edition that is not a preview, or None.
     latest_edition: dict[str, Any] | None = None
+    #: The reader is an assigned member, not only shared with.
+    mine: bool = False
+    #: Scheduled runs that failed since the last one that worked.
+    failed_runs: int = 0
 
     @property
     def link(self) -> str:

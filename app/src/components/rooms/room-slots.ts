@@ -20,6 +20,8 @@ export interface RoomSlotContext {
   editions: Edition[];
   /** Show this edition in the pinned place (a period the selector resolved). */
   showEdition: (edition: Edition) => void;
+  /** The item a link into this workspace named (`&item=`), if any. */
+  itemId?: string;
   /** Read the room and its editions again (after a run, a share, a settings change). */
   refresh: () => void;
 }

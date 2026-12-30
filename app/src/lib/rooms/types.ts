@@ -27,6 +27,10 @@ export interface RoomSummary {
   unread: number;
   lastActivityAt: string | null;
   latestEdition?: EditionHeadline;
+  /** The caller is an assigned member, not only shared with. Absent on an older bridge. */
+  mine?: boolean;
+  /** Scheduled runs that failed in a row since the last one that worked. */
+  failedRuns?: number;
 }
 
 export interface RoomMember {

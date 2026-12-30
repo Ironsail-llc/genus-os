@@ -33,8 +33,9 @@ async function getJson<T>(endpoint: string, signal?: AbortSignal): Promise<T> {
   }
 }
 
-export async function fetchRooms(signal?: AbortSignal): Promise<RoomSummary[]> {
-  const data = await getJson<{ rooms?: unknown }>(ROOMS_ENDPOINT, signal);
+/** The caller's workspaces; `query` narrows or widens the same list (`?archived=true`). */
+export async function fetchRooms(signal?: AbortSignal, query = ""): Promise<RoomSummary[]> {
+  const data = await getJson<{ rooms?: unknown }>(ROOMS_ENDPOINT + query, signal);
   return Array.isArray(data?.rooms) ? (data.rooms as RoomSummary[]) : [];
 }
 

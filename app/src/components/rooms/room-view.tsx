@@ -30,7 +30,13 @@ export interface RoomViewProps {
   markRead?: (roomId: string) => Promise<void> | void;
   /** Places other lanes fill (`room-slots.ts`). */
   slots?: RoomViewSlots;
+  /** Where `onLeave` goes, when that is not the main conversation. */
+  leaveTo?: { label: string; href: string };
+  /** The item the link into this workspace named, handed to the slots. */
+  itemId?: string;
 }
+
+const MAIN_CONVERSATION = { label: "Back to the main conversation", href: MAIN_CONVERSATION_LINK };
 
 /** Shown, pinned or listed: a published edition that is not somebody's preview. */
 function isPublished(edition: Edition): boolean {
@@ -51,7 +57,14 @@ function isUnavailable(error: unknown): boolean {
  * message in without a refresh; other tenants' events never reach the browser
  * (`lib/event-bus/tenant-filter.ts`).
  */
-export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS }: RoomViewProps) {
+export function RoomView({
+  roomId,
+  onLeave,
+  markRead,
+  slots = DEFAULT_ROOM_SLOTS,
+  leaveTo = MAIN_CONVERSATION,
+  itemId,
+}: RoomViewProps) {
   const client = useAppQueryClient();
   const roomKey = useMemo(() => ["rooms", roomId, "detail"] as const, [roomId]);
   const editionsKey = useMemo(() => ["rooms", roomId, "editions"] as const, [roomId]);
@@ -111,7 +124,7 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
   const shown = picked ?? latest;
 
   if (roomQuery.isError && isUnavailable(roomQuery.error)) {
-    return <RoomUnavailable onLeave={onLeave} />;
+    return <RoomUnavailable onLeave={onLeave} leaveTo={leaveTo} />;
   }
   if (roomQuery.isError) {
     return (
@@ -155,6 +168,7 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
     editions: published,
     showEdition: (edition) => setPickedId(edition.id === latest?.id ? null : edition.id),
     refresh,
+    ...(itemId ? { itemId } : {}),
   };
   const isReport = room.kind === "report";
   const sections = slots.sections?.(ctx) ?? null;
@@ -351,7 +365,7 @@ function PastEditions({ editions, onPick }: { editions: Edition[]; onPick: (edit
   );
 }
 
-function RoomUnavailable({ onLeave }: { onLeave: () => void }) {
+function RoomUnavailable({ onLeave, leaveTo }: Required<Pick<RoomViewProps, "onLeave" | "leaveTo">>) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center" data-testid="room-unavailable">
       <p className="text-sm font-medium text-foreground">This {ROOM_LABEL.singular} isn&apos;t available</p>
@@ -359,14 +373,14 @@ function RoomUnavailable({ onLeave }: { onLeave: () => void }) {
         It may have been removed, or it hasn&apos;t been shared with you.
       </p>
       <a
-        href={MAIN_CONVERSATION_LINK}
+        href={leaveTo.href}
         onClick={(event) => {
           event.preventDefault();
           onLeave();
         }}
         className="mt-1 rounded-md border border-border px-2.5 py-1 text-xs text-foreground hover:bg-accent"
       >
-        Back to the main conversation
+        {leaveTo.label}
       </a>
     </div>
   );
