@@ -1102,7 +1102,7 @@ unchanged, the validator's codes included.
 | `POST /api/agent-manifests/{id}/enable` \| `/disable` | Sets `schedule.enabled`. Disabling drops the cron, heartbeat and worker jobs on the next reconcile without retiring the agent |
 | `DELETE /api/agent-manifests/{id}` | Body `{"confirm": "<id>"}`. Moves the manifest to the instance's own `docs/agents/retired/` — nothing is unlinked, and the instruction file stays |
 | `POST /api/agent-manifests/{id}/run` | Fires one run now, through the same in-engine function as `POST /api/agents/{id}/trigger` (`robothor/engine/manual_trigger.py`) |
-| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "...", "read_stamp": "..."}` with the `read_stamp` the read answered (plus `restored_from: <stamp>` for a restore); answers `{id, text, read_stamp, updated_at, pinned}`. `409` when somebody changed the text since that read, and when the stamp is missing. The read adds `readable`, `reason` and `last_change` (the first row of the history), and answers `readable: false` rather than an error when the file cannot be read |
+| `GET` \| `PUT /api/agent-manifests/{id}/operator-instructions` | The agent's [standing instructions](#standing-instructions-from-the-operator). `PUT` body `{"text": "...", "read_stamp": "..."}` with the `read_stamp` the read answered (plus `restored_from: <stamp>` for a restore); answers `{id, text, read_stamp, updated_at, pinned}`. `409` if the revision changed or the stamp is missing. Send the exact stamp returned by the read for this agent. The read adds `readable`, `reason` and `last_change` (the first row of the history), and answers `readable: false` rather than an error when the file cannot be read |
 | `GET /api/agent-manifests/{id}/operator-instructions/history` \| `/history/{stamp}` | The kept versions, newest first (`stamp`, `actor`, `at`, `reason`, `chars`, `nothing_yet`), and one version's text. A text in force that was changed outside Genus comes first, with an empty `stamp` and `actor` |
 
 Every write answers with a `reconcile` block, from a reconcile the engine runs
@@ -1192,10 +1192,11 @@ What holds for both:
   (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its
   next run. Over 4,000 characters the main agent saves the text and says that it
   is long: the agent reads all of it on every run and follows a short text better.
-* **Two people at once.** A save or a restore is refused when somebody changed
-  the text after it was read there. The page then says who changed it and when,
-  keeps what was typed and shows the new text on request. The main agent reads
-  the text again and makes its change in that one.
+* **Two people at once.** Each save creates a new revision, even when someone
+  restores the original wording or clears an instruction. An older draft cannot
+  overwrite that revision. The page keeps the draft and shows who saved the
+  latest revision and when. Read it again before saving or restoring, including
+  drafts opened before the upgrade. The same rule applies in chat.
 * **History.** Every save is kept, fifty deep, in
   `brain/agents/<id>.d/.history/`: one file for each version, with the text, who
   saved it and when, and the reason for one made in the chat. The first save

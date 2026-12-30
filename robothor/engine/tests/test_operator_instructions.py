@@ -560,7 +560,9 @@ def test_an_interrupted_write_recovers_only_the_revision_that_reached_the_prompt
         ["bob", "alice", ""] if published else ["alice", ""]
     )
     assert history == store.operator_history(AGENT)
-    store.write_operator(AGENT, "After recovery.", "carol", written_from=store.read_stamp(active))
+    observed = store.read_view(AGENT)
+    assert observed.readable and observed.text == active
+    store.write_operator(AGENT, "After recovery.", "carol", written_from=observed.receipt)
     assert store.operator_history(AGENT)[1] == history[0]
 
 
@@ -584,9 +586,7 @@ def test_an_unconfirmed_save_cannot_claim_a_new_editor_or_a_restorable_version(
     assert store.read_operator(AGENT) == "In force."
 
 
-def test_a_restored_wording_does_not_revalidate_an_earlier_draft(
-    store, workspace, monkeypatch
-):
+def test_a_restored_wording_does_not_revalidate_an_earlier_draft(store, workspace, monkeypatch):
     from robothor.engine import text_history
 
     moment = datetime(2026, 1, 1, tzinfo=UTC)
@@ -609,29 +609,28 @@ def test_a_restored_wording_does_not_revalidate_an_earlier_draft(
 
 
 @pytest.mark.parametrize("original", [b"", b"From outside."])
-def test_restored_file_bytes_do_not_revalidate_an_earlier_draft(
-    store, workspace, original
-):
+def test_restored_file_bytes_do_not_revalidate_an_earlier_draft(store, workspace, original):
     path = store.operator_path(AGENT)
     if original:
         path.parent.mkdir(parents=True)
         path.write_bytes(original)
         before = path.stat().st_mtime_ns
-    old_text, readable, _, old_receipt = store._read(AGENT)
-    assert readable
+    old = store.read_view(AGENT)
+    assert old.readable
+    old_text, old_receipt = old.text, old.receipt
     store.write_operator(AGENT, "Edited.", "alice", written_from=old_receipt)
     if original:
         path.write_bytes(original)
         os.utime(path, ns=(before, before))
     else:
         path.unlink()
-    current_text, current_readable, _, current_receipt = store._read(AGENT)
-    assert current_readable and current_text == old_text
+    current = store.read_view(AGENT)
+    assert current.readable and current.text == old_text
 
     with pytest.raises(store.ManifestError) as refused:
         store.write_operator(AGENT, "Stale.", "bob", written_from=old_receipt)
 
     assert refused.value.status_code == 409
     assert store.read_operator(AGENT) == old_text
-    store.write_operator(AGENT, "Reviewed.", "bob", written_from=current_receipt)
+    store.write_operator(AGENT, "Reviewed.", "bob", written_from=current.receipt)
     assert store.read_operator(AGENT) == "Reviewed."
