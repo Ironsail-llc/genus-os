@@ -40,6 +40,28 @@ logger = logging.getLogger(__name__)
 # cursor open across an unbounded resume loop.
 _DRIVER_BATCH = 100
 
+# The older approval driver left a run awaiting its gate until every later
+# step finished. A stopped worker can therefore leave a decided gate with a
+# completed or in-flight effect while the run still looks resumable. Use the
+# same evidence boundary both when paging decisions and when claiming a run.
+# A step dispatched before the decision (such as the original prepare step)
+# is ordinary prior history, not evidence that the decision was consumed.
+_UNTOUCHED_DECIDED_GATE_SQL = """a.decided_at IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM workflow_run_steps AS gate_wait
+       WHERE gate_wait.run_id = r.id AND gate_wait.step_id = a.step_id
+         AND gate_wait.step_type = 'approval' AND gate_wait.status = 'waiting'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM workflow_run_steps AS progress
+       WHERE progress.run_id = r.id AND (
+         (progress.step_id = a.step_id
+          AND (progress.step_type <> 'approval' OR progress.status <> 'waiting'))
+         OR (progress.step_id <> a.step_id
+             AND progress.created_at >= a.decided_at)
+       )
+    )"""
+
 
 class ApprovalDecision(StrEnum):
     """Terminal states. ``PENDING`` is deliberately absent — it is what a row
@@ -379,6 +401,7 @@ def list_decided_approvals(
                         AND r.workflow_id = a.workflow_id
                         AND r.status = 'awaiting_approval'
                         AND r.context->>'_resume_step' = a.step_id
+                        AND {_UNTOUCHED_DECIDED_GATE_SQL}
                    )
                  ORDER BY (a.workflow_id = ANY(%s::text[])) DESC, a.decided_at, a.id
                  LIMIT %s""",

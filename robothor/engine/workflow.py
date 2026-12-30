@@ -2278,12 +2278,13 @@ class WorkflowEngine:
     def _claim_decided_run(run: WorkflowRun, step_id: str) -> str:
         """Atomically claim a decided wait, or report a still-pending question."""
         from robothor.db.connection import get_connection
+        from robothor.engine.approvals import _UNTOUCHED_DECIDED_GATE_SQL
 
         expected_context = json.dumps(run.context, default=str)
         with get_connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                """UPDATE workflow_runs AS r
+                f"""UPDATE workflow_runs AS r
                    SET status = 'running', resume_claimed_at = NOW()
                    WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s
                      AND r.status = 'awaiting_approval'
@@ -2294,6 +2295,7 @@ class WorkflowEngine:
                        WHERE a.run_id = r.id AND a.tenant_id = r.tenant_id
                          AND a.workflow_id = r.workflow_id AND a.step_id = %s
                          AND a.status IN ('approved', 'rejected', 'expired')
+                         AND {_UNTOUCHED_DECIDED_GATE_SQL}
                      )
                    RETURNING r.id""",
                 (run.id, run.tenant_id, run.workflow_id, expected_context, step_id, step_id),
