@@ -365,3 +365,70 @@ async def test_long_wait_preserves_terminal_state_and_wall_clock(interrupted):
         assert elapsed is None
     finally:
         _cleanup(first.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["sweep", "direct"])
+@pytest.mark.parametrize("progress", ["completed", "started", "decision_only", "missing_wait"])
+async def test_interrupted_legacy_continuation_is_held_for_reconciliation(path, progress):
+    """The former worker could leave a decided run waiting after dispatch."""
+    from robothor.engine import approvals
+
+    data = _wf()
+    engine = _engine(data)
+    with patch.object(engine, "_notify_approval_request"):
+        old = await engine.execute(data["id"], trigger_type="cron")
+    assert old.status == RunStatus.AWAITING_APPROVAL
+    ready = None
+    try:
+        assert decide_approval(
+            old.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        with get_connection() as conn, conn.cursor() as cur:
+            if progress == "missing_wait":
+                cur.execute(
+                    "DELETE FROM workflow_run_steps WHERE run_id=%s AND step_id='gate'", (old.id,)
+                )
+            if progress in {"completed", "decision_only"}:
+                cur.execute(
+                    "INSERT INTO workflow_run_steps (run_id,step_id,step_type,status) "
+                    "VALUES (%s, 'gate', 'approval', 'completed')",
+                    (old.id,),
+                )
+            if progress in {"completed", "started"}:
+                cur.execute(
+                    "INSERT INTO workflow_run_steps (run_id,step_id,step_type,status) "
+                    "VALUES (%s, 'send', 'transform', %s)",
+                    (old.id, "completed" if progress == "completed" else "running"),
+                )
+            conn.commit()
+        fresh = _engine(data)
+        if path == "direct":
+            assert await fresh.resume_run(old.id) is None
+        else:
+            with patch.object(fresh, "_notify_approval_request"):
+                ready = await fresh.execute(data["id"], trigger_type="cron")
+            assert decide_approval(
+                ready.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            with patch.object(approvals, "_DRIVER_BATCH", 1):
+                assert (await fresh.drive_approvals())["resumed"] == 1
+
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, resume_claimed_at FROM workflow_runs WHERE id=%s", (old.id,)
+            )
+            assert cur.fetchone() == ("awaiting_approval", None)
+            cur.execute(
+                "SELECT count(*) FROM workflow_run_steps WHERE run_id=%s AND step_id='send'",
+                (old.id,),
+            )
+            assert cur.fetchone()[0] == int(progress in {"completed", "started"})
+            if ready is not None:
+                cur.execute("SELECT status FROM workflow_runs WHERE id=%s", (ready.id,))
+                assert cur.fetchone()[0] == "completed"
+        assert any(r.run_id == old.id for r in approvals.list_decided_approvals(tenant_id=TENANT))
+    finally:
+        _cleanup(old.id)
+        if ready is not None:
+            _cleanup(ready.id)
