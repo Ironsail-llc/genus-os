@@ -1,3 +1,9 @@
+## [1.163.2](https://github.com/Ironsail-llc/genus-os/compare/v1.163.1...v1.163.2) (2026-12-30)
+
+### Bug Fixes
+
+* **memory:** protect edits and withdraw stale recall (GEN-1472) ([721ac36](https://github.com/Ironsail-llc/genus-os/commit/721ac36aa0eff25bff9db8883dfc96a6eb9a9c3b))
+
 ## [1.163.1](https://github.com/Ironsail-llc/genus-os/compare/v1.163.0...v1.163.1) (2026-12-30)
 
 ### Bug Fixes
