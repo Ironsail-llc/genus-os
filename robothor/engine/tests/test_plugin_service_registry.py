@@ -231,6 +231,123 @@ class TestToolContextCanActuallyReachAService:
 class TestTeamKnowledgeProvider:
     """A failed provider must never silently switch the editor to a second store."""
 
+    @pytest.mark.parametrize(
+        ("manifest", "use_core"),
+        [
+            ("services: [host_state]", True),
+            ("services: [team_knowledge_v1]", False),
+            ("handlers: [example_tool]", False),
+            (None, False),
+        ],
+    )
+    @pytest.mark.parametrize("failure_kind", ["disabled", "import_error"])
+    @pytest.mark.parametrize(
+        "declaration_trust", ["enforce", "observe_unpinned", "observe_pinned", "observe_drift"]
+    )
+    def test_unavailable_service_uses_only_reliably_unrelated_declarations(
+        self, monkeypatch, caplog, manifest, use_core, failure_kind, declaration_trust
+    ):
+        from robothor.engine.services import get_service
+        from robothor.knowledge.team import team_knowledge
+        from robothor.plugins import grants, loader, lockfile
+
+        class Distribution:
+            name = "example-service"
+            version = "1.0"
+            files = ()
+
+            def read_text(self, filename):
+                if filename == "genus-plugin.yaml" and manifest is not None:
+                    return "name: example-service\ncontract_version: 1\n" + manifest + "\n"
+                return None
+
+        calls = []
+
+        class UnavailableService:
+            name = "example"
+            group = "genus.services"
+            dist = Distribution()
+
+            def load(self):
+                calls.append("load")
+                if failure_kind == "disabled":
+                    pytest.fail("a disabled plugin must never be imported")
+                raise RuntimeError("unavailable")
+
+        monkeypatch.setenv(
+            "ROBOTHOR_PLUGIN_MANIFEST_MODE",
+            "enforce" if declaration_trust == "enforce" else "observe",
+        )
+        if declaration_trust.startswith("observe_pinned") or declaration_trust == "observe_drift":
+            digest = lockfile.manifest_digest(Distribution())
+            pinned = lockfile.Lockfile(
+                present=True,
+                rows={
+                    "example-service": lockfile.LockRow(
+                        name="example-service",
+                        manifest_sha256=digest if declaration_trust == "observe_pinned" else "old",
+                        source=lockfile.LockSource(origin="wheel"),
+                    )
+                },
+            )
+        else:
+            pinned = lockfile.Lockfile()
+        monkeypatch.setattr(loader, "_discover", lambda: [UnavailableService()])
+        monkeypatch.setattr(grants, "forced_states", dict)
+        monkeypatch.setattr(lockfile, "read_lockfile", lambda path: pinned)
+        monkeypatch.setattr(
+            lockfile,
+            "refusal_for",
+            lambda *args, **kwargs: "disabled" if failure_kind == "disabled" else None,
+        )
+        reload_plugins()
+        with caplog.at_level("WARNING"):
+            found = get_service("team_knowledge_v1")
+        expected_core = use_core and declaration_trust in {"enforce", "observe_pinned"}
+        assert (found is team_knowledge) is expected_core
+        preimport_refusal = failure_kind == "disabled" or (
+            manifest is None and declaration_trust == "enforce"
+        )
+        assert calls == ([] if preimport_refusal else ["load"])
+        if not expected_core:
+            assert "team_knowledge_v1" in caplog.text
+
+    def test_duplicate_service_entry_labels_cannot_erase_an_unknown_claim(self, monkeypatch):
+        from robothor.engine.services import get_service
+        from robothor.plugins import grants, loader, lockfile
+
+        class Distribution:
+            name = "example-service"
+            version = "1.0"
+            files = ()
+
+            def __init__(self, manifest):
+                self.manifest = manifest
+
+            def read_text(self, filename):
+                return self.manifest if filename == "genus-plugin.yaml" else None
+
+        class DisabledService:
+            name = "example"
+            group = "genus.services"
+
+            def __init__(self, manifest):
+                self.dist = Distribution(manifest)
+
+            def load(self):
+                pytest.fail("disabled service code was imported")
+
+        unrelated = "name: example-service\ncontract_version: 1\nservices: [host_state]\n"
+        monkeypatch.setenv("ROBOTHOR_PLUGIN_MANIFEST_MODE", "enforce")
+        monkeypatch.setattr(
+            loader, "_discover", lambda: [DisabledService(None), DisabledService(unrelated)]
+        )
+        monkeypatch.setattr(grants, "forced_states", dict)
+        monkeypatch.setattr(lockfile, "read_lockfile", lambda path: lockfile.Lockfile())
+        monkeypatch.setattr(lockfile, "refusal_for", lambda *args, **kwargs: "disabled")
+        reload_plugins()
+        assert get_service("team_knowledge_v1") is None
+
     def test_core_serves_a_clean_install_and_yields_to_the_installed_provider(
         self, install, monkeypatch
     ):
