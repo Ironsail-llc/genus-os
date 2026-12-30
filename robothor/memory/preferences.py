@@ -40,6 +40,62 @@ _STALE_CONTRADICTION_THRESHOLD = 0.6
 _DRIFT_WINDOW_DAYS = 30
 
 
+def current_preference_content(content: str, tenant_id: str) -> str:
+    """Render cited preferences against current shared facts without rewriting the block."""
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return content  # Legacy or manually authored text is not structured evidence.
+    if not isinstance(payload, dict) or not isinstance(payload.get("preferences"), list):
+        return content
+    prefs = payload["preferences"]
+    ids = {
+        fid
+        for pref in prefs
+        if isinstance(pref, dict)
+        for key in ("evidence_fact_ids", "stale_evidence_fact_ids")
+        for fid in (pref.get(key) if isinstance(pref.get(key), list) else [])
+        if type(fid) is int and fid > 0
+    }
+    if not ids:
+        return content
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM memory_facts WHERE tenant_id=%s AND id=ANY(%s::bigint[]) "
+            "AND is_active=TRUE AND superseded_by IS NULL "
+            "AND scope_kind='shared' AND scope_id IS NULL "
+            "AND (valid_from IS NULL OR valid_from<=NOW()) "
+            "AND (valid_to IS NULL OR valid_to>NOW())",
+            (tenant_id, sorted(ids)),
+        )
+        current = {int(row[0]) for row in cur.fetchall()}
+    visible = []
+    for pref in prefs:
+        if not isinstance(pref, dict):
+            visible.append(pref)
+            continue
+        positive = pref.get("evidence_fact_ids")
+        if isinstance(positive, list) and positive:
+            retained = [fid for fid in positive if type(fid) is int and fid in current]
+            if not retained:
+                continue
+            revised = dict(pref, evidence_fact_ids=retained)
+        else:
+            revised = dict(pref)  # Handwritten or unlinked entry remains.
+        warning = pref.get("stale_evidence_fact_ids")
+        if isinstance(warning, list):
+            warning = [fid for fid in warning if type(fid) is int and fid in current]
+            if warning:
+                revised["stale_evidence_fact_ids"] = warning
+            else:
+                revised.pop("stale_evidence_fact_ids", None)
+                revised.pop("stale", None)
+        visible.append(revised)
+    if visible == prefs:
+        return content
+    return json.dumps(dict(payload, preferences=visible, summary=_format_summary(visible)))
+
+
 def _load_preferences(tenant_id: str) -> list[dict[str, Any]]:
     """Load the preferences list from the block. Returns [] if missing/corrupt."""
     block = read_block(_PREFERENCE_BLOCK, tenant_id=tenant_id)

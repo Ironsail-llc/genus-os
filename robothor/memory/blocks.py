@@ -70,11 +70,16 @@ def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, An
             row = cur.fetchone()
             if not row:
                 return {"error": f"Block '{block_name}' not found"}
-            return {
+            result = {
                 "block_name": block_name,
                 "content": row[0] or "",
                 "last_written_at": row[1].isoformat() if row[1] else None,
             }
+    if block_name == "preferences":
+        from robothor.memory.preferences import current_preference_content
+
+        result["content"] = current_preference_content(result["content"], tenant_id)
+    return result
 
 
 def read_blocks(
@@ -103,7 +108,7 @@ def read_blocks(
                 (tenant_id, names),
             )
             rows = cur.fetchall()
-    return {
+    result = {
         row[0]: {
             "block_name": row[0],
             "content": row[1] or "",
@@ -111,6 +116,13 @@ def read_blocks(
         }
         for row in rows
     }
+    if "preferences" in result:
+        from robothor.memory.preferences import current_preference_content
+
+        result["preferences"]["content"] = current_preference_content(
+            result["preferences"]["content"], tenant_id
+        )
+    return result
 
 
 def touch_blocks(block_names: list[str], tenant_id: str = DEFAULT_TENANT) -> None:
