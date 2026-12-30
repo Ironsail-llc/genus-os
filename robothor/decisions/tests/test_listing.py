@@ -39,6 +39,17 @@ def test_a_dismissed_suggestion_is_not_a_decision(db, decisions, seed):
     assert one(decisions, "task", task)["state"] == "done"
 
 
+def test_a_reopened_task_that_asks_again_is_a_decision(db, decisions, seed):
+    """Reopening leaves ``resolved_at`` from the first time it was finished."""
+    from robothor.crm import dal
+
+    task = seed.task(status="IN_PROGRESS")
+    assert dal.resolve_task(task, "Done", tenant_id=db.tenant, by_operator=True) is True
+    assert decisions.page()["total"] == 0
+    dal.update_task(task, status="TODO", tenant_id=db.tenant)
+    assert ids(decisions.page()) == {task}
+
+
 def test_the_expired_list_is_the_last_ninety_days(decisions, seed):
     recent = seed.action(created="-90 days", expires="-89 days")
     old = seed.action(created="-100 days", expires="-91 days")

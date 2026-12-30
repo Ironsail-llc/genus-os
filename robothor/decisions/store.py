@@ -104,8 +104,10 @@ _WHERE: dict[str, dict[str, str]] = {
         "practice": "false",
     },
     "task": {
-        # A dismissed suggestion is resolved with its status left as it was.
-        "open": "t.requires_human IS TRUE AND t.deleted_at IS NULL AND t.resolved_at IS NULL "
+        # A dismissed suggestion is resolved with its status left as it was. Not
+        # every resolved task: one that was reopened keeps its old resolved_at.
+        "open": "t.requires_human IS TRUE AND t.deleted_at IS NULL "
+        "AND NOT (t.resolved_at IS NOT NULL AND COALESCE(t.resolution, '') = 'dismissed') "
         "AND COALESCE(t.status, '') NOT IN ('DONE', 'CANCELED') "
         "AND (t.follow_up_at IS NULL OR t.follow_up_at <= now())",
         "expired": "false",
