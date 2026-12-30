@@ -9,7 +9,7 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
 import { PageHeader } from "@/components/business/page-header";
 import { isOperatorRole } from "@/components/layout/nav-config";
 import { ROOM_SLOTS_WITH_CONTROLS } from "@/components/rooms/room-controls-lazy";
-import { RoomLinkProvider } from "@/components/rooms/room-link-context";
+import { RoomLinkContext } from "@/components/rooms/room-link-context";
 import { HUB_ROOM_SLOTS } from "@/components/rooms/room-sections";
 import { SurfaceBoundary } from "@/components/surface-boundary";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -109,7 +109,7 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
   };
 
   return (
-    <RoomLinkProvider value={workRoomLink}>
+    <RoomLinkContext.Provider value={workRoomLink}>
       <div className="h-full w-full min-w-0" style={{ display: visible ? undefined : "none" }} data-testid="work-view">
         <WorkSplit
           full
@@ -163,6 +163,6 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
           </Tabs>
         </WorkSplit>
       </div>
-    </RoomLinkProvider>
+    </RoomLinkContext.Provider>
   );
 }

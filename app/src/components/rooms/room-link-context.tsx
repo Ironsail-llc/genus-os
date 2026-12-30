@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext } from "react";
+import { createContext } from "react";
 import { roomLink } from "@/lib/rooms/room-id";
 
 /**
@@ -8,10 +8,4 @@ import { roomLink } from "@/lib/rooms/room-id";
  * that hosts workspaces itself says otherwise, so a workspace opened, made or
  * duplicated inside that place stays in it.
  */
-const RoomLinkContext = createContext<(roomId: string) => string>(roomLink);
-
-export const RoomLinkProvider = RoomLinkContext.Provider;
-
-export function useRoomLink(): (roomId: string) => string {
-  return useContext(RoomLinkContext);
-}
+export const RoomLinkContext = createContext<(roomId: string) => string>(roomLink);

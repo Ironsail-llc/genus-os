@@ -64,7 +64,7 @@ export function workLink(route: WorkRoute): string {
   return `/?${params.toString()}`;
 }
 
-/** A workspace's link inside Work, for `RoomLinkProvider`. */
+/** A workspace's link inside Work, for `RoomLinkContext`. */
 export function workRoomLink(roomId: string): string {
   return workLink({ tab: "workspaces", room: roomId });
 }

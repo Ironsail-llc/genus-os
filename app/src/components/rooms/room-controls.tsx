@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -35,7 +35,7 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import type { RoomAction } from "@/lib/rooms/access";
 import { archiveRoom, duplicateRoom, runRoom, unarchiveRoom } from "@/lib/rooms/api";
 import { refusalText } from "@/components/rooms/controls-shared";
-import { useRoomLink } from "@/components/rooms/room-link-context";
+import { RoomLinkContext } from "@/components/rooms/room-link-context";
 import { navigateTo } from "@/lib/rooms/navigate";
 import type { Edition } from "@/lib/rooms/types";
 
@@ -52,7 +52,7 @@ type Panel = "settings" | "share" | "provenance" | "notify" | "archive" | "previ
 export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
   const { room } = ctx;
   const client = useAppQueryClient();
-  const linkTo = useRoomLink();
+  const linkTo = useContext(RoomLinkContext);
   // `ctx.can` already applies the archived rule (only read, archive,
   // duplicate and list_all in an archived room).
   const allowed = (action: RoomAction) => ctx.can(action);
