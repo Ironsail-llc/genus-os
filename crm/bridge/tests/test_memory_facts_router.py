@@ -531,13 +531,19 @@ def test_an_unreachable_embedding_provider_still_saves_and_marks_the_vector_stal
 
 
 def test_an_entities_only_edit_asks_for_no_embedding(
-    controls_client_as_operator, scripted_db, embeddings, audit_calls
+    controls_client_as_operator, scripted_db, embeddings, audit_calls, monkeypatch
 ):
+    removed = []
+    monkeypatch.setattr(
+        "robothor.memory.preferences.withdraw_preferences",
+        lambda cur, *, tenant_id, fact_ids: removed.extend(fact_ids),
+    )
     cursor = scripted_db()
     resp = controls_client_as_operator.patch(
         EDIT, json={"entities": ["Alice", "Tea"], "reason": "wrong entity name"}
     )
     assert resp.status_code == 200, resp.text
+    assert removed == []
     assert embeddings["calls"] == []
     _, params = _update(cursor)
     assert "embedding_stale" not in _metadata_patch(params)

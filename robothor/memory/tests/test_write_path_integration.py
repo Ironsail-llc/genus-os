@@ -3433,7 +3433,8 @@ async def test_preference_retains_only_verified_consolidated_evidence(
         "evidence_fact_ids": [first],
         "last_confirmed": "2026-01-01",
     }
-    before = _preference_record(world, learned)
+    standalone = _seed(world, "Another request for paper.", origin="user_stated")
+    _preference_record(world, dict(learned, evidence_fact_ids=[first, standalone]))
     summary = await lifecycle.store_consolidated(group, "The reader prefers paper for drafts.")
     assert summary
     if case == "legacy":
@@ -3451,11 +3452,17 @@ async def test_preference_retains_only_verified_consolidated_evidence(
     elif case == "expired":
         world.db.q("UPDATE memory_facts SET valid_to=NOW() WHERE id=%s", (first,))
 
-    assert preferences._load_preferences(TENANT) == (
-        [learned] if case in {"real", "legacy"} else []
-    )
-    assert _stored_preferences(world) == before
-    if case in {"real", "legacy"}:
+    backed = case in {"real", "legacy"}
+    (shown,) = preferences._load_preferences(TENANT)
+    assert shown["evidence_fact_ids"] == ([first, standalone] if backed else [standalone])
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (standalone,))
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=standalone)
+    expected = [learned] if backed else []
+    assert preferences._load_preferences(TENANT) == expected
+    assert json.loads(_stored_preferences(world))["preferences"] == expected
+    if backed:
         with psycopg2.connect(world.db.dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (summary,))
@@ -3503,3 +3510,36 @@ async def test_drift_matches_visible_support_without_removing_the_rest(
         assert saved == dict(entry, stale=True, stale_evidence_fact_ids=[other])
     else:
         assert "stale" not in saved
+
+
+@pytest.mark.asyncio
+async def test_a_consolidation_cannot_reconfirm_its_own_preference(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle, preferences
+
+    anchor = "The reader prefers tea."
+    first = _seed(world, anchor, origin="user_stated")
+    second = _seed(world, "The reader chooses tea.", origin="user_stated", anchor=anchor)
+    world.db.q("UPDATE memory_facts SET category='preference' WHERE id=ANY(%s)", ([first, second],))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    original = _preference_record(
+        world,
+        {
+            "preference": "Prefers tea",
+            "confidence": 0.75,
+            "evidence_fact_ids": [first, second],
+            "last_confirmed": "2026-01-01",
+        },
+    )
+    summary = await lifecycle.store_consolidated(group, "The reader likes tea best.")
+    assert summary
+    world.db.q("UPDATE memory_facts SET importance_score=0.9 WHERE id=%s", (summary,))
+
+    async def propose(**kwargs: Any) -> str:
+        return json.dumps({"preference": "Prefers tea", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert not result["reinforced"] and not result["new"]
+    assert _stored_preferences(world) == original
