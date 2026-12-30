@@ -88,7 +88,7 @@ def make_fact(db_conn, tenants):
 
 
 @pytest.fixture
-def live_db(monkeypatch, db_conn):
+def live_db(monkeypatch, db_conn, active_teaching_account):
     """Point the router at the test connection.
 
     Deliberately WITHOUT the commit the real ``get_connection`` does on exit:
@@ -534,7 +534,7 @@ def test_forgetting_a_fact_that_does_not_exist_is_404(controls_client_as_operato
 
 
 def test_the_forget_is_committed_and_visible_to_another_connection(
-    controls_client_as_operator, make_fact, tenants
+    controls_client_as_operator, active_teaching_account, make_fact, tenants
 ):
     """The one test in this file that does NOT bind ``live_db``.
 
@@ -807,3 +807,73 @@ def test_the_listing_says_when_an_edit_could_not_be_embedded(
     }
     assert facts[stale]["embedding_stale"] is True
     assert facts[fresh]["embedding_stale"] is False
+
+
+def test_live_role_demotion_and_disable_immediately_block_memory_facts(
+    _controls_auth_key, db_conn, make_fact, tenants, monkeypatch
+):
+    """Real PostgreSQL live role revocation: an existing valid Bearer token is
+    refused the instant the caller's ``user_accounts`` row is demoted or disabled."""
+    from bridge_service import app as bridge_app
+    from fastapi.testclient import TestClient
+    from routers import memory_facts
+    from routers.controls import PLATFORM_TENANT
+
+    from robothor.auth import accounts, tokens
+
+    @contextmanager
+    def _conn():
+        yield db_conn
+
+    monkeypatch.setattr(memory_facts, "get_connection", _conn)
+    monkeypatch.setattr(accounts, "get_connection", _conn)
+
+    email = f"revoke-{uuid.uuid4().hex[:8]}@example.com"
+    fact_id = make_fact(f"Revocation probe {uuid.uuid4().hex[:8]}", tenant=PLATFORM_TENANT)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO user_accounts (tenant_id, email, display_name, role, status) "
+            "VALUES (%s, %s, 'Revoke Test', 'admin', 'active') RETURNING id",
+            (PLATFORM_TENANT, email),
+        )
+        user_id = str(cur.fetchone()[0])
+    db_conn.commit()
+
+    try:
+        token = tokens.issue_access_token(user_id, PLATFORM_TENANT, "admin")
+        client = TestClient(bridge_app)
+        client.headers.update({"Authorization": f"Bearer {token}"})
+
+        # Active admin succeeds.
+        assert client.get(f"{FACTS}?limit=5").status_code == 200
+
+        # Live demotion to member immediately blocks every memory route.
+        with db_conn.cursor() as cur:
+            cur.execute("UPDATE user_accounts SET role = 'member' WHERE id = %s", (user_id,))
+        db_conn.commit()
+        assert client.get(f"{FACTS}?limit=5").status_code == 403
+        assert (
+            client.post(f"{FACTS}/{fact_id}/forget", json={"reason": "revoked"}).status_code == 403
+        )
+        assert (
+            client.patch(
+                f"{FACTS}/{fact_id}", json={"fact_text": "unauthorized", "reason": "revoked"}
+            ).status_code
+            == 403
+        )
+
+        # Restore admin -> succeeds again; then disable -> immediately blocked.
+        with db_conn.cursor() as cur:
+            cur.execute("UPDATE user_accounts SET role = 'admin' WHERE id = %s", (user_id,))
+        db_conn.commit()
+        assert client.get(f"{FACTS}?limit=5").status_code == 200
+
+        with db_conn.cursor() as cur:
+            cur.execute("UPDATE user_accounts SET status = 'disabled' WHERE id = %s", (user_id,))
+        db_conn.commit()
+        assert client.get(f"{FACTS}?limit=5").status_code == 403
+        assert client.post(f"{FACTS}/{fact_id}/forget/preview").status_code == 403
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM user_accounts WHERE id = %s", (user_id,))
+        db_conn.commit()

@@ -83,7 +83,7 @@ from robothor.db.connection import get_connection
 from robothor.llm import ollama as llm_client
 from robothor.sanitize import sanitize_log
 from routers._audit import audited
-from routers._operator import require_tenant_admin
+from routers._operator import check_editor_assignment_sync, require_tenant_admin
 from routers._params import positive_int
 
 logger = logging.getLogger(__name__)
@@ -383,6 +383,7 @@ def list_facts(
     rendering is never one this route silently drops.
     """
     require_tenant_admin(request)
+    check_editor_assignment_sync(request)
     from deps import get_tenant_id
 
     tenant_id = get_tenant_id(request)
@@ -462,6 +463,7 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     the short case returns an empty list and says it did not look.
     """
     require_tenant_admin(request)
+    check_editor_assignment_sync(request)
     from deps import get_tenant_id
 
     tenant_id = get_tenant_id(request)
@@ -528,6 +530,7 @@ def forget_fact(
     disagrees with the table. The conflict says which it is.
     """
     require_tenant_admin(request)
+    check_editor_assignment_sync(request)
     from deps import get_tenant_id
 
     tenant_id = get_tenant_id(request)
@@ -670,6 +673,7 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
     rewriting it would change the record of what WAS believed.
     """
     actor = require_tenant_admin(request)
+    check_editor_assignment_sync(request)
     from deps import get_tenant_id
 
     from robothor.memory.drift import compute_fact_hash

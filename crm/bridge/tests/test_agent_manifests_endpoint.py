@@ -29,6 +29,8 @@ from unittest.mock import patch
 import pytest
 import yaml
 
+pytestmark = pytest.mark.usefixtures("active_teaching_account")
+
 RECONCILED = {
     "added": ["demo-agent"],
     "replaced": [],
