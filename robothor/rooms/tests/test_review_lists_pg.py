@@ -943,3 +943,34 @@ def test_bulk_decide_items_and_sales_workspace_adapter_on_postgres(rooms_db, mon
     assert len(res["conflicts"]) == 1
     assert res["conflicts"][0]["item_id"] == p2.id
     assert res["errors"] == []
+
+    # Re-projecting a prospect after human Hold preserves the human decision (never reverts to 'new').
+    p1_refreshed = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "p-1",
+            "name": "Acme Bio (enriched)",
+            "domain": "acme.example",
+            "status": "qualified",
+            "fit_score": 91.0,
+        },
+    )
+    assert p1_refreshed.id == p1.id
+    assert p1_refreshed.status == "hold"
+    assert p1_refreshed.decided_by == bob.user_id
+
+    # Already-accepted sales prospect projects as 'approved' with needs_decision=False.
+    p3 = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "pg-prospect-3",
+            "name": "Gamma Clinic",
+            "domain": "gamma.example.com",
+            "status": "accepted",
+            "fit_score": 95.0,
+        },
+    )
+    assert p3.status == "approved"
+    assert p3.needs_decision is False

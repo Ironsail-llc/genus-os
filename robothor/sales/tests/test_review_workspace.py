@@ -160,13 +160,13 @@ def test_project_prospect_to_review_room_produces_valid_sections_and_fields() ->
     assert captured["crm_person_id"] == PERSON_ID
     assert captured["operation_action_id"] == ACTION_ID
 
-    assert captured["fields"] == {
-        "company": "Acme Robotics",
-        "industry": "industrial_automation",
-        "fit_score": 86.0,
-        "contact_count": 2,
-        "stage": "qualified",
-    }
+    assert captured["fields"]["company"] == "Acme Robotics"
+    assert captured["fields"]["industry"] == "industrial_automation"
+    assert captured["fields"]["fit_score"] == 86.0
+    assert captured["fields"]["contact_count"] == 2
+    assert captured["fields"]["stage"] == "qualified"
+    assert captured["fields"]["policy_version"] == "v1"
+    assert captured["fields"]["prospect_id"]
 
     sections = review.validate_sections(captured["sections"])
     by_kind = {sec["kind"]: sec for sec in sections}
@@ -189,8 +189,15 @@ def test_project_prospect_to_review_room_produces_valid_sections_and_fields() ->
     assert len(urls) == len(set(urls))
 
 
-def test_project_prospect_status_mapping_minimal_and_validation() -> None:
-    from robothor.sales.review_workspace import project_prospect_to_review_room
+def test_project_prospect_status_mapping_minimal_and_validation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from robothor.sales.review_workspace import (
+        apply_sales_review_decision,
+        build_sales_review_schema,
+        default_sales_review_views,
+        project_prospect_to_review_room,
+    )
 
     calls: list[dict[str, Any]] = []
 
@@ -198,11 +205,17 @@ def test_project_prospect_status_mapping_minimal_and_validation() -> None:
         calls.append(kwargs)
         return kwargs
 
-    # Minimal prospect with no dossier/qualification/contacts.
+    # Real sales pipeline statuses map cleanly:
+    # owner == "human_review" routes qualified/discovered prospects to "hold".
     project_prospect_to_review_room(
         TENANT,
         ROOM_ID,
-        {"domain": "beta.example.com", "name": "Beta Labs", "status": "human_review"},
+        {
+            "domain": "beta.example.com",
+            "name": "Beta Labs",
+            "status": "qualified",
+            "owner": "human_review",
+        },
         upsert_fn=_capture,
     )
     assert calls[-1]["status"] == "hold"
@@ -210,13 +223,21 @@ def test_project_prospect_status_mapping_minimal_and_validation() -> None:
     assert calls[-1]["fields"]["fit_score"] is None
     assert len(review.validate_sections(calls[-1]["sections"])) == 4
 
-    project_prospect_to_review_room(
-        TENANT,
-        ROOM_ID,
-        {"id": "p-2", "name": "Gamma Corp", "status": "approved"},
-        upsert_fn=_capture,
-    )
-    assert calls[-1]["status"] == "approved"
+    for live_approved in (
+        "accepted",
+        "promoted",
+        "engaged",
+        "onboarding",
+        "active",
+        "awaiting_outcome_evidence",
+    ):
+        project_prospect_to_review_room(
+            TENANT,
+            ROOM_ID,
+            {"id": f"p-{live_approved}", "name": "Gamma Corp", "status": live_approved},
+            upsert_fn=_capture,
+        )
+        assert calls[-1]["status"] == "approved", live_approved
 
     project_prospect_to_review_room(
         TENANT,
@@ -226,8 +247,70 @@ def test_project_prospect_status_mapping_minimal_and_validation() -> None:
     )
     assert calls[-1]["status"] == "rejected"
 
+    # Unknown status logs a warning rather than failing silently.
+    with caplog.at_level("WARNING"):
+        project_prospect_to_review_room(
+            TENANT,
+            ROOM_ID,
+            {"id": "p-unk", "name": "Mystery Co", "status": "unmapped_stage"},
+            upsert_fn=_capture,
+        )
+    assert calls[-1]["status"] == "new"
+    assert "unknown sales_prospects status" in caplog.text
+
     with pytest.raises(ValueError, match="id|domain"):
         project_prospect_to_review_room(TENANT, ROOM_ID, {"name": "No Key"}, upsert_fn=_capture)
+
+    # Default views validate cleanly against the Sales schema.
+    schema = build_sales_review_schema()
+    views = default_sales_review_views()
+    assert len(views) == 3
+    for v in views:
+        review.validate_filters(v["filters"], schema)
+        review.validate_sort(v["sort"], schema)
+
+    # Decision outcome sync forwards approve/reject to Sales.accept with version guards.
+    accept_calls: list[tuple[Any, ...]] = []
+
+    class _FakeSales:
+        def accept(
+            self,
+            prospect_id,
+            accepted,
+            actor,
+            note="",
+            *,
+            expected_version,
+            expected_policy_version,
+        ):
+            accept_calls.append(
+                (prospect_id, accepted, actor, note, expected_version, expected_policy_version)
+            )
+
+    item = review.ReviewItem(
+        tenant_id=TENANT,
+        id=str(uuid.uuid4()),
+        room_id=ROOM_ID,
+        external_key="prospect:p-42",
+        item_kind="sales.prospect",
+        title="Acme",
+        fields={
+            "prospect_id": "p-42",
+            "prospect_version": 3,
+            "policy_version": "2026-01",
+        },
+    )
+    hold_res = apply_sales_review_decision(
+        _FakeSales(), item, action_id="hold", actor="operator:alice", reason="Check later"
+    )
+    assert hold_res["applied"] is False
+    assert accept_calls == []
+
+    approve_res = apply_sales_review_decision(
+        _FakeSales(), item, action_id="approve", actor="operator:alice", reason="Good fit"
+    )
+    assert approve_res == {"prospect_id": "p-42", "applied": True, "outcome": "accepted"}
+    assert accept_calls == [("p-42", True, "operator:alice", "Good fit", 3, "2026-01")]
 
 
 def test_project_prospect_uses_review_upsert_item_by_default(
@@ -251,6 +334,7 @@ def test_project_prospect_uses_review_upsert_item_by_default(
     saved_items: dict[str, review.ReviewItem] = {}
 
     monkeypatch.setattr(dal, "get_room", lambda tid, rid: room if rid == ROOM_ID else None)
+    monkeypatch.setattr(review, "_validate_linked_action", lambda tid, rid, aid: None)
     monkeypatch.setattr(review, "_fetch_item_by_key", lambda tid, rid, key: None)
     monkeypatch.setattr(review, "_save_item", lambda item: saved_items.setdefault(item.id, item))
     monkeypatch.setattr(review, "_publish_event", lambda *a, **kw: None)
