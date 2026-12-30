@@ -707,6 +707,8 @@ async def generate(
     model: str | None = None,
     think: bool = True,
     format: Any | None = None,  # noqa: A002
+    *,
+    require_complete: bool = False,
 ) -> str:
     """Generate a response from local LLM via Ollama.
 
@@ -719,6 +721,7 @@ async def generate(
         model: Override the default model.
         think: If True (default), model reasons in a separate field.
         format: JSON schema dict for structured output.
+        require_complete: Return empty text if the model reports a length stop.
 
     Returns:
         The generated text response.
@@ -735,6 +738,7 @@ async def generate(
         model=model,
         think=think,
         format=format,
+        require_complete=require_complete,
     )
 
 
@@ -787,6 +791,8 @@ async def chat(
     model: str | None = None,
     think: bool = True,
     format: Any | None = None,  # noqa: A002
+    *,
+    require_complete: bool = False,
 ) -> str:
     """Chat completion via Ollama /api/chat endpoint.
 
@@ -797,6 +803,7 @@ async def chat(
         model: Override the default model.
         think: If True (default), model reasons in a separate 'thinking' field.
         format: JSON schema dict for structured output.
+        require_complete: Return empty text if the model reports a length stop.
 
     Returns:
         The assistant's reply (content field only, thinking is separated).
@@ -861,6 +868,10 @@ async def chat(
                         int(eval_count),
                         int(payload["options"]["num_predict"]),
                     )
+                if require_complete and done_reason == "length":
+                    # The service answered. No transport retry or outage alert.
+                    logger.warning("Discarding a response cut short at %d tokens", int(eval_count))
+                    return ""
                 return content
         except _RETRYABLE_TRANSPORT_ERRORS as e:
             last_error = e

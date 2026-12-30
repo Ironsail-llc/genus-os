@@ -461,6 +461,7 @@ Return ONLY the consolidated statement, nothing else."""
             system="Combine these facts into a single statement.",
             max_tokens=256,
             think=False,
+            require_complete=True,
         )
         return {
             "consolidated_text": consolidated.strip(),

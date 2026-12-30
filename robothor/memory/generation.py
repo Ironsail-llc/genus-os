@@ -1314,8 +1314,13 @@ async def generate(
     think: bool = True,
     format: Any | None = None,  # noqa: A002 — parity with ollama.generate
     reasoning_effort: str | None = None,
+    *,
+    require_complete: bool = False,
 ) -> str:
-    """Prompt-style generation for memory. Same contract as ollama.generate."""
+    """Generate text for memory. Remote adapters already reject length stops.
+
+    Set ``require_complete`` when even a plausible partial local answer is unusable.
+    """
     remote_error: Exception | None = None
     remote_chat = _select_remote_chat()
     if remote_chat is not None:
@@ -1339,6 +1344,7 @@ async def generate(
         else:
             _record_remote_success()
             return result
+    local_options: dict[str, Any] = {"require_complete": True} if require_complete else {}
     return await _local_leg(
         ollama.generate(
             prompt=prompt,
@@ -1348,6 +1354,7 @@ async def generate(
             model=model,
             think=think,
             format=format,
+            **local_options,
         ),
         remote_error,
         local_model=model,
