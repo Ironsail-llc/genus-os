@@ -172,7 +172,7 @@ export function TaskBoard({ tasks, onApprove, onReject, onResolve, onAnswer, ren
         await fetch("/api/actions/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tool: "resolve_task", params: { id: taskId, resolution: resolutionText } }),
+          body: JSON.stringify({ tool: "resolve_task", params: { task_id: taskId, resolution: resolutionText } }),
         });
       }
     } finally {

@@ -32,7 +32,9 @@ function withClient(children: ReactNode) {
 
 const signals: AbortSignal[] = [];
 
+/** A server with one task in review, which it moves to done when it is approved. */
 function mockTasks(pending = false) {
+  let status = "REVIEW";
   const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
     if (init?.signal) signals.push(init.signal);
     const body = JSON.parse(String(init?.body ?? "{}")) as { tool?: string };
@@ -41,9 +43,10 @@ function mockTasks(pending = false) {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ data: { tasks: [{ id: "1", title: "One", status: "REVIEW" }] } }),
+        json: async () => ({ data: { tasks: [{ id: "1", title: "One", status }] } }),
       } as Response;
     }
+    if (body.tool === "approve_task") status = "DONE";
     return { ok: true, status: 200, json: async () => ({}) } as Response;
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -125,11 +128,13 @@ describe("useTasks — shared data layer", () => {
 
   it.each(["task.approved", "task.rejected"])("reads the list again on %s", async (type) => {
     const fetchMock = mockTasks();
-    const { rerender } = render(withClient(<Reader id="live" live />));
+    const client = new QueryClient();
+    const ui = () => <QueryClientProvider client={client}><Reader id="live" live /></QueryClientProvider>;
+    const { rerender } = render(ui());
     await waitFor(() => expect(screen.getByTestId("live")).toHaveTextContent("1:REVIEW"));
     const before = fetchMock.mock.calls.length;
     stream.events = [{ id: "e1", type }];
-    rerender(withClient(<Reader id="live" live />));
+    rerender(ui());
     await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(before));
     stream.events = [];
   });

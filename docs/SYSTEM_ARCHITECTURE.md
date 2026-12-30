@@ -720,6 +720,7 @@ Every mutation writes an audit row (`room.create`, `room.share`, …) and a
 Each row of the list also says `mine` (the caller is an assigned member, not
 only shared with) and `failedRuns` (scheduled runs that failed since the last
 one that worked). They describe the rows; who sees which rows is unchanged.
+`?archived=true` adds the archived rooms the caller is a member of.
 
 ### Agent Goals — unified persistent objective per agent
 

@@ -555,10 +555,16 @@ class PeriodsBody(_Body):
 
 
 @router.get("")
-def api_list_rooms(request: Request, scope: str = Query("mine", pattern="^(mine|all)$")) -> Any:
+def api_list_rooms(
+    request: Request,
+    scope: str = Query("mine", pattern="^(mine|all)$"),
+    archived: bool = Query(False),
+) -> Any:
+    """``mine``: the rooms the caller is a member of, with their archived ones
+    when ``archived``. ``all``: every room of the company, for an admin."""
     actor = _human(request)
     if scope == "mine":
-        rooms = dal.list_rooms_for_user(actor.tenant_id, actor.user_id)
+        rooms = dal.list_rooms_for_user(actor.tenant_id, actor.user_id, include_archived=archived)
         return {"rooms": [_summary_json(s) for s in rooms]}
     if not _is_admin(actor):
         raise Refusal("list_all")

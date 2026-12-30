@@ -147,9 +147,9 @@ function TaskDetail({
   ...actions
 }: TaskActions & { taskId: string; listed?: Task; listRead: boolean }) {
   const client = useAppQueryClient();
-  const queryKey = ["tasks", "one", taskId];
   const query = useQuery(
-    { queryKey, queryFn: ({ signal }) => fetchTask(taskId, signal), enabled: !listed && listRead, retry: false },
+    // Under "tasks", so a write or a task event reads it again like any list.
+    { queryKey: ["tasks", "one", taskId], queryFn: ({ signal }) => fetchTask(taskId, signal), enabled: !listed && listRead, retry: false },
     client,
   );
   const task = listed ?? query.data;
@@ -168,14 +168,6 @@ function TaskDetail({
     return <ListSkeleton testId="task-loading" label="Loading the task" rows={1} className="p-4" />;
   }
 
-  // The optimistic change is made in the list, so a task outside it is read again.
-  const thenReread =
-    <A extends unknown[], R>(act?: (...args: A) => R) =>
-    (...args: A) => {
-      const result = act?.(...args);
-      if (!listed) void Promise.resolve(result).then(() => client.invalidateQueries({ queryKey }));
-      return result as R;
-    };
   const facts: Array<[string, string | undefined]> = [
     ["Status", STATUS_LABELS[task.status]],
     ["Created", task.createdAt && new Date(task.createdAt).toLocaleString()],
@@ -187,10 +179,7 @@ function TaskDetail({
       <TaskBoard
         single
         tasks={[task]}
-        onApprove={thenReread(actions.onApprove)}
-        onReject={thenReread(actions.onReject)}
-        onResolve={thenReread(actions.onResolve)}
-        onAnswer={thenReread(actions.onAnswer)}
+        {...actions}
         renderActions={() => <OpenAsWorkspace taskId={task.id} />}
       />
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 px-1 text-sm">

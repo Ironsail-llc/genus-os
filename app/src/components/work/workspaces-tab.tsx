@@ -1,16 +1,24 @@
 "use client";
 
 import { createElement, useMemo, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Archive, Layers, PauseCircle } from "lucide-react";
 import { EmptyState } from "@/components/business/empty-state";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 import { NewWorkspaceButton } from "@/components/rooms/open-as-workspace";
+import { ALL_ROOMS_QUERY_KEY } from "@/components/rooms/all-rooms-admin";
 import { RailAdminEntry } from "@/components/rooms/room-controls-lazy";
 import { Badge } from "@/components/ui/badge";
 import { FilterSelect, WorkError, WorkToolbar } from "@/components/work/work-toolbar";
+import { ROOMS_QUERY_KEY } from "@/hooks/use-rooms";
+import { useAppQueryClient } from "@/lib/query/query-client";
+import { fetchAllRooms, fetchRooms, type AdminRoomRow } from "@/lib/rooms/api";
 import { formatWhen } from "@/lib/rooms/format";
 import { kindGroupLabel, kindIcon, kindLabel, kindsOf } from "@/lib/rooms/kinds";
 import type { RoomSummary } from "@/lib/rooms/types";
+
+/** A row of the caller's own list, or of the company's, which also names who is assigned. */
+type Row = RoomSummary & Pick<AdminRoomRow, "assigned">;
 
 const NO_FILTERS = { search: "", kind: "", owner: "", state: "" };
 type Filters = typeof NO_FILTERS;
@@ -20,10 +28,12 @@ const OWNERS = [
   { value: "mine", label: "Mine" },
   { value: "shared", label: "Shared with me" },
 ];
+const COMPANY = { value: "company", label: "Everyone in the company" };
 const STATES = [
   { value: "", label: "Any state" },
   { value: "paused", label: "Paused" },
   { value: "failing", label: "Failing" },
+  { value: "archived", label: "Archived" },
 ];
 
 const failing = (room: RoomSummary) => (room.failedRuns ?? 0) > 0;
@@ -32,9 +42,10 @@ function matches(room: RoomSummary, { search, kind, owner, state }: Filters): bo
   const words = search.trim().toLowerCase();
   if (words && !`${room.title} ${room.latestEdition?.title ?? ""}`.toLowerCase().includes(words)) return false;
   if (kind && room.kind !== kind) return false;
-  if (owner && room.mine !== (owner === "mine")) return false;
+  if ((owner === "mine" || owner === "shared") && room.mine !== (owner === "mine")) return false;
   if (state === "paused" && !room.paused) return false;
   if (state === "failing" && !failing(room)) return false;
+  if (state === "archived" && !room.archived) return false;
   return true;
 }
 
@@ -45,14 +56,35 @@ export interface WorkspacesTabProps {
   isLoading: boolean;
   error: { status: number } | null;
   onRetry: () => void;
+  /** An owner or admin: may also look through every workspace of the company. */
+  operator: boolean;
   onOpen: (roomId: string) => void;
   /** Saved views, drawn under the workspaces. */
   savedViews?: ReactNode;
 }
 
-export function WorkspacesTab({ rooms, available, isLoading, error, onRetry, onOpen, savedViews }: WorkspacesTabProps) {
+export function WorkspacesTab({ operator, onOpen, savedViews, ...own }: WorkspacesTabProps) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const set = (key: keyof Filters) => (value: string) => setFilters((now) => ({ ...now, [key]: value }));
+
+  // The everyday list is the caller's live workspaces, as the rail has it. The
+  // two wider ones are read only when asked for; the bridge decides both.
+  const company = operator && filters.owner === COMPANY.value;
+  const wide = company || filters.state === "archived";
+  const wider = useQuery<Row[]>(
+    {
+      queryKey: company ? ALL_ROOMS_QUERY_KEY : [...ROOMS_QUERY_KEY, "archived"],
+      queryFn: ({ signal }) => (company ? fetchAllRooms(signal) : fetchRooms(signal, "?archived=true")),
+      enabled: wide,
+      staleTime: 15_000,
+    },
+    useAppQueryClient(),
+  );
+  const { available } = own;
+  const rooms: Row[] = useMemo(() => (wide ? (wider.data ?? []) : own.rooms), [wide, wider.data, own.rooms]);
+  const isLoading = wide ? wider.isPending : own.isLoading;
+  const error = wide ? wider.error : own.error;
+  const onRetry = wide ? () => void wider.refetch() : own.onRetry;
 
   const kinds = useMemo(() => kindsOf(rooms), [rooms]);
   const shown = rooms.filter((room) => matches(room, filters));
@@ -66,7 +98,8 @@ export function WorkspacesTab({ rooms, available, isLoading, error, onRetry, onO
     { id: "archived", label: "Archived", rooms: shown.filter((room) => room.archived) },
   ].filter((group) => group.rooms.length > 0);
   // An older bridge does not say whose a workspace is: no filter that guesses.
-  const knowsOwner = rooms.some((room) => room.mine !== undefined);
+  const knowsOwner = own.rooms.some((room) => room.mine !== undefined);
+  const owners = [...OWNERS.slice(0, knowsOwner ? undefined : 1), ...(operator ? [COMPANY] : [])];
 
   return (
     <>
@@ -85,7 +118,9 @@ export function WorkspacesTab({ rooms, available, isLoading, error, onRetry, onO
             ...kinds.map((kind) => ({ value: kind, label: kindGroupLabel(kind) })),
           ]}
         />
-        {knowsOwner && <FilterSelect label="Whose" value={filters.owner} onChange={set("owner")} options={OWNERS} />}
+        {owners.length > 1 && (
+          <FilterSelect label="Whose" value={filters.owner} onChange={set("owner")} options={owners} />
+        )}
         <FilterSelect label="State" value={filters.state} onChange={set("state")} options={STATES} />
       </WorkToolbar>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pb-6">
@@ -99,7 +134,7 @@ export function WorkspacesTab({ rooms, available, isLoading, error, onRetry, onO
           <WorkError what="Workspaces" onRetry={onRetry} />
         ) : isLoading && rooms.length === 0 ? (
           <ListSkeleton testId="workspaces-loading" label="Loading workspaces" className="px-4" />
-        ) : rooms.length === 0 ? (
+        ) : rooms.length === 0 && !wide ? (
           <EmptyState
             icon={Layers}
             title="No workspaces yet"
@@ -135,10 +170,14 @@ export function WorkspacesTab({ rooms, available, isLoading, error, onRetry, onO
   );
 }
 
-function WorkspaceRow({ room, onOpen }: { room: RoomSummary; onOpen: (roomId: string) => void }) {
+function WorkspaceRow({ room, onOpen }: { room: Row; onOpen: (roomId: string) => void }) {
   const about = [
     kindLabel(room.kind),
-    room.mine === false ? "Shared with you" : null,
+    room.assigned
+      ? `Assigned: ${room.assigned.map((person) => person.displayName).join(", ") || "nobody"}`
+      : room.mine === false
+        ? "Shared with you"
+        : null,
     room.latestEdition ? `Latest: ${room.latestEdition.title}` : null,
   ].filter(Boolean);
   const when = formatWhen(room.lastActivityAt);

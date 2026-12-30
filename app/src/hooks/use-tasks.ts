@@ -75,7 +75,10 @@ async function fetchTaskList(
   return json.data?.tasks || [];
 }
 
-const TASK_EVENTS = ["task.created", "task.updated", "task.resolved", "task.answered"];
+const TASK_EVENTS = ["created", "updated", "resolved", "answered", "approved", "rejected"].map((name) => `task.${name}`);
+
+/** Every task list there is: a change to one task can move it in any of them. */
+const ALL_TASKS = { queryKey: ["tasks"] };
 
 /**
  * Hook for fetching tasks with optional SSE live updates.
@@ -83,7 +86,7 @@ const TASK_EVENTS = ["task.created", "task.updated", "task.resolved", "task.answ
  * Every reader of the same filters shares one cache entry and one request
  * (the shell's badges, the home metrics and the board). When `live=true`, the
  * reader subscribes to the agent event stream and refreshes the shared entry
- * on task.created / task.updated / task.resolved / task.answered. A tab that
+ * on any task event (`TASK_EVENTS`). A tab that
  * comes back after the entry went stale reads it again once.
  */
 export function useTasks(options: UseTasksOptions = {}) {
@@ -136,9 +139,9 @@ export function useTasks(options: UseTasksOptions = {}) {
     const latest = events[0];
     if (latest.id !== lastEventIdRef.current && TASK_EVENTS.includes(latest.type)) {
       lastEventIdRef.current = latest.id;
-      void client.invalidateQueries({ queryKey });
+      void client.invalidateQueries(ALL_TASKS);
     }
-  }, [events, live, client, queryKey]);
+  }, [events, live, client]);
 
   /**
    * One write to one task: the board moves at once, and goes back if the
@@ -154,14 +157,17 @@ export function useTasks(options: UseTasksOptions = {}) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ tool, params }),
         });
-        if (res.ok) return true;
+        if (res.ok) {
+          void client.invalidateQueries(ALL_TASKS);
+          return true;
+        }
       } catch {
         // No answer: rolled back below, like a refusal.
       }
       setTasks(previousTasks);
       return false;
     },
-    [tasks, setTasks]
+    [client, tasks, setTasks]
   );
 
   const updateTaskStatus = useCallback(
@@ -191,7 +197,7 @@ export function useTasks(options: UseTasksOptions = {}) {
   // Resolve any non-DONE task with a resolution note
   const resolveTask = useCallback(
     async (taskId: string, resolution: string) => {
-      await write(taskId, { status: "DONE" }, "resolve_task", { id: taskId, resolution });
+      await write(taskId, { status: "DONE" }, "resolve_task", { task_id: taskId, resolution });
     },
     [write]
   );

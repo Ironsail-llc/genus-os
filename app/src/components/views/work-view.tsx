@@ -79,6 +79,7 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
           isLoading={rooms.isLoading}
           error={rooms.error}
           onRetry={() => void rooms.refresh()}
+          operator={operator}
           onOpen={(room) => goToWork({ tab, room })}
           savedViews={savedViews}
         />
