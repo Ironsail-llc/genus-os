@@ -184,6 +184,128 @@ def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPa
     assert denied.status_code == 403
 
 
+def test_review_items_bulk_decide_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bridge_service import app
+    from fastapi.testclient import TestClient
+    from routers import rooms as rooms_router
+
+    from robothor.auth import tokens
+    from robothor.rooms import review
+
+    monkeypatch.setattr(rooms_router, "_audit", lambda *a, **kw: None)
+
+    second_id = str(uuid.uuid4())
+    third_id = str(uuid.uuid4())
+    captured: list[dict[str, Any]] = []
+
+    def _bulk_decide(actor, rid, *, items, action_id, reason="", field_updates=None):
+        captured.append(
+            {
+                "actor": actor,
+                "room_id": rid,
+                "items": items,
+                "action_id": action_id,
+                "reason": reason,
+                "field_updates": field_updates,
+            }
+        )
+        return {
+            "decided": [
+                {
+                    "item_id": ITEM_ID,
+                    "item": _sample_item(rev=2, status="hold"),
+                    "decision": {
+                        "id": str(uuid.uuid4()),
+                        "item_id": ITEM_ID,
+                        "item_rev": 2,
+                        "action_id": action_id,
+                        "from_status": "new",
+                        "to_status": "hold",
+                        "decided_by": actor.user_id,
+                        "reason": reason,
+                        "field_changes": dict(field_updates or {}),
+                        "operation_action_id": ACTION_ID,
+                        "created_at": datetime.now(UTC),
+                    },
+                }
+            ],
+            "conflicts": [{"item_id": second_id, "expected_rev": 1, "current_rev": 3}],
+            "errors": [{"item_id": third_id, "error": "review item not found"}],
+        }
+
+    monkeypatch.setattr(review, "bulk_decide_items", _bulk_decide, raising=False)
+
+    alice = _client("member", ALICE)
+    ok = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/items/bulk-decide",
+        json={
+            "items": [
+                {"itemId": ITEM_ID, "expectedRev": 1},
+                {"itemId": second_id, "expectedRev": 1},
+                {"itemId": third_id, "expectedRev": 1},
+            ],
+            "actionId": "hold",
+            "reason": "Need verification",
+            "fieldUpdates": {"fit_rating": 75},
+        },
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert len(body["decided"]) == 1
+    assert body["decided"][0]["itemId"] == ITEM_ID
+    assert body["decided"][0]["item"]["status"] == "hold"
+    assert body["decided"][0]["decision"]["actionId"] == "hold"
+    assert body["conflicts"] == [{"itemId": second_id, "expectedRev": 1, "currentRev": 3}]
+    assert body["errors"] == [{"itemId": third_id, "error": "review item not found"}]
+    assert captured[0]["items"] == [
+        {"item_id": ITEM_ID, "expected_rev": 1},
+        {"item_id": second_id, "expected_rev": 1},
+        {"item_id": third_id, "expected_rev": 1},
+    ]
+    assert captured[0]["field_updates"] == {"fit_rating": 75}
+
+    # Empty items -> HTTP 400.
+    empty = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/items/bulk-decide",
+        json={"items": [], "actionId": "hold", "reason": "Empty"},
+    )
+    assert empty.status_code == 400
+
+    # >100 items -> HTTP 400.
+    too_many = alice.post(
+        f"/api/rooms/{ROOM_ID}/review/items/bulk-decide",
+        json={
+            "items": [{"itemId": str(uuid.uuid4()), "expectedRev": 1} for _ in range(101)],
+            "actionId": "hold",
+            "reason": "Too many",
+        },
+    )
+    assert too_many.status_code == 400
+
+    # Viewer -> HTTP 403.
+    vera = _client("viewer", VERA)
+    viewer_resp = vera.post(
+        f"/api/rooms/{ROOM_ID}/review/items/bulk-decide",
+        json={"items": [{"itemId": ITEM_ID, "expectedRev": 1}], "actionId": "hold", "reason": "No"},
+    )
+    assert viewer_resp.status_code == 403
+
+    # Service token -> HTTP 403.
+    svc_client = TestClient(app)
+    svc_client.headers.update(
+        {
+            "Authorization": (
+                f"Bearer {tokens.issue_service_token('example-worker', TENANT, agent_id='example-worker')}"
+            )
+        }
+    )
+    svc_resp = svc_client.post(
+        f"/api/rooms/{ROOM_ID}/review/items/bulk-decide",
+        json={"items": [{"itemId": ITEM_ID, "expectedRev": 1}], "actionId": "hold", "reason": "No"},
+    )
+    assert svc_resp.status_code == 403
+
+
 def test_review_views_crud_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     from routers import rooms as rooms_router
 
