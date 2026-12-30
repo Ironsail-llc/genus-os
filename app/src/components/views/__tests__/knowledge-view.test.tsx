@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KnowledgeView } from "../knowledge-view";
@@ -42,6 +42,10 @@ let releasePage: (() => void) | null = null;
 let listStatus = 200;
 let listDetail = "";
 let consumerAgents: string[] | undefined;
+let builtInRecall = false;
+let relatedOnly = false;
+let repeatedTitle = false;
+let previewFits = true;
 
 beforeEach(() => {
   calls.length = 0;
@@ -55,6 +59,10 @@ beforeEach(() => {
   listStatus = 200;
   listDetail = "";
   consumerAgents = undefined;
+  builtInRecall = false;
+  relatedOnly = false;
+  repeatedTitle = false;
+  previewFits = true;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -62,6 +70,14 @@ beforeEach(() => {
     calls.push({ url, method, body });
     const reply = (status: number, value: unknown) =>
       ({ ok: status >= 200 && status < 300, status, json: async () => value }) as Response;
+    if (url.endsWith("/search-preview")) return reply(200, relatedOnly ? {
+      match: null, suggestions: repeatedTitle ? [
+        { title: "Moss register", version: 1, fits: true },
+        { title: "Moss register", version: 1, fits: true },
+      ] : [{ title: "Related guide", version: 4, fits: true }], related_only: true,
+    } : {
+      match: { title: "Opening checklist", version: 2, fits: previewFits }, suggestions: [], related_only: false,
+    });
     if (method !== "GET") {
       if (mutationStatus >= 400) return reply(mutationStatus, { detail: conflictDetail });
       return reply(mutationStatus, { item: malformedMutation ? { id: taught.id, version: 3 } :
@@ -83,7 +99,7 @@ beforeEach(() => {
         await new Promise<void>((resolve) => { releasePage = resolve; });
         return reply(200, { items: [{ ...taught, id: "taught-last", title: "Last guide" }], next_cursor: null });
       }
-      return reply(200, { items: list, next_cursor: paged ? "50" : null, consumer_agents: consumerAgents });
+      return reply(200, { items: list, next_cursor: paged ? "50" : null, consumer_agents: consumerAgents, built_in_recall: builtInRecall });
     }
     throw new Error(`unexpected ${url}`);
   });
@@ -92,6 +108,62 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Knowledge", () => {
+  it("labels ambiguous related preview as a three-result check", async () => {
+    builtInRecall = true;
+    relatedOnly = true;
+    repeatedTitle = true;
+    render(<KnowledgeView role="owner" visible />);
+    const panel = await screen.findByRole("region", { name: "Check agent search" });
+    fireEvent.change(within(panel).getByRole("searchbox", { name: /agent search terms/i }), {
+      target: { value: "Moss register" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
+    await within(panel).findAllByText(/Moss register.*Version 1/);
+    expect(panel.textContent).toMatch(/up to three related articles/i);
+    expect(panel.textContent).toMatch(/one result.*may receive none.*titles repeat/i);
+  });
+
+  it("checks the saved direct article and labels related suggestions separately", async () => {
+    builtInRecall = true;
+    render(<KnowledgeView role="owner" visible />);
+    const panel = await screen.findByRole("region", { name: "Check agent search" });
+    fireEvent.change(within(panel).getByRole("searchbox", { name: /agent search terms/i }), {
+      target: { value: "Opening checklist" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
+    expect(await within(panel).findByText(/Opening checklist.*Version 2/)).toBeInTheDocument();
+    expect(within(panel).getByText(/fits.*search result budget/i)).toBeInTheDocument();
+    expect(calls.at(-1)).toEqual({
+      url: "/api/bridge/api/knowledge/search-preview", method: "POST", body: { query: "Opening checklist" },
+    });
+    relatedOnly = true;
+    fireEvent.change(within(panel).getByRole("searchbox", { name: /agent search terms/i }), {
+      target: { value: "other guide" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
+    expect(await within(panel).findByText(/Related guide.*Version 4/)).toBeInTheDocument();
+    expect(within(panel).getByText(/related suggestions only/i)).toBeInTheDocument();
+  });
+
+  it("does not offer built-in search preview for an unspecified provider", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    await screen.findByText("Opening checklist");
+    expect(screen.queryByRole("region", { name: "Check agent search" })).toBeNull();
+    expect(calls.some((call) => call.url.endsWith("/search-preview"))).toBe(false);
+  });
+
+  it("explains when a selected saved article is too large to deliver", async () => {
+    builtInRecall = true;
+    previewFits = false;
+    render(<KnowledgeView role="owner" visible />);
+    const panel = await screen.findByRole("region", { name: "Check agent search" });
+    fireEvent.change(within(panel).getByRole("searchbox", { name: /agent search terms/i }), {
+      target: { value: "Opening checklist" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Check" }));
+    expect(await within(panel).findByText(/exceeds.*budget.*agent skips it/i)).toBeInTheDocument();
+  });
+
   it("shows current metadata and rebases only fields the editor did not change", async () => {
     render(<KnowledgeView role="owner" />);
     fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
