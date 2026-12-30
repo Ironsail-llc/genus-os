@@ -36,7 +36,7 @@ def test_withdraw_preferences_removes_only_unsupported_generated_entries():
             {"preference": "Staff note", "confidence": 0.5},
         ],
     }
-    cur = Cursor([(json.dumps(payload),), [(8,)]])
+    cur = Cursor([(json.dumps(payload),), [(8, 8)]])
     assert preferences.withdraw_preferences(cur, tenant_id="test-tenant", fact_ids=[7]) == 1
     update = next(
         params for sql, params in cur.calls if sql.startswith("UPDATE agent_memory_blocks")
@@ -221,7 +221,7 @@ def test_drift_refuses_over_budget_block_without_losing_existing_content(monkeyp
             ]
         }
     )
-    cur = Cursor([[(8, "Stopped drinking tea")], (current, 20, None), [(7,)]])
+    cur = Cursor([[(8, "Stopped drinking tea")], (current, 20, None), [(7, 7)]])
 
     @contextmanager
     def connection():
@@ -449,7 +449,7 @@ def test_withdrawal_rechecks_both_support_and_contradictions():
         },
         manual,
     ]
-    cur = Cursor([(json.dumps({"preferences": prefs}),), [(8,), (9,)]])
+    cur = Cursor([(json.dumps({"preferences": prefs}),), [(8, 8), (9, 9)]])
     assert preferences.withdraw_preferences(cur, tenant_id="example", fact_ids=[7]) == 0
     [content] = [
         json.loads(params[0])

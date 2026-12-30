@@ -83,9 +83,10 @@ def _credited_ids(prefs: list[dict[str, Any]]) -> set[int]:
     return {fid for pref in prefs for fid in _citations(pref, "evidence_fact_ids")}
 
 
-def _current_ids(cur: Any, tenant_id: str, ids: set[int]) -> set[int]:
+def _current_support(cur: Any, tenant_id: str, ids: set[int]) -> dict[int, int]:
+    """Map each still-backed citation to its active source or summary."""
     if not ids:
-        return set()
+        return {}
     from robothor.memory.withdrawal import _SUMMARY_SOURCE
 
     # Keep the original citation. Automatic consolidation archives that
@@ -111,11 +112,11 @@ def _current_ids(cur: Any, tenant_id: str, ids: set[int]) -> set[int]:
               AND (f.metadata->'source_fact_ids' IS NULL
                    OR f.metadata->'source_fact_ids' @> jsonb_build_array(s.id))
         )
-        SELECT original FROM support WHERE active AND successor IS NULL
+        SELECT original, id FROM support WHERE active AND successor IS NULL
         """,
         {"tenant": tenant_id, "ids": sorted(ids), "source": _SUMMARY_SOURCE},
     )
-    return {int(row[0]) for row in cur.fetchall()}
+    return {int(original): int(head) for original, head in cur.fetchall()}
 
 
 def _filter_evidence(
@@ -154,7 +155,7 @@ def current_preference_content(content: str, tenant_id: str) -> str:
     if not ids:
         return content
     with get_connection() as conn, conn.cursor() as cur:
-        current = _current_ids(cur, tenant_id, ids)
+        current = set(_current_support(cur, tenant_id, ids))
     visible = _filter_evidence(_complete_preferences(prefs), current)
     if visible == prefs:
         return content
@@ -305,7 +306,7 @@ def withdraw_preferences(cur: Any, *, tenant_id: str, fact_ids: list[int]) -> in
     if not touched:
         return 0
     remaining = {fid for index in touched for fid in _cited_ids(prefs[index])} - withdrawn
-    valid = _current_ids(cur, tenant_id, remaining)
+    valid = set(_current_support(cur, tenant_id, remaining))
     kept = _filter_evidence(prefs, valid, touched=touched)
     payload["preferences"] = kept
     cur.execute(
@@ -359,6 +360,11 @@ async def extract_preferences_from_facts(
         payload = _preference_payload(block["content"]) if block else None
         prefs = _complete_preferences(payload["preferences"]) if payload else []
         credited = _credited_ids(prefs)
+        # Consolidation is another representation of existing evidence.
+        # Its new ID cannot independently confirm the same preference.
+        if credited:
+            with conn.cursor() as sources:
+                credited.update(_current_support(sources, tid, credited).values())
         cur.execute(
             """
             SELECT id, fact_text, category, confidence, importance_score,
@@ -516,6 +522,8 @@ def _publish_extracted_preferences(
         # confirm itself or clear an outstanding warning, even if the
         # generator restates a preference differently on the second pass.
         credited = _credited_ids(prefs)
+        if any(fact.get("source_type") == "consolidation" for fact, _ in stable):
+            credited.update(_current_support(cur, tenant_id, credited).values())
         for fact, text in stable:
             if fact["id"] in credited:
                 rejected += 1
@@ -675,7 +683,7 @@ def _publish_drift(tenant_id: str, updates: list[_DriftUpdate]) -> int:
         # The reader projects expired support out of each entry. Match
         # that same projection under the lock, retaining the original
         # citation history in storage. A changed source set cannot match.
-        current = _current_ids(cur, tenant_id, _credited_ids(prefs))
+        current = _current_support(cur, tenant_id, _credited_ids(prefs))
         marked = 0
         for name, evidence, confirmed, contradictions in updates:
             eligible = [fid for fid, words in contradictions if (fid, words) in valid]

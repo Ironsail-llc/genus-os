@@ -133,7 +133,9 @@ def archived_sibling_impact(
     return int(cur.fetchone()[0])
 
 
-def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list[int]:
+def invalidate_fact_evidence(
+    conn: Any, *, tenant_id: str, fact_id: int, tags_only: bool = False
+) -> list[int]:
     """Retire only exact generated descendants in the caller's transaction."""
     cur = conn.cursor()
     summaries = linked_summaries(cur, tenant_id=tenant_id, fact_id=fact_id)
@@ -163,7 +165,9 @@ def invalidate_fact_evidence(conn: Any, *, tenant_id: str, fact_id: int) -> list
     )
     from robothor.memory.preferences import withdraw_preferences
 
-    withdraw_preferences(cur, tenant_id=tenant_id, fact_ids=evidence)
+    # Tags affect derived summaries. The original words used by the
+    # preference scan still stand when only their indexing tags changed.
+    withdraw_preferences(cur, tenant_id=tenant_id, fact_ids=summaries if tags_only else evidence)
     cur.execute(
         "SELECT 1 FROM memory_facts WHERE tenant_id = %s AND id = ANY(%s) "
         "AND scope_kind = 'shared' AND scope_id IS NULL LIMIT 1",
