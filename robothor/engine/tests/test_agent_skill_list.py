@@ -273,6 +273,88 @@ class TestSkillTools:
 
 
 class TestPublishedPerRun:
+    def test_skill_read_requires_its_declared_tool(self, workspace):
+        from robothor.engine import skills as skills_mod
+        from robothor.engine.tools.dispatch import clear_agent_toolset, set_agent_toolset
+
+        path = workspace / "agents" / "skills" / "restricted" / "SKILL.md"
+        path.parent.mkdir()
+        path.write_text(
+            "---\nname: restricted\ndescription: Local procedure\n"
+            "tools_required: [read_file]\n---\n\nRead the local guide.\n"
+        )
+        skills_mod._skills_cache = None
+        denied = set_agent_toolset(frozenset({"list_skills", "skill_view", "invoke_skill"}))
+        try:
+            assert "restricted" not in [
+                row["name"] for row in _call("list_skills", {}, None)["skills"]
+            ]
+            assert _call("skill_view", {"name": "restricted"}, None) == {
+                "error": "Skill 'restricted' not found"
+            }
+            invoked = _call("invoke_skill", {"name": "restricted"}, None)
+            assert invoked["error"] == "Skill 'restricted' not found"
+            assert "restricted" not in invoked["available_skills"]
+        finally:
+            clear_agent_toolset(denied)
+
+        allowed = set_agent_toolset(frozenset(SKILL_TOOLS))
+        try:
+            assert "restricted" in [row["name"] for row in _call("list_skills", {}, None)["skills"]]
+            assert (
+                "Read the local guide."
+                in _call("skill_view", {"name": "restricted"}, None)["content"]
+            )
+            assert (
+                "Read the local guide."
+                in _call("invoke_skill", {"name": "restricted"}, None)["content"]
+            )
+        finally:
+            clear_agent_toolset(allowed)
+
+    def test_included_skill_requires_its_tool_in_catalog_and_read(self, workspace):
+        from robothor.engine import skills as skills_mod
+        from robothor.engine.tools.dispatch import clear_agent_toolset, set_agent_toolset
+
+        main = workspace / "agents" / "skills" / "alpha" / "SKILL.md"
+        main.write_text(
+            "---\nname: alpha\ndescription: Main procedure\n"
+            "depends_on: [gamma]\n---\n\nFinish the check.\n"
+        )
+        included = workspace / "agents" / "skills" / "gamma" / "SKILL.md"
+        included.write_text(
+            "---\nname: gamma\ndescription: Reference procedure\n"
+            "tools_required: [read_file]\n---\n\nRead the local reference.\n"
+        )
+        skills_mod._skills_cache = None
+        names = ("alpha",)
+        denied = frozenset({"list_skills", "skill_view", "invoke_skill"})
+        assert "/alpha " not in build_skill_catalog(granted_tools=denied, allowed_skills=names)
+        token = set_agent_toolset(denied)
+        try:
+            assert _call("list_skills", {}, names)["skills"] == []
+            assert _call("skill_view", {"name": "alpha"}, names) == {
+                "error": "Skill 'alpha' not found"
+            }
+            result = _call("invoke_skill", {"name": "alpha"}, names)
+            assert result["error"] == "Skill 'alpha' not found"
+            assert result["available_skills"] == []
+        finally:
+            clear_agent_toolset(token)
+
+        assert "/alpha " in build_skill_catalog(granted_tools=SKILL_TOOLS, allowed_skills=names)
+        token = set_agent_toolset(frozenset(SKILL_TOOLS))
+        try:
+            result = _call("invoke_skill", {"name": "alpha"}, names)
+            assert result["content"].index("Read the local reference.") < result["content"].index(
+                "Finish the check."
+            )
+            assert _call("skill_view", {"name": "gamma"}, names) == {
+                "error": "Skill 'gamma' not found"
+            }
+        finally:
+            clear_agent_toolset(token)
+
     def test_the_run_publishes_the_agents_list_and_withdraws_it(self):
         from robothor.engine.skills import agent_skills
         from robothor.engine.tools.registry import ToolRegistry
