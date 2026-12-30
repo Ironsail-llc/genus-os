@@ -1,3 +1,9 @@
+## [1.162.0](https://github.com/Ironsail-llc/genus-os/compare/v1.161.5...v1.162.0) (2026-12-30)
+
+### Features
+
+* **knowledge:** add versioned shared staff references (GEN-1499) ([92cfeb9](https://github.com/Ironsail-llc/genus-os/commit/92cfeb9b5f2a236b79e1d31f4db6b8f6cf3a2ee0))
+
 ## [1.161.5](https://github.com/Ironsail-llc/genus-os/compare/v1.161.4...v1.161.5) (2026-12-30)
 
 ### Bug Fixes
