@@ -309,3 +309,59 @@ class TestTheRouter:
         ids = [r["id"] for r in out]
         assert [i for i in ids if i != 1] == [2, 100, 101, 102, 103]
         assert ids.index(1) == ids.index(2) + 1
+
+
+class TestDisputedCorrection:
+    @staticmethod
+    def _pair():
+        return [
+            _cur(
+                2,
+                "Use a blue box.",
+                conflict_open=True,
+                conflict_with=1,
+                dispute_source="staff",
+                created_at=_WHEN,
+            ),
+            _cur(
+                1,
+                "Use yellow linen.",
+                conflict_open=True,
+                conflict_with=2,
+                dispute_source="extraction",
+            ),
+        ]
+
+    def test_packing_charges_for_dispute_labels_and_keeps_the_edit_first(self):
+        from robothor.memory.recall import pack_rows, row_chars
+
+        rows = self._pair()
+        cap = len(row_text(rows[0]))
+        assert [r["id"] for r in pack_rows(rows, cap)] == [2]
+        assert sum(row_chars(r) for r in rows) == sum(len(row_text(r)) for r in rows)
+        for limit in (cap - 2, cap, cap + 4, 1):
+            assert sum(len(row_text(r)) for r in pack_rows(rows, limit)) <= limit
+
+    def test_too_little_room_for_the_correction_cannot_leave_only_the_extraction(self):
+        from robothor.memory.recall import pack_rows
+
+        edited, passive = self._pair()
+        edited["fact_text"] = "The latest packing instruction. " * 20
+        other = _cur(8, "Open the side door.")
+        kept = pack_rows([other, edited, passive], 168)
+        assert [row["id"] for row in kept] == [8]
+
+    @pytest.mark.asyncio
+    async def test_temporal_sort_preserves_the_confirmed_correction_and_labels(self):
+        from robothor.engine.tools.handlers.memory import _format_results
+        from robothor.memory import router
+
+        with patch("robothor.memory.facts.search_facts", AsyncMock(return_value=self._pair())):
+            result = await router.recall("Current packing instructions", limit=2)
+        assert result["query_class"] == "temporal"
+        formatted = _format_results(result["results"], "temporal")["results"]
+        assert [row["id"] for row in formatted] == [2, 1]
+        assert "Staff confirmed" in formatted[0]["fact"]
+        assert "Chat extraction" in formatted[1]["fact"]
+        assert all(row["conflict_open"] and "unresolved" in row["fact"] for row in formatted)
+        assert all("metadata" not in row for row in formatted)

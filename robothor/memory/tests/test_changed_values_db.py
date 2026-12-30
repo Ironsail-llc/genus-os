@@ -1002,3 +1002,30 @@ class TestMissingCorrection:
         if case == "private":
             assert not rows[0].get("conflict_with")
         assert all("scope_id" not in row and "scope_kind" not in row for row in rows)
+
+    @pytest.mark.parametrize("rewrite", [False, True])
+    async def test_edit_of_a_disputed_claim_cannot_redirect_an_old_search(
+        self, tenants, monkeypatch, rewrite
+    ):
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts
+
+        async def embed(_: str) -> list[float]:
+            return _vec(50)
+
+        monkeypatch.setattr(facts.llm_client, "get_embedding_async", embed)
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        text = "Place samples in the blue box."
+        current = self._add(text, {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        receipt = await facts.update_fact(
+            current,
+            fact_text="A chair belongs in the loft." if rewrite else text,
+            tenant_id=TENANT,
+            metadata={"note": "checked"},
+        )
+        assert receipt.get("ok")
+        result = await self._lexical(monkeypatch, limit=1)
+        assert [r["id"] for r in result] == ([old] if rewrite else [current])
+        if rewrite:
+            assert not result[0].get("dispute_source")
