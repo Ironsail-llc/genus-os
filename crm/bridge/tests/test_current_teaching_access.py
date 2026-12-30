@@ -8,7 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from routers import agent_manifests, agent_operator_instructions, agent_skills, team_knowledge
+from routers import (
+    agent_manifests,
+    agent_operator_instructions,
+    agent_skills,
+    memory_facts,
+    team_knowledge,
+)
 
 from robothor.auth import accounts, acting
 from robothor.auth.deps import AuthContext
@@ -17,6 +23,7 @@ PROMPT = "/api/agent-manifests/demo-agent/operator-instructions"
 SKILLS = "/api/agent-manifests/demo-agent/skills"
 SKILL = SKILLS + "/guide"
 BOOK = "/api/knowledge"
+MEMORY = "/api/memory/facts"
 STAMP = "20260101T120000.000001Z"
 EDIT = {"read_stamp": STAMP, "reason": "Review"}
 ITEM = {"reason": "Review", "title": "Examples", "body": "Sample", "staff_only": True}
@@ -39,6 +46,10 @@ ACTIONS = [
     ("PUT", BOOK + "/example", ITEM | VERSION),
     ("DELETE", BOOK + "/example", VERSION),
     ("POST", BOOK + "/example/restore", VERSION | {"version": 1}),
+    ("GET", MEMORY, None),
+    ("POST", MEMORY + "/1/forget/preview", None),
+    ("POST", MEMORY + "/1/forget", {"reason": "Obsolete fact"}),
+    ("PATCH", MEMORY + "/1", {"fact_text": "Updated fact", "reason": "Correction"}),
 ]
 
 
@@ -65,10 +76,14 @@ def editor(monkeypatch, request):
         lookups.append((user_id, tenant_id))
         return assignment.copy() if assignment else None
 
+    def _no_memory_db(*_args, **_kwargs):
+        raise AssertionError("memory_facts must not open a database connection when unauthorized")
+
     monkeypatch.setattr(accounts, "get_admin_account", lookup)
+    monkeypatch.setattr(memory_facts, "get_connection", _no_memory_db)
     for module in (agent_manifests, agent_skills, team_knowledge):
         monkeypatch.setattr(module, "engine_request", engine)
-    for module in (agent_operator_instructions, agent_skills, team_knowledge):
+    for module in (agent_operator_instructions, agent_skills, team_knowledge, memory_facts):
         app.include_router(module.router)
         monkeypatch.setattr(module, "audited", lambda *_a, **_kw: None)
     monkeypatch.setattr(agent_manifests, "audited", lambda *_a, **_kw: None)
@@ -138,3 +153,24 @@ def test_a_current_owner_assignment_cannot_elevate_a_member_request(editor):
     assert client.get(BOOK).status_code == 403
     engine.assert_not_awaited()
     assert not lookups
+
+
+@pytest.mark.parametrize("editor", [("child", "admin")], indirect=True)
+def test_memory_facts_requires_current_acting_authority_and_fails_closed(editor, monkeypatch):
+    client, _, _, lookups = editor
+    monkeypatch.setattr(acting, "acting_role", lambda *_args: None)
+    assert client.get(MEMORY).status_code == 403
+    assert client.post(MEMORY + "/1/forget", json={"reason": "Obsolete"}).status_code == 403
+    assert lookups == []
+
+
+def test_memory_facts_unavailable_directory_fails_closed(editor, monkeypatch):
+    client, _, _, _ = editor
+
+    def unavailable(*_args):
+        raise RuntimeError("private directory error")
+
+    monkeypatch.setattr(accounts, "get_admin_account", unavailable)
+    resp = client.patch(MEMORY + "/1", json={"fact_text": "Updated", "reason": "Fix"})
+    assert resp.status_code == 403
+    assert "private directory error" not in resp.text
