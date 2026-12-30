@@ -273,6 +273,110 @@ class TestSkillTools:
 
 
 class TestPublishedPerRun:
+    def test_plan_can_read_skills_from_its_full_grant_without_gaining_write_tools(self, workspace):
+        from robothor.engine import skills as skills_mod
+        from robothor.engine.tools.dispatch import (
+            clear_agent_toolset,
+            get_agent_toolset,
+            set_agent_toolset,
+        )
+        from robothor.engine.tools.registry import ToolRegistry
+        from robothor.engine.toolset_prep import publish_toolset, withdraw_toolset
+
+        documents = {
+            "direct": ("tools_required: [write_file]", "Read the write procedure."),
+            "included": ("tools_required: [write_file]", "Read the prerequisite."),
+            "parent": ("depends_on: [included]", "Read the parent procedure."),
+            "unavailable": ("tools_required: [never_granted]", "Do not show this."),
+            "blocked-parent": ("depends_on: [unavailable]", "Do not show this parent."),
+        }
+        for name, (frontmatter, body) in documents.items():
+            path = workspace / "agents" / "skills" / name / "SKILL.md"
+            path.parent.mkdir()
+            path.write_text(
+                f"---\nname: {name}\ndescription: {name} procedure\n{frontmatter}\n---\n\n{body}\n"
+            )
+        skills_mod._skills_cache = None
+        registry = ToolRegistry()
+        config = manifest_to_agent_config(
+            {
+                "id": "example-agent",
+                "name": "Example",
+                "tools_allowed": ["skill_view", "list_skills", "read_file", "write_file"],
+                "skills": ["direct", "parent", "unavailable", "blocked-parent"],
+            }
+        )
+        full = registry.get_tool_names(config)
+        readonly = registry.get_readonly_tool_names(config)
+        assert "write_file" in full and "write_file" not in readonly
+        assert "/direct " in build_skill_catalog(granted_tools=full, allowed_skills=config.skills)
+        assert "/parent " in build_skill_catalog(granted_tools=full, allowed_skills=config.skills)
+        assert "/unavailable " not in build_skill_catalog(
+            granted_tools=full, allowed_skills=config.skills
+        )
+        assert "/blocked-parent " not in build_skill_catalog(
+            granted_tools=full, allowed_skills=config.skills
+        )
+
+        tokens = publish_toolset(registry, config, readonly, readonly=True)
+        try:
+            assert get_agent_toolset() == frozenset(readonly)
+            assert (
+                "Read the write procedure."
+                in _call("skill_view", {"name": "direct"}, config.skills)["content"]
+            )
+            parent = _call("skill_view", {"name": "parent"}, config.skills)
+            assert "Read the parent procedure." in parent["content"]
+            assert _call("skill_view", {"name": "included"}, config.skills) == {
+                "error": "Skill 'included' not found"
+            }
+            assert _call("skill_view", {"name": "unavailable"}, config.skills) == {
+                "error": "Skill 'unavailable' not found"
+            }
+            assert _call("skill_view", {"name": "blocked-parent"}, config.skills) == {
+                "error": "Skill 'blocked-parent' not found"
+            }
+            assert get_agent_toolset() == frozenset(readonly)
+        finally:
+            withdraw_toolset(tokens)
+        assert get_agent_toolset() is None
+        next_run = set_agent_toolset(frozenset({"skill_view"}))
+        try:
+            assert _call("skill_view", {"name": "direct"}, config.skills) == {
+                "error": "Skill 'direct' not found"
+            }
+        finally:
+            clear_agent_toolset(next_run)
+
+    def test_editor_excludes_a_skill_with_an_unavailable_prerequisite(self, workspace):
+        from robothor.engine import operator_skills
+        from robothor.engine import skills as skills_mod
+
+        manifest = workspace / "docs" / "agents" / "example-agent.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(
+            "id: example-agent\nname: Example\n"
+            "tools_allowed: [skill_view, read_file]\n"
+            "skills: [alpha, beta]\n"
+        )
+        parent = workspace / "agents" / "skills" / "alpha" / "SKILL.md"
+        parent.write_text(
+            "---\nname: alpha\ndescription: Parent procedure\n"
+            "depends_on: [gamma]\n---\n\nRead the parent.\n"
+        )
+        prerequisite = workspace / "agents" / "skills" / "gamma" / "SKILL.md"
+        prerequisite.write_text(
+            "---\nname: gamma\ndescription: Prerequisite procedure\n"
+            "tools_required: [write_file]\n---\n\nWrite the record.\n"
+        )
+        skills_mod._skills_cache = None
+
+        available = operator_skills._available("example-agent")
+
+        assert "beta" in available
+        assert "alpha" not in available
+        assert operator_skills._available("example-agent", "alpha") == {}
+
     def test_skill_read_requires_its_declared_tool(self, workspace):
         from robothor.engine import skills as skills_mod
         from robothor.engine.tools.dispatch import clear_agent_toolset, set_agent_toolset
