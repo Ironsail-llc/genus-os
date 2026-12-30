@@ -31,6 +31,9 @@ def test_search_memory_describes_an_optional_document_source():
     schema = tool["inputSchema"]
     assert schema["properties"]["source"]["enum"] == ["team_knowledge"]
     assert "source" not in schema["required"]
+    # The agent chooses which source to search before it sees any result.
+    assert "team_knowledge" in tool["description"]
+    assert "omit source" in tool["description"].lower()
 
 
 @pytest.mark.parametrize("available", [True, False])
