@@ -57,7 +57,12 @@ class _Cursor:
         return None
 
     def fetchone(self) -> dict[str, Any]:
-        return {"kind": "acme-plugin.note", "proposed_by": "acme-plugin", "status": "review"}
+        return {
+            "kind": "acme-plugin.note",
+            "payload": {"body": "Hello"},
+            "proposed_by": "acme-plugin",
+            "status": "review",
+        }
 
     def __enter__(self) -> _Cursor:
         return self
