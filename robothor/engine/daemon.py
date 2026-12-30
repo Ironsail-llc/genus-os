@@ -2641,6 +2641,16 @@ async def _watchdog(
                     logger.info("Watchdog: backfilled embeddings for %d chat messages", embedded)
             except Exception as e:  # noqa: BLE001 - daily job; logged, the next day retries
                 logger.warning("Watchdog: chat embedding backfill failed: %s", e)
+            try:
+                from robothor.knowledge.team_index import repair_missing_team_vectors
+
+                repaired = await repair_missing_team_vectors(config.tenant_id)
+                if repaired:
+                    logger.info(
+                        "Watchdog: repaired vectors for %d shared Knowledge articles", repaired
+                    )
+            except Exception as e:  # noqa: BLE001 -- later maintenance turns can retry
+                logger.warning("Watchdog: Knowledge vector repair failed (%s)", type(e).__name__)
 
         # autoDream staleness check (every 20 ticks = 10 min)
         if tick_count % 20 == 0 and tick_count > 20:

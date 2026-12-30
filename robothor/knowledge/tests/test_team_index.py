@@ -61,15 +61,39 @@ async def test_repairs_only_current_shared_active_tenant(store, db_conn, monkeyp
     good = _row(db_conn, tenant, "Packing checklist")
     private = _row(db_conn, tenant, "Private notes", staff_only=True)
     removed = _row(db_conn, tenant, "Old notes", removed=True)
+    indexed = _row(db_conn, tenant, "Already indexed")
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE team_knowledge_items SET embedding = %s::vector WHERE id = %s",
+            ("[" + ",".join(["0.2"] * 1024) + "]", indexed),
+        )
     foreign = _row(db_conn, other, "Other team")
     disabled = _row(db_conn, inactive, "Disabled team")
     seen = []
-    monkeypatch.setattr(
-        team_index, "_embed_text", lambda text: seen.append(text) or [0.1] * 1024, raising=False
-    )
+    connection_open = False
+    original_connection = team_index.get_connection
+
+    @contextmanager
+    def tracked_connection():
+        nonlocal connection_open
+        connection_open = True
+        try:
+            with original_connection() as conn:
+                yield conn
+        finally:
+            connection_open = False
+
+    def embedding(text):
+        assert not connection_open
+        seen.append(text)
+        return [0.1] * 1024
+
+    monkeypatch.setattr(team_index, "get_connection", tracked_connection)
+    monkeypatch.setattr(team_index, "_embed_text", embedding, raising=False)
     assert await team_index.repair_missing_team_vectors(tenant) == 1
     assert seen == ["Packing checklist\n\nBody for Packing checklist."]
     assert _vector(db_conn, tenant, good)[0]
+    assert _vector(db_conn, tenant, indexed)[0]
     for scope, entry in (
         (tenant, private),
         (tenant, removed),
@@ -139,8 +163,11 @@ async def test_failures_rotate_past_first_batch(store, db_conn, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_empty_and_replaced_provider_are_quiet(store, monkeypatch):
+async def test_empty_and_replaced_provider_are_quiet(store, db_conn, monkeypatch):
     tenant = store[0]
     assert await team_index.repair_missing_team_vectors(tenant) == 0
+    entry_id = _row(db_conn, tenant, "Provider article")
     monkeypatch.setattr("robothor.engine.services.get_service", lambda _name: object())
+    monkeypatch.setattr(team_index, "get_connection", lambda: pytest.fail("core scanned"))
     assert await team_index.repair_missing_team_vectors(tenant) == 0
+    assert not _vector(db_conn, tenant, entry_id)[0]
