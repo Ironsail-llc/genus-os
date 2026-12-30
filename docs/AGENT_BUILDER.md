@@ -574,9 +574,11 @@ answer. A recorded decision does not confirm that the run continued.
 
 `robothor engine workflow pending` lists held decision IDs separately from
 questions still awaiting an answer. For a held decision, inspect the stored
-run steps and actual effects before intervening. A CLI decision may attempt
-to resume the run immediately. If it cannot confirm continuation, it exits
-nonzero and reports whether that gate is held for reconciliation.
+run steps and actual effects before intervening. The CLI tries to continue
+a workflow it has loaded. If the definition is missing locally, a saved
+decision still exits successfully. Check a worker with the definition for
+progress. A held decision or an unconfirmed pickup of a loaded workflow
+exits nonzero. See [Checking a workflow after approval](enterprise/04-agents.md#checking-a-workflow-after-approval).
 
 #### Lightweight LLM and classification steps
 

@@ -938,11 +938,7 @@ class WorkflowEngine:
                 return run
 
             self._finalize_status(run, wf)
-            persisted = await asyncio.to_thread(
-                self._persist_run_end, run, uncertain_wait=uncertain_wait
-            )
-            if uncertain_wait is not None and not persisted:
-                await self._recover_wait(run, uncertain_wait)
+            if not await self._finish_run(run, uncertain_wait):
                 return run
 
             logger.info(
@@ -2211,11 +2207,7 @@ class WorkflowEngine:
             _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
-        persisted = await asyncio.to_thread(
-            self._persist_run_end, run, uncertain_wait=uncertain_wait
-        )
-        if uncertain_wait is not None and not persisted:
-            await self._recover_wait(run, uncertain_wait)
+        if not await self._finish_run(run, uncertain_wait):
             return run
         logger.info(
             "Resumed workflow complete: %s status=%s",
@@ -2536,6 +2528,18 @@ class WorkflowEngine:
         run.status = RunStatus.AWAITING_APPROVAL
         logger.info("Workflow suspended at step %s (run=%s)", _sanitize(step.id), run.id)
         await self._notify_pending(run, step, req)
+
+    async def _finish_run(
+        self, run: WorkflowRun, uncertain_wait: _UncertainApprovalCheckpointError | None
+    ) -> bool:
+        """Keep normal completion hooks on their owning loop. Reconcile an uncertain wait first."""
+        if uncertain_wait is None:
+            self._persist_run_end(run)
+            return True
+        if await asyncio.to_thread(self._persist_run_end, run, uncertain_wait=uncertain_wait):
+            return True
+        await self._recover_wait(run, uncertain_wait)
+        return False
 
     async def _recover_wait(
         self, run: WorkflowRun, lost: _UncertainApprovalCheckpointError

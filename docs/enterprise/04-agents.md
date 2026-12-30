@@ -250,8 +250,15 @@ before allowing a new one to pick up work. Older processes ignore the
 claim. Keep the same separation on rollback. Review held decisions before
 running an older version, which lacks this check.
 
-A worker lost after pickup may leave a running record. The cleanup pass can
-time it out after two hours. Inspect the recorded work before intervening.
+**If a worker stops.** The engine records when a worker takes a decision.
+It writes a second marker before continuing. At startup a new worker can
+take over a decision that has only the first marker. The original worker
+then loses the right to continue. Once the second marker is present,
+inspect the actual effects even if no later step appears in **Runs**.
+A cancelled continuation can appear under held decisions immediately.
+If the worker died, the run can still show as running until the cleanup
+pass times it out after two hours. Check held decisions again then.
+
 For waits longer than the duration field can represent, use the start and
 finish times.
 
