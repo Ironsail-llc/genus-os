@@ -101,6 +101,17 @@ describe("ChatPanel and views", () => {
     expect(visual.showView).not.toHaveBeenCalled();
   });
 
+  it("opens at once on the canvas of a phone's chat, as beside a wide one", async () => {
+    backend([VIEW, { event: "done", data: { text: "Here" } }]);
+    const show = vi.fn();
+    await send(
+      <ShowViewContext.Provider value={show}>
+        <ChatPanel mobile variant="page" />
+      </ShowViewContext.Provider>,
+    );
+    await waitFor(() => expect(show).toHaveBeenCalledWith({ viewId: "v1", rev: 3, title: "Open tasks" }));
+  });
+
   it("opens over the chat where no canvas stands beside it", async () => {
     backend([VIEW, { event: "done", data: { text: "Here" } }]);
     await send();
@@ -112,15 +123,16 @@ describe("ChatPanel and views", () => {
     reportScreen("t", { viewId: "v1", selection: [{ type: "task", id: "t1" }] });
     const sent = backend([{ event: "done", data: { text: "ok" } }]);
     window.history.replaceState(null, "", `/?v=work&room=${ROOM}`);
-    await send(<ChatPanel room={{ id: ROOM, uiContext: { workspaceKind: "review", selectedItemId: "i1" } }} />);
+    await send(<ChatPanel room={{ id: ROOM, uiContext: { workspace_kind: "review", selected_item_id: "i1", view_id: "list-view" } }} />);
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0].ui_context).toEqual({
       place: "work",
       roomId: ROOM,
       viewId: "v1",
       selection: [{ type: "task", id: "t1" }],
-      workspaceKind: "review",
-      selectedItemId: "i1",
+      workspace_kind: "review",
+      selected_item_id: "i1",
+      view_id: "list-view",
     });
   });
 

@@ -219,9 +219,10 @@ export function ChatPanel({
   const visualState = useVisualState();
   const notifyCanvas = visualState.notifyConversationUpdate;
   const renderOnCanvas = visualState.setRender;
-  // A workspace has a canvas of its own; the main conversation has the shell's.
-  const showInRoom = useContext(ShowViewContext);
-  const showOnCanvas = roomId ? showInRoom : visualState.showView;
+  // A workspace has a canvas of its own; the main conversation has the shell's,
+  // which is only drawn on while another place has the screen.
+  const showBeside = useContext(ShowViewContext);
+  const showOnCanvas = showBeside ?? (roomId ? null : visualState.showView);
   const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
