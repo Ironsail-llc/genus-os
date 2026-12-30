@@ -717,6 +717,17 @@ Every mutation writes an audit row (`room.create`, `room.share`, …) and a
 `room.updated` event carrying ids only. `POST /api/rooms/{id}/read` needs only
 `bridge:read`, so a viewer can clear their own unread count.
 
+### Views: live screens over the same records
+
+A view ([Views](VIEWS.md)) is a stored description of blocks, never of data.
+`robothor/views/` holds the two lists everything goes through: sources (what
+may be read, with a fixed `FROM`, a company scope and a list of fields) and
+actions (what may be done, by which role). The bridge serves them at
+`/api/views` (`crm/bridge/routers/views.py`) for signed-in people only. An
+agent can draw, change and save a view, and cannot run an action: the actions
+have no agent tool, and the route refuses a service token. Saved views live in
+`saved_views` (migration 209) under forced row-level security.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.

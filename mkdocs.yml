@@ -88,6 +88,7 @@ exclude_docs: |
   !/TOOLS.md
   !/A2A.md
   !/WORKSPACES.md
+  !/VIEWS.md
   !/PR_REVIEWER.md
   !/DEVOPS_REPORT.md
   !/AUTONOMOUS_EXECUTION.md
@@ -159,6 +160,7 @@ nav:
       - Tools: TOOLS.md
       - A2A Protocol: A2A.md
       - Workspaces: WORKSPACES.md
+      - Views: VIEWS.md
       - PR reviewer: PR_REVIEWER.md
       - Dev team report: DEVOPS_REPORT.md
       - Personal autonomy: AUTONOMOUS_EXECUTION.md
