@@ -298,14 +298,16 @@ export function KnowledgeView({
       setHistory(null);
       setConflict(null);
       setUncertain(false);
-      if (replacingDocument || draftRevision.current === submittedDraft) {
+      const newerDraft = !replacingDocument && draftRevision.current !== submittedDraft;
+      if (!newerDraft) {
         setTitle(item.title);
         setBody(item.body);
         setStaffOnly(item.staff_only ?? false);
         setReason("");
+        setPendingOpen(null);
       }
       setNotice(method === "DELETE" ? "Document removed." :
-        replacingDocument || draftRevision.current === submittedDraft ? "Document saved." : "Document saved. Newer draft kept.");
+        newerDraft ? "Document saved. Newer draft kept." : "Document saved.");
       setRevision((value) => value + 1);
     } catch {
       // No response leaves the write outcome unknown; another send could create a duplicate.
@@ -353,11 +355,17 @@ export function KnowledgeView({
   async function reloadCurrent() {
     if (!selected) return;
     const request = ++editorRequest.current;
+    const openedDraft = draftRevision.current;
     try {
       const res = await fetch(`${BASE}/${encodeURIComponent(selected.id)}`, { cache: "no-store" });
       const item = res.ok ? ((await res.json()) as { item?: unknown }).item : null;
       if (request !== editorRequest.current) return;
       if (!fullItem(item) || item.id !== selected.id) throw new Error("Current document unavailable.");
+      if (draftRevision.current !== openedDraft) {
+        setError("Your draft changed while loading. Keep editing or load again to discard it.");
+        return;
+      }
+      setPendingOpen(null);
       setSelected(item);
       setTitle(item.title);
       setBody(item.body);
@@ -438,7 +446,7 @@ export function KnowledgeView({
         <p>You have an unsaved draft. Opening another document will discard it.</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => setPendingOpen(null)}>Keep editing</Button>
-          <Button size="sm" variant="outline" onClick={discardAndOpen}>Discard draft and open</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={discardAndOpen}>Discard draft and open</Button>
         </div>
       </div>}
       {pendingRestore !== null && selected && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm">
