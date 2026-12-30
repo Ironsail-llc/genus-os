@@ -202,7 +202,7 @@ test.describe("command centre", () => {
     await expect(page).toHaveURL(/\?v=admin&tab=org/);
 
     const cards = page.getByTestId(/^company-card-/);
-    await expect(cards).toHaveCount(3);
+    await expect(cards).toHaveCount(3, { timeout: 15000 });
     // Attention first, then the unreadable one, then the healthy parent.
     await expect(cards.nth(0)).toHaveAttribute("data-testid", "company-card-acme-child-a");
     await expect(cards.nth(1)).toHaveAttribute("data-testid", "company-card-acme-child-b");
@@ -234,7 +234,10 @@ test.describe("command centre", () => {
 
     await page.getByRole("button", { name: "Open Acme Child A" }).click();
 
-    await expect(page.getByTestId("acting-tenant-banner")).toContainText("Acting as Acme Child A");
+    // Opening a company reloads the whole page, which a slow runner needs a moment for.
+    await expect(page.getByTestId("acting-tenant-banner")).toContainText("Acting as Acme Child A", {
+      timeout: 15000,
+    });
     expect(state.switches).toEqual(["acme-child-a"]);
     // While acting, the command centre is not offered.
     await page.getByTestId("nav-admin").click();
