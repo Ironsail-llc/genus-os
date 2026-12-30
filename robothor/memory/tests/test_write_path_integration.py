@@ -3273,3 +3273,105 @@ def test_preference_reader_rechecks_its_evidence_without_rewriting_notes(
         )
         == raw
     )
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_spends_calls_only_on_uncredited_current_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+    from robothor.memory.withdrawal import invalidate_fact_evidence
+
+    ended = _seed(world, "Usually reads on paper.", origin="user_stated")
+    later = _seed(world, "Usually reads on a tablet.", origin="user_stated")
+    current = _seed(world, "Usually reads on a phone.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=ANY(%s)",
+        ([ended, later, current],),
+    )
+    world.db.q(
+        "UPDATE memory_facts SET valid_from=NOW()-INTERVAL '2 days', "
+        "valid_to=NOW()-INTERVAL '1 day' WHERE id=%s",
+        (ended,),
+    )
+    world.db.q("UPDATE memory_facts SET valid_from=NOW()+INTERVAL '1 day' WHERE id=%s", (later,))
+    _preference_record(world, {"preference": "Staff reminder"})
+    prompts: list[str] = []
+
+    async def propose(**kwargs: Any) -> str:
+        prompts.append(kwargs["prompt"])
+        choice = "phone" if "phone" in prompts[-1] else "laptop"
+        return json.dumps({"preference": "Prefers a " + choice, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 1
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 0
+    assert len(prompts) == 1 and "phone" in prompts[0]
+    with psycopg2.connect(world.db.dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text='Usually reads on a laptop.' WHERE id=%s",
+                (current,),
+            )
+        invalidate_fact_evidence(conn, tenant_id=TENANT, fact_id=current)
+    assert (await preferences.extract_preferences_from_facts(tenant_id=TENANT))["new"] == 1
+    assert len(prompts) == 2 and "laptop" in prompts[1]
+    assert "laptop" in _stored_preferences(world) and "phone" not in _stored_preferences(world)
+
+
+@pytest.mark.asyncio
+async def test_preference_scan_keeps_the_window_open_for_new_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import preferences
+
+    credited = world.db.q(
+        "INSERT INTO memory_facts (tenant_id, fact_text, category, importance_score, origin) "
+        "SELECT %s, 'Prefers paper, statement ' || s, 'preference', 0.9, 'user_stated' "
+        "FROM generate_series(1, 80) AS s RETURNING id",
+        (TENANT,),
+    )
+    _preference_record(
+        world, {"preference": "Prefers paper", "evidence_fact_ids": [r[0] for r in credited]}
+    )
+    source = _seed(world, "Usually reads by daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.6 WHERE id=%s",
+        (source,),
+    )
+    prompts: list[str] = []
+
+    async def propose(**kwargs: Any) -> str:
+        prompts.append(kwargs["prompt"])
+        return json.dumps({"preference": "Prefers daylight", "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", propose)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert len(prompts) == 1 and "daylight" in prompts[0]
+    assert result["new"] == 1
+    assert json.loads(_stored_preferences(world))["preferences"][-1]["evidence_fact_ids"] == [
+        source
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", ["Prefers", " avoids. ", "Always:"])
+async def test_preference_scan_rejects_a_label_without_a_claim(
+    world: World, monkeypatch: pytest.MonkeyPatch, empty: str
+) -> None:
+    from robothor.memory import preferences
+
+    source = _seed(world, "The reader prefers daylight.", origin="user_stated")
+    world.db.q(
+        "UPDATE memory_facts SET category='preference', importance_score=0.9 WHERE id=%s",
+        (source,),
+    )
+    before = _preference_record(world, {"preference": "Staff reminder"})
+
+    async def incomplete(**kwargs: Any) -> str:
+        return json.dumps({"preference": empty, "applies": True})
+
+    monkeypatch.setattr(preferences.generation, "generate", incomplete)
+    result = await preferences.extract_preferences_from_facts(tenant_id=TENANT)
+    assert result == {"candidates": 1, "skipped": 1, "new": 0, "reinforced": 0}
+    assert _stored_preferences(world) == before
