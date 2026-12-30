@@ -407,10 +407,27 @@ deliverable contract in `enforce` mode turns the reply into the failure notice
 before `done` goes out. A failure in the background finalization is logged and
 noted on the run's `error_message`; the reply you already have stands.
 
+## Chat and its canvas
+
+Chat is what the Helm opens on, with the **canvas** beside it. Until something
+is drawn there it shows **Today**: what needs you, the workspaces that moved
+last, and any agent in trouble. Today is built from listings the Helm already
+reads, so it asks no model for anything. What the agent draws takes its place,
+and **Today** at the top brings it back; **Draw a view with AI** asks for a
+generated page.
+
+The **Canvas** button in the header collapses it, and each person's choice is
+remembered in that browser. On a phone, **Chat** and **Canvas** at the top take
+turns at full width; a dot on **Canvas** says the agent drew something.
+
+A workspace opens under **Work** (`?v=work&room=<id>`). Links written earlier as
+`?v=chat&room=<id>`, including the ones in workspace notes, open the same page.
+
 ## The docked chat panel
 
-Chat is the Helm's home view. On any other view the chat stays docked as a
-panel on the right, so the conversation is one glance away. To give that view
+On any place other than Chat, the chat stays docked as a
+panel on the right, so the conversation is one glance away. (Not while a
+workspace is open: it has a conversation of its own.) To give the page
 the whole width, collapse the panel with the button at the right of its header
 or with **Chat panel** at the foot of the sidebar. A collapsed panel leaves a
 slim tab at the right edge; click it to bring the chat back.

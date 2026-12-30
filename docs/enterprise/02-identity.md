@@ -130,8 +130,8 @@ same table the CLI and the token layer use. In practice:
 
 So the ladder that actually narrows is `admin` → `member` → `viewer`.
 
-`auditor` is the role to hand your compliance function: it sees Observe › Audit
-and the CSV export, and not Observe › Memory or Observe › Logs, and the
+`auditor` is the role to hand your compliance function: it sees Admin › Audit
+with the CSV export and Admin › Logs, and not Admin › Memory, and the
 navigation reflects that. It is not a blindfold — an auditor session also
 carries read scope on the Bridge and the engine, so treat it as "may read, may
 not act" rather than "may read only the audit log". The gating in the browser is
