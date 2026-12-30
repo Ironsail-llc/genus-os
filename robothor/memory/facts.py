@@ -979,6 +979,12 @@ async def update_fact(
                    embedding = COALESCE(%s::vector, embedding),
                    metadata = (COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb,
                    content_hash = %s,
+                   consolidated_at = CASE
+                       WHEN fact_text IS DISTINCT FROM %s
+                         OR category IS DISTINCT FROM COALESCE(%s, category)
+                       THEN NULL
+                       ELSE consolidated_at
+                   END,
                    updated_at = NOW()
              WHERE id = %s AND tenant_id = %s
             """,
@@ -989,6 +995,8 @@ async def update_fact(
                 cleared,
                 json.dumps(merged),
                 new_hash,
+                fact_text,
+                category,
                 fact_id,
                 resolved_tenant,
             ),

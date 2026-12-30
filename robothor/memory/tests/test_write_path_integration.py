@@ -1434,3 +1434,672 @@ async def test_chain_reaching_cap_during_draft_aborts_the_whole_publication(
     before = world.db.facts()
     assert await lifecycle.store_consolidated(group, "Prepare the project review minutes.") == 0
     assert world.db.facts() == before
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_is_retried_without_claiming_new_arrivals(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle
+
+    group = await _review_group(world)
+    ids = [row["id"] for row in group]
+
+    async def timeout(**kwargs: Any) -> str:
+        _seed(world, "The library has a new display.", origin="user_stated")
+        raise TimeoutError
+
+    monkeypatch.setattr(lifecycle.generation, "generate", timeout)
+    result = await lifecycle.run_intraday_consolidation(2, tenant_id=TENANT)
+    assert result["consolidation_groups"] == result["facts_marked_consolidated"] == 0
+    assert (
+        world.db.one(
+            "SELECT count(*) FROM memory_facts WHERE is_active AND consolidated_at IS NULL"
+        )
+        == 3
+    )
+
+    async def success(**kwargs: Any) -> str:
+        return "Take minutes at the Wednesday review."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", success)
+    retry = await lifecycle.run_intraday_consolidation(2, tenant_id=TENANT)
+    assert retry["consolidation_groups"] == 1
+    assert (
+        world.db.one(
+            "SELECT count(*) FROM memory_facts WHERE id = ANY(%s) AND NOT is_active", (ids,)
+        )
+        == 2
+    )
+    assert lifecycle.get_unconsolidated_count(TENANT) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["words", "embedding", "audience", "confirmed"])
+async def test_inflight_sweep_rechecks_each_unmatched_fact(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from robothor.memory import lifecycle
+
+    await _review_group(world)
+    fid = _seed(world, "The library opens at six.", origin="user_stated")
+    stable = _seed(world, "The sports hall faces east.", origin="external")
+    elsewhere = _seed(world, "The delivery desk is blue.", origin="external", tenant=OTHER)
+
+    async def edit(**kwargs: Any) -> str:
+        # A separate connection commits while a different group is summarized.
+        if change == "words":
+            world.db.q(
+                "UPDATE memory_facts SET fact_text = %s WHERE id = %s",
+                ("The library opens at seven.", fid),
+            )
+        elif change == "embedding":
+            world.db.q(
+                "UPDATE memory_facts SET embedding = %s::vector WHERE id = %s",
+                (str(world.emb.vec("a corrected embedding")), fid),
+            )
+        elif change == "audience":
+            world.db.q(
+                "UPDATE memory_facts SET scope_kind='user', scope_id=%s WHERE id=%s", (ALICE_P, fid)
+            )
+        else:
+            world.db.q(
+                "UPDATE memory_facts SET metadata = %s::jsonb WHERE id = %s",
+                (json.dumps({"operator_confirmed": True}), fid),
+            )
+        return "Take minutes at the Wednesday review."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", edit)
+    result = await lifecycle.run_intraday_consolidation(2, tenant_id=TENANT)
+    assert result["consolidation_groups"] == 1
+    assert world.db.q(
+        "SELECT id, consolidated_at IS NULL FROM memory_facts WHERE id = ANY(%s) ORDER BY id",
+        ([fid, stable, elsewhere],),
+    ) == [(fid, True), (stable, False), (elsewhere, True)]
+    assert result["facts_marked_consolidated"] == 1
+
+    if change != "confirmed":
+        again = await lifecycle.run_intraday_consolidation(1, tenant_id=TENANT)
+        assert again["facts_marked_consolidated"] == 1
+        assert world.db.one(
+            "SELECT consolidated_at IS NOT NULL FROM memory_facts WHERE id=%s", (fid,)
+        )
+
+
+@pytest.mark.asyncio
+async def test_nightly_sweep_rechecks_a_small_batch(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.memory import conflicts, lifecycle
+
+    # Fewer than three seeds. The early return must preserve the same proof.
+    changed = _seed(world, "The cycling route is flat.", origin="external")
+    stable = _seed(world, "The exhibition is open.", origin="user_stated")
+
+    async def discover(**kwargs: Any) -> list[Any]:
+        world.db.q("UPDATE memory_facts SET category='event' WHERE id=%s", (changed,))
+        return []
+
+    monkeypatch.setattr(lifecycle, "_perform_generation_model_unload", AsyncMock())
+    monkeypatch.setattr(lifecycle, "_run_decay_step", AsyncMock(return_value=0))
+    monkeypatch.setattr(lifecycle, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(lifecycle, "discover_cross_domain_insights", discover)
+    monkeypatch.setattr(lifecycle, "infer_entity_relationships", AsyncMock(return_value=[]))
+    monkeypatch.setattr(conflicts, "sweep_open_conflicts", AsyncMock(return_value={}))
+    result = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
+    assert world.db.q(
+        "SELECT id, category, consolidated_at IS NULL FROM memory_facts ORDER BY id"
+    ) == [(changed, "event", True), (stable, "project", False)]
+    assert result["unconsolidated_swept"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["words", "category"])
+async def test_edit_after_a_sweep_requeues_only_a_changed_statement(
+    world: World, field: str
+) -> None:
+    from robothor.memory import facts, lifecycle
+
+    text = "The trail begins at the gate."
+    fid = _seed(world, text, origin="user_stated")
+    assert (await lifecycle.run_intraday_consolidation(1, tenant_id=TENANT))[
+        "facts_marked_consolidated"
+    ] == 1
+    assert (
+        await facts.update_fact(fid, fact_text=text, metadata={"note": "checked"}, tenant_id=TENANT)
+    )["ok"]
+    assert lifecycle.get_unconsolidated_count(TENANT) == 0
+    result = await facts.update_fact(
+        fid,
+        fact_text="The trail begins at the bridge." if field == "words" else text,
+        category="event" if field == "category" else None,
+        tenant_id=TENANT,
+    )
+    assert result["ok"]
+    assert lifecycle.get_unconsolidated_count(TENANT) == 1
+    assert (await lifecycle.run_intraday_consolidation(1, tenant_id=TENANT))[
+        "facts_marked_consolidated"
+    ] == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_sweep_does_not_claim_untouched_facts(world: World) -> None:
+    from robothor.memory import lifecycle
+
+    await _review_group(world)
+    assert lifecycle._mark_facts_consolidated(fact_ids=[], tenant_id=TENANT) == 0
+    assert lifecycle.get_unconsolidated_count(TENANT) == 2
+
+
+@pytest.mark.asyncio
+async def test_sweep_only_marks_examined_ungrouped_facts(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle
+
+    await _review_group(world)
+    independent = _seed(world, "The library has a new display.", origin="user_stated")
+
+    async def success(**kwargs: Any) -> str:
+        _seed(world, "The program starts on Monday.", origin="external")
+        return "Take minutes at the Wednesday review."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", success)
+    result = await lifecycle.run_intraday_consolidation(2, tenant_id=TENANT)
+    assert result["consolidation_groups"] == 1
+    assert world.db.one(
+        "SELECT consolidated_at IS NOT NULL FROM memory_facts WHERE id = %s", (independent,)
+    )
+    assert world.db.q(
+        "SELECT fact_text FROM memory_facts WHERE is_active AND consolidated_at IS NULL"
+    ) == [("The program starts on Monday.",)]
+
+
+@pytest.mark.asyncio
+async def test_nightly_failed_group_stays_pending_for_next_pass(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.memory import conflicts, lifecycle
+
+    group = await _review_group(world)
+    third = _seed(
+        world,
+        "The project review has an agenda.",
+        origin="external",
+        anchor=group[0]["fact_text"],
+    )
+    ids = [row["id"] for row in group] + [third]
+
+    async def timeout(**kwargs: Any) -> str:
+        raise TimeoutError
+
+    monkeypatch.setattr(lifecycle.generation, "generate", timeout)
+    for name, value in (
+        ("_perform_generation_model_unload", None),
+        ("_run_decay_step", 0),
+        ("prune_low_quality_facts", {"total_pruned": 0}),
+        ("discover_cross_domain_insights", []),
+        ("infer_entity_relationships", []),
+    ):
+        monkeypatch.setattr(lifecycle, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(conflicts, "sweep_open_conflicts", AsyncMock(return_value={}))
+
+    first = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
+    assert first["consolidation_groups"] == first["unconsolidated_swept"] == 0
+    assert (
+        world.db.one(
+            "SELECT count(*) FROM memory_facts WHERE id = ANY(%s) "
+            "AND is_active AND consolidated_at IS NULL",
+            (ids,),
+        )
+        == 3
+    )
+
+    async def success(**kwargs: Any) -> str:
+        return "The project review is on Wednesday, needs minutes, and has an agenda."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", success)
+    second = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
+    assert second["consolidation_groups"] == 1
+    assert (
+        world.db.one(
+            "SELECT count(*) FROM memory_facts WHERE id = ANY(%s) AND NOT is_active", (ids,)
+        )
+        == 3
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["0", "1"])
+async def test_intraday_waits_for_usable_inputs_instead_of_marking_a_lone_fact(
+    world: World, monkeypatch: pytest.MonkeyPatch, guard: str
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", guard)
+    topic = "The community garden opens in April."
+    pending = _seed(world, topic, origin="user_stated")
+    human = _seed(
+        world, "The opening date awaits staff review.", origin="user_stated", anchor=topic
+    )
+    owner = _seed(world, "I prefer the garden in May.", origin="user_stated", anchor=topic)
+    waiting = _seed(world, "The new gate has a keypad.", origin="external")
+    _seed(world, "The garden has blue chairs.", origin="external", tenant=OTHER, anchor=topic)
+    world.db.q("UPDATE memory_facts SET source_type='note'")
+    for fid, key in [(human, "operator_confirmed"), (owner, "personal_correction")]:
+        world.db.q(
+            "UPDATE memory_facts SET metadata=%s::jsonb WHERE id=%s",
+            (json.dumps({key: {"by": "editor"}}), fid),
+        )
+    world.db.q("UPDATE memory_facts SET embedding=NULL WHERE id=%s", (waiting,))
+    calls = []
+
+    async def summarize(**kwargs: Any) -> str:
+        calls.append(kwargs["prompt"])
+        return "The garden opens in April and welcomes visitors each morning."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", summarize)
+
+    async def tick():
+        return await lifecycle.run_intraday_consolidation(threshold=3, tenant_id=TENANT)
+
+    for _ in range(2):
+        assert await tick() == {"skipped": True, "unconsolidated_count": 1, "threshold": 3}
+    second = _seed(world, "Visitors can arrive each morning.", origin="external", anchor=topic)
+    world.db.q("UPDATE memory_facts SET source_type='note' WHERE id=%s", (second,))
+    assert (await tick())["skipped"]
+    assert not calls
+    third = _seed(world, "The club is meeting on opening day.", origin="external", anchor=topic)
+    world.db.q("UPDATE memory_facts SET source_type='note' WHERE id=%s", (third,))
+    result = await tick()
+    assert result["unconsolidated_count"] == 3 and result["consolidation_groups"] == 1
+    assert len(calls) == 1
+    assert set(
+        world.db.one("SELECT metadata FROM memory_facts WHERE source_type='consolidation'")[
+            "source_fact_ids"
+        ]
+    ) == {pending, second, third}
+    assert (
+        world.db.one(
+            "SELECT count(*) FROM memory_facts WHERE id = ANY(%s) AND is_active AND consolidated_at IS NULL",
+            ([human, owner, waiting],),
+        )
+        == 3
+    )
+    assert (await tick()) == {"skipped": True, "unconsolidated_count": 0, "threshold": 3}
+    assert lifecycle.get_unconsolidated_count(OTHER) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["0", "1"])
+async def test_intraday_lone_seed_can_pair_with_a_processed_original_but_never_a_summary(
+    world: World, monkeypatch: pytest.MonkeyPatch, guard: str
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", guard)
+    topic = "The museum has a new gallery."
+    original = _seed(world, topic, origin="user_stated")
+    world.db.q("UPDATE memory_facts SET source_type='note' WHERE id=%s", (original,))
+    assert (await lifecycle.run_intraday_consolidation(1, tenant_id=TENANT))[
+        "facts_marked_consolidated"
+    ] == 1
+    summary = _seed(world, "The gallery was renovated.", origin="user_stated", anchor=topic)
+    world.db.q(
+        "UPDATE memory_facts SET consolidated_at=now(), source_type='consolidation' WHERE id=%s",
+        (summary,),
+    )
+    new = _seed(world, "The exhibition runs in the new gallery.", origin="external", anchor=topic)
+    world.db.q("UPDATE memory_facts SET source_type='note' WHERE id=%s", (new,))
+    assert lifecycle.get_unconsolidated_count(TENANT) == 1
+    groups = await lifecycle.find_consolidation_candidates(
+        min_group_size=2, unconsolidated_only=True, tenant_id=TENANT
+    )
+    assert [[r["id"] for r in g] for g in groups] == [[new, original]]
+
+
+@pytest.mark.asyncio
+async def test_intraday_count_seeds_and_neighbors_share_current_evidence(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "0")
+
+    topic = "The paddling lesson is on the river."
+    fresh = _seed(world, topic, origin="user_stated")
+    neighbor = _seed(world, "Everyone brings a life jacket.", origin="external", anchor=topic)
+    for i, setting in enumerate(
+        [
+            "valid_from=now()+interval '1 day'",
+            "valid_to=now()",
+            "is_active=false",
+            "superseded_by=" + str(fresh),
+            "source_type='consolidation'",
+            "metadata=jsonb_build_object('embedding_stale',true)",
+        ]
+    ):
+        invalid = _seed(
+            world, f"The unverified schedule has version {i}.", origin="external", anchor=topic
+        )
+        world.db.q(f"UPDATE memory_facts SET {setting} WHERE id=%s", (invalid,))
+    assert lifecycle.get_unconsolidated_count(TENANT) == 2
+    (group,) = await lifecycle.find_consolidation_candidates(
+        min_group_size=2, unconsolidated_only=True, tenant_id=TENANT
+    )
+    assert {r["id"] for r in group} == {fresh, neighbor}
+    assert all("sweep_version" not in row and "retry_version" not in row for row in group)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nightly", [False, True])
+@pytest.mark.parametrize("cause", ["generation", "empty", "write", "changed"])
+async def test_maintenance_reports_unpublished_work_and_keeps_the_next_group(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog, nightly: bool, cause: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.memory import conflicts, lifecycle
+
+    ids = []
+    for label in ("pottery", "weaving"):
+        first = f"The {label} class meets every Monday."
+        ids.append(_seed(world, first, origin="user_stated"))
+        ids.extend(
+            _seed(world, f"{item} {label} classes are available.", origin="external", anchor=first)
+            for item in ("Morning", "Evening")
+        )
+    world.db.q("UPDATE memory_facts SET source_type='note', importance_score=0.8")
+    original_find = lifecycle.find_consolidation_candidates
+    original_store = lifecycle.store_consolidated
+    seen = []
+    writes = []
+
+    async def ordered(*args, **kwargs):
+        groups = await original_find(*args, **kwargs)
+        return sorted(groups, key=lambda group: min(row["id"] for row in group))
+
+    async def generate(*, prompt, **kwargs):
+        label = "pottery" if "pottery" in prompt else "weaving"
+        seen.append(label)
+        if label == "pottery":
+            if cause == "generation":
+                raise TimeoutError("private generator details")
+            if cause == "empty":
+                return " "
+            if cause == "changed":
+                world.db.q(
+                    "UPDATE memory_facts SET fact_text='The schedule changed.' WHERE id=%s",
+                    (ids[0],),
+                )
+        return f"The {label} group offers two classes on Mondays."
+
+    async def publish(group, text):
+        writes.append(text)
+        if cause == "write" and "pottery" in text:
+            raise RuntimeError("private writer details")
+        return await original_store(group, text)
+
+    monkeypatch.setattr(lifecycle, "find_consolidation_candidates", ordered)
+    monkeypatch.setattr(lifecycle, "store_consolidated", publish)
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    monkeypatch.setattr(lifecycle, "_perform_generation_model_unload", AsyncMock())
+    monkeypatch.setattr(lifecycle, "_run_decay_step", AsyncMock(return_value=0))
+    monkeypatch.setattr(lifecycle, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(lifecycle, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    monkeypatch.setattr(lifecycle, "infer_entity_relationships", AsyncMock(return_value=[]))
+    monkeypatch.setattr(conflicts, "sweep_open_conflicts", AsyncMock(return_value={}))
+    if nightly:
+        result = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
+    else:
+        result = await lifecycle.run_intraday_consolidation(3, tenant_id=TENANT)
+
+    assert seen == ["pottery", "weaving"]
+    assert len(writes) == (1 if cause in ("generation", "empty") else 2)
+    assert result["consolidation_groups"] == 1
+    assert lifecycle.get_unconsolidated_count(TENANT) == 3
+    assert world.db.q(
+        "SELECT id FROM memory_facts WHERE id=ANY(%s) AND is_active ORDER BY id", (ids,)
+    ) == [(i,) for i in ids[:3]]
+    assert "private generator details" not in caplog.text
+    assert "private writer details" not in caplog.text
+    if cause == "write":
+        assert "RuntimeError" in caplog.text
+    assert result["consolidation_failures"] == int(cause != "changed")
+    assert result["consolidation_deferred"] == int(cause == "changed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "read",
+        "cap",
+        "fact_text = 'The project review is on Thursday.'",
+        "category = 'event'",
+        "entities = ARRAY['Changed']",
+        "is_active = FALSE",
+        'metadata = \'{"operator_confirmed": {"by": "editor"}}\'::jsonb',
+        "embedding = NULL",
+        "embedding = embedding + embedding",
+        "valid_to = now() + interval '1 day'",
+    ],
+)
+async def test_scheduled_retry_distinguishes_reads_from_changes(
+    world: World, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "0")
+    group = await _review_group(world)
+    ids = [row["id"] for row in group]
+    world.db.q("UPDATE memory_facts SET source_type='manual' WHERE id = ANY(%s)", (ids,))
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "1")
+    calls = []
+
+    async def draft(**kwargs: Any) -> str:
+        calls.append("draft")
+        if len(calls) == 1:
+            raise TimeoutError
+        return "Prepare minutes for the project review on Wednesday."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", draft)
+    result = await lifecycle.run_intraday_consolidation(2, tenant_id=TENANT)
+    hints = result["failed_group_hints"]
+    assert len(hints) == 1 and {pair[0] for pair in hints[0]} == set(ids)
+    assert "Wednesday" not in json.dumps(hints)
+    if change == "cap":
+        _add_predecessors(world, ids[0], lifecycle._MAX_CHAIN_DEPTH)
+    else:
+        if change == "read":
+            change_sql = "access_count = access_count + 1, last_accessed = now()"
+        else:
+            change_sql = change
+        world.db.q(f"UPDATE memory_facts SET {change_sql} WHERE id = %s", (ids[0],))
+
+    retry = await lifecycle.retry_failed_consolidation(hints, tenant_id=TENANT)
+    assert len(calls) == (2 if change == "read" else 1)
+    assert retry["consolidation_groups"] == int(change == "read")
+
+
+def _empty_maintenance_counts() -> dict[str, int]:
+    return dict.fromkeys(
+        [
+            "facts_consolidated",
+            "consolidation_failures",
+            "consolidation_deferred",
+            "facts_pruned",
+            "insights_discovered",
+        ],
+        0,
+    )
+
+
+def _use_in_memory_hints(monkeypatch: pytest.MonkeyPatch, pending: dict[str, Any]) -> None:
+    from robothor.engine import autodream
+
+    def save(tid: str, groups: Any) -> bool:
+        pending[tid] = groups
+        return True
+
+    monkeypatch.setattr(autodream, "_remember_failed_group_hints", save)
+    monkeypatch.setattr(autodream, "_take_failed_group_hints", lambda tid: pending.pop(tid, []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("new_seeds", [0, 3])
+async def test_nightly_sweep_between_daytime_attempts_preserves_only_current_retries(
+    world: World, monkeypatch: pytest.MonkeyPatch, edit: bool, new_seeds: int
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.engine import autodream
+    from robothor.memory import conflicts, lifecycle
+
+    group = await _review_group(world)
+    _seed(world, "The cycling route is flat.", origin="external")
+    pending: dict[str, Any] = {}
+    _use_in_memory_hints(monkeypatch, pending)
+    for module in (autodream, lifecycle):
+        monkeypatch.setattr(module, "prune_low_quality_facts", AsyncMock(return_value={}))
+        monkeypatch.setattr(module, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    monkeypatch.setattr(lifecycle, "_perform_generation_model_unload", AsyncMock())
+    monkeypatch.setattr(lifecycle, "_run_decay_step", AsyncMock(return_value=0))
+    monkeypatch.setattr(lifecycle, "infer_entity_relationships", AsyncMock(return_value=[]))
+    monkeypatch.setattr(conflicts, "sweep_open_conflicts", AsyncMock(return_value={}))
+    draft = AsyncMock(side_effect=[TimeoutError(), "Prepare minutes for Wednesday's review."])
+    monkeypatch.setattr(lifecycle.generation, "generate", draft)
+    results = _empty_maintenance_counts()
+    await autodream._run_light_maintenance(TENANT, results)
+    assert results["consolidation_failures"] == 1 and len(pending[TENANT]) == 1
+    night = await lifecycle._run_tenant_core_steps(TENANT, 0, {})
+    # Nightly groups need three members, so the pair is examined but never summarized.
+    assert night["unconsolidated_swept"] == 2 and night["consolidation_groups"] == 0
+    assert draft.await_count == 1
+    if edit:
+        world.db.q(
+            "UPDATE memory_facts SET fact_text = 'The review is on Friday.' WHERE id = %s",
+            (group[0]["id"],),
+        )
+    for index in range(new_seeds):
+        _seed(world, f"Unrelated project number {index} is active.", origin="external")
+    await autodream._run_light_maintenance(TENANT, results)
+    await autodream._run_light_maintenance(TENANT, results)
+    assert not pending
+    assert draft.await_count == (1 if edit else 2)
+    assert results["facts_consolidated"] == int(not edit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [("duplicate", 1), ("timeout", 2), ("write", 2), ("offline", 1), ("recover", 2)],
+)
+async def test_three_pending_inputs_cannot_trigger_the_same_summary_forever(
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: str, attempts: int
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from robothor.engine import autodream
+    from robothor.events import bus
+    from robothor.memory import lifecycle
+    from robothor.memory.drift import compute_fact_hash
+
+    group = await _review_group(world)
+    anchor = group[0]["fact_text"]
+    _seed(world, "The review also needs an agenda.", origin="external", anchor=anchor)
+    world.db.q(
+        "UPDATE memory_facts SET content_hash = %s WHERE id = %s",
+        (compute_fact_hash(anchor, tenant_id=TENANT, category="project"), group[0]["id"]),
+    )
+    cache: dict[str, str] = {}
+    redis = MagicMock()
+
+    def remember(key: str, value: str, *, ex: int) -> bool:
+        cache[key] = value
+        return True
+
+    redis.set.side_effect = remember
+    redis.getdel.side_effect = lambda k: cache.pop(k, None)
+    monkeypatch.setattr(bus, "_get_redis", lambda: None if failure == "offline" else redis)
+    monkeypatch.setattr(autodream, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(autodream, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    if failure == "write":
+        monkeypatch.setattr(lifecycle, "store_consolidated", AsyncMock(side_effect=OSError))
+    calls = 0
+
+    async def generate(**kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if failure == "duplicate":
+            return anchor
+        if failure in {"timeout", "offline"} or (failure == "recover" and calls == 1):
+            raise TimeoutError
+        return "Write the agenda and take minutes for Wednesday's review."
+
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    results = _empty_maintenance_counts()
+    for _ in range(4):
+        await autodream._run_light_maintenance(TENANT, results)
+    assert calls == attempts
+    assert not cache
+    assert results["facts_consolidated"] == int(failure == "recover")
+    assert results["consolidation_deferred"] == int(failure == "duplicate")
+    assert results["consolidation_failures"] == attempts - int(failure in {"duplicate", "recover"})
+    assert lifecycle.get_unconsolidated_count(TENANT) == 0
+    assert sum(row["is_active"] for row in world.db.facts()) == (1 if failure == "recover" else 3)
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_skips_only_exhausted_evidence_and_not_a_new_arrival(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from robothor.engine import autodream
+    from robothor.memory import lifecycle
+
+    for index in range(9):
+        anchor = f"Project {index} has started."
+        _seed(world, anchor, origin="user_stated")
+        _seed(world, f"Project {index} needs a review.", origin="external", anchor=anchor)
+    hints: dict[str, Any] = {}
+    _use_in_memory_hints(monkeypatch, hints)
+    monkeypatch.setattr(autodream, "prune_low_quality_facts", AsyncMock(return_value={}))
+    monkeypatch.setattr(autodream, "discover_cross_domain_insights", AsyncMock(return_value=[]))
+    generate = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    results = _empty_maintenance_counts()
+    await autodream._run_light_maintenance(TENANT, results)
+    assert len(hints[TENANT]) == 8 and generate.await_count == 9
+    assert lifecycle.get_unconsolidated_count(TENANT) == 16
+
+    # A different read order does not create a fresh attempt. A change does.
+    for hint in hints[TENANT]:
+        hint.reverse()
+    changed = hints[TENANT][0][0][0]
+    world.db.q("UPDATE memory_facts SET fact_text='Rescheduled for April.' WHERE id=%s", (changed,))
+    await autodream._run_light_maintenance(TENANT, results)
+    assert len(hints[TENANT]) == 1 and generate.await_count == 17
+    assert changed in {pair[0] for pair in hints[TENANT][0]}
+    assert lifecycle.get_unconsolidated_count(TENANT) == 2
+
+    # A fresh arrival during a failed extra attempt must remain pending.
+    async def timeout(**kwargs: Any) -> str:
+        _seed(world, "The community concert is on Thursday.", origin="external")
+        raise TimeoutError
+
+    monkeypatch.setattr(lifecycle.generation, "generate", timeout)
+    await autodream._run_light_maintenance(TENANT, results)
+    await autodream._run_light_maintenance(TENANT, results)
+    assert results["consolidation_failures"] == 18
+    assert not hints
+    assert world.db.q(
+        "SELECT fact_text FROM memory_facts WHERE is_active AND consolidated_at IS NULL"
+    ) == [("The community concert is on Thursday.",)]
+    assert sum(row["is_active"] for row in world.db.facts()) == 19

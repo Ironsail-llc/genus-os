@@ -20,9 +20,10 @@ import logging
 import math
 import os
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from psycopg2.extras import RealDictCursor
@@ -32,8 +33,11 @@ from robothor.db.connection import get_connection, tenant_scope
 from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
 from robothor.memory import generation
-from robothor.memory.confirmed import NOT_OPERATOR_CONFIRMED_SQL
+from robothor.memory.confirmed import NOT_AUTOMATIC_RETIRE_PROTECTED_SQL
 from robothor.memory.vector_tuning import apply_hnsw_session
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,10 @@ INSIGHT_SCHEMA = {
 #     default (so it doesn't bury its high-importance sources);
 #   - a chain-depth cap stops any single supersession chain from running deep.
 _MAX_CHAIN_DEPTH = 3
+_MAX_CONSOLIDATION_NEIGHBORS = 10
+MAX_RETRY_GROUPS = 8
+# JSON pairs of [source ID, evidence signature] for one attempted summary.
+ConsolidationHint = list[list[int | str]]
 
 
 def _consolidation_guard_enabled() -> bool:
@@ -155,7 +163,7 @@ def _apply_consolidation_supersession(
                 f"""
                 UPDATE memory_facts
                 SET is_active = FALSE, superseded_by = %s, updated_at = NOW()
-                WHERE id = %s AND is_active = TRUE AND {NOT_OPERATOR_CONFIRMED_SQL}
+                WHERE id = %s AND is_active = TRUE AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL}
                 """,
                 (new_id, source_id),
             )
@@ -164,6 +172,7 @@ def _apply_consolidation_supersession(
 
     if cursor is not None:
         retire(cursor)
+        cursor.execute("UPDATE memory_facts SET consolidated_at = now() WHERE id = %s", (new_id,))
     else:
         with get_connection() as conn:
             retire(conn.cursor())
@@ -311,22 +320,57 @@ Fact: "{content}" """
         return max(floor, 0.5)
 
 
+def _consolidation_input_sql(*, intraday: bool) -> str:
+    """Use the same eligible inputs for the trigger, seeds and neighbors."""
+    source = ""
+    if _consolidation_guard_enabled():
+        source = "AND source_type <> 'consolidation'"
+    elif intraday:
+        source = "AND source_type IS DISTINCT FROM 'consolidation'"
+    return f"""
+        is_active AND superseded_by IS NULL AND embedding IS NOT NULL
+        AND (metadata->>'embedding_stale') IS DISTINCT FROM 'true'
+        AND (valid_from IS NULL OR valid_from <= now())
+        AND (valid_to IS NULL OR valid_to > now())
+        AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL}
+        {source}
+    """
+
+
+# A retry can span two maintenance passes. A normal lookup changes xmin
+# and ctid without changing the grouping or draft inputs. Fingerprint the
+# typed source values instead. The short-lived hint contains no raw text
+# or embeddings. Eligibility and chain depth are checked again separately.
+_RETRY_SOURCE_SQL = """
+    encode(sha256(record_send(ROW(
+        id, tenant_id, scope_kind, scope_id, fact_text, category, entities,
+        origin, source_type, valid_from, valid_to, embedding
+    ))), 'hex')
+"""
+
+
 async def find_consolidation_candidates(
     min_group_size: int = 3,
     similarity_threshold: float = 0.8,
     unconsolidated_only: bool = False,
     *,
     tenant_id: str = "",
+    unmatched: dict[int, str] | None = None,
+    versions_out: dict[int, str] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Find groups of one tenant's similar facts that could be consolidated.
 
     Args:
         min_group_size: Minimum facts in a group to consider consolidation.
         similarity_threshold: Minimum cosine similarity to group facts.
-        unconsolidated_only: When True, only consider facts where
-            consolidated_at IS NULL. Uses smaller LIMIT (100 vs 500).
+        unconsolidated_only: Start with up to 100 pending seeds instead
+            of 500 active facts. A seed can still match a previously examined
+            original. Exclude summaries from both sides of this comparison.
         tenant_id: The tenant whose facts are grouped. A group never spans
             two tenants, because a consolidated fact is written to one.
+        unmatched: If supplied, collect the id and row version for each seed
+            examined without a group. Callers decide which group members are finished.
+        versions_out: When requested, return the retry signatures of group members.
 
     Returns:
         List of groups, where each group is a list of fact dicts. An
@@ -335,65 +379,74 @@ async def find_consolidation_candidates(
         consolidated row is never derived across tenants or across readers.
     """
     unconsolidated_filter = "AND consolidated_at IS NULL" if unconsolidated_only else ""
-    # WS-2: never feed a consolidation output back into consolidation — that is
-    # the loop that built the 150-deep chains and the ~80%-inactive table.
-    consolidation_filter = (
-        "AND source_type <> 'consolidation'" if _consolidation_guard_enabled() else ""
-    )
+    eligible = _consolidation_input_sql(intraday=unconsolidated_only)
     fetch_limit = 100 if unconsolidated_only else 500
     _tenant = tenant_id or DEFAULT_TENANT
 
+    # Bound the rows before hashing. Otherwise a scan can fingerprint
+    # every vector before sorting to find the nearest few for each seed.
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             f"""
+            WITH seeds AS MATERIALIZED (
+                SELECT id, fact_text, category, entities, embedding, tenant_id, origin,
+                       scope_kind, scope_id, source_type, valid_from, valid_to,
+                       created_at, xmin::text || '/' || ctid::text AS sweep_version
+                FROM memory_facts
+                WHERE tenant_id = %s AND {eligible}
+                  {unconsolidated_filter}
+                ORDER BY created_at DESC
+                LIMIT {fetch_limit}
+            )
             SELECT id, fact_text, category, entities, embedding, tenant_id, origin,
-                   scope_kind, scope_id
-            FROM memory_facts
-            WHERE is_active = TRUE AND embedding IS NOT NULL
-              AND tenant_id = %s
-              AND {NOT_OPERATOR_CONFIRMED_SQL}
-              {unconsolidated_filter}
-              {consolidation_filter}
-            ORDER BY created_at DESC
-            LIMIT {fetch_limit}
+                   scope_kind, scope_id, sweep_version, {_RETRY_SOURCE_SQL} AS retry_version
+            FROM seeds ORDER BY created_at DESC
             """,
             (_tenant,),
         )
         facts = [dict(r) for r in cur.fetchall()]
 
-    if len(facts) < min_group_size:
+    # Keep tuple versions outside the group passed to generation and storage.
+    versions = {row["id"]: row.pop("sweep_version") for row in facts if "sweep_version" in row}
+    if not facts or (len(facts) < min_group_size and not unconsolidated_only):
+        if unmatched is not None:
+            unmatched.update(versions)
         return []
 
     used: set[int] = set()
     groups: list[list[dict[str, Any]]] = []
 
-    for fact in facts:
-        if fact["id"] in used:
-            continue
+    # Neighbor lookups are consecutive reads with the same search settings.
+    # Release the connection before any model or publication work.
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        apply_hnsw_session(cur)
+        for fact in facts:
+            if fact["id"] in used:
+                continue
 
-        group = [fact]
-        used.add(fact["id"])
+            group = [fact]
+            used.add(fact["id"])
 
-        with get_connection() as conn:
-            cur = conn.cursor(cursor_factory=RealDictCursor)
-            apply_hnsw_session(cur)
             cur.execute(
                 f"""
+                WITH nearest AS MATERIALIZED (
+                    SELECT id, fact_text, category, entities, tenant_id, origin, embedding,
+                           scope_kind, scope_id, source_type, valid_from, valid_to,
+                           1 - (embedding <=> %s::vector) AS similarity
+                    FROM memory_facts
+                    WHERE id != %s
+                      AND tenant_id = %s
+                      AND scope_kind = %s
+                      AND scope_id IS NOT DISTINCT FROM %s
+                      AND {eligible}
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT {_MAX_CONSOLIDATION_NEIGHBORS}
+                )
                 SELECT id, fact_text, category, entities, tenant_id, origin,
-                       scope_kind, scope_id,
-                       1 - (embedding <=> %s::vector) as similarity
-                FROM memory_facts
-                WHERE is_active = TRUE
-                  AND embedding IS NOT NULL
-                  AND id != %s
-                  AND tenant_id = %s
-                  AND scope_kind = %s
-                  AND scope_id IS NOT DISTINCT FROM %s
-                  AND {NOT_OPERATOR_CONFIRMED_SQL}
-                  {consolidation_filter}
-                ORDER BY embedding <=> %s::vector
-                LIMIT 10
+                       scope_kind, scope_id, similarity, {_RETRY_SOURCE_SQL} AS retry_version
+                FROM nearest ORDER BY similarity DESC
                 """,
                 (
                     fact["embedding"],
@@ -411,8 +464,8 @@ async def find_consolidation_candidates(
                     group.append(similar)
                     used.add(similar["id"])
 
-        if len(group) >= min_group_size:
-            groups.append(group)
+            if len(group) >= min_group_size:
+                groups.append(group)
 
     if groups and _consolidation_guard_enabled():
         # Walk only the selected rows, once per pass. A correlated walk in
@@ -422,6 +475,15 @@ async def find_consolidation_candidates(
             capped = _depth_capped_sources(conn.cursor(), ids)
         groups = [[row for row in group if row["id"] not in capped] for group in groups]
         groups = [group for group in groups if len(group) >= min_group_size]
+    if unmatched is not None:
+        grouped = {row["id"] for group in groups for row in group}
+        unmatched.update((fid, version) for fid, version in versions.items() if fid not in grouped)
+    for group in groups:
+        for row in group:
+            # Use the selected row, even if a later neighbor query saw it again.
+            key = row.pop("retry_version", None)
+            if versions_out is not None and key is not None:
+                versions_out[row["id"]] = key
     return groups
 
 
@@ -524,7 +586,7 @@ async def prune_low_quality_facts(*, tenant_id: str = "") -> dict[str, Any]:
               AND tenant_id = %s
               AND length(fact_text) < 15
               AND category NOT IN ('decision', 'preference', 'resolution')
-              AND {NOT_OPERATOR_CONFIRMED_SQL}
+              AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL}
             RETURNING id, fact_text
             """,
             (_tenant,),
@@ -542,7 +604,7 @@ async def prune_low_quality_facts(*, tenant_id: str = "") -> dict[str, Any]:
               AND ({_USE_COUNT_SQL} = 0
                    OR {_LAST_USED_SQL} < NOW() - make_interval(days => %s))
               AND category NOT IN ('decision', 'preference', 'resolution')
-              AND {NOT_OPERATOR_CONFIRMED_SQL}
+              AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL}
             RETURNING id, fact_text
             """,
             (_tenant, PRUNE_RECENT_USE_DAYS),
@@ -568,24 +630,32 @@ async def prune_low_quality_facts(*, tenant_id: str = "") -> dict[str, Any]:
 
 
 def get_unconsolidated_count(tenant_id: str = "") -> int:
-    """Count one tenant's active facts that haven't been consolidated yet."""
+    """Count pending facts eligible to start an intraday group."""
     with get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
             "SELECT COUNT(*) FROM memory_facts "
-            "WHERE is_active = TRUE AND consolidated_at IS NULL AND tenant_id = %s",
+            "WHERE tenant_id = %s AND consolidated_at IS NULL "
+            f"AND {_consolidation_input_sql(intraday=True)}",
             (tenant_id or DEFAULT_TENANT,),
         )
         row = cur.fetchone()
         return int(row[0]) if row else 0
 
 
-def _mark_facts_consolidated(fact_ids: list[int] | None = None, tenant_id: str = "") -> int:
+def _mark_facts_consolidated(
+    fact_ids: list[int] | None = None,
+    tenant_id: str = "",
+    *,
+    examined: dict[int, str] | None = None,
+) -> int:
     """Mark one tenant's facts as consolidated by setting consolidated_at = NOW().
 
     Args:
         fact_ids: Specific fact IDs to mark. If None, marks all unconsolidated.
         tenant_id: The tenant whose facts are marked.
+        examined: Passes supply exact versions for unmatched or exhausted inputs.
+            An empty pass marks nothing. An edit must stay eligible for retry.
 
     Returns:
         Number of facts marked.
@@ -593,11 +663,30 @@ def _mark_facts_consolidated(fact_ids: list[int] | None = None, tenant_id: str =
     _tenant = tenant_id or DEFAULT_TENANT
     with get_connection() as conn:
         cur = conn.cursor()
-        if fact_ids:
+        if examined is not None:
+            if fact_ids is not None:
+                raise ValueError("Supply either examined versions or explicit IDs")
+            if not examined:
+                return 0
+            # One conditional update, no locks across generation. The tenant
+            # and id identify the fact. xmin and ctid together detect another
+            # write even when it didn't change updated_at, or used this same
+            # transaction. A rewritten tuple can safely be reconsidered.
+            cur.execute(
+                """
+                UPDATE memory_facts AS f SET consolidated_at = NOW()
+                  FROM unnest(%s::bigint[], %s::text[]) AS seen(id, version)
+                 WHERE f.tenant_id = %s AND f.id = seen.id
+                   AND f.is_active AND f.consolidated_at IS NULL
+                   AND f.xmin::text || '/' || f.ctid::text = seen.version
+                """,
+                (list(examined), list(examined.values()), _tenant),
+            )
+        elif fact_ids is not None:
             cur.execute(
                 """
                 UPDATE memory_facts SET consolidated_at = NOW()
-                WHERE id = ANY(%s) AND consolidated_at IS NULL AND tenant_id = %s
+                WHERE id = ANY(%s) AND is_active AND consolidated_at IS NULL AND tenant_id = %s
                 """,
                 (fact_ids, _tenant),
             )
@@ -612,7 +701,78 @@ def _mark_facts_consolidated(fact_ids: list[int] | None = None, tenant_id: str =
         return int(cur.rowcount)
 
 
-async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "") -> dict[str, Any]:
+@dataclass
+class _ConsolidationPass:
+    """Count only durable publications. A declined write is distinct from a failed one."""
+
+    saved: int = 0
+    deferred: int = 0
+    failed: int = 0
+    failed_groups: list[ConsolidationHint] = field(default_factory=list)
+    deferred_groups: list[ConsolidationHint] = field(default_factory=list)
+    versions: dict[int, str] = field(default_factory=dict)
+
+    def record_attempt(
+        self, group: list[dict[str, Any]], attempts: list[ConsolidationHint]
+    ) -> None:
+        if len(group) >= 2 and all(f["id"] in self.versions for f in group):
+            attempts.append([[int(f["id"]), self.versions[f["id"]]] for f in group])
+
+    async def drafts(
+        self, tenant_id: str, unmatched: dict[int, str], *, intraday: bool
+    ) -> AsyncIterator[tuple[list[dict[str, Any]], str]]:
+        try:
+            groups = await find_consolidation_candidates(
+                min_group_size=2 if intraday else 3,
+                similarity_threshold=0.8,
+                unconsolidated_only=intraday,
+                tenant_id=tenant_id,
+                unmatched=unmatched,
+                versions_out=self.versions,
+            )
+        except Exception as exc:
+            self.failed += 1
+            logger.warning(
+                "Could not load consolidation candidates for %s (%s)", tenant_id, type(exc).__name__
+            )
+            return
+        for group in groups:
+            try:
+                draft = await consolidate_facts(group)
+                text = draft.get("consolidated_text") if draft else None
+            except Exception:
+                text = None
+            if not text:
+                self.failed += 1
+                self.record_attempt(group, self.failed_groups)
+                logger.warning("Could not generate a consolidation draft")
+                continue
+            yield group, text
+
+    async def publish(self, group: list[dict[str, Any]], text: str) -> None:
+        try:
+            if await store_consolidated(group, text):
+                self.saved += 1
+            else:
+                # A duplicate or a change in evidence can prevent publication.
+                self.deferred += 1
+                self.record_attempt(group, self.deferred_groups)
+        except Exception as exc:
+            self.failed += 1
+            self.record_attempt(group, self.failed_groups)
+            logger.warning("Could not store a consolidation draft (%s)", type(exc).__name__)
+
+    def counts(self) -> dict[str, int]:
+        return {
+            "consolidation_groups": self.saved,
+            "consolidation_deferred": self.deferred,
+            "consolidation_failures": self.failed,
+        }
+
+
+async def run_intraday_consolidation(
+    threshold: int = 5, *, tenant_id: str = "", previous: list[ConsolidationHint] | None = None
+) -> dict[str, Any]:
     """Run lightweight consolidation if enough unconsolidated facts exist.
 
     Called after each continuous_ingest run. Only merges similar facts —
@@ -620,6 +780,7 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
 
     Args:
         threshold: Minimum unconsolidated facts required to trigger.
+        previous: Previously failed groups to account for during normal discovery.
         tenant_id: The tenant consolidated; the merged fact is written to it.
 
     Returns:
@@ -632,41 +793,132 @@ async def run_intraday_consolidation(threshold: int = 5, *, tenant_id: str = "")
 
     logger.info("Intra-day consolidation triggered: %d unconsolidated facts", count)
 
-    consolidation_groups = 0
-    try:
-        # Use min_group_size=2 for intra-day (smaller window than nightly's 3)
-        groups = await find_consolidation_candidates(
-            min_group_size=2,
-            similarity_threshold=0.8,
-            unconsolidated_only=True,
-            tenant_id=_tenant,
-        )
-        for group in groups:
-            result = await consolidate_facts(group)
-            if (
-                result
-                and result.get("consolidated_text")
-                and await store_consolidated(group, result["consolidated_text"])
-            ):
-                consolidation_groups += 1
-    except Exception as e:
-        logger.warning("Intra-day consolidation failed: %s", e)
+    summaries = _ConsolidationPass()
+    unmatched: dict[int, str] = {}
+    async for group, text in summaries.drafts(_tenant, unmatched, intraday=True):
+        await summaries.publish(group, text)
 
-    # Mark all remaining unconsolidated facts as consolidated
-    marked = _mark_facts_consolidated(tenant_id=_tenant)
+    # Do not generate the same duplicate every half-hour. Failed groups
+    # beyond the retry budget wait for a new seed or nightly discovery.
+    for attempt in summaries.deferred_groups + summaries.failed_groups[MAX_RETRY_GROUPS:]:
+        _load_retry_group(attempt, _tenant, examined=unmatched)
+    marked = _mark_facts_consolidated(examined=unmatched, tenant_id=_tenant)
 
     logger.info(
         "Intra-day consolidation complete: %d groups merged, %d facts marked",
-        consolidation_groups,
+        summaries.saved,
         marked,
     )
 
-    return {
+    result: dict[str, Any] = {
         "skipped": False,
         "unconsolidated_count": count,
-        "consolidation_groups": consolidation_groups,
+        **summaries.counts(),
         "facts_marked_consolidated": marked,
     }
+    if summaries.failed_groups:
+        result["failed_group_hints"] = summaries.failed_groups[:MAX_RETRY_GROUPS]
+    if previous:
+        # The nightly sweep may have examined a pair without summarizing it.
+        # New, unrelated seeds do not cancel that pair's scheduled retry.
+        result["unattempted_hints"] = [
+            hint
+            for hint in previous[:MAX_RETRY_GROUPS]
+            if (members := _hint_members(hint)) and members.keys().isdisjoint(summaries.versions)
+        ]
+    return result
+
+
+def _hint_members(hint: ConsolidationHint) -> dict[int, str] | None:
+    # Discovery includes the seed in addition to its nearest neighbors.
+    if not isinstance(hint, list) or not 2 <= len(hint) <= 1 + _MAX_CONSOLIDATION_NEIGHBORS:
+        return None
+    expected: dict[int, str] = {}
+    for pair in hint:
+        if not isinstance(pair, list) or len(pair) != 2:
+            return None
+        fid, version = pair
+        if type(fid) is not int or fid <= 0 or fid in expected or not isinstance(version, str):
+            return None
+        expected[fid] = version
+    return expected
+
+
+def _load_retry_group(
+    hint: ConsolidationHint, tenant_id: str, *, examined: dict[int, str] | None = None
+) -> list[dict[str, Any]] | None:
+    """Load the eligible sources of a failed attempt if the evidence still matches."""
+    expected = _hint_members(hint)
+    if not expected:
+        return None
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            f"""
+            SELECT id, fact_text, category, entities, embedding, tenant_id, origin,
+                   scope_kind, scope_id,
+                   xmin::text || '/' || ctid::text AS sweep_version,
+                   {_RETRY_SOURCE_SQL} AS retry_version
+            FROM memory_facts
+            WHERE tenant_id = %s AND id = ANY(%s) AND {_consolidation_input_sql(intraday=True)}
+            """,
+            (tenant_id, list(expected)),
+        )
+        rows = {row["id"]: dict(row) for row in cur.fetchall()}
+        if len(rows) != len(expected) or any(
+            rows[fid].pop("retry_version") != version for fid, version in expected.items()
+        ):
+            return None
+        if _consolidation_guard_enabled() and _depth_capped_sources(conn.cursor(), list(expected)):
+            return None
+    group = [rows[fid] for fid in expected]
+    scopes = {(row["scope_kind"], row["scope_id"]) for row in group}
+    # The nightly sweep can mark a pair examined without attempting a
+    # summary. The one-use hint proves the earlier attempt. Actual
+    # publication retires the originals, so they cannot match above.
+    if len(scopes) != 1:
+        return None
+    for row in group:
+        version = row.pop("sweep_version", None)
+        if examined is not None and version is not None:
+            examined[row["id"]] = version
+    return group
+
+
+def finish_consolidation_attempts(hints: list[ConsolidationHint], *, tenant_id: str) -> None:
+    """Stop re-triggering daytime work only for a fully unchanged group.
+
+    The evidence signature verifies the whole attempt. The tuple check
+    protects writes between that verification and the conditional sweep.
+    Originals remain searchable and can match new facts or a nightly pass.
+    """
+    examined: dict[int, str] = {}
+    for hint in hints[:MAX_RETRY_GROUPS]:
+        _load_retry_group(hint, tenant_id, examined=examined)
+    if examined:
+        _mark_facts_consolidated(examined=examined, tenant_id=tenant_id)
+
+
+async def retry_failed_consolidation(
+    hints: list[ConsolidationHint], *, tenant_id: str = ""
+) -> dict[str, int]:
+    """Consume one scheduled retry of attempted groups without discovering new ones."""
+    _tenant = tenant_id or DEFAULT_TENANT
+    summaries = _ConsolidationPass()
+    for hint in hints[:MAX_RETRY_GROUPS]:
+        group = await asyncio.to_thread(_load_retry_group, hint, _tenant)
+        if group is None:
+            continue
+        try:
+            draft = await consolidate_facts(group)
+            text = draft.get("consolidated_text") if draft else None
+        except Exception:
+            text = None
+        if not text:
+            summaries.failed += 1
+            continue
+        await summaries.publish(group, text)
+    return summaries.counts()
 
 
 # ── Cross-Entity Relationship Inference ───────────────────────────────────────
@@ -1474,18 +1726,11 @@ async def _run_tenant_core_steps(
     # Phase A: Find candidates (DB only) + generate consolidated text (LLM/chat)
     # Phase B: Unload generation model, then store with embeddings
     t3 = time.monotonic()
-    consolidation_groups = 0
-    pending_consolidations: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-    try:
-        groups = await find_consolidation_candidates(
-            min_group_size=3, similarity_threshold=0.8, tenant_id=tenant_id
-        )
-        for group in groups:
-            result = await consolidate_facts(group)
-            if result and result.get("consolidated_text"):
-                pending_consolidations.append((result, group))
-    except Exception as e:
-        logger.warning("Consolidation text generation failed: %s", e)
+    summaries = _ConsolidationPass()
+    unmatched: dict[int, str] = {}
+    pending_consolidations = [
+        draft async for draft in summaries.drafts(tenant_id, unmatched, intraday=False)
+    ]
 
     # Step 4 + 6: Discover insights via LLM (also needs chat, do before model unload)
     t4 = time.monotonic()
@@ -1503,27 +1748,6 @@ async def _run_tenant_core_steps(
     # time to release the GPU before the embedding-heavy phase below.
     await _perform_generation_model_unload(pause_after_s=2.0)
 
-    # Phase B: Store consolidated facts (needs embeddings)
-    for result, group in pending_consolidations:
-        try:
-            if await store_consolidated(group, result["consolidated_text"]):
-                consolidation_groups += 1
-        except Exception as e:
-            logger.warning("Failed to store consolidated fact: %s", e)
-
-    _add_timing(step_timings, "consolidation", time.monotonic() - t3)
-    logger.info(
-        "Step 4 (consolidation) [%s]: %d groups (%.1fs)",
-        tenant_id,
-        consolidation_groups,
-        time.monotonic() - t3,
-    )
-
-    # Step 5: Sweep remaining unconsolidated facts (safety net)
-    swept = _mark_facts_consolidated(tenant_id=tenant_id)
-    if swept > 0:
-        logger.info("Nightly sweep: marked %d remaining facts as consolidated", swept)
-
     # Step 6: Store discovered insights (needs embeddings; generation model was
     # unloaded above only if memory pressure warranted it)
     insight_result: dict[str, Any] = {
@@ -1540,10 +1764,27 @@ async def _run_tenant_core_steps(
                 insight_result["deduped"] += 1
         except Exception as e:
             logger.warning("Failed to store insight: %s", e)
-    _add_timing(step_timings, "insights", time.monotonic() - t4)
+    insight_time = time.monotonic() - t4
+    _add_timing(step_timings, "insights", insight_time)
+    logger.info("Insights [%s]: %s (%.1fs)", tenant_id, insight_result, insight_time)
+
+    # Phase B: Store consolidated facts (needs embeddings)
+    for group, text in pending_consolidations:
+        await summaries.publish(group, text)
+
+    consolidation_time = time.monotonic() - t3 - insight_time
+    _add_timing(step_timings, "consolidation", consolidation_time)
     logger.info(
-        "Step 6 (insights) [%s]: %s (%.1fs)", tenant_id, insight_result, time.monotonic() - t4
+        "Step 4 (consolidation) [%s]: %d groups (%.1fs)",
+        tenant_id,
+        summaries.saved,
+        consolidation_time,
     )
+
+    # Step 5: Sweep only the examined seeds that had no group.
+    swept = _mark_facts_consolidated(examined=unmatched, tenant_id=tenant_id)
+    if swept > 0:
+        logger.info("Nightly sweep: marked %d remaining facts as consolidated", swept)
 
     # Step 7: Cross-entity relationship inference
     t5 = time.monotonic()
@@ -1579,7 +1820,7 @@ async def _run_tenant_core_steps(
         "facts_skipped_budget": facts_skipped_budget,
         "decay_updated": decay_updated,
         "facts_pruned": prune_result.get("total_pruned", 0),
-        "consolidation_groups": consolidation_groups,
+        **summaries.counts(),
         "unconsolidated_swept": swept,
         "insights": insight_result,
         "relations_inferred": len(inferred_relations),
@@ -1662,7 +1903,7 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         2. Compute and update decay scores for all active facts
         3. Prune low-quality facts (garbage collection)
         4. Find and consolidate similar fact groups
-        5. Sweep any remaining unconsolidated facts
+        5. Mark examined, unmatched facts as processed
         6. Cross-domain insight discovery (72h window)
         7. Cross-entity relationship inference
         8-13. Episodes, preferences, chat TTL, breadcrumbs, access log GC,
@@ -1711,7 +1952,8 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         "facts_skipped_budget": 0,
         "decay_updated": 0,
         "facts_pruned": 0,
-        "consolidation_groups": 0,
+        **_ConsolidationPass().counts(),
+        "core_failures": 0,
         "unconsolidated_swept": 0,
         "relations_inferred": 0,
     }
@@ -1722,8 +1964,9 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         try:
             with tenant_scope(tid):
                 stats = await _run_tenant_core_steps(tid, share, step_timings)
-        except Exception as e:  # noqa: BLE001 - one tenant must not sink the rest
-            logger.warning("Lifecycle steps 1-7 failed for tenant %s: %s", tid, e)
+        except Exception as exc:  # One failed pass must not cost later tenants their turn.
+            core["core_failures"] += 1
+            logger.warning("Lifecycle steps 1-7 failed for %s (%s)", tid, type(exc).__name__)
             continue
         finally:
             scoring_left -= step_timings.get("importance_scoring", 0.0) - scored_before
@@ -1882,6 +2125,9 @@ async def run_lifecycle_maintenance() -> dict[str, Any]:
         "decay_updated": core["decay_updated"],
         "facts_pruned": core["facts_pruned"],
         "consolidation_groups": core["consolidation_groups"],
+        "consolidation_failures": core["consolidation_failures"],
+        "consolidation_deferred": core["consolidation_deferred"],
+        "core_failures": core["core_failures"],
         "unconsolidated_swept": core["unconsolidated_swept"],
         "episodes": episode_stats,
         "preferences": preference_stats,

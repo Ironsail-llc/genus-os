@@ -643,6 +643,70 @@ class TestAutodreamTenancy:
         assert wc == everyone, "working_context was skipped after one tenant failed"
         assert prefs == everyone, "preferences were skipped after one tenant failed"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "cause", "status"),
+        [
+            ("idle", "failure", "partial"),
+            ("deep", "failure", "partial"),
+            ("deep", "core", "partial"),
+            ("idle", "raised", "partial"),
+            ("deep", "raised", "failed"),
+            ("deep", "locked", "skipped"),
+            ("idle", "changed", "completed"),
+            ("deep", "changed", "completed"),
+            ("idle", "quiet", "completed"),
+        ],
+    )
+    async def test_operator_receipts_distinguish_partial_work_from_empty_passes(
+        self, mode, cause, status, harness, caplog
+    ):
+        from robothor.engine import autodream
+
+        outcome = {
+            "consolidation_failures": int(cause == "failure"),
+            "consolidation_deferred": int(cause == "changed"),
+            "core_failures": int(cause == "core"),
+        }
+        if cause == "locked":
+            outcome = {"skipped": True, "reason": "lock_held"}
+        if cause == "quiet":
+            outcome = {"skipped": True, "threshold": 3}
+        first = RuntimeError("private exception details") if cause == "raised" else outcome
+        healthy = {"consolidation_groups": 1}
+        with (
+            patch.object(autodream, "run_lifecycle_maintenance", side_effect=[first]),
+            patch.object(autodream, "run_intraday_consolidation", side_effect=[first, healthy]),
+            patch.object(autodream, "prune_low_quality_facts", return_value={}),
+            patch.object(autodream, "discover_cross_domain_insights", return_value=[]),
+            patch("robothor.memory.working_context.refresh_working_context", return_value={}),
+            patch("robothor.memory.preferences.extract_preferences_from_facts", return_value={}),
+        ):
+            result = await autodream.run_autodream(mode=mode)
+
+        event = autodream._publish_event.call_args.args[1]
+        recorded = autodream._record_run.call_args.kwargs["error"]
+        assert result["facts_consolidated"] == int(mode == "idle")
+        assert result["status"] == event["status"] == status
+        assert result["consolidation_failures"] == int(cause == "failure")
+        assert result["consolidation_deferred"] == int(cause == "changed")
+        assert "consolidation_failures" not in event
+        assert "consolidation_deferred" not in event
+        assert bool(event["error"]) == bool(recorded) == (status != "completed")
+        if cause == "locked":
+            assert "lock" in recorded.lower()
+        if cause == "failure":
+            assert "consolidation" in recorded.lower()
+        assert "private exception details" not in str((result, event, recorded, caplog.text))
+        if cause == "raised":
+            assert "RuntimeError" in caplog.text
+            if mode == "idle":
+                assert self.TENANTS[0] in caplog.text
+            assert "RuntimeError" not in str((event, recorded))
+        for name in self.TENANTS:
+            assert name not in str((event, recorded))
+        autodream.release_lock.assert_called_once_with(result["run_id"])
+
 
 class TestAutodreamLoop:
     """Tests for the _autodream_loop integration in daemon.py."""

@@ -45,6 +45,7 @@ ACTIONS = [
     ("GET", BOOK + "/example", None),
     ("GET", BOOK + "/example/history", None),
     ("POST", BOOK, ITEM),
+    ("POST", BOOK + "/search-preview", {"query": "Hours"}),
     ("PUT", BOOK + "/example", ITEM | VERSION),
     ("DELETE", BOOK + "/example", VERSION),
     ("POST", BOOK + "/example/restore", VERSION | {"version": 1}),

@@ -20,6 +20,11 @@ NOT_OPERATOR_CONFIRMED_SQL = (
     "COALESCE(metadata->'operator_confirmed', 'null'::jsonb) = 'null'::jsonb"
 )
 
+NOT_AUTOMATIC_RETIRE_PROTECTED_SQL = (
+    NOT_OPERATOR_CONFIRMED_SQL
+    + " AND COALESCE(metadata->'personal_correction', 'null'::jsonb) = 'null'::jsonb"
+)
+
 
 def is_operator_confirmed(row: Mapping[str, Any]) -> bool:
     """Whether ``row['metadata']`` carries an ``operator_confirmed`` value.
@@ -36,3 +41,16 @@ def is_operator_confirmed(row: Mapping[str, Any]) -> bool:
     if not isinstance(metadata, Mapping):
         return False
     return metadata.get("operator_confirmed") is not None
+
+
+def is_retirement_protected(row: Mapping[str, Any]) -> bool:
+    """An automatic writer must retain either human-protected fact."""
+    if is_operator_confirmed(row):
+        return True
+    metadata: Any = row.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return False
+    return isinstance(metadata, Mapping) and metadata.get("personal_correction") is not None

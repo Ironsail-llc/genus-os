@@ -235,15 +235,10 @@ def _with_team_guidance(
             ) from None
         return results
 
-    label = (
-        "Related staff reference (check that it answers the question)"
-        if references
-        else "Current staff guidance"
-    )
     remaining = recall_context_chars()
     articles = []
     for item in items:
-        text = f"{label} — {item['title']} (v{item['version']})\n{item['body']}"
+        text = team.format_search_result(item, related=references)
         if len(text) > remaining:
             continue  # do not lose a restriction or exception by cutting an article
         articles.append(
