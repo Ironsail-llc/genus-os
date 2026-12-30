@@ -95,18 +95,16 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         # Memory tools
         {
             "name": "search_memory",
-            "description": "Search memory for facts semantically related to a query.",
+            "description": (
+                "For staff procedures use source=team_knowledge (shared team guidance, "
+                "staff-only excluded). For facts omit source. Omit limit to fill the recall budget."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "The search query"},
-                    "limit": {
-                        "type": "integer",
-                        "description": (
-                            "Maximum number of results; omit it to get as much as the "
-                            "recall context cap holds"
-                        ),
-                    },
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "source": {"type": "string", "enum": ["team_knowledge"]},
                 },
                 "required": ["query"],
             },
@@ -1049,6 +1047,11 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             return {"error": str(refused)}
 
     if name == "search_memory":
+        from robothor.engine.tools.handlers.memory import (
+            KnowledgeUnavailableError,
+            _with_team_guidance,
+            has_memory_source,
+        )
         from robothor.memory.facts import search_facts
         from robothor.memory.recall import (
             recall_limit,
@@ -1059,20 +1062,35 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
 
         # The tool's rule (recall.py): fill the recall context cap unless the
         # client names a limit.
-        results = within_context_cap(
-            await search_facts(
-                arguments.get("query", ""),
-                limit=recall_limit(arguments.get("limit")),
-                tenant_id=tenant,
+        results = []
+        if not has_memory_source(arguments.get("source")):
+            results = within_context_cap(
+                await search_facts(
+                    arguments.get("query", ""),
+                    limit=recall_limit(arguments.get("limit")),
+                    tenant_id=tenant,
+                )
             )
-        )
+        try:
+            results = await asyncio.to_thread(_with_team_guidance, tenant, arguments, results)
+        except KnowledgeUnavailableError as exc:
+            return exc.response()
         return {
             "results": [
                 {
                     "fact": row_text(r),
-                    "category": r["category"],
-                    "confidence": r["confidence"],
+                    "category": r.get("category") or r.get("kind") or "fact",
+                    "confidence": r.get("confidence", 1.0),
                     "similarity": round(r.get("similarity") or 0, 4),
+                    **(
+                        {
+                            "source": "team_knowledge",
+                            "knowledge_id": r["knowledge_id"],
+                            "version": r["version"],
+                        }
+                        if r.get("source") == "team_knowledge"
+                        else {}
+                    ),
                     **superseded_fields(r),
                 }
                 for r in results

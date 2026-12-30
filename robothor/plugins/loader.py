@@ -158,6 +158,11 @@ class PluginSet:
     remote: dict[str, dict[str, Any]] = field(default_factory=dict)
     loaded: list[Any] = field(default_factory=list)
     failures: list[PluginFailure] = field(default_factory=list)
+    #: Service entry point -> reliably declared names. None means its names
+    #: cannot be established without loading the unavailable plugin.
+    service_declarations: dict[tuple[str | None, str], frozenset[str] | None] = field(
+        default_factory=dict
+    )
 
     def _target(self, group: str) -> dict[str, Any]:
         return {
@@ -336,12 +341,23 @@ def _platform_installed(dist: Any, lock: Any) -> bool:
     return bool(row is not None and row.source is not None)
 
 
+class _Discovered(list[Any]):
+    """Entry points plus which groups could not be enumerated."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[PluginFailure] = []
+
+
 def _discover() -> list[Any]:
-    found: list[Any] = []
+    found = _Discovered()
     for group in _GROUPS:
         try:
             found.extend(metadata.entry_points(group=group))
         except Exception as e:  # a broken distribution must not stop boot
+            found.failures.append(
+                PluginFailure("<discovery>", group, f"discovery failed: {type(e).__name__}")
+            )
             logger.warning("Plugin discovery failed for %s: %s", group, e)
     return found
 
@@ -380,6 +396,8 @@ def load_plugins(
     per_group_reserved = reserved_names is None
     reserved = reserved_names or set()
     eps = _discover() if entry_points is None else entry_points
+    if isinstance(eps, _Discovered):
+        result.failures.extend(eps.failures)
 
     # The operator's record, read ONCE per load rather than per entry point:
     # a distribution publishing into five groups must not cost five reads of
@@ -423,6 +441,39 @@ def load_plugins(
         # distribution is a fact, an empty string is a string.
         distribution = _dist_name(getattr(ep, "dist", None))
 
+        # A disabled service must remain unimported, but its packaged manifest
+        # can still say whether it could own a core fallback name. An absent or
+        # empty declaration is unknown, never evidence that the name is free.
+        service_manifest = None
+        if group == "genus.services":
+            from robothor.plugins.manifest import manifest_mode, read_manifest
+
+            try:
+                dist = getattr(ep, "dist", None)
+                service_manifest = read_manifest(dist)
+                row = lock.rows.get(distribution) if lock.usable and distribution else None
+                drifted = bool(
+                    row is not None and row.manifest_sha256 != _lockfile.manifest_digest(dist)
+                )
+                pinned = bool(row is not None and row.source is not None and not drifted)
+                reliable = not drifted and (manifest_mode() == "enforce" or pinned)
+            except Exception as exc:  # noqa: BLE001 - unreadable metadata stays unknown
+                logger.warning("Service manifest unreadable (%s)", type(exc).__name__)
+                reliable = False
+            declared_services = (
+                service_manifest.declares("services")
+                if reliable
+                and service_manifest is not None
+                and "services" in service_manifest.declared
+                else set()
+            )
+            key = (distribution, name)
+            names = frozenset(declared_services) if declared_services else None
+            if key in result.service_declarations:
+                previous = result.service_declarations[key]
+                names = previous | names if previous is not None and names is not None else None
+            result.service_declarations[key] = names
+
         # THE LOCKFILE IS CONSULTED BEFORE `ep.load()`, for the reason the
         # manifest gate below gives: after the import, "refused" means the code
         # has already run. A distribution with no row is unconstrained -- the
@@ -454,7 +505,11 @@ def load_plugins(
         from robothor.plugins.manifest import MANIFEST_NAME, manifest_mode, read_manifest
 
         _mode = manifest_mode()
-        manifest = read_manifest(getattr(ep, "dist", None))
+        manifest = (
+            service_manifest
+            if group == "genus.services"
+            else read_manifest(getattr(ep, "dist", None))
+        )
         if manifest is None and _mode != "off":
             if _mode == "enforce":
                 result.failures.append(

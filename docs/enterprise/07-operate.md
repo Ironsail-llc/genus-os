@@ -54,6 +54,28 @@ controls; a temporary load failure remains a retryable error. External
 articles are read-only links to their source settings page. The Bridge checks
 the role and acting tenant on every request; the sidebar alone is not the gate.
 
+Genus provides a built-in collection when a plugin does not own it. Leave
+**Staff only** off to share a document with agents. Staff-only and removed
+documents stay out of agent searches. Use a distinctive title and put the
+rule and its exceptions together. Keep the document short enough to fit in
+the agent's recall budget. An article that cannot fit in full is skipped.
+
+Try the exact title and then a question in your own words. An agent that
+searches remembered facts may see one direct match. When it looks for team
+documents by topic, it can see up to three related references. A reference
+may cover a similar topic without answering the question. Check the wording
+and version. Saving an article does not force an agent to search for it.
+
+If the embedding service is busy, the save can succeed with only keyword
+and title search. The engine periodically retries missing vectors for
+current shared articles in its configured workspace. Restoring an earlier
+version makes that text searchable again. A separately stored fact or
+quotation stays in its own place until you correct it there.
+
+Use [standing instructions](04-agents.md#standing-instructions) for words that
+belong in one agent's prompt. Use [skills in the agent panel](04-agents.md#skills-in-the-agent-panel)
+for an editable instance skill with history and restore.
+
 ## The Observe pages
 
 Four screens over the Bridge, behind the operator gate. The browser's

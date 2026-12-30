@@ -2466,6 +2466,27 @@ async def _check_autodream_staleness(config: EngineConfig) -> None:
         logger.warning("Watchdog: autoDream staleness check failed: %s", e)
 
 
+async def _backfill_embeddings(tenant_id: str) -> None:
+    """Repair missed chat and Knowledge vectors independently."""
+    try:
+        from robothor.engine.chat_store import backfill_chat_embeddings
+
+        embedded = await backfill_chat_embeddings()
+        if embedded:
+            logger.info("Watchdog: backfilled embeddings for %d chat messages", embedded)
+    except Exception as exc:  # noqa: BLE001 - the document pass can still run
+        logger.warning("Watchdog: chat embedding backfill failed (%s)", type(exc).__name__)
+
+    try:
+        from robothor.knowledge.team_index import repair_missing_team_vectors
+
+        repaired = await repair_missing_team_vectors(tenant_id)
+        if repaired:
+            logger.info("Watchdog: repaired vectors for %d shared Knowledge articles", repaired)
+    except Exception as exc:  # noqa: BLE001 - the next pass can retry
+        logger.warning("Watchdog: Knowledge vector repair failed (%s)", type(exc).__name__)
+
+
 async def _watchdog(
     config: EngineConfig,
     scheduler: CronScheduler,
@@ -2629,18 +2650,9 @@ async def _watchdog(
             except Exception as e:  # noqa: BLE001 - daily job; logged, the next day retries
                 logger.warning("Watchdog: retention cleanup failed: %s", e)
 
-        # Chat-message embedding backfill (every 60 ticks = 30 min).
-        # Sweeps rows the fire-and-forget embed task missed (process restart)
-        # and everything the sync scheduler save path never embeds at all.
+        # Every 60 ticks (30 minutes), retry missed embeddings.
         if tick_count % 60 == 0:
-            try:
-                from robothor.engine.chat_store import backfill_chat_embeddings
-
-                embedded = await backfill_chat_embeddings()
-                if embedded:
-                    logger.info("Watchdog: backfilled embeddings for %d chat messages", embedded)
-            except Exception as e:  # noqa: BLE001 - daily job; logged, the next day retries
-                logger.warning("Watchdog: chat embedding backfill failed: %s", e)
+            await _backfill_embeddings(config.tenant_id)
 
         # autoDream staleness check (every 20 ticks = 10 min)
         if tick_count % 20 == 0 and tick_count > 20:

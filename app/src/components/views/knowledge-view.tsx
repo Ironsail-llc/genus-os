@@ -116,6 +116,7 @@ export function KnowledgeView({
   const [uncertain, setUncertain] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [replacing, setReplacing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -124,6 +125,7 @@ export function KnowledgeView({
   // An earlier read can finish after the operator has switched documents or
   // started a new draft. Its history must never offer a restore on another one.
   const editorRequest = useRef(0);
+  const draftRevision = useRef(0);
   const dirty = creating ? Boolean(title || body || reason || staffOnly) : selected ?
     title !== selected.title || body !== selected.body || staffOnly !== selected.staff_only || Boolean(reason) : false;
 
@@ -193,6 +195,7 @@ export function KnowledgeView({
   async function openItem(row: KnowledgeSummary) {
     if (row.kind !== "taught") return;
     const request = ++editorRequest.current;
+    const openedDraft = draftRevision.current;
     setError("");
     setNotice("");
     try {
@@ -201,6 +204,10 @@ export function KnowledgeView({
       const item = ((await res.json()) as { item?: unknown }).item;
       if (request !== editorRequest.current) return;
       if (!fullItem(item) || item.id !== row.id) throw new Error("The document did not load completely. Try again.");
+      if (draftRevision.current !== openedDraft) {
+        setPendingOpen(row);
+        return;
+      }
       setSelected(item);
       setTitle(item.title);
       setBody(item.body);
@@ -236,8 +243,11 @@ export function KnowledgeView({
 
   async function mutate(method: "POST" | "PUT" | "DELETE", url: string, payload: object) {
     editorRequest.current++;
+    const submittedDraft = draftRevision.current;
+    const replacingDocument = method === "DELETE" || url.endsWith("/restore");
     setPendingRestore(null);
     setBusy(true);
+    setReplacing(replacingDocument);
     setError("");
     setNotice("");
     try {
@@ -288,11 +298,16 @@ export function KnowledgeView({
       setHistory(null);
       setConflict(null);
       setUncertain(false);
-      setTitle(item.title);
-      setBody(item.body);
-      setStaffOnly(item.staff_only ?? false);
-      setReason("");
-      setNotice(method === "DELETE" ? "Document removed." : "Document saved.");
+      const newerDraft = !replacingDocument && draftRevision.current !== submittedDraft;
+      if (!newerDraft) {
+        setTitle(item.title);
+        setBody(item.body);
+        setStaffOnly(item.staff_only ?? false);
+        setReason("");
+        setPendingOpen(null);
+      }
+      setNotice(method === "DELETE" ? "Document removed." :
+        newerDraft ? "Document saved. Newer draft kept." : "Document saved.");
       setRevision((value) => value + 1);
     } catch {
       // No response leaves the write outcome unknown; another send could create a duplicate.
@@ -300,6 +315,7 @@ export function KnowledgeView({
       setError("The change may have saved, but the service did not confirm it. Keep your draft and reload before another write.");
     } finally {
       setBusy(false);
+      setReplacing(false);
     }
   }
 
@@ -339,11 +355,17 @@ export function KnowledgeView({
   async function reloadCurrent() {
     if (!selected) return;
     const request = ++editorRequest.current;
+    const openedDraft = draftRevision.current;
     try {
       const res = await fetch(`${BASE}/${encodeURIComponent(selected.id)}`, { cache: "no-store" });
       const item = res.ok ? ((await res.json()) as { item?: unknown }).item : null;
       if (request !== editorRequest.current) return;
       if (!fullItem(item) || item.id !== selected.id) throw new Error("Current document unavailable.");
+      if (draftRevision.current !== openedDraft) {
+        setError("Your draft changed while loading. Keep editing or load again to discard it.");
+        return;
+      }
+      setPendingOpen(null);
       setSelected(item);
       setTitle(item.title);
       setBody(item.body);
@@ -424,7 +446,7 @@ export function KnowledgeView({
         <p>You have an unsaved draft. Opening another document will discard it.</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => setPendingOpen(null)}>Keep editing</Button>
-          <Button size="sm" variant="outline" onClick={discardAndOpen}>Discard draft and open</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={discardAndOpen}>Discard draft and open</Button>
         </div>
       </div>}
       {pendingRestore !== null && selected && <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm">
@@ -481,20 +503,20 @@ export function KnowledgeView({
             <h2 className="text-base font-semibold">{creating ? "New document" : needsReview ? "Review document" : selected?.removed ? "Removed document" : "Edit document"}</h2>
             {selected && <p className="text-xs text-muted-foreground">Version {selected.version} · {author(selected)} · {labelDate(selected.updated_at)} · {labelSource(selected)}</p>}
             <label className="block text-sm" htmlFor="knowledge-title">Title</label>
-            <Input id="knowledge-title" maxLength={TITLE_MAX} value={title} onChange={(event) => setTitle(event.target.value)} disabled={selected?.removed || needsReview} />
+            <Input id="knowledge-title" maxLength={TITLE_MAX} value={title} onChange={(event) => { draftRevision.current++; setTitle(event.target.value); }} disabled={selected?.removed || needsReview || replacing} />
             <label className="block text-sm" htmlFor="knowledge-body">Body</label>
-            <textarea id="knowledge-body" maxLength={BODY_MAX} value={body} onChange={(event) => setBody(event.target.value)}
-              disabled={selected?.removed || needsReview} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm" />
+            <textarea id="knowledge-body" maxLength={BODY_MAX} value={body} onChange={(event) => { draftRevision.current++; setBody(event.target.value); }}
+              disabled={selected?.removed || needsReview || replacing} className="min-h-40 w-full rounded-md border border-input bg-card p-2 text-sm" />
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" aria-describedby="knowledge-audience" checked={staffOnly} onChange={(event) => setStaffOnly(event.target.checked)} disabled={selected?.removed || needsReview} />
+              <input type="checkbox" aria-describedby="knowledge-audience" checked={staffOnly} onChange={(event) => { draftRevision.current++; setStaffOnly(event.target.checked); }} disabled={selected?.removed || needsReview || replacing} />
               Staff only
             </label>
             <p id="knowledge-audience" className="text-xs text-muted-foreground">
-              Marks this document as internal guidance. Agents can still retrieve it in search.
+              On the built-in service, staff-only documents stay out of general agent memory search. Leave it off for shared guidance.
             </p>
             {!selected?.removed && <>
               <label className="block text-sm" htmlFor="knowledge-reason">Reason</label>
-              <Input id="knowledge-reason" disabled={needsReview} maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <Input id="knowledge-reason" disabled={needsReview || replacing} maxLength={REASON_MAX} value={reason} onChange={(event) => { draftRevision.current++; setReason(event.target.value); }} />
               <Button size="sm" disabled={!canSave} onClick={() => void mutate(
                 creating ? "POST" : "PUT", documentUrl,
                 { title: title.trim(), body: body.trim(), staff_only: staffOnly, reason: reason.trim(),
@@ -507,7 +529,7 @@ export function KnowledgeView({
             </div>}
             {removing && selected && <div className="space-y-2 rounded-md border border-border p-3">
               <label className="block text-sm" htmlFor="knowledge-removal-reason">Removal reason</label>
-              <Input id="knowledge-removal-reason" maxLength={REASON_MAX} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <Input id="knowledge-removal-reason" maxLength={REASON_MAX} value={reason} onChange={(event) => { draftRevision.current++; setReason(event.target.value); }} disabled={replacing} />
               <Button size="sm" disabled={!reason.trim() || writeBlocked} onClick={() => void mutate("DELETE", documentUrl,
                 { reason: reason.trim(), expected_version: selected.version })}>Confirm remove</Button>
               <Button size="sm" variant="outline" onClick={() => setRemoving(false)}>Cancel</Button>

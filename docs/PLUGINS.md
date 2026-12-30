@@ -818,10 +818,16 @@ reaching for `memory` has shown what it is willing to do.
 
 ### Team knowledge
 
-An installed service named `team_knowledge_v1` can expose the team's
-documents to owners and admins in the agent's tenant. It is a synchronous
-callable. The engine calls it off the event loop, using the verified
-`tenant_id`, the human `actor`, one `action` and a `params` dictionary.
+The built-in `team_knowledge_v1` service operates when no installed provider
+owns the collection. An installed provider takes priority. If a service fails
+or is disabled, the engine checks its declared service names. It withholds the
+built-in collection and logs a warning if the service could own it or its
+declarations cannot be established. An unrelated service with reliable
+declarations does not block the editor.
+
+The service exposes documents to owners and admins in the agent's tenant. It
+is a synchronous callable. The engine calls it off the event loop, using the
+verified `tenant_id`, the human `actor`, one `action` and a `params` dictionary.
 A provider must reject a tenant it does not serve. Give the service the
 same backing store and version history as any existing teaching tool.
 
@@ -868,6 +874,14 @@ pointing to their own editor. Do not mirror personal conversation history
 or allow local writes to an external source. A conflicting version returns
 409. A refusal returns 403. A failed or incomplete receipt is never retried
 by the bridge. Check the current version before attempting another save.
+
+With the built-in service, `search_memory` and deep reason memory searches can
+return one matching current shared document with its full body and version.
+The agent must run a search. The built-in search excludes removed and
+`staff_only` documents from general recall. Removing a document withdraws
+that source on the next search, and restoring a version makes its saved text
+available again. Independently stored facts and copied text remain in their
+own stores. Installed providers define their own recall behavior.
 
 ## Reloading without a restart
 

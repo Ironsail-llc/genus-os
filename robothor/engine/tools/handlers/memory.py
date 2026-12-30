@@ -172,6 +172,99 @@ def _schedule_access_recording(results: list[dict[str, Any]], tenant_id: str) ->
         logger.warning("search_memory: could not schedule fact access recording: %s", exc)
 
 
+class KnowledgeUnavailableError(RuntimeError):
+    """An explicit document search could not consult the collection."""
+
+    def response(self) -> dict[str, Any]:
+        return {"error": str(self), "results": []}
+
+
+def has_memory_source(value: Any) -> bool:
+    """An omitted or blank source searches ordinary memory. Validate all other values."""
+    return value is not None and not (isinstance(value, str) and not value.strip())
+
+
+def _with_team_guidance(
+    tenant_id: str,
+    args: dict[str, Any],
+    results: list[dict[str, Any]],
+    *,
+    deep: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep ordinary recall precise. An explicit document search returns references only."""
+    from robothor.engine import services
+    from robothor.knowledge import team
+    from robothor.memory.recall import pack_rows, recall_context_chars
+
+    query = args.get("query")
+    source = args.get("source")
+    if has_memory_source(source) and source != "team_knowledge":
+        raise KnowledgeUnavailableError(
+            "Unknown source. Use team_knowledge for shared documents or omit source for facts."
+        )
+    references = source == "team_knowledge"
+    if references:
+        results = []
+    if not tenant_id or not isinstance(query, str) or not query.strip():
+        return results
+    limit = _recall_limit(args)
+    try:
+        provider = services.get_service("team_knowledge_v1")
+        if provider is not team.team_knowledge:
+            if not references:
+                return results
+            if provider is not None:
+                raise KnowledgeUnavailableError(
+                    "A plugin manages team knowledge. Use that plugin's document search "
+                    "if available."
+                )
+            raise KnowledgeUnavailableError("Team knowledge is unavailable. Try again later.")
+        items = team.search_team_knowledge(
+            tenant_id=tenant_id,
+            query=query,
+            limit=min(limit, 3) if references else 1,
+            purpose="references" if references else "guidance",
+        )
+    except KnowledgeUnavailableError:
+        raise
+    except Exception as exc:
+        logger.warning("Team knowledge lookup unavailable (%s)", type(exc).__name__)
+        if references:
+            raise KnowledgeUnavailableError(
+                "Team knowledge is unavailable. Try again later."
+            ) from None
+        return results
+
+    label = (
+        "Related staff reference (check that it answers the question)"
+        if references
+        else "Current staff guidance"
+    )
+    remaining = recall_context_chars()
+    articles = []
+    for item in items:
+        text = f"{label} — {item['title']} (v{item['version']})\n{item['body']}"
+        if len(text) > remaining:
+            continue  # do not lose a restriction or exception by cutting an article
+        articles.append(
+            {
+                "source": "team_knowledge",
+                "kind": "team_knowledge",
+                "knowledge_id": item["id"],
+                "version": item["version"],
+                "fact_text": text,
+                "confidence": 0,
+            }
+        )
+        remaining -= len(text)
+    if not articles:
+        return results
+    # Deep reasoning already has its own fact budget. Never clip that input
+    # merely because an article matched as well.
+    facts = results if deep else pack_rows(results, remaining)
+    return [*articles, *facts][:limit]
+
+
 @_handler("search_memory")
 async def _search_memory(
     args: dict[str, Any], ctx: ToolContext, *, record_access: bool = True
@@ -189,6 +282,13 @@ async def _search_memory(
     through the primary memory read tool. Hoisting it makes the shape of the
     code enforce the invariant rather than a reviewer's memory.
     """
+    if has_memory_source(args.get("source")):
+        try:
+            articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
+        except KnowledgeUnavailableError as exc:
+            return exc.response()
+        return _format_results(articles, "team_knowledge")
+
     from robothor.engine.feature_flags import data_scoping_mode, is_rip_enabled
     from robothor.identity.scope import (
         log_would_drop,
@@ -238,6 +338,9 @@ async def _search_memory(
             table="memory_facts",
         )
 
+    # Count only what the model receives after the staff article takes its place.
+    results = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, results)
+
     # Log fact access for outcome attribution (best-effort).
     run_id = getattr(ctx, "run_id", None)
     if run_id:
@@ -263,7 +366,19 @@ async def _search_memory(
     _merged = await merge_plugin_memory(
         str(args.get("query") or ""), _facts, limit=int(args.get("limit") or 10)
     )
+    has_team_guidance = any(r.get("source") == "team_knowledge" for r in results)
+    remaining_chars: int | None = None
+    max_rows: int | None = None
+    if has_team_guidance:
+        from robothor.memory.recall import recall_context_chars
+
+        remaining_chars = max(0, recall_context_chars() - sum(len(text) for text in _facts))
+        max_rows = _recall_limit(args)
     for extra in _merged[len(_facts) :]:
+        if max_rows is not None and len(formatted["results"]) >= max_rows:
+            break
+        if remaining_chars is not None and len(extra) > remaining_chars:
+            continue  # keep instructions whole; a smaller later provider row may fit
         formatted["results"].append(
             {
                 "id": None,
@@ -275,6 +390,8 @@ async def _search_memory(
                 "score": 0,
             }
         )
+        if remaining_chars is not None:
+            remaining_chars -= len(extra)
     return formatted
 
 
@@ -393,6 +510,11 @@ def _format_results(rows: list[dict[str, Any]], query_class: str) -> dict[str, A
 def _format_row(r: dict[str, Any]) -> dict[str, Any]:
     return {
         **superseded_fields(r),
+        **(
+            {"knowledge_id": r["knowledge_id"], "version": r["version"]}
+            if r.get("source") == "team_knowledge"
+            else {}
+        ),
         "id": r.get("id"),
         "fact": row_text(r),
         "category": r.get("category", "")

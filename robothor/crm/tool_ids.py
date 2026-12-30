@@ -128,6 +128,8 @@ INT_ID_ARGS: frozenset[str] = frozenset({"conversationId"})
 #: * ``notification_id`` — the outbound event-bus payload key emitted by
 #:   ``send_notification`` after the DAL returns a newly created notification
 #:   id, not a tool input argument (the tool input is ``notificationId``).
+#: * ``knowledge_id`` — the outbound ``search_memory`` result key for a
+#:   selected shared article, not a CRM tool input argument.
 #: * ``externalId`` — a ticket's or message's id in an OUTSIDE system
 #:   (``create_conversation``, ``create_message``), stored as text; any
 #:   shape the other system uses is valid.
@@ -142,6 +144,7 @@ NOT_AN_ID: frozenset[str] = frozenset(
         "company_id",
         "tenant_id",
         "notification_id",
+        "knowledge_id",
     }
 )
 
