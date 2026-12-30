@@ -74,6 +74,7 @@ def test_the_opt_in_list_cannot_drift_from_the_sales_package():
         JIRA_WRITE_TOOLS,
         PR_REVIEW_TOOLS,
         ROOM_TOOLS,
+        VIEW_TOOLS,
         WORKFLOW_WRITE_TOOLS,
     )
     from robothor.sales.tool_schemas import SALES_SCHEMAS
@@ -88,6 +89,7 @@ def test_the_opt_in_list_cannot_drift_from_the_sales_package():
         | JIRA_WRITE_TOOLS
         | PR_REVIEW_TOOLS
         | ROOM_TOOLS
+        | VIEW_TOOLS
         | WORKFLOW_WRITE_TOOLS
     )
 
