@@ -1,3 +1,9 @@
+## [1.161.5](https://github.com/Ironsail-llc/genus-os/compare/v1.161.4...v1.161.5) (2026-12-30)
+
+### Bug Fixes
+
+* **core:** preserve memory sources and staff edits (GEN-1469) ([7365bf3](https://github.com/Ironsail-llc/genus-os/commit/7365bf3be32c94922caa742b2cd060f94d604ca7))
+
 ## [1.161.4](https://github.com/Ironsail-llc/genus-os/compare/v1.161.3...v1.161.4) (2026-12-30)
 
 ### Bug Fixes
