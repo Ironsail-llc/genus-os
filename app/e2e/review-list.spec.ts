@@ -161,26 +161,24 @@ async function setupReviewMocks(page: Page) {
       expires: "2099-01-01T00:00:00.000Z",
     }),
   );
-  await page.route("**/api/bridge/api/approvals", (route) => {
+  await page.route("**/api/bridge/api/decisions?*", (route) => {
     const remaining = item1.needsDecision ? 2 : 1;
+    const link = `/?v=work&room=${ROOM}`;
     return json(route, {
-      count: 1,
-      pending: [
+      decisions: [
         {
-          kind: "review_summary",
-          id: ROOM,
-          run_id: "",
-          agent_id: "",
-          question: `Candidates to review: ${remaining} ${remaining === 1 ? "item needs" : "items need"} a decision`,
-          detail: `/?v=chat&room=${ROOM}`,
-          options: [],
-          expires_at: null,
-          created_at: "2026-12-30T10:00:00Z",
-          room_id: ROOM,
-          pending_count: remaining,
-          link: `/?v=chat&room=${ROOM}`,
+          kind: "review_summary", id: ROOM, ref: { type: "workspace", id: ROOM }, link, actions: ["open"], state: "open",
+          title: `Candidates to review: ${remaining} ${remaining === 1 ? "item needs" : "items need"} a decision`,
+          owner: { role: "admin" }, backup: { role: "owner" }, dueAt: null, expiresAt: null,
+          groupKey: "review_summary", groupLabel: "Review lists", groupable: false,
+          createdAt: "2026-12-30T10:00:00Z", reason: null, rev: 0,
+          item: { kind: "review_summary", id: ROOM, room_id: ROOM, pending_count: remaining, link },
         },
       ],
+      total: 1,
+      groups: [{ key: "review_summary", label: "Review lists", count: 1, groupable: false }],
+      counts: { open: 1, mine: 0, unassigned: 0, overdue: 0, expired: 0, practice: 0 },
+      scope: "own",
     });
   });
 
@@ -252,7 +250,7 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
   test("opens 3-pane workspace, accepts suggested fields, decides with rev lock, and shows Inbox rollup", async ({ page }) => {
     const { decidePayloads } = await setupReviewMocks(page);
 
-    await page.goto(`/?v=chat&room=${ROOM}`, { waitUntil: "networkidle" });
+    await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
 
     const workspace = page.locator('[data-testid="review-workspace"]');
     await expect(workspace).toBeVisible({ timeout: 15000 });
@@ -277,10 +275,11 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
       fields: { fit_rating: 80, trust_rating: 95 },
     });
 
-    // Navigate to Inbox and confirm 1-line rollup card links back to the workspace
+    // Navigate to Inbox and confirm the one line leads back to the workspace
     await page.goto("/?v=inbox", { waitUntil: "networkidle" });
     await expect(page.getByText(/Candidates to review: 1 item needs a decision/i)).toBeVisible({ timeout: 15000 });
-    await page.getByTestId(`inbox-review-open-${ROOM}`).click();
+    await expect(page.getByTestId("badge-inbox")).toHaveText("1");
+    await page.getByTestId(`decision-row-${ROOM}`).click();
     await expect(page).toHaveURL(new RegExp(`room=${ROOM}`));
     await expect(page.locator('[data-testid="review-workspace"]')).toBeVisible({ timeout: 15000 });
   });
@@ -288,7 +287,7 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
   test("bulk selects items, opens side-by-side compare, runs bulk hold, and toggles board view", async ({ page }) => {
     const { bulkPayloads } = await setupReviewMocks(page);
 
-    await page.goto(`/?v=chat&room=${ROOM}`, { waitUntil: "networkidle" });
+    await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
     const workspace = page.locator('[data-testid="review-workspace"]');
     await expect(workspace).toBeVisible({ timeout: 15000 });
 

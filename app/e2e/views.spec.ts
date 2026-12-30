@@ -110,7 +110,7 @@ test("a view beside the chat is worked in and changed in place", async ({ page }
   const sent = await setup(page);
   await page.goto("/");
   await say(page, "show my tasks");
-  const canvas = page.getByTestId("canvas-rail");
+  const canvas = page.getByTestId("canvas-panel");
   await expect(canvas.getByTestId("view-pane")).toBeVisible({ timeout: 20_000 });
 
   // The chat leaves the canvas too little for both, so details cover the list.
@@ -149,7 +149,7 @@ test("details stand beside the list when there is room", async ({ page }) => {
   await setup(page);
   await page.goto("/");
   await say(page, "show my tasks");
-  const canvas = page.getByTestId("canvas-rail");
+  const canvas = page.getByTestId("canvas-panel");
   await canvas.getByRole("button", { name: "Draft the quarterly summary 1", exact: true }).click({ timeout: 20_000 });
   await expect(canvas.getByTestId("record-panel")).toHaveAttribute("data-covering", "false");
   const list = await canvas.getByTestId("view-blocks").boundingBox();
@@ -157,14 +157,16 @@ test("details stand beside the list when there is room", async ({ page }) => {
   await page.screenshot({ path: test.info().outputPath("beside.png") });
 });
 
-test("on a phone the reply opens the view over the chat", async ({ page }) => {
+test("on a phone the view takes the screen, and Chat goes back", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await setup(page);
   await page.goto("/");
   await say(page, "show my tasks");
-  await page.getByTestId("shown-view").click({ timeout: 20_000 });
   const pane = page.getByTestId("view-pane");
-  await expect(pane.getByRole("button", { name: "Call the supplier 2", exact: true })).toBeVisible();
+  await expect(pane.getByRole("button", { name: "Call the supplier 2", exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("chat-face-chat").click();
+  await page.getByTestId("shown-view").click();
+  await expect(pane).toBeVisible();
   await page.screenshot({ path: test.info().outputPath("phone-list.png") });
   expect(await noSideScroll(page)).toBe(true);
   await pane.getByRole("button", { name: "Call the supplier 2", exact: true }).click();

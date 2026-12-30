@@ -88,7 +88,7 @@ function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: bo
   const [face, setFace] = useState<"chat" | "canvas">("chat");
   // What it shows: Today, or what the conversation drew.
   const [drawing, setDrawing] = useState(false);
-  // A narrow screen never leaves the chat by itself: the switch says something is there.
+  // On a narrow screen a page drawn unasked does not take the screen: the switch says it is there.
   const [news, setNews] = useState(false);
 
   // A visual the agent asks for mid-chat — a [RENDER:…] component or
@@ -107,7 +107,7 @@ function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: bo
   if (viewPushed || agentAsked) {
     setDrawing(true);
     if (inChat && sideBySide) setChosen(true);
-    if (!sideBySide) setNews(true);
+    if (!sideBySide && face === "chat") setNews(true);
   } else if (lastViewClosed) {
     setDrawing(false);
   }
@@ -120,7 +120,7 @@ function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: bo
   return {
     open,
     show,
-    /** Bring what was drawn to the front, because the person asked for it. */
+    /** Bring a view to the front: one just drawn for the person, or one they chose. */
     reveal: () => {
       setDrawing(true);
       if (sideBySide) setChosen(true);

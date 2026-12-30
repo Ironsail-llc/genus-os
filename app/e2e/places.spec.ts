@@ -73,7 +73,7 @@ async function signIn(page: Page, role: string) {
 
 const offered = (page: Page) => page.getByTestId("sidebar").locator('[data-testid^="nav-"]').allTextContents();
 const tabs = (page: Page, place: string) =>
-  page.getByTestId(`place-${place}`).locator('nav [data-testid^="tab-"]').allTextContents();
+  page.getByRole("navigation", { name: place, exact: true }).locator('[data-testid^="tab-"]').allTextContents();
 const plain = (labels: string[]) => labels.map((label) => label.replace(/\d+$/, ""));
 const title = (page: Page) => page.getByTestId("header-title").filter({ visible: true });
 
@@ -87,9 +87,14 @@ test.describe("places by role", () => {
 
       await page.getByTestId("nav-admin").click();
       await expect(page.getByTestId("tab-settings")).toBeVisible();
-      expect(await tabs(page, "admin")).toEqual([
+      expect(await tabs(page, "Admin")).toEqual([
         "Runs", "Fleet", "Memory", "Audit", "Logs", "Health", "Settings",
       ]);
+      await page.getByTestId("nav-records").click();
+      await expect(page.getByTestId("tab-knowledge")).toBeVisible();
+      await page.getByTestId("nav-work").click();
+      await expect(page.getByTestId("tab-views")).toBeVisible();
+      expect(plain(await tabs(page, "Work"))).toEqual(["Workspaces", "Tasks", "Goals", "Sales", "Saved views"]);
     });
   }
 
@@ -98,11 +103,11 @@ test.describe("places by role", () => {
       await signIn(page, role);
       await page.goto("/", { waitUntil: "networkidle" });
       await expect(page.getByTestId("nav-admin")).toHaveText("Status");
-      expect(plain(await offered(page))).not.toContain("Records");
+      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Status"]);
 
       await page.getByTestId("nav-admin").click();
       await expect(page.getByTestId("tab-health")).toBeVisible();
-      expect(await tabs(page, "admin")).toEqual(["Runs", "Fleet", "Health"]);
+      expect(await tabs(page, "Status")).toEqual(["Runs", "Fleet", "Health"]);
 
       await page.keyboard.press("ControlOrMeta+k");
       await page.getByTestId("command-input").fill("settings");
@@ -118,10 +123,25 @@ test.describe("places by role", () => {
     await expect(page.getByTestId("tab-settings")).toHaveCount(0);
   });
 
-  test("a member following a link to a place with nothing for them is told so", async ({ page }) => {
+  test("a member following a link to an owner's screen is told so", async ({ page }) => {
     await signIn(page, "member");
-    await page.goto("/?v=records", { waitUntil: "networkidle" });
-    await expect(page.getByTestId("place-no-access")).toBeVisible();
+    await page.goto("/?v=goals", { waitUntil: "networkidle" });
+    await expect(page.getByTestId("work-no-access")).toContainText("You don't have access to this");
+    await page.getByTestId("nav-records").click();
+    await expect(page.getByTestId("tab-people")).toHaveAttribute("aria-current", "page");
+    expect(await tabs(page, "Records")).toEqual(["People", "Companies"]);
+  });
+
+  test("each place draws one tab bar and one title", async ({ page }) => {
+    await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    for (const [place, name] of [["work", "Work"], ["records", "Records"], ["agents", "Agents"], ["admin", "Admin"]]) {
+      await page.getByTestId(`nav-${place}`).click();
+      await expect(page.locator('[data-testid^="tab-"][aria-current="page"]').filter({ visible: true })).toHaveCount(1, { timeout: 15000 });
+      await expect(title(page)).toHaveText(name);
+      // A screen keeps its heading for a screen reader; only the header draws one.
+      await expect(page.locator('[data-testid="page-header"] h2:not(.sr-only)').filter({ visible: true })).toHaveCount(0);
+    }
   });
 });
 

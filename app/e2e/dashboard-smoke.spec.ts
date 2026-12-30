@@ -169,7 +169,7 @@ test.describe("Chat dock", () => {
 
     // The choice survives a reload, server render and hydration included.
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="tasks-view"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-testid="work-tasks"]')).toBeVisible({ timeout: 10000 });
     await expect(chatContainer).toHaveAttribute("style", /width:\s*0px/);
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
