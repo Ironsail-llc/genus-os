@@ -38,6 +38,8 @@ interface TaskBoardProps {
   onAnswer?: (taskId: string, answer: string, advanceTo?: Task["status"]) => void | Promise<boolean>;
   /** Extra controls at the foot of each card (the Tasks view's "Open as workspace"). */
   renderActions?: (task: Task) => ReactNode;
+  /** One task on its own, in full: no columns, and its text is not cut short. */
+  single?: boolean;
 }
 
 const statusColumns = ["TODO", "IN_PROGRESS", "REVIEW", "DONE"] as const;
@@ -79,7 +81,7 @@ function hasBadges(task: Task): boolean {
   );
 }
 
-export function TaskBoard({ tasks, onApprove, onReject, onResolve, onAnswer, renderActions }: TaskBoardProps) {
+export function TaskBoard({ tasks, onApprove, onReject, onResolve, onAnswer, renderActions, single = false }: TaskBoardProps) {
   const [actionPending, setActionPending] = useState<string | null>(null);
   const [resolvingTaskId, setResolvingTaskId] = useState<string | null>(null);
   const [resolutionText, setResolutionText] = useState("");
@@ -185,15 +187,21 @@ export function TaskBoard({ tasks, onApprove, onReject, onResolve, onAnswer, ren
     // four when four 15rem columns fit, else two, else one. Never three, which
     // would leave Done alone on a second row.
     <div className="@container">
-      <div className="grid grid-cols-1 @[31rem]:grid-cols-2 @[63rem]:grid-cols-4 gap-4" data-testid="task-board">
+      <div
+        className={single ? "" : "grid grid-cols-1 @[31rem]:grid-cols-2 @[63rem]:grid-cols-4 gap-4"}
+        data-testid={single ? "task-single" : "task-board"}
+      >
         {statusColumns.map((status) => {
           const columnTasks = tasks.filter((t) => t.status === status);
+          if (single && columnTasks.length === 0) return null;
           return (
-            <div key={status} className={`min-w-0 space-y-2 rounded-lg p-2 ${columnTints[status]}`}>
-              <div className={`flex items-center gap-2 mb-2 border-t-2 pt-2 ${statusColors[status]}`}>
-                <h4 className="text-sm font-medium">{statusLabels[status]}</h4>
-                <Badge variant="secondary">{columnTasks.length}</Badge>
-              </div>
+            <div key={status} className={single ? "min-w-0" : `min-w-0 space-y-2 rounded-lg p-2 ${columnTints[status]}`}>
+              {!single && (
+                <div className={`flex items-center gap-2 mb-2 border-t-2 pt-2 ${statusColors[status]}`}>
+                  <h4 className="text-sm font-medium">{statusLabels[status]}</h4>
+                  <Badge variant="secondary">{columnTasks.length}</Badge>
+                </div>
+              )}
               {columnTasks.map((task) => (
                 <Card
                   key={task.id}
@@ -228,7 +236,7 @@ export function TaskBoard({ tasks, onApprove, onReject, onResolve, onAnswer, ren
                   </CardHeader>
                   <CardContent className="px-3 pb-3">
                     {task.body && (
-                      <p className="text-xs text-muted-foreground line-clamp-2">
+                      <p className={`text-xs text-muted-foreground ${single ? "whitespace-pre-wrap wrap-anywhere" : "line-clamp-2"}`}>
                         {task.body}
                       </p>
                     )}

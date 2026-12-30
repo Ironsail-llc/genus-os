@@ -34,7 +34,9 @@ import { ROOMS_QUERY_KEY } from "@/hooks/use-rooms";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import type { RoomAction } from "@/lib/rooms/access";
 import { archiveRoom, duplicateRoom, runRoom, unarchiveRoom } from "@/lib/rooms/api";
-import { goToRoom, refusalText } from "@/components/rooms/controls-shared";
+import { refusalText } from "@/components/rooms/controls-shared";
+import { useRoomLink } from "@/components/rooms/room-link-context";
+import { navigateTo } from "@/lib/rooms/navigate";
 import type { Edition } from "@/lib/rooms/types";
 
 
@@ -50,6 +52,7 @@ type Panel = "settings" | "share" | "provenance" | "notify" | "archive" | "previ
 export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
   const { room } = ctx;
   const client = useAppQueryClient();
+  const linkTo = useRoomLink();
   // `ctx.can` already applies the archived rule (only read, archive,
   // duplicate and list_all in an archived room).
   const allowed = (action: RoomAction) => ctx.can(action);
@@ -116,7 +119,7 @@ export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
       async () => {
         const copy = await duplicateRoom(room.id);
         reloadLists();
-        if (copy?.id) goToRoom(copy.id);
+        if (copy?.id) navigateTo(linkTo(copy.id));
       },
       "duplicate it",
       () => setPanel(null),

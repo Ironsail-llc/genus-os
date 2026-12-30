@@ -268,11 +268,10 @@ describe("WorkView: workspaces", () => {
   });
 
   it("opens a new workspace in Work, not in Chat", async () => {
-    fetchMock.mockImplementationOnce(async () => reply({ rooms }));
     view();
     fireEvent.click(await screen.findByTestId("new-workspace-button"));
     await screen.findByRole("option", { name: "Main" });
-    const base = fetchMock.getMockImplementation()!;
+    const base = fetchMock.getMockImplementation() as typeof fetch;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
       url === "/api/bridge/api/rooms" && init?.method === "POST"
         ? reply(room({ id: AGENT_ID, kind: "agent" }), 201)

@@ -8,8 +8,8 @@ import { ROOMS_QUERY_KEY, useRooms } from "@/hooks/use-rooms";
 import { openTaskRoom, type RoomOpened } from "@/lib/rooms/api";
 import { ROOM_LABEL } from "@/lib/rooms/labels";
 import { navigateTo } from "@/lib/rooms/navigate";
-import { roomLink } from "@/lib/rooms/room-id";
 import { useAppQueryClient } from "@/lib/query/query-client";
+import { useRoomLink } from "./room-link-context";
 
 // The dialog (form, agent list) is fetched the first time someone opens it.
 const NewWorkspaceDialog = dynamic(() => import("./new-workspace-dialog").then((m) => m.NewWorkspaceDialog), {
@@ -29,10 +29,11 @@ export function useWorkspacesServed(): boolean {
 /** After a room was made or found: the rail lists it, and the room opens. */
 export function useEnterRoom() {
   const client = useAppQueryClient();
+  const linkTo = useRoomLink();
   return (result: RoomOpened) => {
     if (!result.ok) return;
     void client.invalidateQueries({ queryKey: ROOMS_QUERY_KEY });
-    navigateTo(roomLink(result.room.id));
+    navigateTo(linkTo(result.room.id));
   };
 }
 

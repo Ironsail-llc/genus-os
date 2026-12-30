@@ -35,24 +35,40 @@ interface UseTasksOptions {
   agentFilter?: string;
   priorityFilter?: string;
   live?: boolean;
+  /** Leave finished tasks out, so they do not use up the limit. */
+  openOnly?: boolean;
+  /** How many of the newest to read; 100 when not given. */
+  limit?: number;
 }
 
 const STALE_MS = 30_000; // a reader mounting within 30s paints from cache
 
+type TaskScope = Pick<UseTasksOptions, "openOnly" | "limit">;
+
 /** The cache entry for one filtered board, shared by every reader of it. */
-export function tasksQueryKey(agentFilter?: string, priorityFilter?: string) {
-  return ["tasks", { agentFilter: agentFilter ?? null, priorityFilter: priorityFilter ?? null }] as const;
+export function tasksQueryKey(agentFilter?: string, priorityFilter?: string, scope: TaskScope = {}) {
+  return [
+    "tasks",
+    {
+      agentFilter: agentFilter ?? null,
+      priorityFilter: priorityFilter ?? null,
+      ...(scope.openOnly ? { openOnly: true } : {}),
+      ...(scope.limit ? { limit: scope.limit } : {}),
+    },
+  ] as const;
 }
 
 async function fetchTaskList(
   signal: AbortSignal,
   agentFilter?: string,
-  priorityFilter?: string
+  priorityFilter?: string,
+  scope: TaskScope = {}
 ): Promise<Task[]> {
   const params = new URLSearchParams();
   if (agentFilter) params.set("assignedToAgent", agentFilter);
   if (priorityFilter) params.set("priority", priorityFilter);
-  params.set("limit", "100");
+  if (scope.openOnly) params.set("excludeResolved", "true");
+  params.set("limit", String(scope.limit ?? 100));
   const json = await executeTool("list_tasks", Object.fromEntries(params), signal);
   return json.data?.tasks || [];
 }
@@ -69,13 +85,16 @@ const TASK_EVENTS = ["task.created", "task.updated", "task.resolved", "task.answ
  * comes back after the entry went stale reads it again once.
  */
 export function useTasks(options: UseTasksOptions = {}) {
-  const { agentFilter, priorityFilter, live = false } = options;
+  const { agentFilter, priorityFilter, live = false, openOnly, limit } = options;
   const client = useAppQueryClient();
-  const queryKey = useMemo(() => tasksQueryKey(agentFilter, priorityFilter), [agentFilter, priorityFilter]);
+  const queryKey = useMemo(
+    () => tasksQueryKey(agentFilter, priorityFilter, { openOnly, limit }),
+    [agentFilter, priorityFilter, openOnly, limit]
+  );
   const query = useQuery(
     {
       queryKey,
-      queryFn: ({ signal }) => fetchTaskList(signal, agentFilter, priorityFilter),
+      queryFn: ({ signal }) => fetchTaskList(signal, agentFilter, priorityFilter, { openOnly, limit }),
       staleTime: STALE_MS,
     },
     client

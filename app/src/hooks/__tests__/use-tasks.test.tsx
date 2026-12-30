@@ -80,6 +80,18 @@ describe("useTasks — shared data layer", () => {
     expect(screen.getByTestId("home").textContent).toBe("1:DONE");
   });
 
+  it("asks for open tasks and a higher limit only when told to", async () => {
+    const fetchMock = mockTasks();
+    function Wide() {
+      useTasks({ openOnly: true, limit: 500 });
+      return null;
+    }
+    render(withClient(<><Reader id="plain" /><Wide /></>));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).params);
+    expect(sent).toEqual([{ limit: "100" }, { excludeResolved: "true", limit: "500" }]);
+  });
+
   it("aborts the request in flight when the last reader unmounts", async () => {
     mockTasks(true);
     const { unmount } = render(withClient(<Reader id="home" />));
