@@ -311,6 +311,43 @@ def test_list_mine_leaves_out_rooms_the_caller_is_not_in(world) -> None:
     assert w.client("eve").get("/api/rooms").json() == {"rooms": []}
 
 
+def test_list_mine_says_which_rooms_are_the_callers_own(world) -> None:
+    """``mine``: the caller is an assigned member; false when only shared with
+    them. It describes the list, and adds nothing to it."""
+    w = world
+    room = _room(w)
+
+    def listed(name: str) -> list[tuple[str, bool]]:
+        rooms = w.client(name).get("/api/rooms").json()["rooms"]
+        return [(r["id"], r["mine"]) for r in rooms]
+
+    assert listed("alice") == [(room.id, True)]
+    assert listed("bob") == [(room.id, False)]
+    assert listed("vera") == [(room.id, False)]
+    assert listed("carol") == []
+    # An admin who is not a member sees it in the company list only, not as theirs.
+    assert listed("dana") == []
+    rows = w.client("dana").get("/api/rooms?scope=all").json()["rooms"]
+    assert [(r["id"], r["mine"]) for r in rows] == [(room.id, False)]
+
+
+def test_list_counts_the_runs_that_failed_in_a_row(world) -> None:
+    from robothor.rooms import dal
+
+    w = world
+    room = _room(w)
+
+    def failed() -> int:
+        return w.client("bob").get("/api/rooms").json()["rooms"][0]["failedRuns"]
+
+    assert failed() == 0
+    dal.record_run_result(w.db.tenant, room.id, ok=False)
+    dal.record_run_result(w.db.tenant, room.id, ok=False)
+    assert failed() == 2
+    dal.record_run_result(w.db.tenant, room.id, ok=True)
+    assert failed() == 0
+
+
 def test_list_all_needs_an_admin(world) -> None:
     w = world
     room = _room(w)
