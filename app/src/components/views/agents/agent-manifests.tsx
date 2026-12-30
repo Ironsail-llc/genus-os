@@ -179,6 +179,15 @@ export function AgentManifests({
   const [linkedAgent, setLinkedAgent] = useState<string | null>(() =>
     typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("agent")
   );
+  // A link followed inside the app finds this page already mounted.
+  useEffect(() => {
+    const follow = () => {
+      const id = new URLSearchParams(window.location.search).get("agent");
+      if (id) setLinkedAgent(id);
+    };
+    window.addEventListener("popstate", follow);
+    return () => window.removeEventListener("popstate", follow);
+  }, []);
   useEffect(() => {
     if (!linkedAgent || !agents) return;
     if (agents.some((row) => row.id === linkedAgent)) setPanel({ agentId: linkedAgent });

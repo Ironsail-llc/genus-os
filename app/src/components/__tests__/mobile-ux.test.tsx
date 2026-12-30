@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 
 // Legitimately slow first test: the first AppShell render
 // imports the whole shell (about 1.8 s idle). Vitest's default 5 s is spent by that cold import alone on a
@@ -175,6 +175,7 @@ describe("Mobile UX — AppShell", () => {
   });
 
   it("switches between the chat and the canvas at full width", async () => {
+    window.history.replaceState(null, "", "/");
     const { AppShell } = await import("../layout/app-shell");
     const { fireEvent } = await import("@testing-library/react");
     render(<AppShell />);

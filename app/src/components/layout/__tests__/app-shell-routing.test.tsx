@@ -134,8 +134,8 @@ describe("AppShell — URL-synced views", () => {
     fireEvent.click(screen.getByTestId("nav-admin"));
     expect(window.location.search).toBe("?v=admin");
     expect(screen.getByTestId("header-title").textContent).toBe("Admin");
-    expect(screen.getByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
-    fireEvent.click(screen.getByTestId("tab-health"));
+    expect(await screen.findByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
+    fireEvent.click(await screen.findByTestId("tab-health"));
     expect(window.location.search).toBe("?v=admin&tab=health");
   });
 
@@ -143,7 +143,7 @@ describe("AppShell — URL-synced views", () => {
     window.history.replaceState(null, "", "/?v=fleet");
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Admin");
-    expect(screen.getByTestId("tab-fleet")).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByTestId("tab-fleet")).toHaveAttribute("aria-current", "page");
     await waitFor(() => expect(window.location.search).toBe("?v=admin&tab=fleet"));
   });
 
@@ -156,11 +156,11 @@ describe("AppShell — URL-synced views", () => {
   it("follows real back navigation, across places and tabs", async () => {
     await renderShell();
     fireEvent.click(screen.getByTestId("nav-admin"));
-    fireEvent.click(screen.getByTestId("tab-health"));
+    fireEvent.click(await screen.findByTestId("tab-health"));
     fireEvent.click(screen.getByTestId("nav-inbox"));
     act(() => window.history.back());
     await waitFor(() => expect(screen.getByTestId("header-title").textContent).toBe("Admin"));
-    expect(screen.getByTestId("tab-health")).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByTestId("tab-health")).toHaveAttribute("aria-current", "page");
     act(() => window.history.back());
     await waitFor(() => expect(screen.getByTestId("tab-runs")).toHaveAttribute("aria-current", "page"));
   });
@@ -186,7 +186,7 @@ describe("AppShell — URL-synced views", () => {
   it("round-trips a settings sub-page", async () => {
     window.history.replaceState(null, "", "/?v=settings&s=flags");
     await renderShell();
-    expect(screen.getByTestId("tab-settings")).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByTestId("tab-settings")).toHaveAttribute("aria-current", "page");
     expect(await screen.findByTestId("settings-nav-flags", {}, CHUNK_WAIT)).toHaveAttribute(
       "aria-current",
       "page",
@@ -234,14 +234,14 @@ describe("AppShell — URL-synced views", () => {
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Status");
     expect(screen.queryByTestId("tab-settings")).toBeNull();
-    expect(screen.getByTestId("tab-health")).toBeInTheDocument();
+    expect(await screen.findByTestId("tab-health")).toBeInTheDocument();
   });
 
   it("tells a member a place is not theirs when a link opens one with nothing for them", async () => {
     mockSession.role = "member";
     window.history.replaceState(null, "", "/?v=records");
     await renderShell();
-    expect(screen.getByTestId("place-no-access")).toBeInTheDocument();
+    expect(await screen.findByTestId("place-no-access")).toBeInTheDocument();
   });
 
   it("shows the real Inbox at ?v=inbox", async () => {
@@ -309,7 +309,7 @@ describe("AppShell — URL-synced views", () => {
 
       fireEvent.click(screen.getByTestId("nav-admin"));
       const tab = await screen.findByTestId("tab-org");
-      expect(screen.getByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
+      expect(await screen.findByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
       fireEvent.click(tab);
 
       expect(window.location.search).toBe("?v=admin&tab=org");

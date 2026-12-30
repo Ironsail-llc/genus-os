@@ -1,0 +1,245 @@
+"use client";
+
+import type { ReactNode } from "react";
+import { ChevronRight, Sparkles } from "lucide-react";
+import { formatToday, useIsClient } from "@/components/business/greeting";
+import { SectionError } from "@/components/business/section-error";
+import { useHomeMetrics } from "@/components/business/use-home-metrics";
+import { useQuickActions } from "@/components/business/quick-actions";
+import { Button } from "@/components/ui/button";
+import type { AgentInfo } from "@/hooks/use-agents";
+import { kindLabel, relativeTime } from "@/lib/inbox/pending";
+import { ROOM_KIND_LABELS, ROOM_LABEL } from "@/lib/rooms/labels";
+import type { RoomSummary } from "@/lib/rooms/types";
+import { useShell } from "./places/shell-context";
+
+const WAITING_SHOWN = 3;
+const ROWS_SHOWN = 5;
+
+/**
+ * What the canvas shows until something is drawn on it: what needs this
+ * person, the workspaces that moved last, and which agents are in trouble.
+ *
+ * Everything here comes from listings the shell already reads, so the first
+ * screen of the app draws at once and never waits on a model.
+ */
+export function TodayPanel({
+  onDraw,
+  onLastView,
+}: {
+  /** Ask for a generated view: the one thing here that calls a model. */
+  onDraw: () => void;
+  /** Given while a view drawn earlier can be shown again. */
+  onLastView?: () => void;
+}) {
+  const isClient = useIsClient();
+  return (
+    <div className="h-full overflow-y-auto" data-testid="today-panel">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 @min-[640px]/canvas:p-6">
+        <div className="flex flex-wrap items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-lg font-semibold tracking-tight">Today</h2>
+            <p className="text-xs text-muted-foreground">{isClient ? formatToday() : "\u00a0"}</p>
+          </div>
+          {onLastView && (
+            <Button variant="outline" size="sm" onClick={onLastView} data-testid="canvas-last-view">
+              Back to your view
+            </Button>
+          )}
+        </div>
+        <NeedsYou />
+        <RecentWorkspaces />
+        <AgentTrouble />
+        <ShowMe onDraw={onDraw} />
+      </div>
+    </div>
+  );
+}
+
+function NeedsYou() {
+  const { inbox, reviewCount, tasks, navigate } = useShell();
+  const waiting = inbox.items.slice(0, WAITING_SHOWN);
+  const reading = inbox.isLoading && inbox.items.length === 0;
+  const tasksError = tasks?.error;
+  const nothing = !reading && !inbox.error && !tasksError && inbox.count === 0 && reviewCount === 0;
+  return (
+    <Section title="Needs you" testId="today-needs-you">
+      {reading && <Loading label="Reading your inbox" />}
+      {inbox.error && (
+        <Note alert>Your inbox could not be read. {inbox.error}</Note>
+      )}
+      {tasksError && <Note alert>Your tasks could not be read ({tasksError.status || "no response"}).</Note>}
+      {nothing && <Note>Nothing is waiting on you.</Note>}
+      {waiting.map((item) => {
+        const due = relativeTime(item.expires_at);
+        return (
+          <Row
+            key={item.id}
+            title={item.question || kindLabel(item.kind)}
+            detail={kindLabel(item.kind)}
+            aside={due && (due.startsWith("in ") ? `Due ${due}` : `Expired ${due}`)}
+            onClick={() => navigate("inbox")}
+          />
+        );
+      })}
+      {inbox.count > waiting.length && (
+        <Row title={`See all ${inbox.count} in your inbox`} onClick={() => navigate("inbox")} />
+      )}
+      {reviewCount > 0 && (
+        <Row
+          title={`${reviewCount} ${reviewCount === 1 ? "task" : "tasks"} to review`}
+          onClick={() => navigate("work", "tasks")}
+        />
+      )}
+    </Section>
+  );
+}
+
+const activity = (room: RoomSummary) => Date.parse(room.lastActivityAt ?? "") || 0;
+
+function RecentWorkspaces() {
+  const { rooms, openRoom, navigate } = useShell();
+  if (!rooms.available) return null;
+  const recent = rooms.rooms
+    .filter((room) => !room.archived)
+    .sort((a, b) => activity(b) - activity(a))
+    .slice(0, ROWS_SHOWN);
+  return (
+    <Section title={`Recent ${ROOM_LABEL.plural.toLowerCase()}`} testId="today-workspaces">
+      {rooms.isLoading && recent.length === 0 && <Loading label="Reading your workspaces" />}
+      {rooms.error && <Note alert>Your workspaces could not be read ({rooms.error.status}).</Note>}
+      {!rooms.isLoading && !rooms.error && recent.length === 0 && (
+        <>
+          <Note>No {ROOM_LABEL.plural.toLowerCase()} yet.</Note>
+          <Row title={`Start a ${ROOM_LABEL.singular}`} onClick={() => navigate("work", "workspaces")} />
+        </>
+      )}
+      {recent.map((room) => (
+        <Row
+          key={room.id}
+          title={room.title}
+          detail={room.latestEdition?.title || ROOM_KIND_LABELS[room.kind]}
+          aside={room.unread > 0 ? `${room.unread} new` : relativeTime(room.lastActivityAt)}
+          onClick={() => openRoom(room.id)}
+        />
+      ))}
+    </Section>
+  );
+}
+
+const inTrouble = (agent: AgentInfo) => agent.status === "failed" || agent.status === "degraded";
+
+function AgentTrouble() {
+  const { agents, navigate } = useShell();
+  const { troubled: services } = useHomeMetrics();
+  const troubled = agents.agents
+    .filter(inTrouble)
+    .sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"));
+  return (
+    <Section title="Agents" testId="today-agents">
+      {agents.isLoading && agents.agents.length === 0 && !agents.error && <Loading label="Checking on the agents" />}
+      {agents.error && <Note alert>The agents could not be read ({agents.error.status || "no response"}).</Note>}
+      {!agents.error && agents.agents.length > 0 && troubled.length === 0 && <Note>No agent needs a look.</Note>}
+      {!agents.error && !agents.isLoading && agents.agents.length === 0 && (
+        <Row title="Set up your first agent" onClick={() => navigate("agents", "team")} />
+      )}
+      {troubled.slice(0, ROWS_SHOWN).map((agent) => (
+        <Row
+          key={agent.agentId ?? agent.name}
+          title={agent.name}
+          detail={agent.statusSummary}
+          aside={agent.status === "failed" ? "Failed" : "Needs a look"}
+          onClick={() => navigate("agents", "team")}
+        />
+      ))}
+      {troubled.length > ROWS_SHOWN && (
+        <Row title={`See all ${troubled.length} that need a look`} onClick={() => navigate("agents", "team")} />
+      )}
+      {services.length > 0 && (
+        <Row
+          title={`${services.length} ${services.length === 1 ? "service needs" : "services need"} a look`}
+          detail={services.map((service) => service.label ?? service.name).join(", ")}
+          onClick={() => navigate("admin", "health")}
+        />
+      )}
+    </Section>
+  );
+}
+
+function ShowMe({ onDraw }: { onDraw: () => void }) {
+  const { actions, failure, run } = useQuickActions();
+  return (
+    <section aria-label="Show me">
+      <h3 className="pb-1.5 text-xs font-medium text-muted-foreground">Show me</h3>
+      {failure && <SectionError failure={failure} testId="section-error-actions" className="mb-2" />}
+      <div className="flex flex-wrap gap-2">
+        {actions.map((action) => (
+          <Button key={action.label} variant="outline" size="sm" onClick={() => run(action)} data-testid="quick-action">
+            <action.icon aria-hidden className="size-3.5" />
+            {action.label}
+          </Button>
+        ))}
+        <Button variant="ghost" size="sm" onClick={onDraw} data-testid="canvas-draw-ai">
+          <Sparkles aria-hidden className="size-3.5" />
+          Draw a view with AI
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+function Section({ title, testId, children }: { title: string; testId: string; children: ReactNode }) {
+  return (
+    <section aria-label={title} data-testid={testId}>
+      <h3 className="pb-1.5 text-xs font-medium text-muted-foreground">{title}</h3>
+      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">{children}</div>
+    </section>
+  );
+}
+
+function Row({
+  title,
+  detail,
+  aside,
+  onClick,
+}: {
+  title: string;
+  detail?: string;
+  aside?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex min-h-[44px] w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-muted/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm text-foreground">{title}</span>
+        {detail && <span className="block truncate text-xs text-muted-foreground">{detail}</span>}
+      </span>
+      {aside && <span className="shrink-0 text-xs text-muted-foreground">{aside}</span>}
+      <ChevronRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground/60" />
+    </button>
+  );
+}
+
+function Note({ alert = false, children }: { alert?: boolean; children: ReactNode }) {
+  return (
+    <p
+      role={alert ? "alert" : undefined}
+      className={`px-3 py-2.5 text-sm ${alert ? "text-destructive" : "text-muted-foreground"}`}
+    >
+      {children}
+    </p>
+  );
+}
+
+function Loading({ label }: { label: string }) {
+  return (
+    <div className="flex flex-col gap-2 px-3 py-3" aria-busy="true" aria-label={label}>
+      <div className="h-4 w-2/3 animate-pulse rounded bg-muted" />
+      <div className="h-4 w-1/2 animate-pulse rounded bg-muted/70" />
+    </div>
+  );
+}

@@ -135,7 +135,8 @@ describe("workspaces in the shell", () => {
     window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
     await waitFor(() => expect(screen.queryByTestId("tab-workspaces")).toBeNull());
-    expect(screen.getByTestId("tab-tasks")).toHaveAttribute("aria-current", "page");
+    // One tab is no choice, so there is no strip: the page itself says Tasks.
+    expect(await screen.findByTestId("tasks-view", {}, WAIT)).toBeVisible();
     expect(screen.queryByText(/Workspaces unavailable/)).toBeNull();
   });
 

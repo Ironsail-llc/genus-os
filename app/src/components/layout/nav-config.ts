@@ -3,12 +3,13 @@ import {
   Bot,
   Brain,
   Building2,
+  Database,
   FileText,
   Flag,
   HeartPulse,
   Inbox,
   KeyRound,
-  LayoutDashboard,
+  Layers,
   ListTodo,
   MessageSquare,
   Palette,
@@ -16,8 +17,11 @@ import {
   Puzzle,
   Radio,
   ScrollText,
+  Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Store,
+  Target,
   UserCog,
   Users,
   Workflow,
@@ -25,22 +29,24 @@ import {
 } from "lucide-react";
 
 /**
- * One description of the Helm's navigation. The sidebar, the mobile "More"
- * sheet and the ⌘K palette all read this, so the three can never drift.
+ * One description of the Helm's navigation: five places (Chat, Inbox, Work,
+ * Records, Agents) and Admin, each with its tabs. The sidebar, the phone tab
+ * bar, every place's tab strip, the ⌘K palette and the `?v=` router all read
+ * this, so they cannot drift.
  */
 
-export type ViewId =
-  | "chat"
-  | "org"
-  | "inbox"
+export type PlaceId = "chat" | "inbox" | "work" | "records" | "agents" | "admin";
+
+export type TabId =
+  | "workspaces"
   | "tasks"
-  | "sales"
   | "goals"
-  | "agents"
-  | "workflows"
-  | "dashboard"
-  | "marketplace"
+  | "sales"
   | "knowledge"
+  | "team"
+  | "automations"
+  | "marketplace"
+  | "org"
   | "runs"
   | "fleet"
   | "memory"
@@ -59,31 +65,30 @@ export type SettingsPageId =
   | "plugins"
   | "appearance";
 
-export interface NavItem {
-  /** Stable key — also the `nav-<id>` test id and the palette command id. */
-  id: string;
+export interface PlaceTab {
+  /** Unique across every place: also the `tab-<id>` test id and the palette command id. */
+  id: TabId;
   label: string;
-  view: ViewId;
-  /** Only set for Settings entries, which are sub-pages of one container view. */
-  sub?: SettingsPageId;
   icon: LucideIcon;
-  /** The view behind this item does not exist yet: render disabled, never a dead link. */
-  soon?: boolean;
   /**
-   * UX gate for ONE item, for the groups that are not gated wholesale.
+   * Who is offered this tab; absent, everyone. "parent" is an operator whose
+   * account has child tenants.
    *
-   * Observe is a mixed group: Runs, Fleet and Health are everybody's, Memory
-   * is the operator's, and Audit and Logs are the operator's plus the
-   * read-only `auditor` (Logs is the organization's Datadog search; its
-   * journald source is the root operator's, gated inside the view). Hiding
-   * the whole group to protect three of its items
-   * would take the other three away from everyone, so the gate is per item.
-   *
-   * Like `NavGroup.requiresOperator`, this authorizes NOTHING — the bridge
-   * checks the caller's role on every one of these routes, and a member who
-   * types `?v=memory` gets a refusal from the server, not from this file.
+   * UX only. This authorizes NOTHING: the bridge checks the caller's role on
+   * every one of these routes, and a member who types `?v=admin&tab=memory`
+   * gets a refusal from the server, not from this file.
    */
   requires?: "operator" | "audit" | "parent";
+}
+
+export interface Place {
+  id: PlaceId;
+  label: string;
+  /** One line under the page title. */
+  description: string;
+  icon: LucideIcon;
+  /** Empty for a place that is one screen. */
+  tabs: PlaceTab[];
 }
 
 /** What the nav knows about the account besides its role. UX only. */
@@ -94,18 +99,8 @@ export interface NavContext {
    * on `GET /api/org/overview` whatever this says.
    */
   hasChildTenants?: boolean;
-}
-
-export interface NavGroup {
-  id: string;
-  label: string;
-  items: NavItem[];
-  /**
-   * UX gate only. Hiding a group removes it from every nav surface; it does NOT
-   * authorize anything. Server-side authorization for these screens is a
-   * separate task — the bridge still checks the caller's role on every route.
-   */
-  requiresOperator?: boolean;
+  /** False once the workspaces list answered 404: nothing serves workspaces here. */
+  workspacesServed?: boolean;
 }
 
 /** Mirrors crm/bridge/routers/controls.py::OPERATOR_ROLES. */
@@ -131,18 +126,6 @@ const AUDIT_ROLES = new Set([...OPERATOR_ROLES, "auditor"]);
 
 export function isAuditReaderRole(role: string | null | undefined): boolean {
   return AUDIT_ROLES.has(role ?? "");
-}
-
-/** Whether `role` may see one nav item. UX only — see `NavItem.requires`. */
-export function isNavItemVisible(
-  item: NavItem,
-  role: string | null | undefined,
-  context: NavContext = {},
-): boolean {
-  if (item.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
-  if (item.requires === "operator") return isOperatorRole(role);
-  if (item.requires === "audit") return isAuditReaderRole(role);
-  return true;
 }
 
 export interface SettingsPage {
@@ -221,120 +204,182 @@ export const settingsPages: SettingsPage[] = [
   },
 ];
 
-export const navGroups: NavGroup[] = [
+export const places: Place[] = [
   {
     id: "chat",
     label: "Chat",
-    items: [{ id: "chat", label: "Chat", view: "chat", icon: MessageSquare }],
+    description: "Ask, and see the answer beside it",
+    icon: MessageSquare,
+    tabs: [],
   },
   {
-    id: "workspace",
-    label: "Workspace",
-    items: [
+    id: "inbox",
+    label: "Inbox",
+    description: "Everything that needs you, in one place",
+    icon: Inbox,
+    tabs: [],
+  },
+  {
+    id: "work",
+    label: "Work",
+    description: "Shared workspaces, tasks and goals",
+    icon: Layers,
+    tabs: [
+      { id: "workspaces", label: "Workspaces", icon: Layers },
+      { id: "tasks", label: "Tasks", icon: ListTodo },
+      { id: "goals", label: "Goals", icon: Target, requires: "operator" },
+      { id: "sales", label: "Sales", icon: Users, requires: "operator" },
+    ],
+  },
+  {
+    id: "records",
+    label: "Records",
+    description: "What your team knows",
+    icon: Database,
+    tabs: [{ id: "knowledge", label: "Knowledge", icon: FileText, requires: "operator" }],
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    description: "Who works here and what they are doing",
+    icon: Bot,
+    tabs: [
+      { id: "team", label: "Team", icon: Bot },
+      { id: "automations", label: "Automations", icon: Workflow },
+      { id: "marketplace", label: "Marketplace", icon: Store },
+    ],
+  },
+  {
+    id: "admin",
+    label: "Admin",
+    description: "System screens and settings",
+    icon: ShieldCheck,
+    tabs: [
       // Only for a parent tenant's owner or admin, at home: one card per company.
-      { id: "org", label: "Command centre", view: "org", icon: Building2, requires: "parent" },
-      { id: "inbox", label: "Inbox", view: "inbox", icon: Inbox },
-      // Tasks is not in the operator's Workspace list; it is here because the
-      // existing tasks view must stay reachable. Inbox is its successor but
-      // does not carry review tasks yet — the approvals route behind it lists
-      // workflow approvals and agent questions only — so this entry stays
-      // until those move across.
-      { id: "goals", label: "Goals", view: "goals", icon: Flag, requires: "operator" },
-      { id: "tasks", label: "Tasks", view: "tasks", icon: ListTodo },
-      { id: "sales", label: "Sales", view: "sales", icon: Users, requires: "operator" },
-      { id: "agents", label: "Agents", view: "agents", icon: Bot },
-      // "Automations" is the product name for the existing workflows view.
-      { id: "workflows", label: "Automations", view: "workflows", icon: Workflow },
-      { id: "dashboard", label: "Dashboard", view: "dashboard", icon: LayoutDashboard },
-      { id: "marketplace", label: "Marketplace", view: "marketplace", icon: Store },
-      { id: "knowledge", label: "Knowledge", view: "knowledge", icon: FileText, requires: "operator" },
+      { id: "org", label: "Command centre", icon: Building2, requires: "parent" },
+      { id: "runs", label: "Runs", icon: Activity },
+      { id: "fleet", label: "Fleet", icon: Users },
+      { id: "memory", label: "Memory", icon: Brain, requires: "operator" },
+      { id: "audit", label: "Audit", icon: ScrollText, requires: "audit" },
+      { id: "logs", label: "Logs", icon: FileText, requires: "audit" },
+      { id: "health", label: "Health", icon: HeartPulse },
+      { id: "settings", label: "Settings", icon: Settings, requires: "operator" },
     ],
-  },
-  {
-    id: "observe",
-    label: "Observe",
-    items: [
-      { id: "runs", label: "Runs", view: "runs", icon: Activity },
-      { id: "fleet", label: "Fleet", view: "fleet", icon: Users },
-      { id: "memory", label: "Memory", view: "memory", icon: Brain, requires: "operator" },
-      { id: "audit", label: "Audit", view: "audit", icon: ScrollText, requires: "audit" },
-      { id: "logs", label: "Logs", view: "logs", icon: FileText, requires: "audit" },
-      { id: "health", label: "Health", view: "health", icon: HeartPulse },
-    ],
-  },
-  {
-    id: "settings",
-    label: "Settings",
-    requiresOperator: true,
-    items: settingsPages.map((page) => ({
-      id: `settings-${page.id}`,
-      label: page.label,
-      view: "settings" as ViewId,
-      sub: page.id,
-      icon: page.icon,
-    })),
   },
 ];
 
-/**
- * Nav groups a holder of `role` may see, with the items they may see inside
- * them. UX only — see `NavGroup.requiresOperator` and `NavItem.requires`.
- *
- * A group left with no items is dropped rather than rendered as a heading over
- * nothing. The sidebar, the mobile More sheet and the ⌘K palette all read this
- * one function, so none of them can disagree about who sees what.
- */
-export function visibleNavGroups(
-  role: string | null | undefined,
-  context: NavContext = {},
-): NavGroup[] {
-  const operator = isOperatorRole(role);
-  return navGroups
-    .filter((group) => !group.requiresOperator || operator)
-    .map((group) => ({
-      ...group,
-      items: group.items.filter((item) => isNavItemVisible(item, role, context)),
-    }))
-    .filter((group) => group.items.length > 0);
+function isTabVisible(tab: PlaceTab, role: string | null | undefined, context: NavContext): boolean {
+  if (tab.id === "workspaces") return context.workspacesServed !== false;
+  if (tab.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
+  if (tab.requires === "operator") return isOperatorRole(role);
+  if (tab.requires === "audit") return isAuditReaderRole(role);
+  return true;
 }
 
-export const viewTitles: Record<ViewId, string> = {
-  chat: "Chat",
-  org: "Command centre",
-  inbox: "Inbox",
-  tasks: "Tasks",
-  sales: "Sales",
-  goals: "Goals",
-  agents: "Agents",
-  workflows: "Automations",
-  dashboard: "Dashboard",
-  marketplace: "Marketplace",
-  knowledge: "Knowledge",
-  runs: "Runs",
-  fleet: "Fleet",
-  memory: "Memory",
-  audit: "Audit",
-  logs: "Logs",
-  health: "Health",
-  settings: "Settings",
+/**
+ * The places a holder of `role` is offered, with the tabs they are offered in
+ * them. A place whose every tab is somebody else's is left out. UX only — see
+ * `PlaceTab.requires`.
+ *
+ * Runs, Fleet and Health are everybody's, so Admin is there for everybody; for
+ * a person who administers nothing it holds only those and is called Status.
+ */
+export function visiblePlaces(role: string | null | undefined, context: NavContext = {}): Place[] {
+  return places
+    .map((place) => {
+      const shown = { ...place, tabs: place.tabs.filter((tab) => isTabVisible(tab, role, context)) };
+      return place.id === "admin" && !isAuditReaderRole(role)
+        ? { ...shown, label: "Status", description: "What ran, and whether everything is up" }
+        : shown;
+    })
+    .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0);
+}
+
+/**
+ * The tab a place opens on when the link names none. Never the command centre:
+ * whether to offer it is known only after a request, and a screen must not
+ * change under somebody who is already reading it.
+ */
+export function defaultTab(
+  place: PlaceId,
+  role: string | null | undefined,
+  context: NavContext = {},
+): TabId | undefined {
+  return visiblePlaces(role, context)
+    .find((p) => p.id === place)
+    ?.tabs.find((tab) => tab.requires !== "parent")?.id;
+}
+
+export interface NavCommand {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  place: PlaceId;
+  tab?: TabId;
+  settingsPage?: SettingsPageId;
+}
+
+/** Everywhere the ⌘K palette can go: what the places offer, with Settings opened into its pages. */
+export function navCommands(role: string | null | undefined, context: NavContext = {}): NavCommand[] {
+  return visiblePlaces(role, context).flatMap((place): NavCommand[] => {
+    if (place.tabs.length === 0) {
+      return [{ id: place.id, label: `Go to ${place.label}`, icon: place.icon, place: place.id }];
+    }
+    return place.tabs.flatMap((tab): NavCommand[] =>
+      tab.id === "settings"
+        ? settingsPages.map((page) => ({
+            id: `settings-${page.id}`,
+            label: `Go to Settings \u203a ${page.label}`,
+            icon: page.icon,
+            place: place.id,
+            tab: tab.id,
+            settingsPage: page.id,
+          }))
+        : [
+            {
+              id: tab.id,
+              label: `Go to ${place.label} \u203a ${tab.label}`,
+              icon: tab.icon,
+              place: place.id,
+              tab: tab.id,
+            },
+          ],
+    );
+  });
+}
+
+/**
+ * Every view that had its own `?v=` before the places, and where it lives now.
+ * Bookmarks, stored messages and links built on the server keep working; the
+ * router rewrites them to the new link. Entries are never removed.
+ */
+export const LEGACY_VIEWS: Readonly<
+  Record<string, { place: PlaceId; tab?: TabId; settingsPage?: SettingsPageId }>
+> = {
+  dashboard: { place: "chat" },
+  canvas: { place: "chat" },
+  tasks: { place: "work", tab: "tasks" },
+  goals: { place: "work", tab: "goals" },
+  sales: { place: "work", tab: "sales" },
+  knowledge: { place: "records", tab: "knowledge" },
+  workflows: { place: "agents", tab: "automations" },
+  marketplace: { place: "agents", tab: "marketplace" },
+  org: { place: "admin", tab: "org" },
+  runs: { place: "admin", tab: "runs" },
+  fleet: { place: "admin", tab: "fleet" },
+  memory: { place: "admin", tab: "memory" },
+  audit: { place: "admin", tab: "audit" },
+  logs: { place: "admin", tab: "logs" },
+  health: { place: "admin", tab: "health" },
+  settings: { place: "admin", tab: "settings" },
+  controls: { place: "admin", tab: "settings", settingsPage: "flags" },
 };
 
 /**
- * Views that have no screen behind them yet.
- *
- * Empty as of the Observe pages — Memory, Audit and Logs are built. The set
- * and the `soon` machinery around it stay: the next view to be named in the
- * nav before it exists gets a disabled item with a pill rather than a dead
- * link, which is the whole reason this exists.
+ * The views a web-vitals report may name: a place, `<place>-<tab>`, or an old
+ * view id when the metric was taken before the address was rewritten.
  */
-const COMING_SOON_VIEWS = new Set<ViewId>();
-
-export function isComingSoonView(view: ViewId): boolean {
-  return COMING_SOON_VIEWS.has(view);
-}
-
-export function viewGroupLabel(view: ViewId): string {
-  return navGroups.find((g) => g.items.some((i) => i.view === view))?.label ?? "";
-}
-
-export const ALL_VIEW_IDS = Object.keys(viewTitles) as ViewId[];
+export const VITAL_VIEW_IDS: ReadonlySet<string> = new Set([
+  ...places.flatMap((place) => [place.id, ...place.tabs.map((tab) => `${place.id}-${tab.id}`)]),
+  ...Object.keys(LEGACY_VIEWS),
+]);

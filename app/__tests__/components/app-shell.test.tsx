@@ -174,11 +174,11 @@ describe("AppShell", () => {
     expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
   });
 
-  it("header names the place, whichever of its tabs is open", () => {
+  it("header names the place, whichever of its tabs is open", async () => {
     render(<AppShell />);
     fireEvent.click(screen.getByTestId("nav-work"));
     expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
-    fireEvent.click(screen.getByTestId("tab-tasks"));
+    fireEvent.click(await screen.findByTestId("tab-tasks"));
     expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Work");
   });
@@ -312,7 +312,7 @@ describe("AppShell", () => {
     window.history.replaceState(null, "", "/?v=work&tab=tasks");
     render(<AppShell />);
     expect((await screen.findByTestId("tasks-view", {}, CHUNK_WAIT)).style.display).toBe("flex");
-    fireEvent.click(screen.getByTestId("tab-workspaces"));
+    fireEvent.click(await screen.findByTestId("tab-workspaces"));
     expect(screen.getByTestId("tasks-view").style.display).toBe("none");
   });
 
