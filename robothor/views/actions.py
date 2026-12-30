@@ -215,7 +215,7 @@ def _edit_company(
 def _update_task(
     actor: Actor, ref: RecordRef, given: dict[str, Any], expected: int | None
 ) -> Outcome:
-    from robothor.crm.dal import update_task
+    from robothor.crm.dal import send_notification, update_task
 
     _something(given)
     row = _current(actor, ref, "status")
@@ -227,10 +227,19 @@ def _update_task(
         ref.id,
         changed_by=actor.user_id,
         tenant_id=actor.tenant_id,
-        expected_rev=expected,
+        expected_rev=row["rev"],  # only what was just checked, asked for or not
         **given,
     )
-    _written(actor, ref, saved, expected)
+    _written(actor, ref, saved, row["rev"])
+    if moving and given["status"] == "REVIEW":  # as the task route does
+        send_notification(
+            from_agent=actor.user_id,
+            to_agent="main",
+            notification_type="review_requested",
+            subject=f"Review requested: {ref.id}",
+            task_id=ref.id,
+            tenant_id=actor.tenant_id,
+        )
     return Outcome("Saved.", "task.updated")
 
 
@@ -239,16 +248,22 @@ def _complete_task(
 ) -> Outcome:
     """Finish a task. One in review, or one that needs a person, is a decision:
     an owner or admin makes it."""
-    from robothor.crm.dal import update_task
+    from robothor.crm.dal import announce_resolved, update_task
 
-    row = _current(actor, ref, "status, COALESCE(requires_human, FALSE) AS requires_human")
+    def look() -> dict[str, Any]:
+        row = _current(actor, ref, "status, COALESCE(requires_human, FALSE) AS requires_human")
+        if row["status"] == "DONE":
+            raise InvalidView("This task is already done.")
+        if actor.role not in ADMIN_ROLES and (row["status"] == "REVIEW" or row["requires_human"]):
+            raise ViewForbidden("An owner or admin has to finish this task.")
+        return row
+
+    row = look()
     _fresh(row, expected)
-    if row["status"] == "DONE":
-        raise InvalidView("This task is already done.")
-    if actor.role not in ADMIN_ROLES and (row["status"] == "REVIEW" or row["requires_human"]):
-        raise ViewForbidden("An owner or admin has to finish this task.")
+    if row["status"] == "REVIEW":
+        return _approve_task(actor, ref, given, row["rev"])
 
-    def move(status: str, rev: int | None, **fields: Any) -> None:
+    def move(status: str, rev: int, **fields: Any) -> None:
         saved = update_task(
             ref.id,
             changed_by=actor.user_id,
@@ -259,16 +274,14 @@ def _complete_task(
         )
         _written(actor, ref, saved, rev)
 
-    rev = int(row["rev"])
     if row["status"] == "TODO":  # the board's own rule: started, then done
-        move("IN_PROGRESS", rev)
-        rev = int(_current(actor, ref)["rev"])
-    move(
-        "DONE",
-        rev,
-        resolution=given.get("note") or "Completed",
-        resolved_at=datetime.now(UTC).isoformat(),
-    )
+        move("IN_PROGRESS", row["rev"])
+        row = look()  # it may have become a decision in between
+        if row["status"] != "IN_PROGRESS":
+            raise StaleRevision(row["rev"])
+    outcome = given.get("note") or "Completed"
+    move("DONE", row["rev"], resolution=outcome, resolved_at=datetime.now(UTC).isoformat())
+    announce_resolved(ref.id, outcome, actor.user_id, actor.tenant_id)
     return Outcome("Task completed.", "task.resolved")
 
 
@@ -277,11 +290,16 @@ def _approve_task(
 ) -> Outcome:
     from robothor.crm.dal import approve_task
 
-    _fresh(_current(actor, ref), expected)
-    note = given.get("note") or "Approved"
-    _written(
-        actor, ref, approve_task(ref.id, note, actor.user_id, tenant_id=actor.tenant_id), expected
+    row = _current(actor, ref)
+    _fresh(row, expected)
+    saved = approve_task(
+        ref.id,
+        given.get("note") or "Approved",
+        actor.user_id,
+        tenant_id=actor.tenant_id,
+        expected_rev=row["rev"],
     )
+    _written(actor, ref, saved, row["rev"])
     return Outcome("Approved.", "task.approved")
 
 
@@ -290,9 +308,16 @@ def _reject_task(
 ) -> Outcome:
     from robothor.crm.dal import reject_task
 
-    _fresh(_current(actor, ref), expected)
-    saved = reject_task(ref.id, given["reason"], actor.user_id, tenant_id=actor.tenant_id)
-    _written(actor, ref, saved, expected)
+    row = _current(actor, ref)
+    _fresh(row, expected)
+    saved = reject_task(
+        ref.id,
+        given["reason"],
+        actor.user_id,
+        tenant_id=actor.tenant_id,
+        expected_rev=row["rev"],
+    )
+    _written(actor, ref, saved, row["rev"])
     return Outcome("Sent back.", "task.rejected")
 
 

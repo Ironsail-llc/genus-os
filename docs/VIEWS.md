@@ -36,7 +36,9 @@ routes refuse a service token.
 ```
 
 A block has a live `source`, or fixed data in `props`, never both. A block of a
-published workspace report is a valid fixed block.
+published workspace report is a valid fixed block. A view with fixed figures
+stays private: only live blocks, text and forms can be shared, because live
+blocks are read again as the person who opens them. Text is shown as written.
 
 | Source | Who may read it |
 |---|---|

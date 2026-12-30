@@ -8,6 +8,10 @@ class ViewError(Exception):
 
     code = "view_error"
 
+    def __init__(self, message: str = "") -> None:
+        self.message = message  # what the person is told
+        super().__init__(message)
+
 
 class InvalidView(ViewError, ValueError):  # noqa: N818 - reads as the refusal it is
     """Something outside the contract (422). The message is written here, from

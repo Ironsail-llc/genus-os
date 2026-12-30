@@ -30,7 +30,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-PLACES = frozenset({"chat", "inbox", "work", "records", "agents", "admin"})
+PLACES = frozenset(
+    {"chat", "inbox", "work", "records", "agents", "admin", "dashboard", "tasks", "runs"}
+)
 MAX_SELECTION = 50
 _NAME_CHARS = 120
 #: Records with a source that needs nothing from the host process.

@@ -310,16 +310,19 @@ def _agents(actor: Actor, extra: Extra) -> tuple[Statement, Statement]:
     return (
         Statement(
             "jsonb_to_recordset(%s::jsonb) AS a(id text, name text, department text, model text) "
-            "LEFT JOIN agent_schedules s ON s.agent_id = a.id AND s.tenant_id = %s",
+            "CROSS JOIN (SELECT %s::text AS tenant_id) t "
+            "LEFT JOIN agent_schedules s ON s.agent_id = a.id AND s.tenant_id = t.tenant_id",
             (json.dumps(rows), actor.tenant_id),
         ),
         Statement("a.id IS NOT NULL"),
     )
 
 
+#: By the caller's company, not the schedule's: an agent started by a chat or a
+#: hook has no schedule row.
 _WEEK = (
     "(SELECT count(*) FROM agent_runs w WHERE w.agent_id = a.id "
-    "AND w.tenant_id = s.tenant_id AND w.started_at > now() - interval '7 days'{more})"
+    "AND w.tenant_id = t.tenant_id AND w.started_at > now() - interval '7 days'{more})"
 )
 
 _AGENTS = Source(

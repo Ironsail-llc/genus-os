@@ -3924,6 +3924,25 @@ def list_agent_tasks(
         return [task_to_dict(r) for r in cur.fetchall()]
 
 
+def announce_resolved(
+    task_id: str, resolution: str, resolved_by: str | None, tenant_id: str
+) -> None:
+    """Tell the ``crm`` stream a task was finished. Never fails the caller."""
+    try:
+        from robothor.events.bus import publish as publish_event
+
+        publish_event(
+            stream="crm",
+            event_type="task.resolved",
+            payload={"task_id": task_id, "resolution": resolution, "resolved_by": resolved_by},
+            source="crm_dal",
+            actor=resolved_by or "system",
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning("Failed to publish task.resolved event", exc_info=True)
+
+
 def resolve_task(
     task_id: str,
     resolution: str,
@@ -4008,23 +4027,7 @@ def resolve_task(
                         "agent_id": agent_id,
                     },
                 )
-                try:
-                    from robothor.events.bus import publish as publish_event
-
-                    publish_event(
-                        stream="crm",
-                        event_type="task.resolved",
-                        payload={
-                            "task_id": task_id,
-                            "resolution": resolution,
-                            "resolved_by": agent_id,
-                        },
-                        source="crm_dal",
-                        actor=agent_id or "system",
-                        tenant_id=tenant_id,
-                    )
-                except Exception:
-                    logger.warning("Failed to publish task.resolved event", exc_info=True)
+                announce_resolved(task_id, resolution, agent_id, tenant_id)
                 _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
@@ -4038,8 +4041,10 @@ def approve_task(
     resolution: str,
     reviewer: str,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Approve a task in REVIEW status. Reviewer must differ from assignee."""
+    """Approve a task in REVIEW status. Reviewer must differ from assignee.
+    With ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
@@ -4061,13 +4066,17 @@ def approve_task(
             # An operator approval is an answer to whatever the planner asked, so we
             # reset to 0 — future escalations on this thread should count from zero,
             # not inflate the lifetime tally.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'DONE', resolved_at = NOW(), resolution = %s,
                        escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (resolution, task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (resolution, task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,
@@ -4104,8 +4113,10 @@ def reject_task(
     reviewer: str,
     change_requests: list[str] | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Reject a task in REVIEW status. Reverts to IN_PROGRESS."""
+    """Reject a task in REVIEW status. Reverts to IN_PROGRESS. With
+    ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
@@ -4124,12 +4135,16 @@ def reject_task(
             # Rejection with change_requests is the operator answering — reset the
             # stall-depth counter for the same reason as approve_task. The
             # change_requests subtasks start their own escalation tallies from zero.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'IN_PROGRESS', escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,

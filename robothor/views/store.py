@@ -40,7 +40,7 @@ _VISIBLE = "v.tenant_id = %s AND (v.owner_id = %s::uuid OR v.visibility = 'share
 
 
 def view_link(view_id: str) -> str:
-    return f"/?v=work&tab=views&view={view_id}"
+    return f"/?v=chat&view={view_id}"
 
 
 def _person(actor: Actor) -> str:
@@ -130,6 +130,17 @@ def _visibility(value: Any) -> str:
     return str(value)
 
 
+def _shareable(spec: dict[str, Any]) -> None:
+    """A live block is read again as whoever opens it. Fixed figures were read
+    once, as one person, and would show everyone what that person's role allows."""
+    for block in spec["blocks"]:
+        if "source" not in block and block["component"] not in ("render_markdown", "render_form"):
+            raise InvalidView(
+                f"block {block['id']} holds fixed figures, so this view cannot be shared; "
+                "use a live source, or keep the view private"
+            )
+
+
 def _titled(spec: dict[str, Any], title: Any) -> dict[str, Any]:
     return spec if title is None else {**spec, "title": title}
 
@@ -152,6 +163,8 @@ def create_view(
     if not isinstance(spec, dict):
         raise InvalidView("a view must be an object")
     checked = validate_spec(actor, _titled(spec, title))
+    if shown == "shared":
+        _shareable(checked)
     with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         # One writer per person, so the limits below hold.
         cur.execute(
@@ -230,6 +243,8 @@ def update_view(
         checked = row["spec"]
         if spec is not None or title is not None:
             checked = validate_spec(actor, _titled(row["spec"] if spec is None else spec, title))
+        if shown == "shared":
+            _shareable(checked)
         if keeping:
             _room_to_save(cur, actor, row["owner_id"])
         cur.execute(

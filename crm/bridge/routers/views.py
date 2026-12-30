@@ -53,10 +53,10 @@ def _refusal(exc: ViewError) -> JSONResponse:
     if isinstance(exc, ViewNotFound):
         return _problem(404, exc.code, "That is not here, or you don't have access to it.")
     if isinstance(exc, StaleRevision):
-        return _problem(409, exc.code, str(exc), currentRev=exc.current_rev)
+        return _problem(409, exc.code, exc.message, currentRev=exc.current_rev)
     if isinstance(exc, ViewForbidden):
-        return _problem(403, exc.code, str(exc))
-    return _problem(422, "invalid_request", str(exc))
+        return _problem(403, exc.code, exc.message)
+    return _problem(422, "invalid_request", exc.message)
 
 
 class _ViewsRoute(APIRoute):

@@ -35,10 +35,15 @@ CREATE POLICY tenant_isolation ON saved_views
                 OR tenant_id = current_setting('app.tenant_id', true));
 
 -- The assistant's view tools draw on the caller's own screen and change no
--- record. A viewer gets them too, except keeping a view.
+-- record. A viewer gets them too, except keeping a view. Named one by one:
+-- the pattern view_* would also open the older view_image, which reads files.
+-- The user role already has every tool.
 INSERT INTO role_permissions (tenant_id, role, tool_pattern, access) VALUES
-    ('__default__', 'member', 'view_*', 'allow'),
-    ('__default__', 'user', 'view_*', 'allow'),
+    ('__default__', 'member', 'view_list', 'allow'),
+    ('__default__', 'member', 'view_read', 'allow'),
+    ('__default__', 'member', 'view_show', 'allow'),
+    ('__default__', 'member', 'view_update', 'allow'),
+    ('__default__', 'member', 'view_save', 'allow'),
     ('__default__', 'viewer', 'view_list', 'allow'),
     ('__default__', 'viewer', 'view_read', 'allow'),
     ('__default__', 'viewer', 'view_show', 'allow'),

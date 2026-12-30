@@ -387,6 +387,8 @@ def build(
 
 
 def _cell(value: Any) -> Any:
+    if isinstance(value, datetime) and value.tzinfo:
+        value = value.astimezone(UTC)  # not in whatever zone the database is set to
     if isinstance(value, datetime | date):
         return value.isoformat()
     if isinstance(value, Decimal):
