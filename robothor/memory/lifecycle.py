@@ -32,7 +32,7 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection, tenant_scope
 from robothor.engine.json_utils import parse_llm_json
 from robothor.llm import ollama as llm_client
-from robothor.memory import generation
+from robothor.memory import generation, importance
 from robothor.memory.confirmed import NOT_AUTOMATIC_RETIRE_PROTECTED_SQL
 from robothor.memory.vector_tuning import apply_hnsw_session
 
@@ -1379,32 +1379,6 @@ _DECAY_CHUNK_SIZE = 500
 _USE_COUNT_SQL = "GREATEST(COALESCE(access_count, 0), COALESCE(access_count_shadow, 0))"
 _LAST_USED_SQL = "GREATEST(last_accessed, last_accessed_shadow)"
 
-# Importance candidates. Selecting ``importance_score = 0.5`` missed every
-# reinforced fact: conflicts._reinforce_fact adds 0.05 per reinforcement
-# (``LEAST(score + 0.05, 1.0)``), so the judge never saw a re-observed fact.
-# Selecting on "reinforced" instead would overwrite scores that were judged or
-# set on purpose (a resolution lifted to 0.85, a consolidated fact's inherited
-# importance), because rows scored before the marker existed carry none.
-#
-# So a fact is a candidate when it carries no marker AND its score is still
-# exactly what reinforcement alone gives from the 0.5 default:
-# ``LEAST(0.5 + 0.05 * reinforcement_count, 1.0)``, within float tolerance
-# (the reinforcement adds are accumulated in float8). Any other score was set
-# by someone and is left alone. The fragments carry no tenant predicate, so a
-# per-tenant caller ANDs its own.
-_IMPORTANCE_MARKER = "importance_scored_at"
-_REINFORCE_STEP = 0.05
-_IMPORTANCE_DEFAULT = 0.5
-_REINFORCEMENT_EARNED_SQL = f"({_REINFORCE_STEP} * COALESCE(reinforcement_count, 0))"
-_UNSCORED_IMPORTANCE_SQL = (
-    f"NOT (COALESCE(metadata, '{{}}'::jsonb) ? '{_IMPORTANCE_MARKER}') "
-    f"AND ABS(importance_score - LEAST({_IMPORTANCE_DEFAULT} + {_REINFORCEMENT_EARNED_SQL}, 1.0))"
-    " < 1e-6"
-)
-_MARK_IMPORTANCE_SQL = (
-    f"COALESCE(metadata, '{{}}'::jsonb) || jsonb_build_object('{_IMPORTANCE_MARKER}', NOW())"
-)
-
 
 def _auto_score_old_events(cur: Any, tenant_id: str) -> int:
     """Score one tenant's unjudged events older than 30 days 0.3 (plus any
@@ -1412,9 +1386,9 @@ def _auto_score_old_events(cur: Any, tenant_id: str) -> int:
     cur.execute(
         f"""
         UPDATE memory_facts
-        SET importance_score = LEAST(0.3 + {_REINFORCEMENT_EARNED_SQL}, 1.0),
-            metadata = {_MARK_IMPORTANCE_SQL}
-        WHERE is_active = TRUE AND {_UNSCORED_IMPORTANCE_SQL}
+        SET importance_score = LEAST(0.3 + {importance.EARNED_SQL}, 1.0),
+            metadata = {importance.STAMP_SQL}
+        WHERE is_active = TRUE AND {importance.UNSCORED_SQL}
           AND category = 'event'
           AND created_at < NOW() - INTERVAL '30 days'
           AND tenant_id = %s
@@ -1428,8 +1402,8 @@ def _select_unscored_facts(cur: Any, tenant_id: str, limit: int = 200) -> list[d
     """One tenant's newest active facts that were never judged or set on purpose."""
     cur.execute(
         f"""
-        SELECT id, fact_text FROM memory_facts
-        WHERE is_active = TRUE AND {_UNSCORED_IMPORTANCE_SQL} AND tenant_id = %s
+        SELECT id, tenant_id, fact_text FROM memory_facts
+        WHERE is_active = TRUE AND {importance.UNSCORED_SQL} AND tenant_id = %s
         ORDER BY created_at DESC
         LIMIT %s
         """,
@@ -1438,8 +1412,12 @@ def _select_unscored_facts(cur: Any, tenant_id: str, limit: int = 200) -> list[d
     return list(cur.fetchall())
 
 
-def _record_importance(cur: Any, fact_id: int, score: float) -> None:
-    """Store the judge's score plus the reinforcement the fact earned so far.
+def _record_importance(cur: Any, fact: dict[str, Any], score: float) -> bool:
+    """Apply a score only while the original fact is still eligible.
+
+    An edit, withdrawal or another scoring pass can land during generation.
+    Check the scored text and eligibility in the write itself. Reinforcement
+    of the same text still counts, including any earned during generation.
 
     Marks the fact scored, except a neutral 0.5 on a never-reinforced fact:
     judge_importance also returns 0.5 on a timeout, so that fact stays a
@@ -1450,16 +1428,18 @@ def _record_importance(cur: Any, fact_id: int, score: float) -> None:
     cur.execute(
         f"""
         UPDATE memory_facts
-        SET importance_score = LEAST(%s + {_REINFORCEMENT_EARNED_SQL}, 1.0),
+        SET importance_score = LEAST(%s + {importance.EARNED_SQL}, 1.0),
             metadata = CASE
-                WHEN %s <> {_IMPORTANCE_DEFAULT} OR COALESCE(reinforcement_count, 0) > 0
-                THEN {_MARK_IMPORTANCE_SQL}
+                WHEN %s <> {importance.DEFAULT} OR COALESCE(reinforcement_count, 0) > 0
+                THEN {importance.STAMP_SQL}
                 ELSE metadata
             END
-        WHERE id = %s
+        WHERE id = %s AND tenant_id = %s AND fact_text = %s
+          AND is_active AND {importance.UNSCORED_SQL}
         """,
-        (score, score, fact_id),
+        (score, score, fact["id"], fact["tenant_id"], fact["fact_text"]),
     )
+    return int(cur.rowcount) == 1
 
 
 # Wall-clock budget for Step 2 (decay). asyncio.to_thread already keeps this
@@ -1665,11 +1645,11 @@ async def _run_tenant_core_steps(
         facts_scored = 0
         facts_skipped_budget = 0
 
-        for fact in unscored:
+        for index, fact in enumerate(unscored):
             # This tenant's share of the pass's scoring budget
             elapsed = time.monotonic() - t0
             if elapsed > scoring_budget_s:
-                facts_skipped_budget = len(unscored) - facts_scored
+                facts_skipped_budget = len(unscored) - index
                 logger.warning(
                     "Importance scoring budget exhausted for %s (%.0fs of a %.0fs share): "
                     "scored %d, skipping %d",
@@ -1682,8 +1662,8 @@ async def _run_tenant_core_steps(
                 break
             try:
                 score = await judge_importance(fact["fact_text"])
-                _record_importance(cur, fact["id"], score)
-                facts_scored += 1
+                if _record_importance(cur, fact, score):
+                    facts_scored += 1
             except Exception as e:
                 logger.warning("Failed to score fact %d: %s", fact["id"], e)
 

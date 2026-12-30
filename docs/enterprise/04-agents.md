@@ -212,6 +212,14 @@ else's request.
   changed the schedule while you had the form open, yours is not saved over
   it: the row says what it is now.
 
+For a queued event, the engine records the run before it claims the event
+or starts any step. If the database cannot confirm the new run, the event
+stays in the queue. The worker releases its reservation and waits five
+seconds before trying again. Check the workflow and run IDs in the engine
+log if the queue stops moving. A lost database acknowledgement can leave
+a pending run record even though no step started. This check only covers
+the start of a queued run.
+
 You can also ask for it in your chat with the main agent: "pause the order-flow
 workflow", "run the nightly report at 7 in London time".
 

@@ -861,15 +861,17 @@ class WorkflowEngine:
             run_id=run_id,
             context=initial_context,
             rate_slot=rate_slot,
+            require_receipt=on_start is not None,
         )
-        logger.info(
-            "Workflow started: %s (trigger=%s, run=%s)",
-            _sanitize(workflow_id),
-            _sanitize(trigger_type),
-            run.id,
-        )
-
         try:
+            if run.start_unrecorded:
+                return run
+            logger.info(
+                "Workflow started: %s (trigger=%s, run=%s)",
+                _sanitize(workflow_id),
+                _sanitize(trigger_type),
+                run.id,
+            )
             try:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
@@ -1080,6 +1082,7 @@ class WorkflowEngine:
         run_id: str | None,
         context: dict[str, Any] | None,
         rate_slot: float | None = None,
+        require_receipt: bool = False,
     ) -> WorkflowRun:
         """A new run of ``wf``, pending, recorded in the database."""
         run = WorkflowRun(
@@ -1101,7 +1104,13 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
-        self._persist_run_start(run, wf)
+        recorded = self._persist_run_start(run, wf)
+        if require_receipt and recorded is False:
+            # The queued event has not been claimed. Leave it for a later
+            # attempt without dispatching a step whose run has no receipt.
+            run.status = RunStatus.SKIPPED
+            run.start_unrecorded = True
+            run.error_message = "Workflow run start was not recorded; no step was dispatched"
         return run
 
     def _unkeyed_run(
@@ -2409,8 +2418,8 @@ class WorkflowEngine:
 
     # ── Persistence ────────────────────────────────────────────────────
 
-    def _persist_run_start(self, run: WorkflowRun, wf: WorkflowDef) -> None:
-        """Record workflow run start in DB."""
+    def _persist_run_start(self, run: WorkflowRun, wf: WorkflowDef) -> bool:
+        """Record workflow run start in DB and report confirmed persistence."""
         try:
             from robothor.db.connection import get_connection
 
@@ -2434,8 +2443,15 @@ class WorkflowEngine:
                     ),
                 )
                 conn.commit()
+                return True
         except Exception as e:
-            logger.warning("Failed to persist workflow run start: %s", e)
+            logger.warning(
+                "Failed to persist workflow run start: workflow=%s run=%s: %s",
+                _sanitize(wf.id),
+                _sanitize(run.id),
+                type(e).__name__,
+            )
+            return False
 
     def _mark_run_running(self, run: WorkflowRun) -> None:
         """The run holds its slot: it starts now, in memory and in the DB."""

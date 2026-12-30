@@ -1102,3 +1102,5 @@ class WorkflowRun:
     #: The workflow as it was when the run started, which the run finishes on
     #: (``workflow_texts``). In memory only.
     definition: WorkflowDef | None = field(default=None, repr=False)
+    #: Queued hook run deferred before its start receipt was committed. In memory only.
+    start_unrecorded: bool = False

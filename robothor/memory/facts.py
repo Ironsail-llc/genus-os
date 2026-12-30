@@ -45,6 +45,7 @@ from robothor.memory.drift import (
     compute_fact_hash,
     evaluate_drift,
 )
+from robothor.memory.importance import edit_assignments
 from robothor.memory.recall import Candidate, apply_reserved, fuse, relevance_from_rank
 from robothor.memory.vector_tuning import apply_hnsw_session
 from robothor.memory.visibility import (
@@ -847,7 +848,7 @@ async def update_fact(
 ) -> dict[str, Any]:
     """Update a `memory_facts` row with Rip 7 external-drift detection.
 
-    Reads the current row, recomputes the canonical content_hash from
+    Reads the active row, recomputes the canonical content_hash from
     the stored fields, and compares it to the persisted hash. If the
     two disagree, another writer has touched the row out of band — we
     snapshot the stored state into `memory_facts_audit` and (in
@@ -857,6 +858,7 @@ async def update_fact(
 
         {"ok": True, "fact_id": int}
         {"error": "not_found", "fact_id": int}
+        {"error": "concurrent_change", "fact_id": int}
         {"error": "drift_refused", "fact_id": int, "audit_snapshot_id": int|None}
 
     The drift check is fully bypassed when Rip 7 is off (default).
@@ -866,6 +868,10 @@ async def update_fact(
     retries), so a slow provider delays the write and widens the unlocked gap
     after the drift check. A caller that needs a bound sets its own, as the
     bridge's edit route does.
+
+    The write requires an active row with the same text and category. This
+    also applies to a metadata-only update so a delayed note cannot restore
+    an old statement under the priority assigned to a newer one.
     """
     resolved_tenant = tenant_id or DEFAULT_TENANT
 
@@ -876,7 +882,7 @@ async def update_fact(
             SELECT fact_text, tenant_id, category, person_id, content_hash,
                    scope_kind, scope_id
               FROM memory_facts
-             WHERE id = %s AND tenant_id = %s
+             WHERE id = %s AND tenant_id = %s AND is_active
             """,
             (fact_id, resolved_tenant),
         )
@@ -972,12 +978,12 @@ async def update_fact(
         # Metadata is merged onto the stored object, never replaced, so keys the
         # caller did not send (operator_confirmed among them) survive.
         cur.execute(
-            """
+            f"""
             UPDATE memory_facts
                SET fact_text = %s,
                    category = COALESCE(%s, category),
                    embedding = COALESCE(%s::vector, embedding),
-                   metadata = (COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb,
+                   {edit_assignments(text_changed=fact_text != current_text)},
                    content_hash = %s,
                    consolidated_at = CASE
                        WHEN fact_text IS DISTINCT FROM %s
@@ -986,7 +992,9 @@ async def update_fact(
                        ELSE consolidated_at
                    END,
                    updated_at = NOW()
-             WHERE id = %s AND tenant_id = %s
+             WHERE id = %s AND tenant_id = %s AND is_active
+               AND fact_text IS NOT DISTINCT FROM %s
+               AND category IS NOT DISTINCT FROM %s
             """,
             (
                 fact_text,
@@ -999,8 +1007,12 @@ async def update_fact(
                 category,
                 fact_id,
                 resolved_tenant,
+                current_text,
+                current_category,
             ),
         )
+        if cur.rowcount == 0:
+            return {"error": "concurrent_change", "fact_id": fact_id}
 
     return {"ok": True, "fact_id": fact_id}
 

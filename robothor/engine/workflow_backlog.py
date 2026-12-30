@@ -985,7 +985,10 @@ class WorkflowBacklog:
                 ):
                     release_breaker_probe(f"workflow:{wf.id}")
                     return True
-                await asyncio.sleep(LOCK_WAIT_SECONDS)
+                # A database start failure is an outage, not a briefly held
+                # workflow lock. Reuse the backlog's bounded error pause.
+                wait = ERROR_RETRY_SECONDS if run.start_unrecorded else LOCK_WAIT_SECONDS
+                await asyncio.sleep(wait)
                 wf, stamp = await self._admit(wf)
         except asyncio.CancelledError:
             release_breaker_probe(f"workflow:{wf.id}")
