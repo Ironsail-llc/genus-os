@@ -205,9 +205,11 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
         with (
             patch.object(b.engine, "_load_suspended_run", return_value=found),
             patch.object(b.engine, "_claim_decided_run", return_value="claimed") as claim,
+            patch("robothor.engine.approvals.begin_continuation", return_value=True) as begin,
         ):
             finished = await b.engine.resume_run(suspended.id)
         claim.assert_called_once_with(loaded, "ask")
+        begin.assert_called_once_with(loaded, "ask")
 
     assert finished.status == RunStatus.COMPLETED, finished.error_message
     assert b.handled() == ["evt-0"]
@@ -226,9 +228,11 @@ async def test_a_run_suspended_by_an_earlier_release_goes_on(instance, vt):
     with (
         patch.object(b.engine, "_load_suspended_run", return_value=(before, "claim")),
         patch.object(b.engine, "_claim_decided_run", return_value="claimed") as claim,
+        patch("robothor.engine.approvals.begin_continuation", return_value=True) as begin,
     ):
         finished = await b.engine.resume_run(before.id)
     claim.assert_called_once_with(before, "claim")
+    begin.assert_called_once_with(before, "claim")
     assert finished.status == RunStatus.COMPLETED
     assert b.handled() == ["evt-0"]
 

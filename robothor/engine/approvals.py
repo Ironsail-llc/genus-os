@@ -29,9 +29,12 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from robothor.constants import DEFAULT_TENANT
+
+if TYPE_CHECKING:
+    from robothor.engine.models import WorkflowRun
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ _DRIVER_BATCH = 100
 # is ordinary prior history, not evidence that the decision was consumed.
 # A retried approval read can also leave a closed, failed attempt before
 # the question was first saved. It could not have consumed that decision.
-_UNTOUCHED_DECIDED_GATE_SQL = """a.decided_at IS NOT NULL
+_UNTOUCHED_DECIDED_GATE_SQL = """a.decided_at IS NOT NULL AND NOT r.resume_dispatched
     AND EXISTS (
       SELECT 1 FROM workflow_run_steps AS gate_wait
        WHERE gate_wait.run_id = r.id AND gate_wait.step_id = a.step_id
@@ -383,15 +386,81 @@ def list_pending_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalR
     return _list("status = 'pending'", "expires_at ASC", tenant_id)
 
 
+def begin_continuation(run: WorkflowRun, step_id: str) -> bool:
+    """Admit work only for this claim, and record intent before any effect.
+
+    A worker arriving late after startup recovery cannot act on a new claim.
+    Normal step-start writes are best effort, so missing steps do not prove
+    that the continuation never ran.
+    """
+    return _transition_claim(run, step_id, dispatch=True)
+
+
+def release_continuation(run: WorkflowRun, step_id: str) -> bool:
+    """Give back this pickup. A dispatched pickup stays held for review."""
+    return _transition_claim(run, step_id, dispatch=False)
+
+
+def _transition_claim(run: WorkflowRun, step_id: str, *, dispatch: bool) -> bool:
+    from robothor.db.connection import get_connection
+
+    change = (
+        "SET resume_dispatched = TRUE"
+        if dispatch
+        else "SET status = 'awaiting_approval', resume_claimed_at = NULL"
+    )
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""UPDATE workflow_runs {change}
+                WHERE id = %s AND tenant_id = %s AND workflow_id = %s
+                  AND status = 'running' AND context->>'_resume_step' = %s
+                  AND resume_claimed_at = %s AND (NOT %s OR NOT resume_dispatched)""",
+            (run.id, run.tenant_id, run.workflow_id, step_id, run.approval_claimed_at, dispatch),
+        )
+        moved = int(cur.rowcount) == 1
+        conn.commit()
+    return moved
+
+
+def recover_undispatched(*, tenant_id: str) -> int:
+    """At boot return only pickup attempts that never crossed admission.
+
+    Even a live command racing this update must win begin_continuation
+    first. Once admitted it is never automatically returned here.
+    """
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """UPDATE workflow_runs AS r
+                  SET status = 'awaiting_approval', resume_claimed_at = NULL
+                WHERE r.tenant_id = %s AND r.status = 'running'
+                  AND r.resume_claimed_at IS NOT NULL AND NOT r.resume_dispatched
+                  AND EXISTS (
+                    SELECT 1 FROM workflow_approvals a
+                     WHERE a.run_id = r.id AND a.tenant_id = r.tenant_id
+                       AND a.workflow_id = r.workflow_id
+                       AND a.step_id = r.context->>'_resume_step'
+                       AND a.status IN ('approved', 'rejected', 'expired')
+                  )""",
+            (tenant_id,),
+        )
+        recovered = int(cur.rowcount)
+        conn.commit()
+    return recovered
+
+
 _HELD_DECISION_SQL = f"""a.tenant_id = %s
     AND a.status IN ('approved', 'rejected', 'expired')
     AND EXISTS (
       SELECT 1 FROM workflow_runs AS r
        WHERE r.id = a.run_id AND r.tenant_id = a.tenant_id
          AND r.workflow_id = a.workflow_id
-         AND r.status = 'awaiting_approval'
          AND r.context->>'_resume_step' = a.step_id
-         AND NOT ({_UNTOUCHED_DECIDED_GATE_SQL})
+         AND (
+           (r.status = 'awaiting_approval' AND NOT ({_UNTOUCHED_DECIDED_GATE_SQL}))
+           OR (r.status = 'timeout' AND r.resume_claimed_at IS NOT NULL)
+         )
     )"""
 
 

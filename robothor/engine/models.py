@@ -1106,6 +1106,8 @@ class WorkflowRun:
     start_unrecorded: bool = False
     #: A waiting checkpoint could not be confirmed. Never a terminal breaker outcome.
     approval_checkpoint_unverified: bool = False
+    #: The database assigns this token for one pickup of a decided gate.
+    approval_claimed_at: datetime | None = None
     # Loaded rows audit every attempt. The checkpoint already accounts for
     # retries and skipped failures. Add only results from this continuation.
     checkpoint_rows: int = 0

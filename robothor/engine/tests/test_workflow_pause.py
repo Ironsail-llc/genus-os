@@ -852,9 +852,11 @@ async def test_a_run_waiting_for_an_approval_goes_on_while_paused(instance):
     with (
         patch.object(b.engine, "_load_suspended_run", return_value=(suspended, "claim")),
         patch.object(b.engine, "_claim_decided_run", return_value="claimed") as claim,
+        patch("robothor.engine.approvals.begin_continuation", return_value=True) as begin,
     ):
         run = await b.engine.resume_run(suspended.id)
     claim.assert_called_once_with(suspended, "claim")
+    begin.assert_called_once_with(suspended, "claim")
     assert run is not None and run.status == RunStatus.COMPLETED
     assert b.handled() == ["evt-0"]
 

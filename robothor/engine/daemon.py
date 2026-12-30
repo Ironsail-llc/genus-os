@@ -1607,6 +1607,15 @@ async def _recover_interrupted_work(runner: Any, config: Any) -> None:
     except Exception as e:
         logger.warning("Startup resume failed, continuing to reap: %s", _sanitize(e))
 
+    from robothor.engine.approvals import recover_undispatched
+
+    try:
+        pickups = await asyncio.to_thread(recover_undispatched, tenant_id=config.tenant_id)
+        if pickups:
+            logger.info("Startup: returned %d undispatched approval pickups", pickups)
+    except Exception as e:
+        logger.warning("Startup approval recovery unavailable: %s", type(e).__name__)
+
     cleaned = await asyncio.to_thread(_cleanup_stale_runs, config.tenant_id)
     if cleaned:
         logger.info("Startup: cleaned %d stale agent runs", cleaned)

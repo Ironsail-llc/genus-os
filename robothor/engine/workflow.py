@@ -2112,16 +2112,43 @@ class WorkflowEngine:
             )
             return None
 
-        try:
-            claim = await asyncio.to_thread(self._claim_decided_run, run, resume_step_id)
-        except Exception as e:
-            logger.warning("Could not claim decided workflow %s: %s", run_id, type(e).__name__)
-            return None
-        if claim == "pending":
-            return run
-        if claim != "claimed":
-            return None
+        from robothor.engine.approvals import begin_continuation, release_continuation
 
+        pickup = asyncio.create_task(
+            asyncio.to_thread(self._claim_decided_run, run, resume_step_id)
+        )
+        try:
+            try:
+                claim = await asyncio.shield(pickup)
+                if claim == "pending":
+                    return run
+                if claim != "claimed":
+                    return None
+                if not await asyncio.to_thread(begin_continuation, run, resume_step_id):
+                    return None
+            except Exception as e:
+                logger.warning("Could not admit decided workflow %s: %s", run_id, type(e).__name__)
+                return None
+            return await self._continue_approval(run, resume_step_id, wf)
+        except asyncio.CancelledError:
+            # A thread can commit after its awaiter is cancelled. Settle that
+            # claim before trying to return it. A later wait has a different
+            # gate or status and cannot be overwritten by this worker.
+            try:
+                if await asyncio.shield(pickup) == "claimed" and await asyncio.to_thread(
+                    release_continuation, run, resume_step_id
+                ):
+                    logger.warning(
+                        "Approval pickup interrupted for %s. Check workflow pending.", run_id
+                    )
+            except Exception as e:
+                logger.warning("Approval release unverified for %s: %s", run_id, type(e).__name__)
+            raise
+
+    async def _continue_approval(
+        self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
+    ) -> WorkflowRun:
+        run_id = run.id
         logger.info(
             "Resuming workflow %s at step %s (run=%s)",
             _sanitize(run.workflow_id),
@@ -2272,7 +2299,7 @@ class WorkflowEngine:
             cur = conn.cursor()
             cur.execute(
                 f"""UPDATE workflow_runs AS r
-                   SET status = 'running', resume_claimed_at = NOW()
+                   SET status = 'running', resume_claimed_at = clock_timestamp()
                    WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s
                      AND r.status = 'awaiting_approval'
                      AND r.context = %s::jsonb
@@ -2284,11 +2311,13 @@ class WorkflowEngine:
                          AND a.status IN ('approved', 'rejected', 'expired')
                          AND {_UNTOUCHED_DECIDED_GATE_SQL}
                      )
-                   RETURNING r.id""",
+                   RETURNING r.resume_claimed_at""",
                 (run.id, run.tenant_id, run.workflow_id, expected_context, step_id, step_id),
             )
-            if cur.fetchone():
+            token = cur.fetchone()
+            if token:
                 conn.commit()
+                run.approval_claimed_at = token[0]
                 return "claimed"
             cur.execute(
                 """SELECT r.status, r.context, a.status
@@ -2956,7 +2985,7 @@ class WorkflowEngine:
                         tenant_id=run.tenant_id,
                     )
                     cur.execute(
-                        """UPDATE workflow_runs SET status = %s, context = %s,
+                        """UPDATE workflow_runs SET status = %s, context = %s, resume_dispatched = FALSE,
                                   steps_completed = %s, steps_failed = %s, steps_skipped = %s
                            WHERE id = %s AND status IN ('running', 'awaiting_approval')""",
                         (
