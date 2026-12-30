@@ -21,6 +21,7 @@ Acceptance criteria, each with its own test:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import getpass
 import hashlib
@@ -1174,3 +1175,262 @@ async def test_a_consolidation_that_falls_back_to_a_members_text_retires_nothing
     active = {f["id"]: f["is_active"] for f in world.db.facts()}
     assert active == {a: True, b: True}
     assert [m[0] for m in world.db.mentions(a)] == ["Project Helios"]  # nothing copied onto it
+
+
+async def _review_group(world: World) -> list[dict[str, Any]]:
+    from robothor.memory import lifecycle
+
+    anchor = "The project review is on Wednesday."
+    _seed(world, anchor, origin="user_stated")
+    _seed(world, "The project review needs minutes.", origin="external", anchor=anchor)
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    return sorted(group, key=lambda row: row["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "is_active = FALSE, valid_to = now()",
+        "fact_text = 'The project review is on Friday.'",
+        """metadata = '{"operator_confirmed":{"by":"admin"}}'::jsonb""",
+        "origin = 'external'",
+        "scope_kind = 'user', scope_id = 'user:someone'",
+        "valid_to = now() - interval '1 hour'",
+    ],
+)
+async def test_a_change_during_summarization_discards_the_whole_result(
+    world: World, change: str
+) -> None:
+    from robothor.memory import lifecycle
+
+    group = await _review_group(world)
+    # A different transaction commits after selection, before publication.
+    world.db.q(f"UPDATE memory_facts SET {change} WHERE id = %s", (group[0]["id"],))
+    before = world.db.facts()
+    assert await lifecycle.store_consolidated(group, "Record minutes on Wednesday.") == 0
+    assert world.db.facts() == before
+
+
+@pytest.mark.asyncio
+async def test_a_summary_matching_an_independent_fact_cannot_retire_its_sources(
+    world: World,
+) -> None:
+    from robothor.memory import facts, lifecycle
+
+    group = await _review_group(world)
+    summary = "Wednesday is the project's review day."
+    existing = await facts.store_fact(
+        {"fact_text": summary, "category": "project"}, "manual", "note", tenant_id=TENANT
+    )
+    before = world.db.facts()
+    assert existing and await lifecycle.store_consolidated(group, summary) == 0
+    assert world.db.facts() == before
+
+
+@pytest.mark.asyncio
+async def test_retirement_failure_rolls_back_summary_and_graph(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import lifecycle, write_path
+
+    group = await _review_group(world)
+    source = group[0]["id"]
+    project = world.db.entity("Review Project", "project")
+    team = world.db.entity("Review Team", "organization")
+    world.db.q(
+        "INSERT INTO memory_mentions (tenant_id, fact_id, entity_id, surface_form, entity_type) "
+        "VALUES (%s, %s, %s, 'Review Project', 'project')",
+        (TENANT, source, project),
+    )
+    relation = world.db.one(
+        "INSERT INTO memory_relations (source_entity_id, target_entity_id, relation_type, "
+        "fact_id, tenant_id, origin) VALUES (%s, %s, 'owned by', %s, %s, 'user_stated') "
+        "RETURNING id",
+        (project, team, source, TENANT),
+    )
+    world.db.q(
+        "INSERT INTO memory_relation_evidence (tenant_id, relation_id, fact_id) "
+        "VALUES (%s, %s, %s)",
+        (TENANT, relation, source),
+    )
+    before = world.db.facts()
+    mentions_before = world.db.q(
+        "SELECT fact_id, entity_id, surface_form FROM memory_mentions ORDER BY id"
+    )
+    evidence_before = world.db.q(
+        "SELECT relation_id, fact_id FROM memory_relation_evidence ORDER BY relation_id, fact_id"
+    )
+    edges_before = world.db.edges()
+    copied: list[tuple[int, int]] = []
+    original_copy = write_path._copy_graph
+
+    def inspect_copy(cur: Any, tenant: str, new_id: int, source_ids: list[int]) -> list[int]:
+        edges = original_copy(cur, tenant, new_id, source_ids)
+        cur.execute("SELECT count(*) FROM memory_mentions WHERE fact_id = %s", (new_id,))
+        mentions = cur.fetchone()[0]
+        cur.execute("SELECT count(*) FROM memory_relation_evidence WHERE fact_id = %s", (new_id,))
+        copied.append((mentions, cur.fetchone()[0]))
+        return edges
+
+    monkeypatch.setattr(write_path, "_copy_graph", inspect_copy)
+    # A check constraint failure in the second retirement must not
+    # leave a summary or the first source retired in another transaction.
+    world.db.q(
+        "ALTER TABLE memory_facts ADD CONSTRAINT refuse_retirement "
+        f"CHECK (id <> {group[-1]['id']} OR is_active)"
+    )
+    try:
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            await lifecycle.store_consolidated(group, "Record minutes on Wednesday.")
+        assert copied == [(1, 1)]  # Both rows existed inside the failed transaction.
+        assert world.db.facts() == before
+        assert (
+            world.db.q("SELECT fact_id, entity_id, surface_form FROM memory_mentions ORDER BY id")
+            == mentions_before
+        )
+        assert (
+            world.db.q(
+                "SELECT relation_id, fact_id FROM memory_relation_evidence ORDER BY relation_id, fact_id"
+            )
+            == evidence_before
+        )
+        assert world.db.edges() == edges_before
+    finally:
+        world.db.q("ALTER TABLE memory_facts DROP CONSTRAINT refuse_retirement")
+
+
+@pytest.mark.asyncio
+async def test_latest_committed_edit_wins_a_source_lock_race(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The publisher waits on a real editor transaction, then rejects its old snapshot."""
+    import queue
+    import time
+
+    from robothor.memory import lifecycle, source_guard
+
+    group = await _review_group(world)
+    source = group[0]["id"]
+    edit = psycopg2.connect(world.db.dsn)
+    edit.autocommit = False
+    publisher_pids: queue.Queue[int] = queue.Queue(maxsize=1)
+    original_lock = source_guard.lock_sources
+
+    def announce_lock(cur: Any, *args: Any, **kwargs: Any) -> None:
+        publisher_pids.put_nowait(cur.connection.get_backend_pid())
+        original_lock(cur, *args, **kwargs)
+
+    monkeypatch.setattr(source_guard, "lock_sources", announce_lock)
+    task: asyncio.Task[int] | None = None
+    try:
+        with edit.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET fact_text = %s WHERE id = %s",
+                ("The project review is on Friday.", source),
+            )
+        task = asyncio.create_task(
+            lifecycle.store_consolidated(group, "Record minutes on Wednesday.")
+        )
+        pid = await asyncio.wait_for(asyncio.to_thread(publisher_pids.get, True, 5), 6)
+
+        def wait_until_blocked() -> None:
+            deadline = time.monotonic() + 5
+            with psycopg2.connect(world.db.dsn) as observer, observer.cursor() as cur:
+                while time.monotonic() < deadline:
+                    cur.execute("SELECT cardinality(pg_blocking_pids(%s))", (pid,))
+                    if cur.fetchone()[0]:
+                        return
+            raise AssertionError("publisher never waited for the editor's source lock")
+
+        await asyncio.wait_for(asyncio.to_thread(wait_until_blocked), 6)
+        edit.commit()
+        assert await asyncio.wait_for(task, 6) == 0
+        rows = world.db.facts()
+        assert len(rows) == 2
+        assert all(row["is_active"] for row in rows)
+        assert next(row for row in rows if row["id"] == source)["fact_text"] == (
+            "The project review is on Friday."
+        )
+    finally:
+        edit.rollback()
+        edit.close()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.asyncio
+async def test_consolidation_records_its_exact_inputs_in_one_transaction(world: World) -> None:
+    from robothor.memory import lifecycle
+
+    group = await _review_group(world)
+    new_id = await lifecycle.store_consolidated(group, "Record minutes on Wednesday.")
+    assert new_id
+    rows = world.db.facts()
+    assert rows[-1]["metadata"]["source_fact_ids"] == [s["id"] for s in group]
+    assert all(not r["is_active"] and r["superseded_by"] == new_id for r in rows[:-1])
+    assert world.db.one("SELECT count(DISTINCT xmin::text) FROM memory_facts") == 1
+
+
+def _add_predecessors(world: World, target: int, count: int) -> None:
+    for i in range(count):
+        old = _seed(world, f"Previous review date {target} {i}.", origin="user_stated")
+        world.db.q(
+            "UPDATE memory_facts SET is_active = false, superseded_by = %s WHERE id = %s",
+            (target, old),
+        )
+        target = old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intraday", [True, False])
+@pytest.mark.parametrize("deepest", [0, 2])
+async def test_deep_chain_is_excluded_before_generation(
+    world: World, monkeypatch: Any, intraday: bool, deepest: int
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "1")
+    text = "The next project review will need an agenda."
+    sources = [
+        _seed(world, text, origin="user_stated"),
+        _seed(world, "Prepare slides for the next review.", origin="user_stated", anchor=text),
+        _seed(world, "Prepare minutes for the next review.", origin="user_stated", anchor=text),
+    ]
+    world.db.q("UPDATE memory_facts SET source_type = 'manual' WHERE id = ANY(%s)", (sources,))
+    protected = sources.pop(deepest)
+    _add_predecessors(world, protected, lifecycle._MAX_CHAIN_DEPTH)
+    _add_predecessors(world, sources[0], lifecycle._MAX_CHAIN_DEPTH - 1)
+    assert not await lifecycle.find_consolidation_candidates(
+        min_group_size=3, tenant_id=TENANT, unconsolidated_only=intraday
+    )
+    (group,) = await lifecycle.find_consolidation_candidates(
+        min_group_size=2, tenant_id=TENANT, unconsolidated_only=intraday
+    )
+    assert {f["id"] for f in group} == set(sources)
+    saved = await lifecycle.store_consolidated(group, "Prepare the project review materials.")
+    assert saved
+    active = {r["id"] for r in world.db.facts() if r["is_active"]}
+    assert active == {protected, saved}
+
+
+@pytest.mark.asyncio
+async def test_chain_reaching_cap_during_draft_aborts_the_whole_publication(
+    world: World, monkeypatch: Any
+) -> None:
+    from robothor.memory import lifecycle
+
+    monkeypatch.setenv("MEMORY_CONSOLIDATION_GUARD", "1")
+    anchor = "The next review needs a facilitator."
+    sources = [
+        _seed(world, anchor, origin="user_stated"),
+        _seed(world, "The next review needs minutes.", origin="external", anchor=anchor),
+    ]
+    world.db.q("UPDATE memory_facts SET source_type = 'manual' WHERE id = ANY(%s)", (sources,))
+    (group,) = await lifecycle.find_consolidation_candidates(min_group_size=2, tenant_id=TENANT)
+    _add_predecessors(world, group[-1]["id"], lifecycle._MAX_CHAIN_DEPTH)
+    before = world.db.facts()
+    assert await lifecycle.store_consolidated(group, "Prepare the project review minutes.") == 0
+    assert world.db.facts() == before

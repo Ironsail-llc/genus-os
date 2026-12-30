@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: (cache key, skills). The key is the max mtime plus the file list across
-#: every directory that was read -- see load_skills.
-_skills_cache: tuple[tuple[float, tuple[str, ...]], dict[str, SkillDefinition]] | None = None
+# Sources stay in lookup order so an instance skill can shadow a bundled one.
+_SkillSources = tuple[tuple[Path, tuple[int, int, int, int] | None], ...]
+_skills_cache: tuple[_SkillSources, dict[str, SkillDefinition]] | None = None
 
 _KEBAB_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])?$")
 _MAX_CONTENT_LEN = 10_000
@@ -151,25 +151,21 @@ def parse_skill_document(path: Path, text: str) -> SkillDefinition | None:
     )
 
 
-def skill_catalog_fingerprint(skills_dir: Path | None = None) -> tuple[float, tuple[str, ...]]:
-    """Return ``(max_mtime, sorted_skill_paths)`` across skill search directories."""
-    dirs = (skills_dir,) if skills_dir is not None else skill_search_paths()
-    present = [d for d in dirs if d.exists()]
-    if not present:
-        return (0.0, ())
+def skill_catalog_fingerprint(skills_dir: Path | None = None) -> _SkillSources:
+    """Track each skill separately, even when another file is newer."""
+    from robothor.engine.config import file_identity
 
-    max_mtime = 0.0
-    skill_files: list[Path] = []
-    for directory in present:
-        skill_files.extend(sorted(directory.glob("*/SKILL.md")))
-    for fp in skill_files:
-        with contextlib.suppress(OSError):
-            max_mtime = max(max_mtime, fp.stat().st_mtime)
-    return (max_mtime, tuple(str(fp) for fp in skill_files))
+    dirs = (skills_dir,) if skills_dir is not None else skill_search_paths()
+    return tuple(
+        (path, file_identity(path))
+        for directory in dirs
+        if directory.exists()
+        for path in sorted(directory.glob("*/SKILL.md"))
+    )
 
 
 def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
-    """Load every skill both trees offer, cached by mtime.
+    """Load skills from both trees, reusing unchanged catalogs.
 
     Without an explicit directory this reads the platform-bundled skills
     first and this instance's own second, so an instance skill of the
@@ -182,16 +178,12 @@ def load_skills(skills_dir: Path | None = None) -> dict[str, SkillDefinition]:
     if not present:
         return {}
 
-    # The file list is part of the key: a removed skill leaves the surviving
-    # mtimes untouched, so mtime alone would keep serving a deleted skill.
     cache_key = skill_catalog_fingerprint(skills_dir)
     if _skills_cache and _skills_cache[0] == cache_key:
         return _skills_cache[1]
 
-    skill_files = [Path(p) for p in cache_key[1]]
-
     skills: dict[str, SkillDefinition] = {}
-    for fp in skill_files:
+    for fp, _ in cache_key:
         defn = _parse_skill_file(fp)
         if not defn:
             continue

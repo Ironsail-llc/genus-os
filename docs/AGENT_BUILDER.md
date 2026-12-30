@@ -1185,8 +1185,11 @@ What holds for both:
   reason, and a save is refused with a `422` naming it, as instruction-file
   writes and plugin installs already refuse to write through a link. Make the
   directory a real one inside the workspace to use them.
-* **When they apply.** From the agent's next run: the prompt cache checks the
-  file's modification time, so no restart or reconcile is needed.
+* **When they apply.** The next run checks the selected workspace, the path
+  of each instruction file and its file identity. Restoring a file can
+  preserve its modification time, but the engine still detects an atomic
+  replacement. The skill catalog checks each skill even when another skill
+  has a newer timestamp. No restart or reconcile is needed.
 * **Limits.** At most 20,000 characters, and a save is refused (`422`) if it
   would push the agent's prompt past the engine's total limit
   (`BOOTSTRAP_TOTAL_MAX_CHARS`), which would otherwise stop the agent at its

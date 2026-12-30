@@ -598,18 +598,22 @@ def _insert_fact(
     tenant_id: str,
     content_hash: str,
     sql: str = _INSERT_FACT_SQL,
+    require_new: bool = False,
 ) -> int:
     """Insert one memory_facts row and return its id.
 
     Dedup is unconditional: a byte-identical active fact short-circuits to
     the existing row's id (no new row, no duplicate-key error) via the 078
-    partial unique index.
+    partial unique index. A derived write can require a new row so it never
+    attaches source evidence to an independent fact.
     """
     _write_dedup_enabled()  # emits the deprecation warning if the retired flag is set
     cur.execute(sql + _INSERT_FACT_ON_CONFLICT + " RETURNING id", params)
     row = cur.fetchone()
     if row is not None:
         return int(row[0])
+    if require_new:
+        return 0
     cur.execute(
         "SELECT id FROM memory_facts "
         "WHERE tenant_id = %s AND content_hash = %s AND is_active = TRUE "
@@ -634,6 +638,7 @@ async def store_fact(
     source_channel: str | None = None,
     embedding: list[float] | None = None,
     after_insert: Callable[[Any, int], None] | None = None,
+    require_new: bool = False,
 ) -> int:
     """Store a fact with its embedding in the database.
 
@@ -654,6 +659,7 @@ async def store_fact(
             deduplicates into anyone else's.
         source_channel: Where the content came from.
         embedding: A vector already computed for ``fact_text``, to save a call.
+        require_new: Refuse duplicates instead of applying the callback to an existing row.
         after_insert: Called with the insert's cursor and the row's id inside
             the insert's transaction, before it commits (conflict resolution
             closes the values a fact replaces there, so the two never part).
@@ -739,6 +745,7 @@ async def store_fact(
                 tenant_id=resolved_tenant,
                 content_hash=content_hash,
                 sql=_INSERT_FACT_FULL_SQL,
+                require_new=require_new,
             )
             if after_insert is not None and fid:
                 after_insert(cur, fid)
@@ -749,7 +756,7 @@ async def store_fact(
 
     # Shadow leaves a trace or it proves nothing. This repo already has one flag
     # whose "zero events" evidence was vacuous because observe wrote nothing.
-    if _verdict is not None and not _verdict.accept and _mode == "shadow":
+    if fact_id and _verdict is not None and not _verdict.accept and _mode == "shadow":
         record_shadow_rejection(fact_id, resolved_tenant, _verdict)
 
     return fact_id

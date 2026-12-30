@@ -21,7 +21,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -30,6 +30,9 @@ from robothor.engine import org_context, warmup
 from robothor.engine.warmup import _CONTEXT_HOOKS, build_interactive_preamble
 from robothor.identity import enrichment
 from robothor.identity.context import EnrichedIdentity, IdentityContext
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 STATEMENT_SECONDS = 0.05
 TENANT = "test-tenant"
@@ -630,18 +633,42 @@ class TestFanOutOnlyWhenItPays:
             _build()
         assert threads[-5:] == [caller] * 5, threads[-5:]
 
-    def test_a_fast_fanned_out_warmup_returns_at_once(self, db: FakeDB) -> None:
-        """A fanned-out section can only be slower than in place, so a fast
-        fanned-out warmup already shows in place is fast: the next one runs
-        there, without waiting for the periodic recheck."""
+    def test_next_warmup_follows_the_measured_sections(self, db: FakeDB) -> None:
+        """A 1 ms sleep can take much longer on a busy worker."""
         threads = _hook_thread_recorder(db)
         caller = threading.current_thread().name
         _build(fan_out=False)  # slow, in place: learned
         db.delay = 0.001
+        timings: dict[str, float] = {}
+        _build(timings=timings)
+        assert threads[-1] != caller
         _build()
-        assert threads[-1] != caller  # fanned out, and fast
+        assert (threads[-1] == caller) == (max(timings.values()) <= 0.030), timings
+
+    @pytest.mark.parametrize(
+        ("slowest", "in_place"), [(0.001, True), (0.030, True), (0.030001, False)]
+    )
+    def test_a_fast_fanned_out_warmup_returns_at_once(
+        self, db: FakeDB, slowest: float, in_place: bool
+    ) -> None:
+        """Control one section's reported time. All builders still run on the pool."""
+        threads = _hook_thread_recorder(db)
+        caller = threading.current_thread().name
+        _build(fan_out=False)
+        db.delay = 0.001
+        durations = iter([slowest])
+
+        def timed(fn: Callable[[], list[str]]) -> tuple[list[str], float]:
+            return fn(), next(durations, 0.001)
+
+        timings: dict[str, float] = {}
+        with patch.object(warmup, "_timed", timed):
+            _build(timings=timings)
+        assert threads[-1] != caller
+        assert len(timings) == 10
+        assert max(timings.values()) == slowest
         _build()
-        assert threads[-1] == caller
+        assert (threads[-1] == caller) is in_place
 
     def test_the_fanned_out_hooks_still_see_the_warmup_kind(self, db: FakeDB) -> None:
         seen: list[str | None] = []
