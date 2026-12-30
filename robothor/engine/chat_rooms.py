@@ -176,6 +176,10 @@ def _ui_context(source: Mapping[str, Any]) -> dict[str, Any] | None:
 
     Accepts canonical snake_case keys and camelCase aliases produced by the UI,
     and supports both list-form (review filter/sort specs) and dict-form payloads.
+
+    One send may carry two sources in one object. What is on screen
+    (``chat_screen``) always names its ``place``, and its ``viewId`` is then a
+    saved view of the canvas, never one of the review list's own.
     """
     raw = source.get("ui_context")
     if not isinstance(raw, dict):
@@ -184,7 +188,7 @@ def _ui_context(source: Mapping[str, Any]) -> dict[str, Any] | None:
     str_keys = (
         ("workspace_kind", ("workspace_kind", "workspaceKind"), 32),
         ("selected_item_id", ("selected_item_id", "selectedItemId"), 128),
-        ("view_id", ("view_id", "activeViewId", "viewId"), 128),
+        ("view_id", ("view_id", "activeViewId", *(() if "place" in raw else ("viewId",))), 128),
         ("search", ("search",), 200),
     )
     for canonical, aliases, max_len in str_keys:
