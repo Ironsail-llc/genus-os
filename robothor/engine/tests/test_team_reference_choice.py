@@ -100,3 +100,45 @@ def test_deep_search_does_not_shrink_fact_text_when_guidance_matches(surface, se
     assert stub.await_count == 1
     if surface == "repl":
         assert json.loads(references)[0]["knowledge_id"] == DOCUMENT["id"]
+
+
+@pytest.mark.parametrize("reason", ["external", "unavailable", "failed"])
+async def test_document_search_distinguishes_unavailable_from_no_matches(
+    search, monkeypatch, reason
+):
+    if reason == "failed":
+        search.side_effect = RuntimeError("details of the editor's connection")
+    else:
+        provider = object() if reason == "external" else None
+        monkeypatch.setattr(services, "get_service", lambda name: provider)
+    args = {"query": "Filing rules", "source": "team_knowledge"}
+    result = await memory._search_memory(args, CONTEXT)
+    assert result["results"] == []
+    assert "team knowledge" in result["error"].lower()
+    hint = "plugin" if reason == "external" else "unavailable"
+    assert hint in result["error"].lower()
+    assert "editor's connection" not in str(result)
+    # A missing document source must not block ordinary facts.
+    fact = {"id": 5, "fact_text": "Keep a separate note."}
+    assert memory._with_team_guidance("example", {"query": "Separate note"}, [fact]) == [fact]
+
+
+async def test_empty_reference_search_is_not_a_service_error(search):
+    search.return_value = []
+    result = await memory._search_memory(
+        {"query": "Unmatched topic", "source": "team_knowledge"}, CONTEXT
+    )
+    assert result["results"] == [] and "error" not in result
+
+
+def test_deep_document_search_reports_an_unavailable_collection(monkeypatch):
+    monkeypatch.setattr(services, "get_service", lambda _name: None)
+    read = rlm_tool._make_search_memory_fn(tenant_id="example")
+    result = json.loads(read("Filing rules", source="team_knowledge"))
+    assert result["results"] == [] and "unavailable" in result["error"].lower()
+    preload = rlm_tool._load_context_source(
+        {"type": "memory", "query": "Filing rules", "source": "team_knowledge"},
+        "",
+        tenant_id="example",
+    )
+    assert preload and "unavailable" in preload.lower()
