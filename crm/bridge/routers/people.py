@@ -105,19 +105,14 @@ def _refused(action: str, exc: ValueError) -> JSONResponse:
 # Agent runs, remembered facts and a person's private chats with the assistant
 # are operator reads on their own routes (``/api/runs``, ``/api/memory/facts``).
 # The CRM mirrors all three onto a person, so a human who is not an owner or
-# admin gets the CRM without them. Agents keep what their tools already read.
-
-_PRIVATE_TYPES = ("agent_run", "memory_fact", "telegram_message", "webchat_message")
-_PRIVATE_CHANNELS = ("telegram", "webchat")
+# admin gets the CRM without them (``contact_only`` in the DAL, which names what
+# may be shown, so a new channel starts out hidden). Agents keep what their
+# tools already read.
 
 
 def _limited(request: Request) -> bool:
     auth = getattr(request.state, "auth", None)
     return auth is not None and not auth.is_service and auth.role not in OPERATOR_ROLES
-
-
-def _hidden_types(request: Request) -> tuple[str, ...]:
-    return _PRIVATE_TYPES if _limited(request) else ()
 
 
 def _history(request: Request, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -211,7 +206,7 @@ def api_people_page(
         direction=direction,
         limit=limit,
         offset=offset,
-        hidden_types=_hidden_types(request),
+        contact_only=_limited(request),
         tenant_id=tenant_id,
     )
 
@@ -358,7 +353,7 @@ def api_person_timeline(
         person_id,
         limit=limit,
         channels=channels,
-        exclude_types=_hidden_types(request),
+        contact_only=_limited(request),
         tenant_id=tenant_id,
     )
     return _history(request, rows)
@@ -370,7 +365,7 @@ def api_person_summary(
     person_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
-    return get_person_summary(person_id, tenant_id=tenant_id, exclude_types=_hidden_types(request))
+    return get_person_summary(person_id, tenant_id=tenant_id, contact_only=_limited(request))
 
 
 @router.get("/people/{person_id}/messages")
@@ -384,7 +379,7 @@ def api_person_messages(
     rows = get_person_messages(
         person_id,
         channel=channel,
-        exclude_channels=_PRIVATE_CHANNELS if _limited(request) else (),
+        contact_only=_limited(request),
         limit=limit,
         tenant_id=tenant_id,
     )
@@ -464,11 +459,9 @@ def api_person_contact_360(
     if _limited(request):
         result = {k: v for k, v in result.items() if k != "memory"}
         result["timeline"] = get_person_timeline(
-            person_id, limit=timeline_limit, exclude_types=_PRIVATE_TYPES, tenant_id=tenant_id
+            person_id, limit=timeline_limit, contact_only=True, tenant_id=tenant_id
         )
-        result["summary"] = get_person_summary(
-            person_id, tenant_id=tenant_id, exclude_types=_PRIVATE_TYPES
-        )
+        result["summary"] = get_person_summary(person_id, tenant_id=tenant_id, contact_only=True)
     return result
 
 
@@ -722,7 +715,7 @@ def api_company_timeline(
     if isinstance(company, JSONResponse):
         return company
     rows = get_company_timeline(
-        company, limit=limit, hidden_types=_hidden_types(request), tenant_id=tenant_id
+        company, limit=limit, contact_only=_limited(request), tenant_id=tenant_id
     )
     return _history(request, rows)
 

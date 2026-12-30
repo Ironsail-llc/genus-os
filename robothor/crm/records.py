@@ -12,33 +12,32 @@ their own row (``crm_people.company_id``); both count, everywhere here.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.crm.dal import CONTACT_ACTIVITY
 from robothor.crm.models import company_to_dict, person_to_dict
 from robothor.db.connection import get_connection
 
-if TYPE_CHECKING:
-    from collections.abc import Iterable
-
 MAX_PAGE = 200
 
-#: Timeline rows that are about the instance, not a contact with the person.
-_NOT_CONTACT = ("agent_run", "memory_fact")
+#: What counts as activity with a person: something that has happened (a booked
+#: meeting is filed under the time it will start), and not the instance's own work.
+_HAPPENED = "t.occurred_at <= now() AND t.activity_type NOT IN ('agent_run', 'memory_fact')"
 
 #: Sort key -> (ORDER BY expression, default direction). The only SQL a caller chooses.
 _PEOPLE_SORTS = {
     "name": ("lower(concat_ws(' ', nullif(p.first_name, ''), nullif(p.last_name, '')))", "asc"),
-    "company": ("lower(c.name)", "asc"),
+    "company": ("shown.company", "asc"),
     "lastActivity": ("activity.last_at", "desc"),
     "updated": ("p.updated_at", "desc"),
     "created": ("p.created_at", "desc"),
 }
 _COMPANY_SORTS = {
     "name": ("lower(c.name)", "asc"),
-    "people": ("linked.people_count", "desc"),
+    "people": ("coalesce(linked.people_count, 0)", "desc"),
     "updated": ("c.updated_at", "desc"),
     "created": ("c.created_at", "desc"),
 }
@@ -64,15 +63,25 @@ _COMPANY_FROM = """
     LEFT JOIN crm_companies parent ON parent.id = c.parent_company_id
                                   AND parent.tenant_id = c.tenant_id
                                   AND parent.deleted_at IS NULL
-    LEFT JOIN LATERAL (
-        SELECT count(*) AS people_count FROM crm_people p
-        WHERE p.tenant_id = c.tenant_id AND p.deleted_at IS NULL
-          AND (p.company_id = c.id OR EXISTS (
-                SELECT 1 FROM crm_affiliations a
-                WHERE a.tenant_id = p.tenant_id AND a.person_id = p.id
-                  AND a.company_id = c.id AND a.is_active))
-    ) linked ON true
 """
+
+#: Who is linked to which company, each pair once. The two kinds of link are read
+#: apart and joined, because an OR across them can use no index.
+_LINKED_PEOPLE = """
+    SELECT r.company_id, r.id AS person_id FROM crm_people r
+     WHERE r.tenant_id = %(tenant)s AND r.deleted_at IS NULL AND r.company_id IS NOT NULL
+    UNION
+    SELECT a.company_id, a.person_id FROM crm_affiliations a
+      JOIN crm_people r ON r.id = a.person_id AND r.tenant_id = a.tenant_id
+                       AND r.deleted_at IS NULL
+     WHERE a.tenant_id = %(tenant)s AND a.is_active
+"""
+
+#: How many people each company has, counted once for the tenant and not per row.
+_PEOPLE_COUNT = f"""
+    LEFT JOIN (SELECT company_id, count(*) AS people_count FROM ({_LINKED_PEOPLE}) pairs
+               GROUP BY company_id) linked ON linked.company_id = c.id
+"""  # noqa: S608 - constants only
 
 
 def _order(sorts: dict[str, tuple[str, str]], sort: str, direction: str | None) -> str:
@@ -121,21 +130,21 @@ def list_people_page(
     direction: str | None = None,
     limit: int = 50,
     offset: int = 0,
-    hidden_types: Iterable[str] = (),
+    contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """One page of people with the total.
 
     ``role`` with ``company_id`` means that role at that company. ``unaffiliated``
-    keeps people linked to no company. ``hidden_types`` are timeline types the
-    caller may not read: they count neither as recent activity nor towards
+    keeps people linked to no company. ``contact_only`` is for a caller who may
+    not read assistant chats: those count neither as recent activity nor towards
     ``lastActivityAt``. Raises ``ValueError`` for an unknown sort.
     """
     order = _order(_PEOPLE_SORTS, sort, direction)
     limit, offset = _bounds(limit, offset)
-    skipped = sorted({*_NOT_CONTACT, *hidden_types})
+    counts = _HAPPENED + (f" AND {CONTACT_ACTIVITY}" if contact_only else "")
     where = ["p.tenant_id = %(tenant)s", "p.deleted_at IS NULL"]
-    params: dict[str, Any] = {"tenant": tenant_id, "skipped": skipped}
+    params: dict[str, Any] = {"tenant": tenant_id}
     for i, pattern in enumerate(_patterns(search)):
         params[f"word{i}"] = pattern
         where.append(
@@ -162,7 +171,7 @@ def list_people_page(
     if active_within_days is not None:
         where.append(
             "EXISTS (SELECT 1 FROM timeline_activity t WHERE t.tenant_id = p.tenant_id "
-            "AND t.person_id = p.id AND t.activity_type <> ALL(%(skipped)s) "
+            f"AND t.person_id = p.id AND {counts} "
             "AND t.occurred_at >= now() - make_interval(days => %(days)s))"
         )
         params["days"] = int(active_within_days)
@@ -175,7 +184,10 @@ def list_people_page(
         activity = (
             "LEFT JOIN LATERAL (SELECT max(t.occurred_at) AS last_at FROM timeline_activity t "
             "WHERE t.tenant_id = p.tenant_id AND t.person_id = p.id "
-            "AND t.activity_type <> ALL(%(skipped)s)) activity ON true"
+            f"AND {counts}) activity ON true "
+            # The first company the list shows for the person, else the one on the row.
+            f"LEFT JOIN LATERAL (SELECT coalesce((SELECT min(lower(ac.name)) {_ACTIVE_LINK}), "
+            "lower(c.name)) AS company) shown ON true"
         )
         cur.execute(
             f"SELECT p.*, c.id AS company_id, c.name AS company_name, activity.last_at "  # noqa: S608
@@ -207,7 +219,7 @@ def _links(cur: Any, tenant_id: str, person_ids: list[str]) -> dict[str, list[di
         "JOIN crm_affiliations a ON a.tenant_id = p.tenant_id AND a.person_id = p.id "
         "AND a.is_active JOIN crm_companies ac ON ac.id = a.company_id "
         "AND ac.tenant_id = a.tenant_id AND ac.deleted_at IS NULL "
-        "WHERE p.tenant_id = %s AND p.id = ANY(%s::uuid[]) ORDER BY ac.name, a.role",
+        "WHERE p.tenant_id = %s AND p.id = ANY(%s::uuid[]) ORDER BY lower(ac.name), a.role",
         (tenant_id, person_ids),
     )
     out: dict[str, list[dict[str, Any]]] = {}
@@ -317,14 +329,16 @@ def list_companies_page(
             f"concat_ws(' ', c.name, c.domain_name, c.address_city, parent.name) ILIKE %(word{i})s"
         )
     if without_people:
-        where.append("linked.people_count = 0")
-    source = _COMPANY_FROM + " WHERE " + " AND ".join(where)
+        where.append("linked.people_count IS NULL")
+    kept = " WHERE " + " AND ".join(where)
+    counted = _COMPANY_FROM + (_PEOPLE_COUNT if without_people else "") + kept
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(f"SELECT count(*) AS n {source}", params)  # noqa: S608 - constants only
+        cur.execute(f"SELECT count(*) AS n {counted}", params)  # noqa: S608 - constants only
         total = int(cur.fetchone()["n"])
         cur.execute(
-            f"SELECT c.*, parent.name AS parent_name, linked.people_count {source} "  # noqa: S608
+            f"SELECT c.*, parent.name AS parent_name, linked.people_count "  # noqa: S608
+            f"{_COMPANY_FROM} {_PEOPLE_COUNT} {kept} "
             f"ORDER BY {order}, c.id LIMIT %(limit)s OFFSET %(offset)s",
             {**params, "limit": limit, "offset": offset},
         )
@@ -335,7 +349,7 @@ def list_companies_page(
         {
             **company_to_dict(row),
             "parentName": row["parent_name"],
-            "peopleCount": int(row["people_count"]),
+            "peopleCount": int(row["people_count"] or 0),
             "possibleDuplicate": str(row["id"]) in repeated,
         }
         for row in rows
@@ -363,32 +377,29 @@ def get_company_timeline(
     company_id: str,
     *,
     limit: int = 50,
-    hidden_types: Iterable[str] = (),
+    contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
 ) -> list[dict[str, Any]]:
     """What happened with the people linked to a company today, newest first."""
+    kept = f"AND {CONTACT_ACTIVITY}" if contact_only else ""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            """
+            f"""
             SELECT t.id, t.occurred_at, t.activity_type, t.source_table, t.source_id, t.channel,
                    t.direction, t.title, t.snippet, t.agent_id, t.metadata, t.person_id,
                    concat_ws(' ', nullif(p.first_name, ''), nullif(p.last_name, '')) AS person_name
               FROM timeline_activity t
               JOIN crm_people p ON p.id = t.person_id AND p.tenant_id = t.tenant_id
                                AND p.deleted_at IS NULL
-             WHERE t.tenant_id = %(tenant)s
-               AND t.activity_type <> ALL(%(hidden)s)
-               AND (p.company_id = %(company)s OR EXISTS (
-                     SELECT 1 FROM crm_affiliations a
-                      WHERE a.tenant_id = p.tenant_id AND a.person_id = p.id
-                        AND a.company_id = %(company)s AND a.is_active))
+             WHERE t.tenant_id = %(tenant)s {kept}
+               AND t.person_id IN (SELECT person_id FROM ({_LINKED_PEOPLE}) pairs
+                                    WHERE company_id = %(company)s)
              ORDER BY t.occurred_at DESC, t.id DESC
              LIMIT %(limit)s
-            """,
+            """,  # noqa: S608 - constants only
             {
                 "tenant": tenant_id,
-                "hidden": list(hidden_types),
                 "company": str(company_id),
                 "limit": limit,
             },

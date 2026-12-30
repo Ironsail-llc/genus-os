@@ -6153,18 +6153,28 @@ def get_review_summary(
 # ═════════════════════════════════════════════════════════════════════════════
 
 
+# What of a person's record is contact with them, for a reader who may see the CRM
+# but not the assistant's own records. Named one by one, so a new channel or a new
+# kind of activity starts out hidden: the channel bus files every assistant chat it
+# has no name for as ``conversation_message``, the type old CRM conversations use too.
+_CONTACT_CHANNELS = ("email", "sms")
+CONTACT_ACTIVITY = """(activity_type IN ('email', 'sms', 'voice_call', 'calendar_event',
+                          'note', 'task', 'task_status_change')
+       OR (activity_type = 'conversation_message' AND source_table = 'crm_messages'))"""
+
+
 def get_person_timeline(
     person_id: str,
     *,
     limit: int = 50,
     before: Any = None,
     channels: list[str] | None = None,
-    exclude_types: Iterable[str] = (),
+    contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
 ) -> list[dict[str, Any]]:
     """Merged chronological feed for a contact (one indexed scan).
 
-    ``exclude_types`` leaves out activity types the caller may not read.
+    ``contact_only`` leaves out agent runs, remembered facts and assistant chats.
     """
     where = ["tenant_id = %s", "person_id = %s"]
     params: list[Any] = [tenant_id, person_id]
@@ -6174,9 +6184,8 @@ def get_person_timeline(
     if channels:
         where.append("channel = ANY(%s)")
         params.append(list(channels))
-    if excluded := list(exclude_types):
-        where.append("activity_type <> ALL(%s)")
-        params.append(excluded)
+    if contact_only:
+        where.append(CONTACT_ACTIVITY)
     params.append(limit)
     sql = f"""
         SELECT id, occurred_at, activity_type, source_table, source_id,
@@ -6196,31 +6205,30 @@ def get_person_summary(
     person_id: str,
     tenant_id: str = DEFAULT_TENANT,
     *,
-    exclude_types: Iterable[str] = (),
+    contact_only: bool = False,
 ) -> dict[str, Any]:
-    """Count per activity_type + last touch, without the types in ``exclude_types``."""
-    params = (tenant_id, person_id, list(exclude_types))
+    """Count per activity_type + last touch; ``contact_only`` as in the timeline."""
+    params = (tenant_id, person_id)
+    kept = f"AND {CONTACT_ACTIVITY}" if contact_only else ""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            """
+            f"""
             SELECT activity_type, COUNT(*) AS n
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
-               AND activity_type <> ALL(%s)
+             WHERE tenant_id = %s AND person_id = %s {kept}
              GROUP BY activity_type
-            """,
+            """,  # noqa: S608 - constants only
             params,
         )
         counts = {r["activity_type"]: r["n"] for r in cur.fetchall()}
 
         cur.execute(
-            """
+            f"""
             SELECT MAX(occurred_at) AS last_touched_at
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
-               AND activity_type <> ALL(%s)
-            """,
+             WHERE tenant_id = %s AND person_id = %s {kept}
+            """,  # noqa: S608 - constants only
             params,
         )
         row = cur.fetchone()
@@ -6233,12 +6241,14 @@ def get_person_messages(
     person_id: str,
     *,
     channel: str | None = None,
-    exclude_channels: Iterable[str] = (),
+    contact_only: bool = False,
     limit: int = 100,
     tenant_id: str = DEFAULT_TENANT,
     scope: DataScope | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """The newest full message bodies, newest first, joined via message_participant.
+
+    ``contact_only`` keeps email and text messages, and no assistant chat.
 
     ``scope``: a caller-supplied ``person_id`` with no ownership check is an
     IDOR — a restricted caller could read anyone's message bodies by
@@ -6255,9 +6265,9 @@ def get_person_messages(
     if channel:
         where.append("m.channel = %s")
         params.append(channel)
-    if excluded := list(exclude_channels):
-        where.append("m.channel <> ALL(%s)")
-        params.append(excluded)
+    if contact_only:
+        where.append("m.channel = ANY(%s)")
+        params.append(list(_CONTACT_CHANNELS))
     params.append(limit)
     sql = f"""
         SELECT * FROM (

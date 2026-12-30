@@ -415,7 +415,7 @@ hasMore}` (`limit` at most 200). People sort by `name`, `company`,
 `lastActivity`, `updated` or `created`; companies by `name`, `people`,
 `updated` or `created`. A person counts as linked to a company by an active
 affiliation or by the company on their own row; `unaffiliated=true` keeps those
-with neither. Each row says when it is a `possibleDuplicate`: the same email or
+with neither. A meeting still to come does not count as recent activity. Each row says when it is a `possibleDuplicate`: the same email or
 the same full name for people, the same name for companies. The `/duplicates`
 routes name the look-alikes and why.
 
@@ -428,7 +428,9 @@ with `{error, fields}`, one reason per field. `""` clears a field.
 its own tenant; viewers and auditors cannot change them. Agent runs, remembered
 facts and private assistant chats are operator records on their own screens, so
 a person's `/runs` and `/memory` answer 403 below admin, and the timeline,
-summary, messages and contact-360 leave those entries out. A trimmed timeline
+summary, messages and contact-360 leave those entries out. What they may show is
+named (email, text messages, calls, meetings, notes, tasks and older CRM
+conversations), so a chat on a new channel starts out hidden. A trimmed timeline
 carries `limited: true`. Service tokens read everything, as before.
 
 ## Agent tools
