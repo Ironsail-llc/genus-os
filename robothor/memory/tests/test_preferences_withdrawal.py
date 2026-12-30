@@ -463,3 +463,32 @@ def test_withdrawal_rechecks_both_support_and_contradictions():
     ]
     assert "Collect monthly [STALE]" not in content["summary"]
     assert "Collect early [STALE]" in content["summary"]
+
+
+def test_withdrawing_a_citation_preserves_handwritten_prose_above_legacy_json():
+    payload = {
+        "preferences": [{"preference": "Old reminder", "evidence_fact_ids": [7]}],
+        "notes": "Keep the existing notes too.",
+    }
+    prose = "Use the complete checklist.\nAsk before changing it."
+    cur = Cursor([(prose + "\n\n" + json.dumps(payload),)])
+    assert preferences.withdraw_preferences(cur, tenant_id="test-tenant", fact_ids=[7]) == 1
+    stored = next(
+        params[0] for sql, params in cur.calls if sql.startswith("UPDATE agent_memory_blocks")
+    )
+    saved = json.loads(stored)
+    assert saved["preferences"] == [] and "Old reminder" not in stored
+    assert saved["notes"] == payload["notes"]
+    assert prose in saved.values()
+
+
+def test_legacy_summary_never_returns_as_a_handwritten_note():
+    prefs = [{"preference": "Use paper", "confidence": 0.65, "evidence_fact_ids": [7]}]
+    combined = "# Preferences (1 tracked)\n- Use paper (conf=0.65)\n\n"
+    cur = Cursor([(combined + json.dumps({"preferences": prefs}),)])
+    assert preferences.withdraw_preferences(cur, tenant_id="test-tenant", fact_ids=[7]) == 1
+    stored = next(
+        params[0] for sql, params in cur.calls if sql.startswith("UPDATE agent_memory_blocks")
+    )
+    assert "Use paper" not in stored
+    assert json.loads(stored)["preferences"] == []

@@ -3205,9 +3205,10 @@ async def test_preference_first_publication_preserves_existing_and_concurrent_st
         assert _stored_preferences(world) == note
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("reader", ["one", "batch", "warmup", "warnings"])
 def test_preference_reader_rechecks_its_evidence_without_rewriting_notes(
-    world: World, reader: str
+    world: World, reader: str, legacy: bool
 ) -> None:
     from robothor.engine.warmup import _build_memory_blocks_section
     from robothor.memory import blocks, preferences
@@ -3234,6 +3235,9 @@ def test_preference_reader_rechecks_its_evidence_without_rewriting_notes(
         hand,
     ]
     raw = json.dumps({"summary": "Brief audio and Printed copies", "preferences": prefs})
+    if legacy:
+        # Historical writer put the generated summary before the JSON.
+        raw = preferences._format_summary(prefs) + "\n\n" + json.dumps({"preferences": prefs})
     world.db.q(
         "DELETE FROM agent_memory_blocks WHERE tenant_id=%s AND block_name='preferences'",
         (TENANT,),
