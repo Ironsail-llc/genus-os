@@ -7,34 +7,92 @@ modules or persistence contracts.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
 from robothor.rooms import review
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "SALES_PROSPECT_ITEM_KIND",
+    "apply_sales_review_decision",
     "build_sales_review_schema",
+    "default_sales_review_views",
     "project_prospect_to_review_room",
 ]
 
 SALES_PROSPECT_ITEM_KIND = "sales.prospect"
 
 _MAX_EXCERPT_LEN = 160
+# Maps real ``sales_prospects.status`` values from ``robothor.sales`` into
+# Review List statuses. Escalated prospects with ``owner == "human_review"``
+# are routed to ``hold`` when still awaiting triage.
 _STATUS_MAP: dict[str, str] = {
     "new": "new",
     "discovered": "new",
     "researched": "new",
     "qualified": "new",
     "needs_research": "new",
-    "hold": "hold",
-    "human_review": "hold",
-    "paused": "hold",
-    "approved": "approved",
+    "accepted": "approved",
+    "promoted": "approved",
+    "engaged": "approved",
+    "onboarding": "approved",
+    "active": "approved",
+    "awaiting_outcome_evidence": "approved",
     "rejected": "rejected",
-    "disqualified": "rejected",
+    "declined": "rejected",
+    "dismissed": "rejected",
+    "closed_lost": "rejected",
 }
+
+
+def default_sales_review_views() -> list[dict[str, Any]]:
+    """Default saved views for a Sales Prospects review workspace."""
+    return [
+        {
+            "name": "Needs decision",
+            "filters": [{"field": "needs_decision", "op": "eq", "value": True}],
+            "sort": [{"field": "priority_score", "dir": "desc"}],
+            "columns": ["company", "industry", "fit_score", "contact_count", "stage"],
+            "shared": True,
+            "is_default": True,
+        },
+        {
+            "name": "Escalated / Hold",
+            "filters": [{"field": "status", "op": "eq", "value": "hold"}],
+            "sort": [{"field": "priority_score", "dir": "desc"}],
+            "columns": ["company", "industry", "fit_score", "contact_count", "stage"],
+            "shared": True,
+            "is_default": False,
+        },
+        {
+            "name": "Approved / Active",
+            "filters": [{"field": "status", "op": "eq", "value": "approved"}],
+            "sort": [{"field": "priority_score", "dir": "desc"}],
+            "columns": ["company", "industry", "fit_score", "contact_count", "stage"],
+            "shared": True,
+            "is_default": False,
+        },
+    ]
+
+
+def _resolve_review_status(prospect: Mapping[str, Any], stage: str) -> str:
+    norm = stage.strip().lower()
+    owner = str(prospect.get("owner") or "").strip().lower()
+    mapped = _STATUS_MAP.get(norm)
+    if mapped is None:
+        logger.warning(
+            "unknown sales_prospects status %r for prospect %r; defaulting to 'new'",
+            stage,
+            prospect.get("id") or prospect.get("domain"),
+        )
+        mapped = "new"
+    if mapped == "new" and owner == "human_review":
+        return "hold"
+    return mapped
 
 
 def build_sales_review_schema() -> dict[str, Any]:
@@ -306,7 +364,7 @@ def project_prospect_to_review_room(
         else qualification.get("score")
     )
     stage = str(prospect.get("stage") or prospect.get("status") or "discovered").strip()
-    review_status = _STATUS_MAP.get(stage.lower(), "new")
+    review_status = _resolve_review_status(prospect, stage)
 
     normalized_contacts = _normalize_contacts(contacts)
     contact_count = len(normalized_contacts)
@@ -375,6 +433,9 @@ def project_prospect_to_review_room(
         "fit_score": fit_score,
         "contact_count": contact_count,
         "stage": stage,
+        "prospect_id": str(prospect["id"]).strip() if prospect.get("id") is not None else "",
+        "prospect_version": prospect.get("version"),
+        "policy_version": qualification.get("policy_version"),
     }
     subtitle_parts = [p for p in (domain, industry if industry != "unspecified" else "") if p]
     crm_company_id = str(prospect["company_id"]).strip() if prospect.get("company_id") else None
@@ -386,18 +447,64 @@ def project_prospect_to_review_room(
     )
 
     target_upsert = upsert_fn or review.upsert_item
-    return target_upsert(
-        tenant_id,
-        room_id,
-        external_key=f"prospect:{raw_key}",
-        title=company,
-        subtitle=" · ".join(subtitle_parts),
-        status=review_status,
-        priority_score=fit_score,
-        fields=fields,
-        suggested_fields={},
-        sections=sections,
-        crm_person_id=crm_person_id,
-        crm_company_id=crm_company_id,
-        operation_action_id=operation_action_id,
+    upsert_kwargs: dict[str, Any] = {
+        "external_key": f"prospect:{raw_key}",
+        "title": company,
+        "subtitle": " · ".join(subtitle_parts),
+        "status": review_status,
+        "priority_score": fit_score,
+        "fields": fields,
+        "suggested_fields": {},
+        "sections": sections,
+        "crm_person_id": crm_person_id,
+        "crm_company_id": crm_company_id,
+    }
+    if operation_action_id is not None:
+        upsert_kwargs["operation_action_id"] = operation_action_id
+    if target_upsert is review.upsert_item:
+        upsert_kwargs["allow_terminal_status"] = True
+    return target_upsert(tenant_id, room_id, **upsert_kwargs)
+
+
+def apply_sales_review_decision(
+    sales_service: Any,
+    item: review.ReviewItem,
+    *,
+    action_id: str,
+    actor: str,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Propagate a human review decision back to ``robothor.sales.service.Sales``.
+
+    Calls ``Sales.accept`` with the projected ``prospect_version`` and
+    ``policy_version`` guards for ``approve`` and ``reject`` so stale dossiers
+    raise ``Conflict`` instead of silently promoting unreviewed edits. ``hold``
+    keeps the prospect in human review without accepting or rejecting it.
+    """
+    prospect_id = str(item.fields.get("prospect_id") or "").strip()
+    if not prospect_id:
+        if item.external_key.startswith("prospect:"):
+            prospect_id = item.external_key.removeprefix("prospect:")
+        else:
+            raise ValueError("review item is missing prospect_id")
+
+    if action_id == "hold":
+        return {"prospect_id": prospect_id, "applied": False, "outcome": "hold"}
+    if action_id not in {"approve", "reject"}:
+        raise ValueError(f"unsupported sales review action {action_id!r}")
+
+    expected_version = item.fields.get("prospect_version")
+    expected_policy_version = item.fields.get("policy_version")
+    sales_service.accept(
+        prospect_id,
+        action_id == "approve",
+        actor,
+        reason,
+        expected_version=expected_version,
+        expected_policy_version=expected_policy_version,
     )
+    return {
+        "prospect_id": prospect_id,
+        "applied": True,
+        "outcome": "accepted" if action_id == "approve" else "rejected",
+    }
