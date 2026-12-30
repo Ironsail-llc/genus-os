@@ -253,23 +253,27 @@ test.describe("Workspaces — the hub", () => {
     await setupMocks(page);
     await page.goto("/?v=chat", { waitUntil: "networkidle" });
     await markPage(page);
+    // The chat's own landing shows once the canvas is out of its way.
+    await page.locator('[data-testid="canvas-rail-toggle"]').click();
 
     const landing = page.locator('[data-testid="chat-landing"] [data-testid="new-in-workspaces"]');
     await expect(landing.locator(`[data-testid="new-in-workspaces-item-${ROOM}"]`)).toContainText("Weekly sales", {
       timeout: 15000,
     });
+    await page.locator('[data-testid="nav-work"]').click();
     const rail = page.locator('[data-testid="room-rail"] [data-testid="new-in-workspaces"]');
     await rail.locator('[data-testid="new-in-workspaces-toggle"]').click();
     await expect(rail.locator(`[data-testid="new-in-workspaces-item-${ROOM}"]`)).toBeVisible();
     await expect(page.locator(`[data-testid="room-unread-${ROOM}"]`)).toHaveText("2");
 
+    await page.locator('[data-testid="nav-chat"]').click();
     await landing.locator(`[data-testid="new-in-workspaces-item-${ROOM}"]`).click();
-    await expect(page).toHaveURL(new RegExp(`\\?v=chat&room=${ROOM}$`));
+    await expect(page).toHaveURL(new RegExp(`\\?v=work&room=${ROOM}$`));
     await expect(page.locator('[data-testid="room-view"]')).toBeVisible();
     expect(await samePage(page)).toBe(true);
     await expect(page.locator(`[data-testid="room-unread-${ROOM}"]`)).toHaveCount(0);
 
-    await page.locator('[data-testid="room-rail-main"]').click();
+    await page.locator('[data-testid="tab-workspaces"]').click();
     await expect(rail.locator('[data-testid="new-in-workspaces-empty"]')).toBeVisible();
   });
 
@@ -337,7 +341,7 @@ test.describe("Workspaces — the hub", () => {
     await page.goto("/?v=tasks", { waitUntil: "networkidle" });
     await markPage(page);
     await page.locator(`[data-testid="open-as-workspace-${CRM_TASK}"]`).click({ timeout: 15000 });
-    await expect(page).toHaveURL(new RegExp(`\\?v=chat&room=${TASK_ROOM}$`));
+    await expect(page).toHaveURL(new RegExp(`\\?v=work&room=${TASK_ROOM}$`));
     await expect(page.locator('[data-testid="room-view"] h1')).toHaveText("Renew the lease");
     expect(state.fromTask).toEqual([CRM_TASK]);
     expect(await samePage(page)).toBe(true);
@@ -373,7 +377,7 @@ test.describe("Workspaces — the hub", () => {
     test(`the collapsed rail closes after opening a workspace from its digest (${label})`, async ({ page }) => {
       await page.setViewportSize({ width, height });
       await setupMocks(page);
-      await page.goto("/?v=chat", { waitUntil: "networkidle" });
+      await page.goto(`/?v=chat&room=${TASK_ROOM}`, { waitUntil: "networkidle" });
       const rail = page.locator('[data-testid="room-rail"]');
       await rail.locator('[data-testid="room-rail-toggle"]').click({ timeout: 15000 });
       const nav = rail.getByRole("navigation", { name: "Workspaces" });

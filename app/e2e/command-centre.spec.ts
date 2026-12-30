@@ -197,8 +197,9 @@ test.describe("command centre", () => {
     const state = await setupMocks(page, { home: "acme-parent", accessible: [PARENT, CHILD_A, CHILD_B] });
 
     await page.goto("/?v=tasks");
-    await page.getByTestId("nav-org").click();
-    await expect(page).toHaveURL(/\?v=org/);
+    await page.getByTestId("nav-admin").click();
+    await page.getByTestId("tab-org").click();
+    await expect(page).toHaveURL(/\?v=admin&tab=org/);
 
     const cards = page.getByTestId(/^company-card-/);
     await expect(cards).toHaveCount(3);
@@ -236,7 +237,9 @@ test.describe("command centre", () => {
     await expect(page.getByTestId("acting-tenant-banner")).toContainText("Acting as Acme Child A");
     expect(state.switches).toEqual(["acme-child-a"]);
     // While acting, the command centre is not offered.
-    await expect(page.getByTestId("nav-org")).toHaveCount(0);
+    await page.getByTestId("nav-admin").click();
+    await expect(page.getByTestId("tab-runs")).toBeVisible();
+    await expect(page.getByTestId("tab-org")).toHaveCount(0);
   });
 
   // Each read is audited in every child. Not re-reading on tab focus is
@@ -272,9 +275,11 @@ test.describe("command centre", () => {
     await page.goto("/?v=tasks");
     // Visible only: until the streamed server render is swapped in, a hidden
     // copy of the shell, titled "Chat", sits beside the live one.
-    await expect(page.getByTestId("header-title").filter({ visible: true })).toHaveText("Tasks");
+    await expect(page.getByTestId("header-title").filter({ visible: true })).toHaveText("Work");
 
-    await expect(page.getByTestId("nav-org")).toHaveCount(0);
+    await page.getByTestId("nav-admin").click();
+    await expect(page.getByTestId("tab-runs")).toBeVisible();
+    await expect(page.getByTestId("tab-org")).toHaveCount(0);
   });
 
   test("the cards fit a phone", async ({ page }) => {

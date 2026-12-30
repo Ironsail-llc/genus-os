@@ -123,7 +123,7 @@ test("4. Bob sees the workspace in his rail with unread activity (C1, C6)", asyn
   await alicePage.goto(roomLink(roomId));
   await say(alicePage, "Morning, Bob");
   await expect(room(alicePage).getByText("Answering Alice: Morning, Bob")).toBeVisible({ timeout: 30000 });
-  await bobPage.goto("/?v=chat");
+  await bobPage.goto("/?v=work");
   const rail = bobPage.getByTestId("room-rail");
   await expect(rail.getByText("Daily sales").first()).toBeVisible({ timeout: 30000 });
   const mine = (await (await api("bob")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;

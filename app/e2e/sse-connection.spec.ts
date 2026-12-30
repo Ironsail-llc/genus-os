@@ -79,7 +79,7 @@ test.describe("Live event stream", () => {
     await page.goto("/", { waitUntil: "networkidle" });
     await expect(page.locator('[data-testid="app-shell"]')).toBeVisible({ timeout: 10000 });
 
-    for (const view of ["dashboard", "tasks", "agents", "chat"]) {
+    for (const view of ["inbox", "work", "agents", "chat"]) {
       await page.locator(`[data-testid="nav-${view}"]`).first().click();
       await page.waitForTimeout(300);
     }

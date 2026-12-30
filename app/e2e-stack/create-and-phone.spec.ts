@@ -15,7 +15,8 @@ test("F1. Carol starts a workspace with an agent from the dashboard; an unknown 
   const { page } = await signedIn(browser, "carol");
   await page.goto("/?v=chat");
   // Signed in as Carol, and the page has settled, before looking for the control.
-  await expect(page.getByTestId("chat-landing-greeting")).toContainText("Carol", { timeout: 30000 });
+  await expect(page.getByTestId("today-greeting")).toContainText("Carol", { timeout: 30000 });
+  await page.getByTestId("nav-work").click();
   await page.getByTestId("room-rail").getByTestId("new-workspace-button").click({ timeout: 15000 });
   const dialog = page.getByTestId("new-workspace-dialog");
   await expect(dialog.getByTestId("new-workspace-agent")).not.toHaveValue("", { timeout: 15000 });
@@ -46,13 +47,12 @@ test("C8. at phone width the rail collapses and a workspace's conversation works
   try {
     const { page } = await signedIn(browser, "carol", { width: 390, height: 844 });
     const overflows = () => page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-    await page.goto("/?v=chat");
+    await page.goto(roomLink(id));
     const rail = page.getByTestId("room-rail");
     await expect(rail.getByTestId("room-rail-toggle")).toBeVisible({ timeout: 30000 });
     await expect(rail.getByRole("navigation", { name: "Workspaces" })).toHaveCount(0);
     expect(await overflows()).toBe(false);
 
-    await page.goto(roomLink(id));
     await expect(page.getByTestId("room-view")).toBeVisible({ timeout: 30000 });
     await say(page, "hello from my phone");
     await expect(page.getByTestId("room-view").getByText("Answering Carol: hello from my phone")).toBeVisible({

@@ -174,11 +174,16 @@ test.describe("Workspaces — the dashboard shell", () => {
   test("at tablet width the collapsed rail opens on screen and opens a workspace", async ({ page }) => {
     await setupMocks(page);
     await page.setViewportSize({ width: 900, height: 1000 });
-    await page.goto("/?v=chat", { waitUntil: "networkidle" });
+    await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
 
     const toggle = page.locator('[data-testid="room-rail-toggle"]');
     await expect(toggle).toBeVisible({ timeout: 15000 });
     await toggle.click();
+    await expect(page.locator(`[data-testid="room-rail-item-${ROOM}"]`)).toBeInViewport();
+
+    // With none open the list has the whole width.
+    await page.locator('[data-testid="tab-workspaces"]').click();
+    await expect(page.locator('[data-testid="room-view"]')).toHaveCount(0);
     const item = page.locator(`[data-testid="room-rail-item-${ROOM}"]`);
     await expect(item).toBeInViewport();
     await item.click();

@@ -1,0 +1,238 @@
+/**
+ * The five places and Admin, as each kind of person meets them: what they are
+ * offered, where every earlier link lands, back and forward, and the canvas
+ * beside the chat. The bridge and the session are intercepted.
+ */
+import { test, expect, type Page, type Route } from "@playwright/test";
+
+const ROOM = "11111111-1111-4111-8111-111111111111";
+
+const json = (route: Route, body: unknown, status = 200) =>
+  route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+
+async function signIn(page: Page, role: string) {
+  const modelCalls: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/(dashboard\/|chat\/send)/.test(request.url())) modelCalls.push(request.url());
+  });
+  await page.route("**/api/auth/session", (route) =>
+    json(route, {
+      user: { id: `u-${role}`, name: "Alice Example", email: "alice@example.com" },
+      role,
+      tenantId: "test-tenant",
+      homeTenantId: "test-tenant",
+      expires: "2099-01-01T00:00:00.000Z",
+    }),
+  );
+  await page.route("**/api/chat/history*", (route) => json(route, { messages: [] }));
+  await page.route("**/api/chat/plan/status*", (route) => json(route, { active: false, plan: null }));
+  await page.route("**/api/chat/deep/status*", (route) => json(route, { active: false, deep: null }));
+  await page.route("**/api/session", (route) => json(route, {}));
+  await page.route("**/api/health", (route) =>
+    json(route, { status: "ok", services: [{ name: "bridge", status: "healthy" }], timestamp: new Date().toISOString() }),
+  );
+  await page.route("**/api/actions/execute", (route) => {
+    const body = route.request().postDataJSON() as { tool?: string } | null;
+    return json(route, {
+      data:
+        body?.tool === "agent_status"
+          ? {
+              agents: [
+                { agentId: "main", name: "Main", schedule: "hourly", status: "healthy" },
+                { agentId: "helper", name: "Helper", schedule: "hourly", status: "failed" },
+              ],
+            }
+          : { tasks: [{ id: "t1", title: "Check the order", status: "REVIEW" }] },
+    });
+  });
+  await page.route("**/api/events/stream*", (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: "event: ping\ndata: {}\n\n" }),
+  );
+  await page.route("**/api/bridge/**", (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/bridge", "");
+    if (path === "/api/rooms") {
+      return json(route, {
+        rooms: [
+          {
+            id: ROOM, kind: "agent", title: "Weekly sales", agentId: "main", ownerUserId: `u-${role}`,
+            paused: false, archived: false, unread: 2, lastActivityAt: "2099-01-01T09:00:00Z",
+          },
+        ],
+      });
+    }
+    if (path === "/api/runs") {
+      return json(route, [
+        { id: "r1", agent_id: "helper", status: "failed", trigger_type: "cron", started_at: new Date().toISOString() },
+      ]);
+    }
+    return json(route, { detail: "not found" }, 404);
+  });
+  return modelCalls;
+}
+
+const offered = (page: Page) => page.getByTestId("sidebar").locator('[data-testid^="nav-"]').allTextContents();
+const tabs = (page: Page, place: string) =>
+  page.getByTestId(`place-${place}`).locator('nav [data-testid^="tab-"]').allTextContents();
+const plain = (labels: string[]) => labels.map((label) => label.replace(/\d+$/, ""));
+const title = (page: Page) => page.getByTestId("header-title").filter({ visible: true });
+
+test.describe("places by role", () => {
+  for (const role of ["owner", "admin"]) {
+    test(`an ${role} has every place, with the system screens under Admin`, async ({ page }) => {
+      await signIn(page, role);
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(page.getByTestId("nav-admin")).toBeVisible();
+      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
+
+      await page.getByTestId("nav-admin").click();
+      await expect(page.getByTestId("tab-settings")).toBeVisible();
+      expect(await tabs(page, "admin")).toEqual([
+        "Runs", "Fleet", "Memory", "Audit", "Logs", "Health", "Settings",
+      ]);
+    });
+  }
+
+  for (const role of ["member", "viewer"]) {
+    test(`a ${role} keeps Runs, Fleet and Health and is offered nothing else of the system`, async ({ page }) => {
+      await signIn(page, role);
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(page.getByTestId("nav-admin")).toHaveText("Status");
+      expect(plain(await offered(page))).not.toContain("Records");
+
+      await page.getByTestId("nav-admin").click();
+      await expect(page.getByTestId("tab-health")).toBeVisible();
+      expect(await tabs(page, "admin")).toEqual(["Runs", "Fleet", "Health"]);
+
+      await page.keyboard.press("ControlOrMeta+k");
+      await page.getByTestId("command-input").fill("settings");
+      await expect(page.getByText("No matching commands.")).toBeVisible();
+    });
+  }
+
+  test("an auditor also has Audit and Logs, and no Settings", async ({ page }) => {
+    await signIn(page, "auditor");
+    await page.goto("/?v=admin", { waitUntil: "networkidle" });
+    await expect(page.getByTestId("tab-audit")).toBeVisible();
+    await expect(page.getByTestId("tab-logs")).toBeVisible();
+    await expect(page.getByTestId("tab-settings")).toHaveCount(0);
+  });
+
+  test("a member following a link to a place with nothing for them is told so", async ({ page }) => {
+    await signIn(page, "member");
+    await page.goto("/?v=records", { waitUntil: "networkidle" });
+    await expect(page.getByTestId("place-no-access")).toBeVisible();
+  });
+});
+
+test.describe("addresses", () => {
+  for (const [old, address, name] of [
+    ["?v=dashboard", "?v=chat", "Chat"],
+    ["?v=tasks", "?v=work&tab=tasks", "Work"],
+    ["?v=knowledge", "?v=records&tab=knowledge", "Records"],
+    ["?v=workflows", "?v=agents&tab=automations", "Agents"],
+    ["?v=fleet", "?v=admin&tab=fleet", "Admin"],
+    ["?v=settings&s=flags", "?v=admin&s=flags&tab=settings", "Admin"],
+    [`?v=chat&room=${ROOM}`, `?v=work&room=${ROOM}`, "Work"],
+    ["?v=no-such-place", "", "Chat"],
+  ]) {
+    test(`${old} lands on ${name}`, async ({ page }) => {
+      await signIn(page, "owner");
+      await page.goto(`/${old}`, { waitUntil: "networkidle" });
+      await expect(title(page)).toHaveText(name);
+      if (address) await expect.poll(() => new URL(page.url()).search).toBe(address);
+    });
+  }
+
+  test("back and forward follow places and tabs", async ({ page }) => {
+    await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    await page.getByTestId("nav-work").click();
+    await page.getByTestId("tab-tasks").click();
+    await page.getByTestId("nav-agents").click();
+    await expect(title(page)).toHaveText("Agents");
+    await page.goBack();
+    await expect(page.getByTestId("tab-tasks")).toHaveAttribute("aria-current", "page");
+    await page.goBack();
+    await expect(page.getByTestId("tab-workspaces")).toHaveAttribute("aria-current", "page");
+    await page.goBack();
+    await expect(title(page)).toHaveText("Chat");
+    await page.goForward();
+    await page.goForward();
+    await expect(page.getByTestId("tab-tasks")).toHaveAttribute("aria-current", "page");
+  });
+});
+
+test.describe("chat and its canvas", () => {
+  test("opens on Today without a model call, and leads to what it lists", async ({ page }) => {
+    const modelCalls = await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    await expect(page.getByTestId("today-needs-you")).toContainText("1 task to review");
+    await expect(page.getByTestId("today-workspaces")).toContainText("Weekly sales");
+    await expect(page.getByTestId("today-agents")).toContainText("Helper");
+    expect(modelCalls).toEqual([]);
+
+    // The canvas is a container a view can measure, and never scrolls sideways.
+    const canvas = page.getByTestId("canvas-panel");
+    expect(await canvas.evaluate((el) => getComputedStyle(el).containerType)).toBe("inline-size");
+    expect(await canvas.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+
+    await page.getByTestId("today-workspaces").getByText("Weekly sales").click();
+    await expect(title(page)).toHaveText("Work");
+  });
+
+  test("what is typed survives collapsing the canvas and visiting another place", async ({ page }) => {
+    await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    await page.getByTestId("chat-input").fill("half a thought");
+    await page.getByTestId("canvas-rail-toggle").click();
+    await expect(page.getByTestId("canvas-panel")).toHaveCount(0);
+    await page.getByTestId("nav-agents").click();
+    await page.getByTestId("nav-chat").click();
+    await expect(page.getByTestId("chat-input")).toHaveValue("half a thought");
+  });
+});
+
+test.describe("agents", () => {
+  for (const [width, beside] of [[1700, true], [1280, false]] as const) {
+    test(`an agent's activity sits ${beside ? "beside" : "over"} the team at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await signIn(page, "owner");
+      await page.goto("/?v=agents", { waitUntil: "networkidle" });
+      await page.getByTestId("agent-activity-helper").click();
+      const panel = page.getByTestId("detail-panel");
+      await expect(panel.getByTestId("agent-run-r1")).toBeVisible();
+      await expect(page.getByTestId("agent-activity-helper")).toBeVisible({ visible: beside });
+
+      await panel.getByRole("button", { name: "Back" }).click();
+      await expect(page.getByTestId("agent-activity-helper")).toBeFocused();
+    });
+  }
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("every place is one tap away, and nothing scrolls sideways", async ({ page }) => {
+    await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    for (const place of ["inbox", "work", "records", "agents", "admin", "chat"]) {
+      await page.getByTestId(`mobile-tab-${place}`).click();
+      await expect(page.getByTestId(`mobile-tab-${place}`)).toHaveAttribute("aria-current", "page");
+      expect(await overflow(), place).toBeLessThanOrEqual(0);
+    }
+  });
+
+  test("the chat and the canvas take turns at full width", async ({ page }) => {
+    await signIn(page, "member");
+    await page.goto("/", { waitUntil: "networkidle" });
+    await page.getByTestId("chat-input").fill("half a thought");
+    await page.getByTestId("chat-face-canvas").click();
+    await expect(page.getByTestId("today-panel")).toBeVisible();
+    expect((await page.getByTestId("canvas-panel").boundingBox())!.width).toBe(390);
+    await expect(page.getByTestId("chat-input")).not.toBeVisible();
+    await page.getByTestId("chat-face-chat").click();
+    await expect(page.getByTestId("chat-input")).toHaveValue("half a thought");
+  });
+});
