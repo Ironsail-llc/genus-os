@@ -298,7 +298,9 @@ class _AgentBusyError(Exception):
 class _UncertainApprovalCheckpointError(Exception):
     """The database did not confirm whether a waiting checkpoint committed."""
 
-    def __init__(self, result: WorkflowStepResult):
+    def __init__(self, result: WorkflowStepResult, step: WorkflowStepDef, request: ApprovalRequest):
+        self.step = step
+        self.request = request
         super().__init__("approval checkpoint outcome could not be verified")
         self.step_id = result.step_id
         self.started_at = result.started_at
@@ -894,7 +896,7 @@ class WorkflowEngine:
                             async with asyncio.timeout(wf.timeout_seconds):
                                 await self._execute_steps(run, wf)
             except TimeoutError:
-                if run.status == RunStatus.AWAITING_APPROVAL:
+                if run.status == RunStatus.AWAITING_APPROVAL or run.approval_checkpoint_unverified:
                     return run
                 run.status = RunStatus.TIMEOUT
                 run.error_message = self._timeout_message(run, wf)
@@ -939,7 +941,7 @@ class WorkflowEngine:
                 self._persist_run_end, run, uncertain_wait=uncertain_wait
             )
             if uncertain_wait is not None and not persisted:
-                await asyncio.to_thread(self._reconcile_uncertain_wait, run, uncertain_wait.step_id)
+                await self._recover_wait(run, uncertain_wait)
                 return run
 
             logger.info(
@@ -2142,7 +2144,7 @@ class WorkflowEngine:
                 async with asyncio.timeout(wf.timeout_seconds):
                     await self._execute_steps(run, wf, start_step_id=resume_step_id)
         except TimeoutError:
-            if run.status == RunStatus.AWAITING_APPROVAL:
+            if run.status == RunStatus.AWAITING_APPROVAL or run.approval_checkpoint_unverified:
                 return run
             run.status = RunStatus.TIMEOUT
             run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
@@ -2176,7 +2178,7 @@ class WorkflowEngine:
             self._persist_run_end, run, uncertain_wait=uncertain_wait
         )
         if uncertain_wait is not None and not persisted:
-            await asyncio.to_thread(self._reconcile_uncertain_wait, run, uncertain_wait.step_id)
+            await self._recover_wait(run, uncertain_wait)
             return run
         logger.info(
             "Resumed workflow complete: %s status=%s",
@@ -2222,7 +2224,7 @@ class WorkflowEngine:
                 return None
 
             cur.execute(
-                """SELECT step_id, step_type, status
+                """SELECT step_id, step_type, status, started_at
                      FROM workflow_run_steps WHERE run_id = %s ORDER BY started_at""",
                 (run_id,),
             )
@@ -2253,6 +2255,7 @@ class WorkflowEngine:
                 step_id=s[0],
                 step_type=WorkflowStepType(s[1]),
                 status=WorkflowStepStatus(s[2]),
+                started_at=s[3],
             )
             for s in prior
         ]
@@ -2455,8 +2458,6 @@ class WorkflowEngine:
         approval: tuple[WorkflowStepDef, str, str, int],
     ) -> None:
         """Settle the write before a deadline or shutdown can finalize the run."""
-        from robothor.engine.approvals import get_approval
-
         step = approval[0]
         write = asyncio.create_task(
             asyncio.to_thread(self._persist_step, run, result, approval=approval)
@@ -2465,26 +2466,47 @@ class WorkflowEngine:
             req = await asyncio.shield(write)
         except asyncio.CancelledError:
             # Cancelling the await does not stop the database transaction.
-            # A committed wait must outlive this worker, even if no page went out.
+            # Even a second cancellation must not close an unverified wait.
+            run.approval_checkpoint_unverified = True
             try:
-                await write
-            except _UncertainApprovalCheckpointError:
-                await asyncio.to_thread(self._reconcile_uncertain_wait, run, step.id)
+                req = await asyncio.shield(write)
+            except _UncertainApprovalCheckpointError as lost:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(2):
+                        await self._recover_wait(run, lost)
             except Exception:
+                run.approval_checkpoint_unverified = False
                 logger.warning("Approval write failed during cancellation for %s", run.id)
             else:
                 run.status = RunStatus.AWAITING_APPROVAL
+                run.approval_checkpoint_unverified = False
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(2):
+                        await self._notify_pending(run, step, req)
             raise
 
         run.status = RunStatus.AWAITING_APPROVAL
         logger.info("Workflow suspended at step %s (run=%s)", _sanitize(step.id), run.id)
+        await self._notify_pending(run, step, req)
+
+    async def _recover_wait(
+        self, run: WorkflowRun, lost: _UncertainApprovalCheckpointError
+    ) -> None:
+        if await asyncio.to_thread(self._reconcile_uncertain_wait, run, lost):
+            await self._notify_pending(run, lost.step, lost.request)
+
+    async def _notify_pending(
+        self, run: WorkflowRun, step: WorkflowStepDef, req: ApprovalRequest | None
+    ) -> None:
+        from robothor.engine.approvals import get_approval
+
         if req is None or not req.newly_created:
             return
         try:
             current = await asyncio.to_thread(
                 get_approval, run.id, step.id, tenant_id=run.tenant_id
             )
-            if current is not None and current.is_pending:
+            if current is not None and current.id == req.id and current.is_pending:
                 await self._notify_approval_request(run, step, current)
         except Exception as e:
             # A failed notice cannot change the recorded decision point.
@@ -2602,7 +2624,9 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to mark workflow run running: %s", e)
 
-    def _reconcile_uncertain_wait(self, run: WorkflowRun, step_id: str) -> None:
+    def _reconcile_uncertain_wait(
+        self, run: WorkflowRun, lost: _UncertainApprovalCheckpointError
+    ) -> bool:
         """Report a durable wait if it can now be read; otherwise retain uncertainty.
 
         A lost acknowledgement can outlast the first verification read. The
@@ -2612,14 +2636,20 @@ class WorkflowEngine:
         from robothor.engine.approvals import get_approval
 
         try:
+            step_id = lost.step_id
             state = self._load_suspended_run(run.id)
             req = get_approval(run.id, step_id, tenant_id=run.tenant_id) if state else None
             if (
                 state is not None
                 and state[1] == step_id
                 and req is not None
+                and req.id == lost.request.id
+                and state[0].tenant_id == run.tenant_id
+                and state[0].workflow_id == run.workflow_id
                 and any(
-                    result.step_id == step_id and result.status == WorkflowStepStatus.WAITING
+                    result.step_id == step_id
+                    and result.started_at == lost.started_at
+                    and result.status == WorkflowStepStatus.WAITING
                     for result in state[0].step_results
                 )
             ):
@@ -2628,12 +2658,14 @@ class WorkflowEngine:
                 run.error_message = None
                 run.completed_at = None
                 run.duration_ms = 0
-                return
+                run.approval_checkpoint_unverified = False
+                return True
         except Exception as e:
             logger.warning("Could not reconcile approval checkpoint for %s: %s", run.id, e)
         run.approval_checkpoint_unverified = True
         run.completed_at = None
         run.duration_ms = 0
+        return False
 
     def _persist_run_end(
         self, run: WorkflowRun, *, uncertain_wait: _UncertainApprovalCheckpointError | None = None
@@ -2675,29 +2707,21 @@ class WorkflowEngine:
                 run.id,
             ]
             if uncertain_wait is not None:
-                sql += """ AND r.status IN ('running', 'awaiting_approval')
-                    AND NOT (
-                      r.status = 'awaiting_approval'
-                      AND r.context = %s::jsonb
-                      AND r.context->>'_resume_step' = %s
-                      AND EXISTS (
-                        SELECT 1 FROM workflow_run_steps s
-                        WHERE s.run_id = r.id AND s.step_id = %s
-                          AND s.started_at = %s AND s.status = 'waiting'
-                      )
-                      AND EXISTS (
-                        SELECT 1 FROM workflow_approvals a
-                        WHERE a.run_id = r.id AND a.tenant_id = r.tenant_id
-                          AND a.workflow_id = r.workflow_id AND a.step_id = %s
-                      )
+                # A completed wait can already belong to the next worker.
+                # Its exact step attempt survives pickup and a later gate.
+                # Never write through that receipt, even if the run is running again.
+                sql += """ AND r.status = 'running' AND r.tenant_id = %s AND r.workflow_id = %s
+                    AND NOT EXISTS (
+                      SELECT 1 FROM workflow_run_steps s
+                      WHERE s.run_id = r.id AND s.step_id = %s
+                        AND s.started_at = %s AND s.status = 'waiting'
                     )"""
                 params.extend(
                     [
-                        desired_context,
-                        uncertain_wait.step_id,
+                        run.tenant_id,
+                        run.workflow_id,
                         uncertain_wait.step_id,
                         uncertain_wait.started_at,
-                        uncertain_wait.step_id,
                     ]
                 )
 
@@ -2954,8 +2978,10 @@ class WorkflowEngine:
                     run, result, approval_req
                 ):
                     return approval_req
-                if commit_attempted:
-                    raise _UncertainApprovalCheckpointError(result) from e
+                if commit_attempted and approval is not None and approval_req is not None:
+                    raise _UncertainApprovalCheckpointError(
+                        result, approval[0], approval_req
+                    ) from e
                 # The waiting checkpoint rolled back, but step dispatch was
                 # recorded earlier. Do not leave a failed run with a running
                 # gate or a resume point that never became durable.
