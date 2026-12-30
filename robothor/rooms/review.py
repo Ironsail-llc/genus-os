@@ -726,14 +726,39 @@ def _list_decisions(tenant_id: str, room_id: str, item_id: str) -> list[dict[str
         return [dict(r) for r in cur.fetchall()]
 
 
-def _decide_linked_action(tenant_id: str, action_id: str, approved: bool, actor_str: str) -> None:
+def _decide_linked_action(
+    tenant_id: str,
+    room_id: str,
+    item_id: str,
+    action_id: str,
+    approved: bool,
+    actor_str: str,
+) -> None:
     ops = Operations(tenant_id)
     if actor_str.startswith("member:"):
+        member_uid = actor_str.partition(":")[2]
+
+        def _check_review_member(cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
+            cur.execute(
+                "SELECT 1 FROM room_review_items i "
+                "JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id "
+                "JOIN room_members m ON m.tenant_id = r.tenant_id AND m.room_id = r.id "
+                "WHERE i.tenant_id = %s AND i.id = %s AND i.room_id = %s "
+                "AND i.operation_action_id = %s "
+                "AND r.kind = 'review' AND r.archived_at IS NULL "
+                "AND m.user_id = %s",
+                (tenant_id, item_id, room_id, row["id"], member_uid),
+            )
+            if cur.fetchone() is None:
+                return None
+            return {"review_workspace": True, "room_id": room_id, "item_id": item_id}
+
         ops.decide(
             action_id,
             approved,
             actor_str,
-            member_check=lambda _cur, _row: {"review_workspace": True},
+            member_check=_check_review_member,
+            shared_workspace_member=True,
         )
     else:
         ops.decide(action_id, approved, actor_str)
@@ -999,7 +1024,9 @@ def decide_item(
 
     if item.operation_action_id:
         if action_spec.get("approves_action"):
-            _decide_linked_action(actor.tenant_id, item.operation_action_id, True, actor_str)
+            _decide_linked_action(
+                actor.tenant_id, room.id, item.id, item.operation_action_id, True, actor_str
+            )
         elif action_spec.get("cancels_action"):
             _cancel_linked_action(
                 actor.tenant_id,

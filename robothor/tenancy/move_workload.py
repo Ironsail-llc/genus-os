@@ -100,6 +100,10 @@ MOVED_TABLES: dict[str, str] = {
     "room_members": f"room_id IN {_ROOMS}",
     "room_revisions": f"room_id IN {_ROOMS}",
     "room_editions": f"room_id IN {_ROOMS}",
+    # Review list items, human decision log, and saved views move with their room.
+    "room_review_items": f"room_id IN {_ROOMS}",
+    "room_review_decisions": f"room_id IN {_ROOMS}",
+    "room_review_views": f"room_id IN {_ROOMS}",
     # Who was removed from a moved room (migration 172) goes with the room.
     "room_member_removals": f"room_id IN {_ROOMS}",
 }

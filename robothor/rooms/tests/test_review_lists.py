@@ -366,7 +366,7 @@ def _patch_review_deps(monkeypatch: pytest.MonkeyPatch, store: _FakeReviewStore)
     monkeypatch.setattr(
         review,
         "_decide_linked_action",
-        lambda tid, aid, approved, actor_str: store.action_decisions.append(
+        lambda tid, rid, iid, aid, approved, actor_str: store.action_decisions.append(
             (aid, approved, actor_str)
         ),
     )
