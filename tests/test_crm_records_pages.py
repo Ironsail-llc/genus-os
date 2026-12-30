@@ -376,5 +376,5 @@ class TestEdits:
         from robothor.crm.dal import get_company, update_company
 
         a = seed.company("A")
-        update_company(a, tenant_id=seed.tenant_id, address="1 Example Street")
-        assert get_company(a, tenant_id=seed.tenant_id)["address"] == "1 Example Street"
+        update_company(a, tenant_id=seed.tenant_id, address="Example Building")
+        assert get_company(a, tenant_id=seed.tenant_id)["address"] == "Example Building"

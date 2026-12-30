@@ -51,7 +51,7 @@ const company = (more: Record<string, unknown> = {}) => ({
   name: "Acme Clinic",
   domainName: "acme.example.com",
   employees: 12,
-  address: "1 Example Street",
+  address: "Example Building",
   linkedinUrl: "",
   parentCompanyId: null,
   updatedAt: STAMP,
