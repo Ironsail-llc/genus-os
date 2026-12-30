@@ -11,6 +11,7 @@ import { isOperatorRole } from "@/components/layout/nav-config";
 import { ROOM_SLOTS_WITH_CONTROLS } from "@/components/rooms/room-controls-lazy";
 import { RoomLinkProvider } from "@/components/rooms/room-link-context";
 import { HUB_ROOM_SLOTS } from "@/components/rooms/room-sections";
+import { SurfaceBoundary } from "@/components/surface-boundary";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { WorkSplit } from "@/components/work/work-split";
 import { goToWork, useWorkRoute, workLink, workRoomLink, type WorkTab } from "@/components/work/work-route";
@@ -119,15 +120,16 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
           // marking messages read that nobody has seen.
           detail={
             route.room && visible ? (
-              <RoomView
-                key={route.room}
-                roomId={route.room}
-                itemId={route.item}
-                onLeave={() => goToWork(LIST_ROUTE)}
-                leaveTo={LEAVE_TO}
-                markRead={rooms.markRead}
-                slots={ROOM_SLOTS}
-              />
+              <SurfaceBoundary name="Workspace" key={route.room}>
+                <RoomView
+                  roomId={route.room}
+                  itemId={route.item}
+                  onLeave={() => goToWork(LIST_ROUTE)}
+                  leaveTo={LEAVE_TO}
+                  markRead={rooms.markRead}
+                  slots={ROOM_SLOTS}
+                />
+              </SurfaceBoundary>
             ) : null
           }
         >
@@ -155,7 +157,7 @@ export function WorkView({ visible, savedViews }: WorkViewProps) {
                 forceMount
                 className="flex min-h-0 min-w-0 flex-col border-t border-border data-[state=inactive]:hidden"
               >
-                {content(tab.id)}
+                <SurfaceBoundary name={tab.label}>{content(tab.id)}</SurfaceBoundary>
               </TabsContent>
             ))}
           </Tabs>

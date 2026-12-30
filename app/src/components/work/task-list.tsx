@@ -102,8 +102,8 @@ export function TaskList({
               key={task.id}
               onClick={() => onOpen(task.id)}
               aria-current={task.id === selectedId ? "true" : undefined}
-              className={`cursor-pointer border-b border-border transition-colors hover:bg-muted/60 ${
-                task.id === selectedId ? "bg-primary/10" : ""
+              className={`cursor-pointer border-b border-border transition-colors ${
+                task.id === selectedId ? "bg-primary/10" : "hover:bg-muted/60"
               }`}
             >
               <td className="px-2 py-2">

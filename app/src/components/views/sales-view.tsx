@@ -200,7 +200,8 @@ export function SalesView({ visible, role, embedded = false }: {
     </>}
   </>;
   if (embedded) return <section className="h-full min-h-0" aria-label="Sales intelligence">
-    <WorkSplit label="Prospect" backLabel="Back to sales" onClose={() => setDetail(null)} detail={dossier}>
+    <WorkSplit label="Prospect" backLabel="Back to sales" onClose={() => setDetail(null)} 
+      detail={dossier && <div className="text-sm [&>article]:border-0">{dossier}</div>}>
       <WorkToolbar search={search} onSearch={setSearch} searchLabel="Search prospects" actions={refreshButton}>
         <FilterSelect label="Status" value={status} onChange={setStatus}
           options={[{ value: "", label: "Any status" }, ...statuses.map((value) => ({ value, label: value }))]} />

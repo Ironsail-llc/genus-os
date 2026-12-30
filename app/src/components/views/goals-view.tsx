@@ -279,7 +279,7 @@ export function GoalsView({
   if (embedded) {
     return (
       <div hidden={!visible} className="h-full min-h-0" data-testid="goals-view">
-        <WorkSplit label="Goal" backLabel="Back to goals" onClose={() => setSelected(null)} detail={details || null}>
+        <WorkSplit label="Goal" backLabel="Back to goals" onClose={() => setSelected(null)} detail={details && <div className="text-sm [&>section]:border-0">{details}</div>}>
           <WorkToolbar
             search={search}
             onSearch={setSearch}

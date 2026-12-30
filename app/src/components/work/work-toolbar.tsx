@@ -64,7 +64,14 @@ export function FilterSelect({
 /** A filter that is on or off. */
 export function FilterToggle({ label, on, onChange }: { label: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
-    <Button type="button" size="sm" variant={on ? "secondary" : "outline"} aria-pressed={on} onClick={() => onChange(!on)}>
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      aria-pressed={on}
+      onClick={() => onChange(!on)}
+      className={on ? "border-primary/40 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary" : ""}
+    >
       {label}
     </Button>
   );
