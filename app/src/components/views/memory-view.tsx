@@ -539,7 +539,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           const fact = normalizeFact((body as Record<string, unknown>)?.fact);
           if (fact?.id !== id || !fact.readStamp) {
             setRowError(String(id), "The saved fact could not be verified. Refresh before another change.");
-            updateDraft(id, { saving: false, reviewRequired: true });
+            updateDraft(id, { reviewRequired: true });
             return;
           }
           replaceFact(fact);
@@ -548,7 +548,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
         },
         (res, message) => {
           if (res.status === 412) {
-            updateDraft(id, { saving: false, reviewRequired: true });
+            updateDraft(id, { reviewRequired: true });
             return;
           }
           if (res.status === 409 && /inactive/i.test(message)) {
@@ -558,14 +558,17 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
             setDrafts((previous) => without(previous, id));
             return;
           }
-          updateDraft(id, { saving: false });
           if (res.status === 422 && /reason/i.test(message)) {
             editReasonRefs.current[id]?.focus();
           } else {
             editTextRefs.current[id]?.focus();
           }
         }
-      );
+      ).finally(() => {
+        // A dropped connection or unreadable reply skips both callbacks.
+        // Keep the original revision on retry. A completed save removed the draft.
+        updateDraft(id, { saving: false });
+      });
     },
     [act, drafts, replaceFact, applyWithdrawalReceipt, setRowError, updateDraft]
   );
