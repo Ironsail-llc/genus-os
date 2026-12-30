@@ -377,6 +377,49 @@ def list_pending_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalR
     return _list("status = 'pending'", "expires_at ASC", tenant_id)
 
 
+_HELD_DECISION_SQL = f"""a.tenant_id = %s
+    AND a.status IN ('approved', 'rejected', 'expired')
+    AND EXISTS (
+      SELECT 1 FROM workflow_runs AS r
+       WHERE r.id = a.run_id AND r.tenant_id = a.tenant_id
+         AND r.workflow_id = a.workflow_id
+         AND r.status = 'awaiting_approval'
+         AND r.context->>'_resume_step' = a.step_id
+         AND NOT ({_UNTOUCHED_DECIDED_GATE_SQL})
+    )"""
+
+
+def list_held_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalRequest]:
+    """Current decided gates with evidence that prevents automatic pickup."""
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT {_COLUMNS} FROM workflow_approvals AS a
+                 WHERE {_HELD_DECISION_SQL}
+                 ORDER BY a.decided_at, a.id LIMIT %s""",
+            (tenant_id or DEFAULT_TENANT, _DRIVER_BATCH),
+        )
+        return [_row(r) for r in cur.fetchall()]
+
+
+def get_held_approval(
+    run_id: str, step_id: str, *, tenant_id: str = DEFAULT_TENANT
+) -> ApprovalRequest | None:
+    """Check one current gate without depending on the operator display cap."""
+    from robothor.db.connection import get_connection
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT {_COLUMNS} FROM workflow_approvals AS a
+                 WHERE {_HELD_DECISION_SQL} AND a.run_id = %s AND a.step_id = %s
+                 LIMIT 1""",
+            (tenant_id or DEFAULT_TENANT, run_id, step_id),
+        )
+        row = cur.fetchone()
+    return _row(row) if row else None
+
+
 def list_decided_approvals(
     *, tenant_id: str = DEFAULT_TENANT, loaded_workflows: tuple[str, ...] | None = None
 ) -> list[ApprovalRequest]:

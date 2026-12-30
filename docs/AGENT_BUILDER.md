@@ -567,8 +567,14 @@ robothor engine workflow reject  <run-id> --step confirm-send
 ```
 
 Or in chat: a delivery agent with the `list_pending_approvals` /
-`approve_workflow_step` / `reject_workflow_step` tools relays the operator's
-answer, and the engine picks it up on the next watchdog tick (≤1 min).
+`approve_workflow_step` / `reject_workflow_step` tools records the operator's
+answer. A recorded decision does not confirm that the run continued.
+
+`robothor engine workflow pending` lists held decision IDs separately from
+questions still awaiting an answer. For a held decision, inspect the stored
+run steps and actual effects before intervening. A CLI decision may attempt
+to resume the run immediately. If it cannot confirm continuation, it exits
+nonzero and reports whether that gate is held for reconciliation.
 
 #### Lightweight LLM and classification steps
 

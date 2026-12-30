@@ -1434,8 +1434,8 @@ _HUMAN_IN_THE_LOOP_SCHEMAS: dict[str, dict[str, Any]] = {
             "name": "approve_workflow_step",
             "description": (
                 "Approve a workflow step that is waiting on a human decision. Only call "
-                "this when the operator has actually said yes — the workflow will do the "
-                "thing it asked about. The run resumes within a minute."
+                "this when the operator has actually said yes. After recording a decision, "
+                "inspect the run and its actual effects before intervening."
             ),
             "parameters": {
                 "type": "object",

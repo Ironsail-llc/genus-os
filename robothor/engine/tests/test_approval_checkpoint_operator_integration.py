@@ -59,6 +59,16 @@ async def test_held_current_decisions_are_distinct_from_untouched_and_other_runs
         assert not any(
             r.run_id == held.id for r in approvals.list_held_approvals(tenant_id="other")
         )
+        with patch.object(approvals, "_DRIVER_BATCH", 1):
+            assert approvals.get_held_approval(held.id, "gate", tenant_id=TENANT).run_id == held.id
+            assert approvals.get_held_approval(untouched.id, "gate", tenant_id=TENANT) is None
+        assert not approvals.decide_approval(
+            held.id,
+            "gate",
+            approvals.ApprovalDecision.REJECTED,
+            decided_by="second operator",
+            tenant_id=TENANT,
+        )
     finally:
         for run in runs:
             _cleanup(run.id)
@@ -112,7 +122,7 @@ def test_cli_does_not_promise_daemon_pickup_after_unconfirmed_resume(capsys) -> 
     with (
         patch("robothor.engine.config.EngineConfig.from_env", return_value=config),
         patch("robothor.engine.approvals.decide_approval", return_value=True),
-        patch("robothor.engine.approvals.list_held_approvals", return_value=[req], create=True),
+        patch("robothor.engine.approvals.get_held_approval", return_value=req),
         patch("robothor.engine.runner.AgentRunner"),
         patch("robothor.engine.workflow.WorkflowEngine", return_value=engine),
     ):
