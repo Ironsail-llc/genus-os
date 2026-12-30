@@ -56,6 +56,8 @@ DIM = 1024
 KEY = "agent:main:user:member-1"
 
 _TABLES = (
+    "memory_episodes",
+    "memory_insights",
     "memory_mentions",
     "memory_relation_evidence",
     "memory_resolution_decisions",
@@ -385,6 +387,7 @@ def world(database: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         "robothor.memory.bitemporal",
         "robothor.memory.ingestion",
         "robothor.memory.lifecycle",
+        "robothor.memory.episodes",
         "robothor.memory.breadcrumbs",
         "robothor.memory.resolution",
         "robothor.memory.write_jobs",
@@ -2195,3 +2198,190 @@ async def test_a_delayed_note_cannot_restore_a_statement_with_another_priority(
         assert result == {"ok": True, "fact_id": source}
     else:
         assert result == {"error": "concurrent_change", "fact_id": source}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("derivation", ["episode", "insight"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "fact_text = 'The project review is on Friday.'",
+        "is_active = false",
+        "valid_to = now() - interval '1 day'",
+        "scope_kind = 'user', scope_id = 'user:someone'",
+    ],
+)
+async def test_generated_recall_rechecks_sources_before_publish(
+    world: World, monkeypatch: pytest.MonkeyPatch, derivation: str, change: str | None
+) -> None:
+    from robothor.memory import episodes, lifecycle
+
+    group = await _review_group(world)
+    ids = [f["id"] for f in group]
+    _seed(world, "Project delivery has three phases.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET entities = ARRAY['Review']")
+    world.db.q("UPDATE memory_facts SET category = 'decision' WHERE id = %s", (ids[1],))
+
+    async def generate(**kwargs: Any) -> str:
+        assert "Wednesday" in kwargs["prompt"]
+        if change:
+            world.db.q(f"UPDATE memory_facts SET {change} WHERE id = %s", (ids[0],))
+        statement = "Record the minutes during the project review on Wednesday."
+        return json.dumps(
+            {
+                "insights": [{"insight_text": statement, "source_fact_ids": ids}],
+                "title": "Review",
+                "summary": statement,
+            }
+        )
+
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    if derivation == "episode":
+        result = await episodes.build_episodes_from_facts(tenant_id=TENANT)
+        assert result["clusters"] == 1
+        assert result["episodes_stored"] == int(change is None)
+    else:
+        (draft,) = await lifecycle.discover_cross_domain_insights(tenant_id=TENANT)
+        stored = await lifecycle.store_insight(draft, tenant_id=TENANT)
+        assert bool(stored) == (change is None)
+    assert world.db.one(f"SELECT count(*) FROM memory_{derivation}s") == int(change is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["before", "after", "outside"])
+async def test_insight_disappears_when_an_uncited_draft_input_changes(
+    world: World, monkeypatch: pytest.MonkeyPatch, timing: str
+) -> None:
+    from robothor.memory import facts, lifecycle, withdrawal
+
+    group = await _review_group(world)
+    ids = [f["id"] for f in group]
+    hint = _seed(world, "Bind the review notes with purple tape.", origin="user_stated")
+    world.db.q("UPDATE memory_facts SET category = 'decision' WHERE id = %s", (ids[1],))
+
+    async def generate(**kwargs: Any) -> str:
+        assert "purple tape" in kwargs["prompt"]
+        return json.dumps(
+            {
+                "insights": [
+                    {
+                        "insight_text": "Tie Wednesday's review minutes with purple tape.",
+                        "source_fact_ids": ids,
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(lifecycle.generation, "generate", generate)
+    (draft,) = await lifecycle.discover_cross_domain_insights(tenant_id=TENANT)
+    other = _seed(world, "Separate notes have a green cover.", origin="user_stated")
+    change = other if timing == "outside" else hint
+
+    async def correct() -> None:
+        assert (
+            await facts.update_fact(
+                change, fact_text="Use clear tape for the notes.", tenant_id=TENANT
+            )
+        )["ok"]
+
+    if timing == "before":
+        await correct()
+        assert await lifecycle.store_insight(draft, tenant_id=TENANT) is None
+        assert world.db.one("SELECT count(*) FROM memory_insights") == 0
+        return
+
+    saved = await lifecycle.store_insight(draft, tenant_id=TENANT)
+    assert saved
+    assert set(
+        world.db.one("SELECT source_fact_ids FROM memory_insights WHERE id = %s", (saved,))
+    ) == set(ids)
+    with world.db.conn.cursor() as cur:
+        impact = withdrawal.recall_impact(cur, tenant_id=TENANT, fact_id=change)
+    await correct()
+    present = timing == "outside"
+    assert (
+        bool(world.db.one("SELECT is_active FROM memory_insights WHERE id = %s", (saved,)))
+        == present
+    )
+    assert impact[2] == int(not present)
+    results = await facts.search_insights("purple tape", 10, tenant_id=TENANT)
+    assert (saved in {r["id"] for r in results}) == present
+
+
+@pytest.mark.asyncio
+async def test_later_correction_wins_while_a_vector_is_pending(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import facts
+
+    source = _seed(world, "The report is due on Monday.", origin="user_stated")
+    current = "The report is due on Wednesday."
+
+    async def after_edit(*args: Any, **kwargs: Any) -> list[float]:
+        world.db.q("UPDATE memory_facts SET fact_text = %s WHERE id = %s", (current, source))
+        return [1.0] + [0.0] * (DIM - 1)
+
+    monkeypatch.setattr(facts.llm_client, "get_embedding_async", after_edit)
+    saved = await facts.update_fact(
+        source, fact_text="The report is due on Tuesday.", tenant_id=TENANT
+    )
+    assert saved == {"error": "concurrent_change", "fact_id": source}
+    assert world.db.one("SELECT fact_text FROM memory_facts WHERE id = %s", (source,)) == current
+
+
+@pytest.mark.asyncio
+async def test_forgetting_wins_while_a_vector_is_pending(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robothor.memory import facts
+
+    original = "The report is due on Monday."
+    source = _seed(world, original, origin="user_stated")
+
+    async def after_forget(*args: Any, **kwargs: Any) -> list[float]:
+        world.db.q(
+            "UPDATE memory_facts SET is_active = false, valid_to = now() WHERE id = %s",
+            (source,),
+        )
+        return [1.0] + [0.0] * (DIM - 1)
+
+    monkeypatch.setattr(facts.llm_client, "get_embedding_async", after_forget)
+    saved = await facts.update_fact(
+        source, fact_text="The report is due on Tuesday.", tenant_id=TENANT
+    )
+    assert saved == {"error": "concurrent_change", "fact_id": source}
+    assert world.db.q("SELECT fact_text, is_active FROM memory_facts WHERE id = %s", (source,)) == [
+        (original, False)
+    ]
+
+    # Retrying against a row that was already withdrawn never asks for a vector.
+    async def unexpected(*args: Any, **kwargs: Any) -> list[float]:
+        pytest.fail("inactive fact reached embedding")
+
+    monkeypatch.setattr(facts.llm_client, "get_embedding_async", unexpected)
+    assert await facts.update_fact(source, fact_text="New wording.", tenant_id=TENANT) == {
+        "error": "not_found",
+        "fact_id": source,
+    }
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_a_real_summary_leaves_other_inputs_archived(world: World) -> None:
+    from robothor.memory import lifecycle, withdrawal
+
+    group = await _review_group(world)
+    day, minutes = (row["id"] for row in group)
+    summary = await lifecycle.store_consolidated(group, "Record minutes on Wednesday.")
+    assert summary
+    with world.db.conn.cursor() as cur:
+        linked, _, _ = withdrawal.recall_impact(cur, tenant_id=TENANT, fact_id=day)
+    assert linked == [summary]
+    assert withdrawal.invalidate_fact_evidence(world.db.conn, tenant_id=TENANT, fact_id=day) == [
+        summary
+    ]
+    world.db.conn.commit()
+    assert world.db.q(
+        "SELECT id, is_active FROM memory_facts WHERE id = ANY(%s) ORDER BY id",
+        ([day, minutes, summary],),
+    ) == [(day, False), (minutes, False), (summary, False)]

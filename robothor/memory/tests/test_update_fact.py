@@ -37,6 +37,13 @@ def _embedding() -> Any:
         yield embed
 
 
+@pytest.fixture(autouse=True)
+def _linked_recall() -> Any:
+    """These drift tests mock SQL, while the linked SQL has a real PG test."""
+    with patch("robothor.memory.facts.invalidate_fact_evidence") as withdrawal:
+        yield withdrawal
+
+
 class TestUpdateFactRip7Off:
     """When Rip 7 is off (default), drift detection is bypassed entirely."""
 

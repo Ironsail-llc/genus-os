@@ -996,6 +996,20 @@ preview lists it (`replaced: true`, `would_deactivate`), the forget marks it
 `metadata.forgotten`, keeps its validity bound, and it is never shown again;
 a second forget is a 409.
 
+Corrections and forget requests retire consolidation summaries with exact
+source links, linked episodes and insights in the same transaction. A new
+insight records the IDs of uncited prompt inputs separately from citations.
+A change to either can retire the insight, even when the remaining facts
+support it. An older insight with no draft input record can be traced only
+through its citations. When the evidence changes before publication, insight
+discovery reports `skipped_stale` separately from `deduped`.
+
+The preview counts the named fact, active linked summaries, episodes and
+insights. An edit or forget returns the IDs of summaries actually retired.
+Separately active facts, original history and memory blocks remain. Earlier
+inputs folded into a withdrawn summary may stop appearing in current recall.
+Other generated context can still need correction.
+
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
 result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip
