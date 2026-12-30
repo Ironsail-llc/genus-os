@@ -25,7 +25,7 @@ from robothor.db.connection import get_connection
 from robothor.events import bus
 from robothor.operations.store import Conflict, Operations
 from robothor.rooms import access, dal
-from robothor.rooms.errors import RevisionConflict, RoomNotFound
+from robothor.rooms.errors import RevisionConflict, RoomForbidden, RoomNotFound
 from robothor.rooms.keys import canonical_uuid
 from robothor.rooms.models import room_link
 
@@ -42,11 +42,13 @@ __all__ = [
     "ALLOWED_SECTION_KINDS",
     "DEFAULT_ACTION_EXPIRY_SECONDS",
     "MAX_ACTION_EXPIRY_SECONDS",
+    "MAX_BULK_DECIDE_ITEMS",
     "MIN_ACTION_EXPIRY_SECONDS",
     "ReviewItem",
     "ReviewView",
     "action_expiry_seconds",
     "apply_query",
+    "bulk_decide_items",
     "clear_suggested_view",
     "create_view",
     "decide_item",
@@ -83,6 +85,7 @@ ALLOWED_FILTER_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "in", "co
 MIN_ACTION_EXPIRY_SECONDS = 300
 DEFAULT_ACTION_EXPIRY_SECONDS = 172800  # 48 hours
 MAX_ACTION_EXPIRY_SECONDS = 604800  # 7 days
+MAX_BULK_DECIDE_ITEMS = 100
 
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,79}$")
@@ -1538,6 +1541,84 @@ def decide_item(
     _publish_event("agent", "room.review_decision", event_payload, tenant_id=actor.tenant_id)
     _publish_event("agent", "room.review_item", event_payload, tenant_id=actor.tenant_id)
     return updated, decision_row
+
+
+def bulk_decide_items(
+    actor: Actor,
+    room_id: str,
+    *,
+    items: list[dict[str, Any]],
+    action_id: str,
+    reason: str = "",
+    field_updates: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a human decision across up to ``MAX_BULK_DECIDE_ITEMS`` items.
+
+    Human-only: service/agent actors and viewers are refused with
+    ``RoomForbidden``. Delegates every entry to ``decide_item`` so each item
+    retains its optimistic ``rev`` lock, required-field and reason checks,
+    atomic linked-action settlement, and immutable decision audit row.
+    Per-item revision conflicts and validation errors are returned without
+    aborting the remaining items in the batch.
+    """
+    if actor.is_service or actor.role in {"service", "agent"}:
+        raise RoomForbidden("review decisions require a signed-in human")
+    room = access.require(actor, room_id, "decide_review")
+    if room.kind != "review":
+        raise RoomNotFound(f"review workspace {room_id!r} not found")
+    schema = room.settings.get("review_schema")
+    if not isinstance(schema, Mapping):
+        raise ValueError("review workspace has no review_schema configured")
+    if not isinstance(items, list) or not items:
+        raise ValueError("items must be a non-empty list")
+    if len(items) > MAX_BULK_DECIDE_ITEMS:
+        raise ValueError(f"cannot bulk decide more than {MAX_BULK_DECIDE_ITEMS} items per request")
+    if not any(a["id"] == action_id for a in schema.get("actions", ())):
+        raise ValueError(f"unknown review action {action_id!r}")
+
+    decided: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for entry in items:
+        if not isinstance(entry, Mapping):
+            errors.append({"item_id": "", "error": "each entry must be an object"})
+            continue
+        raw_id = entry.get("item_id")
+        item_id = str(raw_id).strip() if isinstance(raw_id, str) else ""
+        expected_rev = entry.get("expected_rev")
+        if not item_id or isinstance(expected_rev, bool) or not isinstance(expected_rev, int):
+            errors.append(
+                {
+                    "item_id": item_id,
+                    "error": "each entry requires item_id and integer expected_rev",
+                }
+            )
+            continue
+        try:
+            updated, decision_row = decide_item(
+                actor,
+                room_id,
+                item_id,
+                action_id=action_id,
+                expected_rev=expected_rev,
+                reason=reason,
+                field_updates=field_updates,
+            )
+        except RevisionConflict as exc:
+            conflicts.append(
+                {
+                    "item_id": item_id,
+                    "expected_rev": expected_rev,
+                    "current_rev": int(exc.current_rev),
+                }
+            )
+        except (RoomNotFound, ValueError) as exc:
+            errors.append({"item_id": item_id, "error": str(exc)})
+        else:
+            decided.append({"item_id": updated.id, "item": updated, "decision": decision_row})
+
+    return {"decided": decided, "conflicts": conflicts, "errors": errors}
 
 
 # ─── saved views ─────────────────────────────────────────────────────────
