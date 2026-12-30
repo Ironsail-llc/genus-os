@@ -534,7 +534,7 @@ def test_forgetting_a_fact_that_does_not_exist_is_404(controls_client_as_operato
 
 
 def test_the_forget_is_committed_and_visible_to_another_connection(
-    controls_client_as_operator, make_fact, tenants
+    controls_client_as_operator, active_teaching_account, make_fact, tenants
 ):
     """The one test in this file that does NOT bind ``live_db``.
 
