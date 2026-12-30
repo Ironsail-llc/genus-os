@@ -258,6 +258,61 @@ async def test_consolidation_never_merges_two_tenants_facts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("daytime", [True, False], ids=["daytime", "nightly"])
+@pytest.mark.parametrize("outcome", ["timeout", "length", "stop"])
+async def test_only_a_completed_summary_can_replace_the_sources(
+    two_tenants, db_cursor, mock_get_connection, stub_models, monkeypatch, daytime, outcome
+):
+    """A failed draft must not turn the first source into a summary of all three."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from robothor.llm import ollama
+    from robothor.memory import generation, lifecycle
+
+    seeded = two_tenants["a"]
+    tenant = seeded["tenant"]
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(
+        200,
+        json={"message": {"content": "Monday planning and weekend walks."}, "done_reason": outcome},
+        request=httpx.Request("POST", "/api/chat"),
+    )
+
+    @asynccontextmanager
+    async def local_client(*args, **kwargs):
+        yield client
+
+    async def generate(prompt="", system="", **kwargs):
+        if not system.startswith("Combine these facts"):
+            return await _fake_generate(prompt, system, **kwargs)
+        if outcome == "timeout":
+            raise TimeoutError
+        return await ollama.generate(prompt, system=system, **kwargs)
+
+    monkeypatch.setattr(ollama, "_client", local_client)
+    monkeypatch.setattr(generation, "generate", generate)
+    publish = AsyncMock(wraps=lifecycle.store_consolidated)
+    monkeypatch.setattr(lifecycle, "store_consolidated", publish)
+    if daytime:
+        result = await lifecycle.run_intraday_consolidation(threshold=3, tenant_id=tenant)
+    else:
+        result = await lifecycle._run_tenant_core_steps(tenant, 0.0, {})
+
+    expected = int(outcome == "stop")
+    assert publish.await_count == result["consolidation_groups"] == expected
+    assert len(_consolidated(db_cursor, seeded)) == expected
+    db_cursor.execute(
+        "SELECT id FROM memory_facts WHERE id = ANY(%s) AND is_active", (seeded["fact_ids"],)
+    )
+    assert {r["id"] for r in db_cursor.fetchall()} == (
+        set() if expected else set(seeded["fact_ids"])
+    )
+
+
+@pytest.mark.asyncio
 async def test_every_tenant_gets_importance_scoring_when_other_steps_are_slow(
     db_cursor, mock_get_connection, stub_models, test_prefix, monkeypatch
 ):
