@@ -36,6 +36,7 @@ _STATUS_MAP: dict[str, str] = {
     "researched": "new",
     "qualified": "new",
     "needs_research": "new",
+    "customer_review": "hold",
     "accepted": "approved",
     "promoted": "approved",
     "engaged": "approved",
