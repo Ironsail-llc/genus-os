@@ -203,7 +203,7 @@ run's tenant is `failed:room_unknown_target`, an archived one
 When a workspace's run publishes an edition, each member with an active account
 who has not muted the workspace gets a note (`robothor.rooms.fanout`): the
 edition's title, its summary cut to 280 characters, and
-`[<workspace title>](/?v=chat&room=<id>)`, written into their main conversation
+`[<workspace title>](/?v=work&room=<id>)`, written into their main conversation
 and inbox through this channel. The inbox row is type `info`, addressed to the
 user id, with `room_id` and `edition_id` in its `metadata` and never the session
 key. Each member's notification settings for the workspace decide where it
@@ -432,7 +432,23 @@ remembered in that browser. On a phone, **Chat** and **Canvas** at the top take
 turns at full width; a dot on **Canvas** says the agent drew something.
 
 A workspace opens under **Work** (`?v=work&room=<id>`). Links written earlier as
-`?v=chat&room=<id>`, including the ones in workspace notes, open the same page.
+`?v=chat&room=<id>` open the same page. A view the agent draws in a workspace
+opens beside that conversation; see [Views](../VIEWS.md#where-a-view-opens).
+
+## The places
+
+| Place | What is in it |
+|---|---|
+| **Chat** | The main conversation and its canvas |
+| **Inbox** | Everything that waits on a person ([Decisions](../DECISIONS.md)) |
+| **Work** | Workspaces, tasks, goals, sales and saved views |
+| **Records** | People and companies, and for owners and admins what the company knows |
+| **Agents** | The team, automations and the marketplace |
+| **Admin** | Runs, fleet, memory, audit, logs, health and settings. Without an admin role it is called **Status** and holds what you may see |
+
+Goals, sales and knowledge are for owners and admins; an auditor has no saved
+views. The number on **Inbox** is the total its list shows, and the one Today
+gives. Links and bookmarks from before the places open the right screen.
 
 ## The docked chat panel
 

@@ -28,6 +28,26 @@ company.
 If something changed since your screen drew it, your edit is refused and the
 view reloads, so nobody's change is overwritten unseen.
 
+## Where a view opens
+
+| Where you ask | Where it opens |
+|---|---|
+| **Chat** | On the canvas beside it. On a phone the canvas takes the screen, and **Chat** at the top goes back |
+| **A workspace** | Beside that conversation, or over it when both do not fit |
+| **The chat docked beside another place** | Over the page, when you press the view under the reply |
+
+**Saved views**, a tab in **Work**, lists your own and the ones shared with
+you. A list of people or companies in **Records** becomes one with **Save as
+view**; the button is there while the list has no filter a view cannot repeat.
+
+| Link | Opens |
+|---|---|
+| `/?v=work&tab=views&view=<id>` | A saved view, in Work |
+| `/?v=chat&view=<id>` | The same view on the canvas, beside the chat |
+
+**Open page** on a record leads to its own page: a person or company in
+Records, a task or workspace in Work, an agent in Agents, a run in Admin.
+
 ## What the assistant can do
 
 It can show a view, change it and, when you ask, save it. It cannot press

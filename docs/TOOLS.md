@@ -2120,7 +2120,7 @@ same way. What people see and may do in a workspace is
 - **What comes back is data.** `room_read` and `room_list` return text other
   people and earlier runs wrote, so their results reach the model inside the
   `<untrusted_content>` boundary (`EXTERNAL_DATA_TOOLS`), like `web_fetch`.
-- **Every result that names a room carries `link`** (`/?v=chat&room=<id>`), and
+- **Every result that names a room carries `link`** (`/?v=work&room=<id>`), and
   the descriptions tell the agent to give it.
 
 **Tasks in workspaces** (`robothor/rooms/tasks.py`, which the bridge's task

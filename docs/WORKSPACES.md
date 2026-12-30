@@ -11,9 +11,23 @@ workspace is a *room* (`robothor/rooms/`, `/api/rooms`, `room_*`).
 | **Report** | A workspace with instructions and, usually, a schedule. Each run publishes an *edition* (charts, metrics, tables, commentary and suggested tasks) for one period. People with access open it, pick another period and carry on with the agent. |
 | **Agent** | Another conversation with any agent of the company, kept apart from the main one. |
 | **Task** | A CRM task opened as a workspace ("Open as workspace"). There is one per task. |
+| **Review list** | A queue of items to decide on, one by one or several at once. The Inbox shows the whole list as one line, never an entry per item. |
 
 A workspace never crosses companies: everyone in it, and everything it shows,
 belongs to the company that owns it.
+
+## Where to find them
+
+Workspaces are the first tab of **Work**, beside Tasks, Goals, Sales and Saved
+views. The list is grouped by kind, says how many messages you have not read,
+and can be searched and filtered; an owner or admin can also look through every
+workspace of the company there. A workspace opens over the list, and **Back to
+workspaces** returns to it as you left it. Its address is
+`/?v=work&room=<id>`; an older link, `/?v=chat&room=<id>`, opens the same page.
+
+A [view](VIEWS.md) the agent draws in a workspace opens beside that
+conversation, or over it when both do not fit, and never on the main chat's
+canvas.
 
 ## Who can do what
 

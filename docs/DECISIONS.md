@@ -15,10 +15,15 @@ routes in `crm/bridge/routers/decisions.py`.
 | `workflow` | An approval step in a workflow | Approve or reject, with an optional note |
 | `task` | An open task with `requires_human`, not snoozed and not a dismissed suggestion | Approve, send back, answer or mark done, depending on its status |
 
+A review list ([Workspaces](WORKSPACES.md)) is one more line, which opens the
+list instead of being answered here. The proposals behind its items are not
+listed or counted again.
+
 A task that is sent back to its agent keeps `requires_human`, so it stays
 listed until it is finished.
 
-Totals count every match, not the page. Items come in groups (for example one
+Totals count every match, not the page. The number on **Inbox** in the sidebar
+and on Today is the count of open items, whatever is searched for or filtered. Items come in groups (for example one
 group per kind of proposal), the group with the nearest deadline first.
 
 An owner or administrator sees every item of the tenant. A member sees only the
