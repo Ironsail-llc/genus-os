@@ -96,31 +96,15 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "search_memory",
             "description": (
-                "Look up saved information before answering questions about prior details "
-                "or shared team guidance. For a staff policy or procedure, set source to "
-                "team_knowledge. For a remembered fact, omit source. "
-                "Staff-only documents are excluded."
+                "For staff procedures use source=team_knowledge (shared team guidance, "
+                "staff-only excluded). For facts omit source. Omit limit to fill the recall budget."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "The search query"},
-                    "limit": {
-                        "type": "integer",
-                        "description": (
-                            "Maximum number of results; omit it to get as much as the "
-                            "recall context cap holds"
-                        ),
-                    },
-                    "source": {
-                        "type": "string",
-                        "enum": ["team_knowledge"],
-                        "description": (
-                            "Use team_knowledge to find related shared staff documents by topic. "
-                            "Check that the text answers the question. Omit for remembered facts "
-                            "and direct matches."
-                        ),
-                    },
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "source": {"type": "string", "enum": ["team_knowledge"]},
                 },
                 "required": ["query"],
             },
