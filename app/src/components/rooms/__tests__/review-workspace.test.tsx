@@ -954,4 +954,110 @@ describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
     expect(within(otherCol).getByText("Other")).toBeTruthy();
     expect(within(otherCol).getByText("Mystery")).toBeTruthy();
   });
+
+  it("chunks >100 bulk selections and preserves earlier batch outcomes when a later batch fails", async () => {
+    const manyItems: ReviewItem[] = Array.from({ length: 120 }, (_, idx) => ({
+      ...ITEMS[0],
+      id: `bulk-item-${idx + 1}`,
+      externalKey: `cand-bulk-${idx + 1}`,
+      title: `Candidate ${idx + 1}`,
+      operationActionId: null,
+      rev: 1,
+    }));
+
+    let bulkCall = 0;
+    const chunkSizes: number[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/review/views")) {
+        return new Response(JSON.stringify({ views: VIEWS }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items/bulk-decide") && init?.method === "POST") {
+        bulkCall += 1;
+        const body = JSON.parse(String(init.body)) as {
+          items: Array<{ itemId: string; expectedRev: number }>;
+        };
+        chunkSizes.push(body.items.length);
+        if (bulkCall === 1) {
+          return new Response(
+            JSON.stringify({
+              decided: body.items.map((it) => ({
+                itemId: it.itemId,
+                item: { ...manyItems[0], id: it.itemId, status: "hold", rev: 2 },
+                decision: {
+                  id: `dec-${it.itemId}`,
+                  itemId: it.itemId,
+                  itemRev: 2,
+                  actionId: "hold",
+                  fromStatus: "new",
+                  toStatus: "hold",
+                  decidedBy: "user-1",
+                  reason: "Batch hold",
+                  fieldChanges: {},
+                  operationActionId: null,
+                  createdAt: "2026-12-30T12:00:00Z",
+                },
+              })),
+              conflicts: [],
+              errors: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new TypeError("Network error on second batch");
+      }
+      if (url.match(/\/review\/items\/bulk-item-\d+$/)) {
+        return new Response(JSON.stringify({ item: manyItems[0], decisions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/review/items")) {
+        return new Response(JSON.stringify({ items: manyItems }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ReviewWorkspace
+          room={reviewRoom()}
+          canPost={true}
+          canDecide={true}
+          archived={false}
+          chatRefresh={0}
+          onActivityRead={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("review-row-bulk-item-1");
+    fireEvent.click(screen.getByTestId("review-select-all"));
+    fireEvent.click(screen.getByTestId("review-bulk-action-hold"));
+    fireEvent.change(screen.getByTestId("review-bulk-reason-input"), {
+      target: { value: "Batch hold" },
+    });
+    fireEvent.click(screen.getByTestId("review-bulk-reason-confirm"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("review-bulk-result").textContent).toContain("100 updated"),
+    );
+    expect(chunkSizes).toEqual([100, 20]);
+    expect(screen.getByTestId("review-bulk-result").textContent).toContain("20 not sent");
+    // First 100 decided items were unticked; remaining 20 stay ticked for retry!
+    expect((screen.getByTestId("review-check-bulk-item-1") as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((screen.getByTestId("review-check-bulk-item-101") as HTMLInputElement).checked).toBe(
+      true,
+    );
+  });
 });
