@@ -269,6 +269,106 @@ describe("Knowledge", () => {
     expect(screen.getByLabelText("Title")).toHaveValue("Keep this title");
   });
 
+  it("loads the current document after an uncertain save when the draft stays unchanged", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue(taught.body);
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unconfirmed edit" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    malformedMutation = true;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await screen.findByText(/may have saved/i);
+    current = { ...taught, body: "Current saved body", version: 3 };
+    fireEvent.click(screen.getByRole("button", { name: /load current document/i }));
+    expect(await screen.findByDisplayValue("Current saved body")).toBeInTheDocument();
+    expect(screen.getByLabelText("Reason")).toHaveValue("");
+    expect(screen.queryByRole("button", { name: /load current document/i })).toBeNull();
+  });
+
+  it("keeps a newer body draft during uncertain reload until a fresh discard choice", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue(taught.body);
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Unconfirmed edit" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    malformedMutation = true;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await screen.findByText(/may have saved/i);
+    current = { ...taught, body: "Current saved body", version: 3 };
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: /load current document/i }));
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Later draft" } });
+    await act(async () => finish({ ok: true, status: 200, json: async () => ({ item: current }) } as Response));
+    expect(screen.getByLabelText("Body")).toHaveValue("Later draft");
+    expect(screen.getByLabelText("Reason")).toHaveValue("Correction");
+    expect(screen.getByRole("button", { name: /load current document/i })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/draft changed.*load again/i);
+    fireEvent.click(screen.getByRole("button", { name: /load current document/i }));
+    expect(await screen.findByDisplayValue("Current saved body")).toBeInTheDocument();
+  });
+
+  it("keeps a newer removal reason during uncertain reload", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue(taught.body);
+    fireEvent.click(screen.getByRole("button", { name: /remove document/i }));
+    fireEvent.change(screen.getByLabelText("Removal reason"), { target: { value: "First reason" } });
+    malformedMutation = true;
+    fireEvent.click(screen.getByRole("button", { name: /confirm remove/i }));
+    await screen.findByText(/may have saved/i);
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: /load current document/i }));
+    fireEvent.change(screen.getByLabelText("Removal reason"), { target: { value: "Later reason" } });
+    await act(async () => finish({ ok: true, status: 200, json: async () => ({ item: taught }) } as Response));
+    expect(screen.getByLabelText("Removal reason")).toHaveValue("Later reason");
+    expect(screen.getByRole("button", { name: /load current document/i })).toBeInTheDocument();
+  });
+
+  it("keeps the open document and draft stable during a pending save", async () => {
+    list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue(taught.body);
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Saved revision" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Correction" } });
+    fireEvent.click(screen.getByRole("button", { name: /second guide/i }));
+    expect(screen.getByText(/You have an unsaved draft/)).toBeInTheDocument();
+
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(screen.getByRole("button", { name: "Discard draft and open" })).toBeDisabled();
+    await act(async () => finish({
+      ok: true,
+      status: 200,
+      json: async () => ({ item: { ...taught, body: "Saved revision", version: 3 } }),
+    } as Response));
+    expect(screen.getByLabelText("Body")).toHaveValue("Saved revision");
+    expect(screen.getByLabelText("Title")).toHaveValue(taught.title);
+    expect(screen.getByText("Document saved.")).toBeInTheDocument();
+  });
+
+  it("loads restored fields even if a replacement response is delayed", async () => {
+    render(<KnowledgeView role="owner" visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /opening checklist/i }));
+    await screen.findByDisplayValue(taught.body);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByRole("button", { name: "Restore version 1" });
+    let finish!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore version 1" }));
+    expect(screen.getByLabelText("Reason")).toBeDisabled();
+    await act(async () => finish({
+      ok: true,
+      status: 200,
+      json: async () => ({ item: { ...taught, title: "Earlier heading", body: "Earlier body", version: 4 } }),
+    } as Response));
+    expect(screen.getByLabelText("Title")).toHaveValue("Earlier heading");
+    expect(screen.getByLabelText("Body")).toHaveValue("Earlier body");
+  });
+
   it("keeps edits typed while a different document is loading", async () => {
     list = [taught, { ...taught, id: "taught-2", title: "Second guide" }];
     render(<KnowledgeView role="owner" visible />);
