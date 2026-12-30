@@ -111,6 +111,17 @@ person who sends no key is unchanged: the owner gets the main session, and a
 member gets the session the rules above give them. A service that must write into the main session on purpose names
 `agent:main:primary` explicitly.
 
+## What the person has on screen
+
+`/chat/send` takes an optional `ui_context`:
+`{place, roomId?, viewId?, selection: [{type, id}]}`. It carries ids only. The
+engine reads each record again as the sender (`robothor/engine/chat_screen.py`),
+drops what they may not see, and adds the names to the model's copy of that one
+message; history keeps the message as it was typed. When the agent draws or
+changes a [view](../VIEWS.md), the stream carries
+`event: view` with `{view_id, rev, title}`, and the browser reads the view
+itself.
+
 ## Chat in a workspace (a room)
 
 What a workspace is and who may do what in one: [Workspaces](../WORKSPACES.md).

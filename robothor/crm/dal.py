@@ -287,18 +287,29 @@ def _column_value(column: str, value: Any) -> Any:
     return None if value == "" and column in _CLEARED_TO_NULL else value
 
 
+def _unchanged_since(expected_rev: int | None) -> tuple[str, list[Any]]:
+    """A WHERE clause that lets an update through only while the row is still the
+    one the caller read: ``expected_rev`` is its ``updated_at`` in microseconds
+    (``robothor.views.sources.micros``). Nothing to add when it is None."""
+    if expected_rev is None:
+        return "", []
+    return " AND (extract(epoch FROM updated_at) * 1000000)::bigint = %s", [expected_rev]
+
+
 def update_person(
     person_id: str,
     tenant_id: str = DEFAULT_TENANT,
     *,
     expected_updated_at: datetime | None = None,
+    expected_rev: int | None = None,
     **fields: Any,
 ) -> bool:
     """Update a person's fields. Only sets non-None fields; ``""`` clears one.
 
     With ``expected_updated_at`` (the ``updatedAt`` the editor was looking at)
     the write happens only if the row has not changed since; the check and the
-    write are one statement, so two editors cannot both win.
+    write are one statement, so two editors cannot both win. ``expected_rev``
+    is the same check on the record's revision, as a view reads it.
     """
     for key in ("job_title", "city", "first_name", "last_name"):
         if key in fields and fields[key] is not None:
@@ -336,9 +347,10 @@ def update_person(
 
     sets.append("updated_at = NOW()")
     vals.extend([person_id, tenant_id])
-    unchanged = ""
+    unchanged, rev = _unchanged_since(expected_rev)
+    vals.extend(rev)
     if expected_updated_at is not None:
-        unchanged = " AND updated_at = %s"
+        unchanged += " AND updated_at = %s"
         vals.append(expected_updated_at)
 
     with get_connection() as conn:
@@ -962,10 +974,11 @@ def update_company(
     tenant_id: str = DEFAULT_TENANT,
     *,
     expected_updated_at: datetime | None = None,
+    expected_rev: int | None = None,
     **fields: Any,
 ) -> bool:
     """Update a company's fields; see :func:`update_person` for ``""`` and
-    ``expected_updated_at``."""
+    ``expected_updated_at`` and ``expected_rev``."""
     col_map = {
         "domain_name": "domain_name",
         "employees": "employees",
@@ -992,9 +1005,10 @@ def update_company(
 
     sets.append("updated_at = NOW()")
     vals.extend([company_id, tenant_id])
-    unchanged = ""
+    unchanged, rev = _unchanged_since(expected_rev)
+    vals.extend(rev)
     if expected_updated_at is not None:
-        unchanged = " AND updated_at = %s"
+        unchanged += " AND updated_at = %s"
         vals.append(expected_updated_at)
 
     with get_connection() as conn:
@@ -2846,9 +2860,10 @@ def update_task(
     add_tags: list[str] | None = None,
     remove_tags: list[str] | None = None,
     allow_dropping_engine_tags: bool = False,
+    expected_rev: int | None = None,
     **fields: Any,
 ) -> bool | dict[str, Any]:
-    """Update a task.
+    """Update a task. With ``expected_rev``, False when it changed since.
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
@@ -2984,9 +2999,10 @@ def update_task(
                 if new_status in ("REVIEW", "DONE"):
                     subtask_warning = _check_subtask_completion(cur, task_id)
 
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                vals,
+                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
+                [*vals, *rev],
             )
             ok_bool: bool = cur.rowcount > 0
             # Record transition history
@@ -3935,6 +3951,25 @@ def list_agent_tasks(
         return [task_to_dict(r) for r in cur.fetchall()]
 
 
+def announce_resolved(
+    task_id: str, resolution: str, resolved_by: str | None, tenant_id: str
+) -> None:
+    """Tell the ``crm`` stream a task was finished. Never fails the caller."""
+    try:
+        from robothor.events.bus import publish as publish_event
+
+        publish_event(
+            stream="crm",
+            event_type="task.resolved",
+            payload={"task_id": task_id, "resolution": resolution, "resolved_by": resolved_by},
+            source="crm_dal",
+            actor=resolved_by or "system",
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning("Failed to publish task.resolved event", exc_info=True)
+
+
 def resolve_task(
     task_id: str,
     resolution: str,
@@ -4023,23 +4058,7 @@ def resolve_task(
                         "agent_id": agent_id,
                     },
                 )
-                try:
-                    from robothor.events.bus import publish as publish_event
-
-                    publish_event(
-                        stream="crm",
-                        event_type="task.resolved",
-                        payload={
-                            "task_id": task_id,
-                            "resolution": resolution,
-                            "resolved_by": agent_id,
-                        },
-                        source="crm_dal",
-                        actor=agent_id or "system",
-                        tenant_id=tenant_id,
-                    )
-                except Exception:
-                    logger.warning("Failed to publish task.resolved event", exc_info=True)
+                announce_resolved(task_id, resolution, agent_id, tenant_id)
                 _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
@@ -4053,8 +4072,10 @@ def approve_task(
     resolution: str,
     reviewer: str,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Approve a task in REVIEW status. Reviewer must differ from assignee."""
+    """Approve a task in REVIEW status. Reviewer must differ from assignee.
+    With ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
@@ -4076,13 +4097,17 @@ def approve_task(
             # An operator approval is an answer to whatever the planner asked, so we
             # reset to 0 — future escalations on this thread should count from zero,
             # not inflate the lifetime tally.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'DONE', resolved_at = NOW(), resolution = %s,
                        escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (resolution, task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (resolution, task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,
@@ -4119,8 +4144,10 @@ def reject_task(
     reviewer: str,
     change_requests: list[str] | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Reject a task in REVIEW status. Reverts to IN_PROGRESS."""
+    """Reject a task in REVIEW status. Reverts to IN_PROGRESS. With
+    ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
@@ -4139,12 +4166,16 @@ def reject_task(
             # Rejection with change_requests is the operator answering — reset the
             # stall-depth counter for the same reason as approve_task. The
             # change_requests subtasks start their own escalation tallies from zero.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'IN_PROGRESS', escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,

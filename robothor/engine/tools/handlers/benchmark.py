@@ -336,6 +336,11 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         "sales_process_queue",
         "sales_research_parallel",
         "sales_propose_email",
+        # They draw on, and keep views for, the person in the chat; a graded
+        # run has nobody looking.
+        "view_save",
+        "view_show",
+        "view_update",
         # Notifications / inbox state.
         "ack_notification",
         "send_notification",

@@ -2856,6 +2856,126 @@ _ROOM_RUN_SCHEMAS: dict[str, dict[str, Any]] = {
 
 # Rooms (workspaces): tasks. Handler: handlers/room_tasks.py.
 _ROOM_TASK_ID = {"type": "string", "description": "The CRM task id, never a title"}
+# ── Views (`view_*`, robothor/engine/tools/handlers/views.py) ───────────────
+
+_VIEW_ID = {"type": "string", "description": "The view id a view tool returned, never a title"}
+
+
+def _view_blocks() -> dict[str, Any]:
+    """The blocks argument. The sources and their fields are read from the
+    registry the server checks against, so the two cannot disagree."""
+    from robothor.views.actions import ACTIONS
+    from robothor.views.query import ALL_OPS, MEASURES
+    from robothor.views.sources import SOURCES, visible_columns
+
+    sources = "; ".join(
+        f"{s.name}: {', '.join(f.key for f in visible_columns(s))}" for s in SOURCES.values()
+    )
+    return {
+        "type": "array",
+        "items": {"type": "object"},
+        "description": (
+            "Each block is {id?, component, source, props, actions?} with a live "
+            "source, or {component, props} with fixed data (as in room_publish_edition). "
+            "source is {name, params: {filters: [{field, op, value}], sort: [{field, dir}], "
+            "search, limit, group: {field, measure, of, bucket}}}. "
+            f"op: {', '.join(ALL_OPS)}. Dates may be today, today-7d, now. "
+            f"measure: {', '.join(MEASURES)}. "
+            "Live components: render_data_table and render_record {columns}, "
+            "render_task_board {split, columns}, render_timeline {date, heading, detail}, "
+            "render_metric_card, and with group: render_metric_grid, render_bar_chart, "
+            "render_line_chart, render_pie_chart. All take props.title. "
+            "render_form takes props {action, target: {type, id}}. "
+            f"actions (default: all the person may take): {', '.join(ACTIONS)}. "
+            f"Sources and fields: {sources}. agents and runs need an owner or admin."
+        ),
+    }
+
+
+def _view_schemas() -> dict[str, dict[str, Any]]:
+    return {
+        "view_show": _room_tool(
+            "view_show",
+            "Show the person a live, interactive view beside the chat: a table they can sort, "
+            "filter, select from and act in, a board, a record, numbers, charts, a timeline. "
+            "Use it when they ask to see, list or compare people, companies, tasks, "
+            "workspaces, agents or runs. The rows are read by their screen, so you are not "
+            "told them: use the read tools when you need the content yourself. Pass title "
+            "and blocks for a new view, or view_id alone to open an existing one. To change "
+            "what is on screen use view_update, not a second view. Only the person can act "
+            "on a record in it; never say you did. Where they have no dashboard open, give "
+            "them the link.",
+            {
+                "title": {"type": "string", "description": "Short title in plain words"},
+                "blocks": _view_blocks(),
+                "view_id": _VIEW_ID,
+            },
+            [],
+        ),
+        "view_update": _room_tool(
+            "view_update",
+            "Change the view on screen in place: add a column, a filter or a block. Pass the "
+            "rev you last got as expected_rev and only what changes. Changing a saved view "
+            "shows a draft and leaves the saved one as it was.",
+            {
+                "view_id": _VIEW_ID,
+                "expected_rev": {"type": "integer", "description": "The rev you last got"},
+                "title": {"type": "string", "description": "A new title"},
+                "blocks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Blocks as in view_show, by id. A known id is merged: props and "
+                        "source.params key by key, null removes a key. A new id is a whole "
+                        "block, added at the end."
+                    ),
+                },
+                "remove": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Block ids to take away",
+                },
+            },
+            ["view_id", "expected_rev"],
+        ),
+        "view_save": _room_tool(
+            "view_save",
+            "Keep the view on screen under the person's saved views. Only when they ask. "
+            "visibility shared lets the whole company open it: confirm before sharing. Live "
+            "blocks show each person only the records they may see; text shows as written, and "
+            "a view with fixed figures cannot be shared. replaces overwrites one of their saved views.",
+            {
+                "view_id": _VIEW_ID,
+                "title": {"type": "string", "description": "The name to keep it under"},
+                "visibility": {
+                    "type": "string",
+                    "enum": ["private", "shared"],
+                    "description": "private (default) or shared",
+                },
+                "replaces": {
+                    "type": "string",
+                    "description": "The id of the saved view to overwrite, when they ask for that",
+                },
+            },
+            ["view_id"],
+        ),
+        "view_list": _room_tool(
+            "view_list",
+            "List the person's saved views and the ones shared with them, with ids and links. "
+            "Use it to find a view they name.",
+            {},
+            [],
+        ),
+        "view_read": _room_tool(
+            "view_read",
+            "Read a view's definition: its blocks, filters, columns and rev, not its records. "
+            "Call it before view_update when you do not have the current rev.",
+            {"view_id": _VIEW_ID},
+            ["view_id"],
+        ),
+    }
+
+
 _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
     "room_task_accept": _room_tool(
         "room_task_accept",
@@ -6347,7 +6467,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
-    return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS
+    return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS | _view_schemas()
 
 
 _A2A_SCHEMAS: dict[str, dict[str, Any]] = {

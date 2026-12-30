@@ -19,6 +19,15 @@ describe("getVisualCanvasPrompt without workspaces", () => {
   });
 });
 
+describe("getVisualCanvasPrompt and views", () => {
+  it("sends records to a view, changes it in place, and saves only when asked", () => {
+    const bare = getVisualCanvasPrompt();
+    expect(bare).toMatch(/view_show/);
+    expect(bare).toMatch(/view_update with the same view_id/);
+    expect(bare).toMatch(/view_save only when they ask/);
+  });
+});
+
 describe("getVisualCanvasPrompt with workspaces", () => {
   it("keeps the canvas markers it has always described", () => {
     expect(prompt).toContain("[DASHBOARD:");

@@ -1,35 +1,15 @@
 "use client";
 
 /**
- * What the agent in this chat can reach: its tools, grouped by where each one
- * comes from, and the MCP servers with their health.
- *
- * Read-only on purpose. Which tools an agent gets is decided by its manifest
- * (`tools_allowed`, edited in the agent editor; `tools_denied`, edited in the
- * manifest file), so this dialog shows the answer and links to where it is
- * changed rather than growing a second place to change it.
- *
- * A `Dialog` on desktop and a bottom `Sheet` on mobile, both from `ui/`: there
- * is no popover primitive in this app, and one dialog is not worth a new
- * dependency. Loaded when first opened (`tools-popover.tsx`).
+ * The tools dialog: the agent's tools by where each comes from, and the MCP
+ * servers with their health. A `Dialog` on desktop, a bottom `Sheet` on mobile.
+ * Loaded when it is first opened, primitives included.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
 const BRIDGE = "/api/bridge";
 const TITLE = "Tools";
@@ -308,19 +288,7 @@ function ToolsBody({
   );
 }
 
-export function ToolsDialog({
-  agentId,
-  listingRefused,
-  mobile,
-  open,
-  onOpenChange,
-}: {
-  agentId: string | null;
-  listingRefused: boolean;
-  mobile: boolean;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
+function ToolsDetail({ open, agentId, listingRefused }: { open: boolean; agentId: string | null; listingRefused: boolean }) {
   const [load, setLoad] = useState<Load>({ state: "idle" });
 
   // Each fetch takes a number; only the latest may write. Switching agent and
@@ -387,20 +355,29 @@ export function ToolsDialog({
     }
   }, [agentId]);
 
-  // Asked when the dialog opens, and again if the chat learns (or changes) its
-  // agent while it is open: the agent listing can answer after the click.
+  // Mounted when the dialog opens, so it asks then, and never shows a previous
+  // answer as if it were this one. It asks again if the chat learns (or
+  // changes) its agent while open: the agent listing can answer after the click.
+  // Closing, it stays mounted until the animation ends, and must not ask then.
   useEffect(() => {
-    if (open && agentId) void fetchAll();
-  }, [open, agentId, fetchAll]);
+    if (open) void fetchAll();
+  }, [open, fetchAll]);
 
-  // Opening starts from the "asking" state, so a previous answer is never
-  // shown as if it were this one.
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) setLoad({ state: "idle" });
-  }
+  return <ToolsBody agentId={agentId} load={load} listingRefused={listingRefused} />;
+}
 
+export function ToolsDialog({
+  open,
+  onOpenChange,
+  mobile,
+  ...detail
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  mobile: boolean;
+  agentId: string | null;
+  listingRefused: boolean;
+}) {
   if (mobile) {
     return (
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -409,7 +386,7 @@ export function ToolsDialog({
             <SheetTitle>{TITLE}</SheetTitle>
             <SheetDescription>{DESCRIPTION}</SheetDescription>
           </SheetHeader>
-          <ToolsBody agentId={agentId} load={load} listingRefused={listingRefused} />
+          <ToolsDetail key={detail.agentId} open={open} {...detail} />
         </SheetContent>
       </Sheet>
     );
@@ -421,7 +398,7 @@ export function ToolsDialog({
           <DialogTitle>{TITLE}</DialogTitle>
           <DialogDescription>{DESCRIPTION}</DialogDescription>
         </DialogHeader>
-        <ToolsBody agentId={agentId} load={load} listingRefused={listingRefused} />
+        <ToolsDetail key={detail.agentId} open={open} {...detail} />
       </DialogContent>
     </Dialog>
   );

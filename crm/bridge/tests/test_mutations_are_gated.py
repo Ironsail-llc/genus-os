@@ -180,6 +180,13 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
         "without the action). Admin-only routes (reassign, unarchive, scope=all) "
         "need the tenant owner/admin role there. test_rooms_router_gates.py pins it."
     ),
+    "/api/views": (
+        "Records and saved views belong to people, not to the appliance: bridge:write "
+        "scope (POST /query, a read, is the one exemption) + BridgeMiddleware tenant "
+        "pinning, and every handler opens with _human(request), which refuses service "
+        "tokens. robothor.views decides the rest by role, and approving or sending back "
+        "a task needs the tenant owner/admin role there. test_views_router.py pins it."
+    ),
     "/api/tasks": (
         "Tenant CRM data under bridge:write; the authority-bearing actions "
         "(approve|reject|answer) are separately scope-gated by _authorization_denial() "
@@ -379,6 +386,9 @@ EXPECTED_ROUTER_MODULES = frozenset(
         # Workspaces: on the allowlist above, so named here for the same reason
         # as memory_facts -- the prefix must not outlive the routes it excuses.
         "routers.rooms",
+        # Views: on the allowlist above too. It holds the one route that runs a
+        # record action.
+        "routers.views",
     }
 )
 
@@ -399,9 +409,10 @@ def test_the_app_actually_exposes_mutation_routes() -> None:
     # would have let nearly half the mutation surface disappear silently. Raise
     # it whenever routes are added, the same way the module ratchets are kept
     # tight. -> 73 with the memory forget preview and the forget itself. -> 74 with
-    # the memory edit.
+    # the memory edit. -> 79 with the views routes (query, action and the three
+    # saved-view writes).
     routes = _mutation_routes()
-    assert len(routes) >= 74, f"route enumeration collapsed — only found {len(routes)}"
+    assert len(routes) >= 79, f"route enumeration collapsed — only found {len(routes)}"
 
     seen = {route.endpoint.__module__ for route in routes}
     missing = EXPECTED_ROUTER_MODULES - seen

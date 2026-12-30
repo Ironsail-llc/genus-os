@@ -5,6 +5,7 @@ import { ChatRecovery, type ChatRecoveryRequest } from "@/components/chat-recove
 import { ChatMarkdown, CHAT_PROSE } from "@/components/chat/chat-markdown";
 import { MessageActions } from "@/components/chat/message-actions";
 import { MessageAttachments } from "@/components/chat/chat-attachments";
+import type { ShownView } from "@/components/canvas/view-pane";
 import type { AttachmentSummary } from "@/lib/chat/attachments";
 import { formatMessageTime, fullMessageTime } from "@/lib/chat/format-timestamp";
 
@@ -17,6 +18,10 @@ const RoomMessageExtras = lazy(() =>
 );
 const MessageRenders = lazy(() =>
   import("@/components/rooms/message-renders").then((m) => ({ default: m.MessageRenders })),
+);
+
+const ShownViewCard = lazy(() =>
+  import("@/components/chat/shown-view").then((m) => ({ default: m.ShownViewCard })),
 );
 
 /** One message in the chat's scrollback. */
@@ -40,6 +45,8 @@ export interface ChatBubbleMessage {
   receipt?: unknown;
   /** In a room: what this reply rendered, drawn under it (never on the main canvas). */
   renders?: Array<{ component: string; props: Record<string, unknown> }>;
+  /** The stored view this reply drew, to open from here. */
+  view?: ShownView;
 }
 
 interface MessageBubbleProps {
@@ -122,6 +129,11 @@ export const MessageBubble = memo(function MessageBubble({
         {renders && (
           <Suspense fallback={null}>
             <MessageRenders blocks={renders} />
+          </Suspense>
+        )}
+        {msg.view && (
+          <Suspense fallback={null}>
+            <ShownViewCard view={msg.view} />
           </Suspense>
         )}
         {roomId && (editionId || msg.receipt != null) && (

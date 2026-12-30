@@ -221,6 +221,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "ingestion_watermarks": "ingestion state of the tenant's own sources",
     "kb_chunks": "the tenant's knowledge base, shared by every agent",
     "kb_documents": "the tenant's knowledge base, shared by every agent",
+    "saved_views": "a person's own screens over the source tenant's records, not an agent's",
     "team_knowledge_items": "the tenant's shared team knowledge, shared by every agent",
     "team_knowledge_versions": "version history of the tenant's shared team knowledge",
     "ma_tenant_resources": "managed-agent provider resources provisioned per tenant",

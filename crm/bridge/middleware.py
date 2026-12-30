@@ -529,6 +529,15 @@ _ROOM_OWN_ROW = {
 }
 
 
+#: Reading a live list is a POST only because its filters do not fit a URL. It
+#: changes nothing, so a viewer may do it; the router decides which lists.
+_VIEW_QUERY_PATH = "/api/views/query"
+
+
+def _is_view_query(method: str, path: str) -> bool:
+    return method.upper() == "POST" and path == _VIEW_QUERY_PATH
+
+
 def _is_room_read_mark(method: str, path: str) -> bool:
     pattern = _ROOM_OWN_ROW.get(method.upper())
     return pattern is not None and pattern.fullmatch(path) is not None
@@ -541,7 +550,9 @@ def _authorization_denial(auth: AuthContext, method: str, path: str) -> str | No
 
     required_scope = (
         "bridge:read"
-        if method.upper() in {"GET", "HEAD", "OPTIONS"} or _is_room_read_mark(method, path)
+        if method.upper() in {"GET", "HEAD", "OPTIONS"}
+        or _is_room_read_mark(method, path)
+        or _is_view_query(method, path)
         else "bridge:write"
     )
     if not auth.has_scope(required_scope):
