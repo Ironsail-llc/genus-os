@@ -46,8 +46,10 @@ The built-in service is available without an extra knowledge provider. Leave
 **Staff only** off when the document should be shared guidance for ordinary
 users. A matching current shared document can reach an agent in full when it
 uses `search_memory` or a deep reason memory search. The agent chooses when to
-search, so saving a document does not put it into every turn. Search uses the
-document's words and title. Check it with a likely question after saving.
+search, so saving a document does not put it into every turn. Search uses hybrid
+keyword, title and semantic vector matching so paraphrased questions can match
+current shared guidance (falling back to keyword and title matching when
+embeddings are unavailable). Check it with a likely question after saving.
 The built-in general search excludes staff-only and removed documents.
 Restoring an earlier version makes that saved text searchable again. A
 separately stored fact or copied quotation stays in its own place until you

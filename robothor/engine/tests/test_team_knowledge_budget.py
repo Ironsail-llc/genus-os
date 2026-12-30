@@ -70,3 +70,30 @@ async def test_provider_fits_remaining_chars_in_order_without_clipping(guided, m
     assert rows[-1]["fact"] == "[first] short"
     assert sum(len(r["fact"]) for r in rows) <= 150
     assert "Review is Monday." in rows[0]["fact"]
+
+
+async def test_provider_not_silenced_when_builtin_recall_is_full_and_no_article_matches(
+    monkeypatch,
+):
+    """When no team article matched, installed memory providers keep main's augment contract."""
+    monkeypatch.setattr(feature_flags, "is_rip_enabled", lambda _flag: False)
+    monkeypatch.setattr(services, "get_service", lambda _name: team.team_knowledge)
+    monkeypatch.setattr(team, "search_team_knowledge", lambda **_kw: [])
+    monkeypatch.setattr(recall, "recall_context_chars", lambda: 100)
+    monkeypatch.setattr(
+        memory,
+        "_recall_fallback",
+        AsyncMock(return_value=([{"id": 1, "fact_text": "x" * 100}], "default")),
+    )
+    monkeypatch.setattr(memory, "_schedule_access_recording", lambda *_args: None)
+
+    async def plugins(_query, rows, *, limit):
+        return [*rows, "[external] provider memory"]
+
+    monkeypatch.setattr(memory, "merge_plugin_memory", plugins)
+    result = await memory._search_memory(
+        {"query": "unrelated question", "limit": 1},
+        ToolContext(agent_id="test", tenant_id="synthetic"),
+    )
+    assert [r["source"] for r in result["results"]] == ["fact", "plugin"]
+    assert result["results"][-1]["fact"] == "[external] provider memory"

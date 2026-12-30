@@ -123,10 +123,10 @@ def test_embedding_provider_failure_degrades_gracefully_to_keyword_search(monkey
 
 def test_write_saves_embedding_when_available_and_survives_embed_failure(monkeypatch):
     """Creating an entry computes its embedding before DB access and still saves if embedding is None."""
-    calls: list[str] = []
+    calls: list[tuple[str, bool]] = []
 
-    def _fake_embed(text: str) -> list[float] | None:
-        calls.append(text)
+    def _fake_embed(text: str, *, warn_on_failure: bool = False) -> list[float] | None:
+        calls.append((text, warn_on_failure))
         return None
 
     executed: list[tuple[str, Any]] = []
@@ -180,6 +180,6 @@ def test_write_saves_embedding_when_available_and_survives_embed_failure(monkeyp
         },
     )
     assert res["status"] == 201
-    assert calls == ["Holiday schedule\n\nClosed on New Year's Day."]
+    assert calls == [("Holiday schedule\n\nClosed on New Year's Day.", True)]
     insert_sql = next(sql for sql, _ in executed if "INSERT INTO team_knowledge_items" in sql)
     assert "embedding" in insert_sql

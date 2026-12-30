@@ -23,7 +23,7 @@ _EMBED_TIMEOUT_S = 5.0
 _MIN_VECTOR_SIMILARITY = 0.45
 
 
-def _embed_text(text: str) -> list[float] | None:
+def _embed_text(text: str, *, warn_on_failure: bool = False) -> list[float] | None:
     """Best-effort 1024-dim embedding for hybrid recall; degrades cleanly to None."""
     clean = text.strip()
     if not clean:
@@ -43,7 +43,13 @@ def _embed_text(text: str) -> list[float] | None:
         )
         return list(vec) if vec else None
     except Exception as exc:  # noqa: BLE001 -- degrade to keyword search on any provider error
-        logger.debug("team knowledge embedding unavailable (%s)", type(exc).__name__)
+        if warn_on_failure:
+            logger.warning(
+                "team knowledge embedding unavailable on write (%s); saved without vector",
+                type(exc).__name__,
+            )
+        else:
+            logger.debug("team knowledge embedding unavailable (%s)", type(exc).__name__)
         return None
 
 
@@ -325,7 +331,9 @@ def team_knowledge(
             and _text(params.get("reason"), 200) is not None
             and _source(params) is not None
         ):
-            embedding_lit = _embedding_literal(_embed_text(f"{title}\n\n{body}"))
+            embedding_lit = _embedding_literal(
+                _embed_text(f"{title}\n\n{body}", warn_on_failure=True)
+            )
     try:
         with tenant_scope(tenant_id), get_connection() as conn:
             cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -345,7 +353,7 @@ def team_knowledge(
         restored = (response.get("body") or {}).get("item")
         if isinstance(restored, dict) and not restored.get("staff_only"):
             restored_vec = _embedding_literal(
-                _embed_text(f"{restored['title']}\n\n{restored['body']}")
+                _embed_text(f"{restored['title']}\n\n{restored['body']}", warn_on_failure=True)
             )
             if restored_vec is not None:
                 try:
@@ -356,8 +364,11 @@ def team_knowledge(
                             "WHERE tenant_id = %s AND id = %s AND version = %s AND NOT removed",
                             (restored_vec, tenant_id, restored["id"], restored["version"]),
                         )
-                except psycopg2.Error:
-                    logger.debug("team knowledge restore embedding backfill skipped")
+                except Exception as exc:  # noqa: BLE001 -- restore already committed; never 503
+                    logger.warning(
+                        "team knowledge restore embedding backfill skipped (%s)",
+                        type(exc).__name__,
+                    )
     return response
 
 

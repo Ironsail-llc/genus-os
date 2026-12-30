@@ -301,14 +301,18 @@ async def _search_memory(
     _merged = await merge_plugin_memory(
         str(args.get("query") or ""), _facts, limit=int(args.get("limit") or 10)
     )
-    from robothor.memory.recall import recall_context_chars
+    has_team_guidance = any(r.get("source") == "team_knowledge" for r in results)
+    remaining_chars: int | None = None
+    max_rows: int | None = None
+    if has_team_guidance:
+        from robothor.memory.recall import recall_context_chars
 
-    remaining_chars = max(0, recall_context_chars() - sum(len(text) for text in _facts))
-    max_rows = _recall_limit(args)
+        remaining_chars = max(0, recall_context_chars() - sum(len(text) for text in _facts))
+        max_rows = _recall_limit(args)
     for extra in _merged[len(_facts) :]:
-        if len(formatted["results"]) >= max_rows:
+        if max_rows is not None and len(formatted["results"]) >= max_rows:
             break
-        if len(extra) > remaining_chars:
+        if remaining_chars is not None and len(extra) > remaining_chars:
             continue  # keep instructions whole; a smaller later provider row may fit
         formatted["results"].append(
             {
@@ -321,7 +325,8 @@ async def _search_memory(
                 "score": 0,
             }
         )
-        remaining_chars -= len(extra)
+        if remaining_chars is not None:
+            remaining_chars -= len(extra)
     return formatted
 
 

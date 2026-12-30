@@ -209,3 +209,130 @@ def test_question_can_match_a_complete_title_but_not_a_single_unrelated_word(ten
     assert [r["id"] for r in rows] == [current["id"]]
     assert team.search_team_knowledge(tenant_id=tenant, query="Project travel limits") == []
     assert team.search_team_knowledge(tenant_id=tenant, query="the and is") == []
+
+
+def test_withdrawn_text_leaves_search_and_returns_on_restore(tenant):
+    """Removing an article immediately drops it from search_team_knowledge; restoring brings it back."""
+    created = call(
+        tenant,
+        "create",
+        title="Shipping cutoffs",
+        body="Same-day dispatch closes at 2pm Eastern.",
+        staff_only=False,
+        reason="Policy",
+    )["body"]["item"]
+    assert [
+        r["id"]
+        for r in team.search_team_knowledge(tenant_id=tenant, query="Shipping cutoffs", limit=3)
+    ] == [created["id"]]
+
+    removed = call(
+        tenant,
+        "remove",
+        id=created["id"],
+        expected_version=1,
+        reason="Temporary pause",
+    )
+    assert removed["status"] == 200
+    assert team.search_team_knowledge(tenant_id=tenant, query="Shipping cutoffs", limit=3) == []
+
+    restored = call(
+        tenant,
+        "restore",
+        id=created["id"],
+        expected_version=2,
+        version=1,
+        reason="Resumed",
+    )
+    assert restored["status"] == 200
+    assert [
+        r["id"]
+        for r in team.search_team_knowledge(tenant_id=tenant, query="Shipping cutoffs", limit=3)
+    ] == [created["id"]]
+
+
+def test_second_tenant_cannot_read_edit_remove_restore_or_view_history(tenant, db_conn):
+    """Every store operation isolates rows by tenant_id and answers 404 across tenants."""
+    other = f"test-other-{uuid.uuid4().hex}"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Other')", (other,))
+
+    created = call(
+        tenant,
+        "create",
+        title="Escalation path",
+        body="Route urgent billing issues to tier two.",
+        staff_only=False,
+        reason="Initial",
+    )["body"]["item"]
+    eid = created["id"]
+
+    assert call(other, "read", id=eid)["status"] == 404
+    assert call(other, "history", id=eid)["status"] == 404
+    assert (
+        call(
+            other,
+            "update",
+            id=eid,
+            expected_version=1,
+            title="Hijacked",
+            body="Nope",
+            staff_only=False,
+            reason="Unauthorized",
+        )["status"]
+        == 404
+    )
+    assert call(other, "remove", id=eid, expected_version=1, reason="Unauthorized")["status"] == 404
+    assert (
+        call(
+            other,
+            "restore",
+            id=eid,
+            expected_version=1,
+            version=1,
+            reason="Unauthorized",
+        )["status"]
+        == 404
+    )
+    assert team.search_team_knowledge(tenant_id=other, query="Escalation path", limit=3) == []
+
+
+def test_entry_survives_commit_and_pool_restart(db_conn):
+    """Committed team knowledge persists across pool close/restart on a fresh connection."""
+    from robothor.db.connection import close_pool, get_connection
+
+    name = f"test-restart-{uuid.uuid4().hex}"
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Restart')", (name,)
+            )
+    try:
+        created = team.team_knowledge(
+            tenant_id=name,
+            actor="staff-1",
+            action="create",
+            params={
+                "title": "Restart survival",
+                "body": "Persisted across pool reconnect.",
+                "staff_only": False,
+                "reason": "Durability check",
+            },
+        )
+        assert created["status"] == 201
+        entry_id = created["body"]["item"]["id"]
+
+        close_pool()
+
+        after = team.team_knowledge(
+            tenant_id=name, actor="staff-1", action="read", params={"id": entry_id}
+        )
+        assert after["status"] == 200
+        assert after["body"]["item"]["body"] == "Persisted across pool reconnect."
+        hits = team.search_team_knowledge(tenant_id=name, query="Restart survival", limit=3)
+        assert [h["id"] for h in hits] == [entry_id]
+    finally:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM team_knowledge_items WHERE tenant_id = %s", (name,))
+                cur.execute("DELETE FROM crm_tenants WHERE id = %s", (name,))
