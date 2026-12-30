@@ -717,6 +717,10 @@ Every mutation writes an audit row (`room.create`, `room.share`, …) and a
 `room.updated` event carrying ids only. `POST /api/rooms/{id}/read` needs only
 `bridge:read`, so a viewer can clear their own unread count.
 
+Each row of the list also says `mine` (the caller is an assigned member, not
+only shared with) and `failedRuns` (scheduled runs that failed since the last
+one that worked). They describe the rows; who sees which rows is unchanged.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.
