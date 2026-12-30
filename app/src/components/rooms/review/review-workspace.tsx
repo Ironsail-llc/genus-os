@@ -2,6 +2,7 @@
 
 import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSession } from "next-auth/react";
 
 import { ChatPanel } from "@/components/chat-panel";
 import { ReviewItemPane } from "@/components/rooms/review/review-item-pane";
@@ -10,11 +11,13 @@ import { useRoomEvents } from "@/hooks/use-rooms";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { RoomRequestError } from "@/lib/rooms/api";
 import {
+  clearSuggestedReviewView,
   createReviewView,
   decideReviewItem,
   fetchReviewItem,
   fetchReviewItems,
   fetchReviewViews,
+  fetchSuggestedReviewView,
   type DecidePayload,
   type ReviewFilter,
   type ReviewSchema,
@@ -29,6 +32,7 @@ export interface ReviewWorkspaceProps {
   archived: boolean;
   chatRefresh: number;
   onActivityRead: () => void;
+  currentUserId?: string;
 }
 
 const FALLBACK_SCHEMA: ReviewSchema = {
@@ -51,8 +55,11 @@ export function ReviewWorkspace({
   archived,
   chatRefresh,
   onActivityRead,
+  currentUserId,
 }: ReviewWorkspaceProps) {
   const client = useAppQueryClient();
+  const { data: session } = useSession();
+  const viewerUserId = currentUserId ?? session?.user?.id ?? "";
   const schema = useMemo<ReviewSchema>(() => {
     const raw = room.settings?.review_schema;
     return raw && typeof raw === "object" ? (raw as ReviewSchema) : FALLBACK_SCHEMA;
@@ -130,13 +137,22 @@ export function ReviewWorkspace({
       onActivityRead();
     } else if (event.type === "room.review_view") {
       const p = (event.payload ?? {}) as Record<string, unknown>;
-      if (Array.isArray(p.filters)) setAiFilters(p.filters as ReviewFilter[]);
-      if (Array.isArray(p.sort)) setAiSort(p.sort as ReviewSort[]);
-      if (typeof p.search === "string") setSearch(p.search);
-      if (typeof p.select_item_id === "string" && p.select_item_id) {
-        setSelectedItemId(p.select_item_id);
+      const targetUserId = typeof p.user_id === "string" ? p.user_id : "";
+      if (!targetUserId || !viewerUserId || targetUserId !== viewerUserId) {
+        return;
       }
-      setAiLabel(typeof p.label === "string" && p.label ? p.label : "Custom chat view");
+      void fetchSuggestedReviewView(room.id)
+        .then((suggested) => {
+          if (!suggested) return;
+          setAiFilters(Array.isArray(suggested.filters) ? suggested.filters : []);
+          setAiSort(Array.isArray(suggested.sort) ? suggested.sort : []);
+          setSearch(typeof suggested.search === "string" ? suggested.search : "");
+          if (suggested.selectItemId) setSelectedItemId(suggested.selectItemId);
+          setAiLabel(suggested.label || "Custom chat view");
+        })
+        .catch(() => {
+          // Keep current view intact if suggested view could not be read.
+        });
     }
   });
 
@@ -185,11 +201,11 @@ export function ReviewWorkspace({
 
   const uiContext = useMemo(
     () => ({
-      workspaceKind: "review",
-      selectedItemId: effectiveSelectedId,
-      activeViewId,
-      activeFilters: effectiveFilters,
-      activeSort: effectiveSort,
+      workspace_kind: "review",
+      selected_item_id: effectiveSelectedId,
+      view_id: activeViewId,
+      filters: effectiveFilters,
+      sort: effectiveSort,
       search,
     }),
     [activeViewId, effectiveFilters, effectiveSelectedId, effectiveSort, search],
@@ -213,6 +229,7 @@ export function ReviewWorkspace({
           setAiSort(null);
           setAiLabel(null);
           setSearch("");
+          void clearSuggestedReviewView(room.id).catch(() => {});
         }}
         onSearchChange={setSearch}
         onSelectView={(vid) => {
@@ -220,6 +237,7 @@ export function ReviewWorkspace({
           setAiFilters(null);
           setAiSort(null);
           setAiLabel(null);
+          void clearSuggestedReviewView(room.id).catch(() => {});
         }}
         onSelectItem={setSelectedItemId}
         onSaveView={canDecide ? (name) => void handleSaveView(name) : undefined}
@@ -229,6 +247,7 @@ export function ReviewWorkspace({
         schema={schema}
         item={detailQuery.data?.item ?? items.find((i) => i.id === effectiveSelectedId) ?? null}
         decisions={detailQuery.data?.decisions ?? []}
+        linkedAction={detailQuery.data?.linkedAction ?? null}
         canDecide={canDecide}
         onDecide={handleDecide}
         onReload={() => {

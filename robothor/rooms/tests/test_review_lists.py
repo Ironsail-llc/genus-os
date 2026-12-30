@@ -329,7 +329,11 @@ def _patch_review_deps(monkeypatch: pytest.MonkeyPatch, store: _FakeReviewStore)
         ),
     )
 
-    def _save_item(item: Any) -> Any:
+    def _save_item(item: Any, *, expected_rev: int | None = None) -> Any:
+        if expected_rev is not None:
+            cur = store.items.get(item.id)
+            if cur is None or cur.rev != expected_rev:
+                raise RevisionConflict(cur.rev if cur else 0)
         store.items[item.id] = item
         return item
 
@@ -361,19 +365,72 @@ def _patch_review_deps(monkeypatch: pytest.MonkeyPatch, store: _FakeReviewStore)
         store.decisions.append(row)
         return row
 
+    def _execute_decision_tx(
+        *,
+        actor: Any,
+        room_id: str,
+        item_id: str,
+        schema: Any,
+        action_spec: Any,
+        action_id: str,
+        expected_rev: int,
+        clean_reason: str,
+        field_updates: Any,
+        actor_str: str,
+    ) -> tuple[Any, Any, dict[str, Any], dict[str, Any] | None]:
+        item = store.items.get(item_id)
+        if item is None or item.room_id != room_id:
+            raise RoomNotFound(f"review item {item_id!r} not found")
+        if item.rev != expected_rev:
+            raise RevisionConflict(item.rev)
+        updated, field_changes = review._build_updated_item(
+            item,
+            schema=schema,
+            action_spec=action_spec,
+            action_id=action_id,
+            actor_user_id=actor.user_id,
+            field_updates=field_updates,
+        )
+        decision_row = _record_decision(
+            updated,
+            action_id=action_id,
+            from_status=item.status,
+            to_status=updated.status,
+            decided_by=actor.user_id,
+            reason=clean_reason,
+            field_changes=field_changes,
+            operation_action_id=item.operation_action_id,
+        )
+        if item.operation_action_id:
+            if action_spec.get("approves_action"):
+                store.action_decisions.append((item.operation_action_id, True, actor_str))
+            elif action_spec.get("cancels_action"):
+                store.action_cancels.append(
+                    (
+                        item.operation_action_id,
+                        clean_reason or f"review action {action_id}",
+                        actor_str,
+                    )
+                )
+        return item, updated, decision_row, None
+
+    monkeypatch.setattr(review, "_validate_linked_action", lambda tid, rid, aid: None)
     monkeypatch.setattr(review, "_save_item", _save_item)
     monkeypatch.setattr(review, "_record_decision", _record_decision)
+    monkeypatch.setattr(review, "_execute_decision_tx", _execute_decision_tx)
     monkeypatch.setattr(
         review,
         "_decide_linked_action",
-        lambda tid, rid, iid, aid, approved, actor_str: store.action_decisions.append(
+        lambda tid, rid, iid, aid, approved, actor_str, **kw: store.action_decisions.append(
             (aid, approved, actor_str)
         ),
     )
     monkeypatch.setattr(
         review,
         "_cancel_linked_action",
-        lambda tid, aid, reason, actor_str: store.action_cancels.append((aid, reason, actor_str)),
+        lambda tid, aid, reason, actor_str, **kw: store.action_cancels.append(
+            (aid, reason, actor_str)
+        ),
     )
     monkeypatch.setattr(
         review,
@@ -472,19 +529,39 @@ def test_upsert_item_preserves_human_fields_and_cancels_superseded_action(
     from robothor.rooms import review
 
     room = _review_room()
-    store = _FakeReviewStore(room, {})
+    members = {ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False)}
+    store = _FakeReviewStore(room, members)
     _patch_review_deps(monkeypatch, store)
 
+    # Agent passing human-editable fields directly in `fields` is stripped unless allow_editable_fields=True.
     first = review.upsert_item(
         TENANT,
         ROOM_ID,
         external_key="cand-2",
         title="Bob Example",
         status="new",
-        fields={"score": 78.0, "fit_rating": 75},
+        fields={"score": 78.0, "fit_rating": 100},
         suggested_fields={"fit_rating": 50},
         operation_action_id=ACTION_ID,
     )
+    assert "fit_rating" not in first.fields
+
+    # Trusted sync with allow_editable_fields=True stores human-confirmed rating.
+    confirmed = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="cand-2",
+        title="Bob Example",
+        fields={"score": 78.0, "fit_rating": 75},
+        allow_editable_fields=True,
+    )
+    assert confirmed.fields["fit_rating"] == 75
+    # Omitting operation_action_id preserves the existing linked action without cancelling it!
+    assert confirmed.operation_action_id == ACTION_ID
+    assert store.action_cancels == []
+
+    # Agent refresh attempting to overwrite fit_rating cannot clobber human value;
+    # passing a NEW operation_action_id cancels the superseded action.
     new_action_id = str(uuid.uuid4())
     second = review.upsert_item(
         TENANT,
@@ -492,17 +569,242 @@ def test_upsert_item_preserves_human_fields_and_cancels_superseded_action(
         external_key="cand-2",
         title="Bob Example",
         status="new",
-        fields={"score": 81.0},
+        fields={"score": 81.0, "fit_rating": 0},
         suggested_fields={"fit_rating": 75},
         operation_action_id=new_action_id,
     )
     assert second.id == first.id
-    assert second.rev == 2
-    # Human-confirmed editable field is preserved across agent data refreshes.
+    assert second.rev == 3
     assert second.fields["fit_rating"] == 75
     assert second.fields["score"] == 81.0
-    # Superseded linked action was cancelled.
     assert store.action_cancels and store.action_cancels[0][0] == ACTION_ID
+
+
+def test_validate_sections_rejects_malformed_shapes() -> None:
+    from robothor.rooms import review
+
+    # Valid shapes pass cleanly.
+    valid = review.validate_sections(
+        [
+            {"kind": "summary", "text": "Good fit"},
+            {"kind": "reasons", "items": ["Reason 1"]},
+            {
+                "kind": "evidence_links",
+                "links": [{"label": "Post", "url": "https://example.com/1"}],
+            },
+            {"kind": "metrics", "items": [{"label": "Score", "value": 84}]},
+            {"kind": "key_value", "rows": [{"label": "Channel", "value": "IG"}]},
+            {"kind": "draft_email", "body": "Hello", "to": ["a@example.com"]},
+            {"kind": "markdown", "content": "# Heading"},
+        ]
+    )
+    assert len(valid) == 7
+
+    # Malformed shapes raise clear ValueError instead of crashing the UI.
+    for bad in (
+        [{"kind": "key_value", "items": [{"label": "x", "value": "y"}]}],
+        [{"kind": "evidence_links", "links": [{"label": "Bad", "url": "javascript:alert(1)"}]}],
+        [{"kind": "metrics", "items": "not-a-list"}],
+        [{"kind": "reasons", "items": [123]}],
+        [{"kind": "draft_email", "subject": "missing body"}],
+        [{"kind": "summary", "text": 42}],
+    ):
+        with pytest.raises(ValueError):
+            review.validate_sections(bad)
+
+
+def test_upsert_item_preserves_human_decision_and_blocks_agent_decision_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.rooms import review
+
+    room = _review_room()
+    members = {ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False)}
+    store = _FakeReviewStore(room, members)
+    _patch_review_deps(monkeypatch, store)
+
+    # Agents cannot upsert directly into decision-only or terminal statuses.
+    for forbidden in ("approved", "rejected", "hold"):
+        with pytest.raises(ValueError, match="cannot set decision status"):
+            review.upsert_item(
+                TENANT,
+                ROOM_ID,
+                external_key=f"bad-{forbidden}",
+                title="Agent Bypass",
+                status=forbidden,
+            )
+
+    created = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="cand-keep-decision",
+        title="Carol Example",
+        fields={"score": 90.0},
+    )
+    alice = Actor(user_id=ALICE, role="member", tenant_id=TENANT)
+    approved, _ = review.decide_item(
+        alice,
+        ROOM_ID,
+        created.id,
+        action_id="approve",
+        expected_rev=1,
+        field_updates={"fit_rating": 100, "quality_rating": 100},
+    )
+    assert approved.status == "approved"
+    assert approved.needs_decision is False
+
+    # Subsequent agent refresh (with default status=None or explicit status="new") preserves decision.
+    refreshed = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="cand-keep-decision",
+        title="Carol Example (updated evidence)",
+        status="new",
+        fields={"score": 92.0},
+    )
+    assert refreshed.status == "approved"
+    assert refreshed.needs_decision is False
+    assert refreshed.decided_by == ALICE
+    assert refreshed.decided_at is not None
+    assert refreshed.fields["fit_rating"] == 100
+    assert refreshed.fields["score"] == 92.0
+
+
+def test_room_review_upsert_item_enforces_bound_room_for_unattended_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.handlers import room_review
+    from robothor.rooms.run_context import RoomRun, room_run_scope
+
+    room = _review_room()
+    store = _FakeReviewStore(room, {})
+    _patch_review_deps(monkeypatch, store)
+
+    unattended_ctx = ToolContext(agent_id="main", tenant_id=TENANT, user_id="", user_role="")
+    other_room_id = str(uuid.uuid4())
+
+    # No bound room -> refused.
+    res_unbound = asyncio.run(
+        room_review.HANDLERS["room_review_upsert_item"](
+            {"room_id": ROOM_ID, "external_key": "k1", "title": "Item 1"},
+            unattended_ctx,
+        )
+    )
+    assert "error" in res_unbound
+    assert not store.items
+
+    # Bound to ROOM_ID but trying to write into OTHER room -> refused.
+    from robothor.rooms import definition
+
+    monkeypatch.setattr(definition, "run_as_actor", lambda tid, r: None)
+    bound_run = RoomRun.for_session(TENANT, f"agent:main:room:{ROOM_ID}")
+    with room_run_scope(bound_run):
+        res_cross = asyncio.run(
+            room_review.HANDLERS["room_review_upsert_item"](
+                {"room_id": other_room_id, "external_key": "k2", "title": "Cross Room"},
+                unattended_ctx,
+            )
+        )
+        assert "error" in res_cross
+
+        # Writing into its own bound review workspace succeeds.
+        res_own = asyncio.run(
+            room_review.HANDLERS["room_review_upsert_item"](
+                {"external_key": "k3", "title": "Own Room Item"},
+                unattended_ctx,
+            )
+        )
+        assert res_own.get("ok") is True
+        assert res_own["item"]["status"] == "new"
+
+
+def test_ui_context_accepts_ui_payload_end_to_end_to_speaker_and_get_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robothor.engine import chat_rooms
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.handlers import room_review
+    from robothor.rooms import review
+
+    room = _review_room()
+    members = {ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False)}
+    store = _FakeReviewStore(room, members)
+    _patch_review_deps(monkeypatch, store)
+    monkeypatch.setattr(review, "_list_decisions", lambda tid, rid, iid: [])
+
+    item = review.upsert_item(TENANT, ROOM_ID, external_key="ui-1", title="UI Focus Item")
+
+    # Both canonical snake_case (new UI) and camelCase aliases normalize cleanly.
+    for ui_payload in (
+        {
+            "workspace_kind": "review",
+            "selected_item_id": item.id,
+            "view_id": "view-1",
+            "filters": [{"field": "score", "op": "gte", "value": 75}],
+            "sort": [{"field": "score", "dir": "desc"}],
+            "search": "clinician",
+        },
+        {
+            "workspaceKind": "review",
+            "selectedItemId": item.id,
+            "activeViewId": "view-1",
+            "activeFilters": [{"field": "score", "op": "gte", "value": 75}],
+            "activeSort": [{"field": "score", "dir": "desc"}],
+            "search": "clinician",
+        },
+    ):
+        parsed = chat_rooms._ui_context({"ui_context": ui_payload})
+        assert parsed is not None
+        assert parsed["selected_item_id"] == item.id
+        assert parsed["view_id"] == "view-1"
+        assert parsed["search"] == "clinician"
+        assert isinstance(parsed["filters"], list) and len(parsed["filters"]) == 1
+        assert isinstance(parsed["sort"], list) and len(parsed["sort"]) == 1
+
+        target = chat_rooms.ChatTarget(room.session_key, room, ui_context=parsed)
+        prompt = target.speaker("Alice", "Summarize this item")
+        assert f"selected_item_id={item.id}" in prompt
+        assert "view_id=view-1" in prompt
+        assert "search='clinician'" in prompt
+        assert "[Alice] Summarize this item" in prompt
+
+        # room_review_get_item without item_id reads selected_item_id from room_scope!
+        ctx = ToolContext(agent_id="main", tenant_id=TENANT, user_id=ALICE, user_role="member")
+        with chat_rooms.room_scope(target):
+            got = asyncio.run(room_review.HANDLERS["room_review_get_item"]({}, ctx))
+        assert got["item"]["id"] == item.id
+        assert got["item"]["title"] == "UI Focus Item"
+
+
+def test_review_room_default_action_expiry_helper() -> None:
+    from robothor.rooms import review
+
+    room_default = Room(
+        tenant_id=TENANT,
+        id=ROOM_ID,
+        kind="review",
+        title="Default expiry",
+        agent_id="main",
+        session_key=f"agent:main:room:{ROOM_ID}",
+        created_by=ALICE,
+        settings={"review_schema": _review_room().settings["review_schema"]},
+    )
+    assert review.action_expiry_seconds(room_default) == review.DEFAULT_ACTION_EXPIRY_SECONDS
+    room_custom = Room(
+        tenant_id=TENANT,
+        id=ROOM_ID,
+        kind="review",
+        title="Custom",
+        agent_id="main",
+        session_key=f"agent:main:room:{ROOM_ID}",
+        created_by=ALICE,
+        settings={
+            "review_schema": _review_room().settings["review_schema"],
+            "default_action_expiry_seconds": 604800,
+        },
+    )
+    assert review.action_expiry_seconds(room_custom) == 604800
 
 
 # ─── agent tools (no decide tool exposed!) ───────────────────────────────
@@ -534,16 +836,35 @@ def test_room_review_set_view_tool_validates_columns_and_emits_user_event(
 ) -> None:
     from robothor.engine.tools.dispatch import ToolContext
     from robothor.engine.tools.handlers import room_review
+    from robothor.rooms import review
 
     room = _review_room()
     members = {ALICE: RoomMember(tenant_id=TENANT, room_id=ROOM_ID, user_id=ALICE, assigned=False)}
     store = _FakeReviewStore(room, members)
     _patch_review_deps(monkeypatch, store)
+    saved_views: dict[str, dict[str, Any]] = {}
+
+    def _fake_set_suggested(
+        actor, rid, *, filters=None, sort=None, search="", select_item_id=None, label=""
+    ):
+        schema = dict(room.settings.get("review_schema") or {})
+        clean_f = review.validate_filters(filters, schema)
+        clean_s = review.validate_sort(sort, schema)
+        saved_views[actor.user_id] = {
+            "filters": clean_f,
+            "sort": clean_s,
+            "search": search,
+            "selectItemId": select_item_id,
+            "label": label,
+        }
+        return saved_views[actor.user_id]
+
+    monkeypatch.setattr(review, "set_suggested_view", _fake_set_suggested)
     monkeypatch.setattr(
         room_review,
         "_publish_view_event",
-        lambda tid, rid, uid, payload: store.events.append(
-            ("agent", "room.review_view", {"room_id": rid, "user_id": uid, **payload})
+        lambda tid, rid, uid: store.events.append(
+            ("agent", "room.review_view", {"room_id": rid, "tenant_id": tid, "user_id": uid})
         ),
     )
 
@@ -559,7 +880,12 @@ def test_room_review_set_view_tool_validates_columns_and_emits_user_event(
         )
     )
     assert res["ok"] is True
-    assert any(ev[1] == "room.review_view" and ev[2]["user_id"] == ALICE for ev in store.events)
+    assert saved_views[ALICE]["filters"] == [{"field": "score", "op": "gte", "value": 75}]
+    # SSE event carries IDs only (no filter content leaked through SSE).
+    view_events = [ev for ev in store.events if ev[1] == "room.review_view"]
+    assert len(view_events) == 1
+    assert set(view_events[0][2].keys()) == {"room_id", "tenant_id", "user_id"}
+    assert view_events[0][2]["user_id"] == ALICE
 
     # Unknown column is rejected cleanly.
     bad = asyncio.run(

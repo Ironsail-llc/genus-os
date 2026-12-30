@@ -177,6 +177,7 @@ async def _room_propose_email(args: dict[str, Any], ctx: ToolContext) -> dict[st
             subject=args.get("subject"),
             body=args.get("body"),
             attachments=args.get("attachments"),
+            expires_seconds=args.get("expires_seconds"),
         )
     except outbound.EmailRefused as exc:
         return {"error": str(exc), "proposed": False}

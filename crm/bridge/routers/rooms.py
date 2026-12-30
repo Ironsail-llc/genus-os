@@ -1093,9 +1093,15 @@ def api_list_review_items(
 def api_get_review_item(room_id: str, item_id: str, request: Request) -> Any:
     actor = _human(request)
     item, decisions = review.get_item(actor, room_id, item_id)
+    linked_action = (
+        review.get_linked_action(actor.tenant_id, item.room_id, item.operation_action_id)
+        if item.operation_action_id
+        else None
+    )
     return {
         "item": review.item_json(item),
         "decisions": [review.decision_json(d) for d in decisions],
+        "linkedAction": linked_action,
     }
 
 
@@ -1103,6 +1109,9 @@ def api_get_review_item(room_id: str, item_id: str, request: Request) -> Any:
 def api_decide_review_item(
     room_id: str, item_id: str, request: Request, body: DecideReviewBody
 ) -> Any:
+    from robothor.operations.store import Conflict as OpConflict
+    from robothor.operations.store import NotPermitted as OpNotPermitted
+
     actor = _human(request)
     try:
         updated, decision = review.decide_item(
@@ -1114,6 +1123,10 @@ def api_decide_review_item(
             reason=body.reason,
             field_updates=body.fields,
         )
+    except OpNotPermitted as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    except OpConflict as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
     except ValueError as exc:
         return _invalid(exc)
     _audit(
@@ -1125,6 +1138,20 @@ def api_decide_review_item(
         to_status=updated.status,
     )
     return {"item": review.item_json(updated), "decision": review.decision_json(decision)}
+
+
+@router.get("/{room_id}/review/suggested-view")
+def api_get_review_suggested_view(room_id: str, request: Request) -> Any:
+    actor = _human(request)
+    return {"suggestedView": review.get_suggested_view(actor, room_id)}
+
+
+@router.delete("/{room_id}/review/suggested-view")
+def api_clear_review_suggested_view(room_id: str, request: Request) -> Any:
+    actor = _human(request)
+    review.clear_suggested_view(actor, room_id)
+    _audit(request, "room.review_suggested_view_clear", room_id)
+    return {"cleared": True}
 
 
 @router.get("/{room_id}/review/views")

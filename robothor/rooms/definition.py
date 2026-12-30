@@ -377,6 +377,10 @@ def create_room_with_schedule(
         from robothor.rooms import review
 
         clean_expiry = review.validate_action_expiry(default_action_expiry_seconds)
+    elif kind == "review":
+        from robothor.rooms import review
+
+        clean_expiry = review.DEFAULT_ACTION_EXPIRY_SECONDS
     settings = {
         key: value
         for key, value in (

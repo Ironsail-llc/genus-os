@@ -209,18 +209,25 @@ async def _room_create(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     share_with = args.get("share_with") or []
     if not isinstance(share_with, list):
         return {"error": "share_with must be a list of user ids or emails"}
+    create_kwargs: dict[str, Any] = {
+        "kind": str(args.get("kind") or ""),
+        "title": str(args.get("title") or ""),
+        "instructions": str(args.get("instructions") or ""),
+        "agent_id": args.get("agent_id") or None,
+        "schedule_text": args.get("schedule") or None,
+        "tz": args.get("tz") or None,
+        "default_grain": args.get("default_grain") or None,
+        "share_with": [str(u) for u in share_with],
+    }
+    if args.get("review_schema") is not None:
+        create_kwargs["review_schema"] = args.get("review_schema")
+    if args.get("default_action_expiry_seconds") is not None:
+        create_kwargs["default_action_expiry_seconds"] = args.get("default_action_expiry_seconds")
     try:
         room = await _call(
             definition.create_room_with_schedule,
             actor,
-            kind=str(args.get("kind") or ""),
-            title=str(args.get("title") or ""),
-            instructions=str(args.get("instructions") or ""),
-            agent_id=args.get("agent_id") or None,
-            schedule_text=args.get("schedule") or None,
-            tz=args.get("tz") or None,
-            default_grain=args.get("default_grain") or None,
-            share_with=[str(u) for u in share_with],
+            **create_kwargs,
         )
         schedule = await _call(definition.room_schedule, room.tenant_id, room.id)
     except (RoomForbidden, RoomNotFound, ValueError) as exc:

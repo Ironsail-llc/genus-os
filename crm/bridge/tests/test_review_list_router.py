@@ -99,6 +99,19 @@ def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(review, "list_items", lambda actor, rid, **kw: [_sample_item()])
     monkeypatch.setattr(
         review,
+        "get_linked_action",
+        lambda tid, rid, aid: {
+            "id": aid,
+            "kind": "room.email",
+            "status": "review",
+            "payload": {"subject": "Real draft", "body": "Exact body"},
+            "expiresAt": "2027-01-01T00:00:00Z",
+            "decidedBy": None,
+            "decidedAt": None,
+        },
+    )
+    monkeypatch.setattr(
+        review,
         "get_item",
         lambda actor, rid, iid: (
             _sample_item(),
@@ -194,9 +207,19 @@ def test_review_views_crud_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(review, "create_view", lambda actor, rid, **kw: _sample_view())
     monkeypatch.setattr(review, "update_view", lambda actor, rid, vid, **kw: _sample_view())
     monkeypatch.setattr(review, "delete_view", lambda actor, rid, vid: None)
+    monkeypatch.setattr(
+        review,
+        "get_suggested_view",
+        lambda actor, rid: {"filters": [], "sort": [], "search": "doctor", "label": "Doctors"},
+    )
+    monkeypatch.setattr(review, "clear_suggested_view", lambda actor, rid: None)
 
     alice = _client("member", ALICE)
     assert alice.get(f"/api/rooms/{ROOM_ID}/review/views").status_code == 200
+    sv = alice.get(f"/api/rooms/{ROOM_ID}/review/suggested-view")
+    assert sv.status_code == 200
+    assert sv.json()["suggestedView"]["label"] == "Doctors"
+    assert alice.delete(f"/api/rooms/{ROOM_ID}/review/suggested-view").status_code == 200
     created = alice.post(
         f"/api/rooms/{ROOM_ID}/review/views",
         json={"name": "Needs a decision", "filters": [], "sort": [], "columns": ["score"]},
@@ -240,6 +263,7 @@ def test_approvals_rolls_up_review_lists_into_single_line_for_member_and_operato
     monkeypatch.setattr(approvals, "list_member_actions", lambda me: [])
     monkeypatch.setattr(review, "inbox_summaries", lambda actor: [summary])
     monkeypatch.setattr(review, "review_room_ids", lambda tid: {ROOM_ID})
+    monkeypatch.setattr(review, "review_linked_action_ids", lambda tid: {ACTION_ID})
     monkeypatch.setattr(approvals, "list_pending_approvals", lambda **kw: [])
     monkeypatch.setattr(approvals, "list_pending_questions", lambda **kw: [])
 

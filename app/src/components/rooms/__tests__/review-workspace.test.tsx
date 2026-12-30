@@ -274,3 +274,116 @@ describe("Inbox review_summary rollup", () => {
     expect(screen.getByTestId("inbox-review-open-room-1")).toBeTruthy();
   });
 });
+
+describe("Review linked action visibility & SSE room gate", () => {
+  it("renders the exact non-truncated linked operation_action payload above Approve", () => {
+    render(
+      <ReviewItemPane
+        schema={SCHEMA}
+        item={ITEMS[0]}
+        decisions={[]}
+        linkedAction={{
+          id: "action-1",
+          kind: "room.email",
+          status: "review",
+          payload: {
+            sender: "assistant@example.com",
+            reply_to: "reviewer@example.com",
+            recipient: ["real-recipient@example.com"],
+            subject: "Real Linked Subject",
+            body: "Exact payload text that will be sent on approval.",
+          },
+          expiresAt: "2027-01-06T00:00:00Z",
+          decidedBy: null,
+          decidedAt: null,
+        }}
+        canDecide={true}
+        onDecide={vi.fn().mockResolvedValue({ ok: true })}
+      />,
+    );
+
+    const card = screen.getByTestId("review-linked-action");
+    expect(card.textContent).toContain("real-recipient@example.com");
+    expect(card.textContent).toContain("Real Linked Subject");
+    expect(card.textContent).toContain("Exact payload text that will be sent on approval.");
+    expect(card.textContent).toContain("2027-01-06T00:00:00Z");
+  });
+
+  it("strips non-ID fields from room.review_view through createRoomGate while keeping user_id", async () => {
+    const { createRoomGate } = await import("@/lib/event-bus/room-gate");
+    const gate = createRoomGate({
+      loadRoomIds: async () => new Set(["11111111-1111-4111-8111-111111111111"]),
+    });
+    const out = await gate.filter([
+      {
+        type: "room.review_view",
+        payload: {
+          room_id: "11111111-1111-4111-8111-111111111111",
+          tenant_id: "tenant-a",
+          user_id: "user-1",
+          filters: [{ field: "score", op: "gte", value: 75 }],
+          search: "secret",
+        },
+      },
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0].payload).toEqual({
+      room_id: "11111111-1111-4111-8111-111111111111",
+      tenant_id: "tenant-a",
+      user_id: "user-1",
+    });
+  });
+
+  it("handles boolean toggles and decimal/empty number inputs accurately", async () => {
+    const numBoolSchema: ReviewSchema = {
+      ...SCHEMA,
+      editable_fields: [
+        { key: "confirmed_score", label: "Confirmed score", type: "number" },
+        { key: "verified", label: "Verified", type: "boolean" },
+      ],
+      actions: [
+        {
+          id: "approve",
+          label: "Approve",
+          style: "primary",
+          next_status: "approved",
+          requires_fields: ["confirmed_score", "verified"],
+        },
+      ],
+    };
+    const onDecide = vi.fn().mockResolvedValue({ ok: true });
+    render(
+      <ReviewItemPane
+        schema={numBoolSchema}
+        item={{ ...ITEMS[0], fields: {}, suggestedFields: {} }}
+        decisions={[]}
+        canDecide={true}
+        onDecide={onDecide}
+      />,
+    );
+
+    const approveBtn = screen.getByTestId("review-action-approve") as HTMLButtonElement;
+    const numInput = screen.getByTestId("field-confirmed_score-input") as HTMLInputElement;
+    // Typing decimal "84." preserves text while typing, then "84.5" sets numeric 84.5.
+    fireEvent.change(numInput, { target: { value: "84." } });
+    expect(numInput.value).toBe("84.");
+    fireEvent.change(numInput, { target: { value: "84.5" } });
+    // Clearing input leaves required field unset (NOT 0!).
+    fireEvent.change(numInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("field-verified-bool-true"));
+    expect(approveBtn.disabled).toBe(true);
+
+    // Entering valid decimal + boolean enables Approve and submits real typed values.
+    fireEvent.change(numInput, { target: { value: "84.5" } });
+    expect(approveBtn.disabled).toBe(false);
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(onDecide).toHaveBeenCalledWith({
+        actionId: "approve",
+        expectedRev: 1,
+        reason: "",
+        fields: { confirmed_score: 84.5, verified: true },
+      });
+    });
+  });
+});

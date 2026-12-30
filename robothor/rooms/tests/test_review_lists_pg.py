@@ -28,7 +28,12 @@ from tests.rls_app_role import app_role, rls_tenants  # noqa: F401 - pytest fixt
 
 pytestmark = pytest.mark.integration
 
-REVIEW_TABLES = ("room_review_items", "room_review_decisions", "room_review_views")
+REVIEW_TABLES = (
+    "room_review_items",
+    "room_review_decisions",
+    "room_review_views",
+    "room_review_suggested_views",
+)
 
 GENERIC_SCHEMA: dict[str, Any] = {
     "item_kind": "example.candidate",
@@ -153,6 +158,11 @@ def _seed_review_room(cur: Any, tenant: str) -> dict[str, str]:
         "VALUES (%s, %s, %s, 'Seed View', %s)",
         (tenant, view_id, room_id, member_id),
     )
+    cur.execute(
+        "INSERT INTO room_review_suggested_views (tenant_id, room_id, user_id, label) "
+        "VALUES (%s, %s, %s, 'Seed Suggested')",
+        (tenant, room_id, member_id),
+    )
     return {
         "room": room_id,
         "owner": owner_id,
@@ -252,7 +262,9 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
     dal.add_member(tenant, room.id, bob.user_id, assigned=False, added_by=alice.user_id)
     dal.add_member(tenant, room.id, carol.user_id, assigned=False, added_by=alice.user_id)
 
-    # Propose a 7-day linked operation action
+    # Propose a 7-day room-bound operation action plus an unrelated regular action
+    from robothor.operations.proposer import Proposer
+
     ops = Operations(tenant)
     action_id = ops.propose(
         "room.email",
@@ -264,6 +276,13 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
             "body": "Checking in",
         },
         expires_seconds=604800,
+        proposer=Proposer(run_id=None, room_id=room.id, user_id=alice.user_id),
+    )
+    unrelated_action_id = ops.propose(
+        "sales.email",
+        f"regular:{room.id}:unrelated-1",
+        {"to": ["other@example.com"], "subject": "Regular", "body": "Keep in flat Inbox"},
+        expires_seconds=86400,
     )
 
     # Upsert review item with AI suggestions separate from human-confirmed fields
@@ -297,6 +316,23 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
     assert len(summaries) == 1
     assert summaries[0]["room_id"] == room.id
     assert summaries[0]["pending_count"] == 1
+
+    # Real-PG Inbox _pending excludes the review-linked action while keeping unrelated actions + 1 rollup line
+    import sys
+    from pathlib import Path
+
+    bridge_dir = str(Path(__file__).resolve().parents[3] / "crm" / "bridge")
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+    from routers import approvals as approvals_router
+
+    monkeypatch.setattr(approvals_router, "list_pending_approvals", lambda **kw: [])
+    monkeypatch.setattr(approvals_router, "list_pending_questions", lambda **kw: [])
+    pending_items = approvals_router._pending(tenant, actor=alice)
+    action_ids_in_inbox = {p["id"] for p in pending_items if p["kind"] == "action"}
+    assert action_id not in action_ids_in_inbox
+    assert unrelated_action_id in action_ids_in_inbox
+    assert any(p["kind"] == "review_summary" and p["room_id"] == room.id for p in pending_items)
 
     # Viewer and service actors cannot decide
     from robothor.rooms.errors import RoomNotFound
@@ -335,6 +371,21 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
     with pytest.raises(RevisionConflict):
         review.decide_item(bob, room.id, saved.id, action_id="hold", expected_rev=1)
 
+    # Agent refresh after human decision preserves approved status and does not re-open Inbox
+    refreshed = review.upsert_item(
+        tenant,
+        room.id,
+        external_key="cand-1",
+        title="Dr. Jane Example (refreshed)",
+        status="new",
+        priority_score=88.0,
+        fields={"category": "alpha", "score_label": "priority"},
+        operation_action_id=action_id,
+    )
+    assert refreshed.status == "approved"
+    assert refreshed.needs_decision is False
+    assert refreshed.decided_by == bob.user_id
+
     # Inbox rollup clears once no pending items remain
     assert review.inbox_summaries(bob) == []
 
@@ -352,3 +403,185 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
     assert v1_upd.name == "Top queue"
     review.delete_view(bob, room.id, v1.id)
     assert review.list_views(bob, room.id) == []
+
+
+def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_postgres(
+    rooms_db, monkeypatch
+) -> None:
+    from robothor.events import bus
+    from robothor.operations.proposer import Proposer
+    from robothor.operations.store import NotPermitted, Operations
+    from robothor.rooms.tests.conftest import committed_connection
+
+    published: list[tuple[str, str, dict]] = []
+    monkeypatch.setattr(review, "get_connection", committed_connection)
+    monkeypatch.setattr(
+        bus,
+        "publish",
+        lambda stream, etype, payload, **k: published.append((stream, etype, payload)) or "1-0",
+    )
+    monkeypatch.setattr(
+        "robothor.operations.store.get_connection", committed_connection, raising=False
+    )
+
+    tenant = rooms_db.tenant
+    alice = Actor(user_id=rooms_db.alice, role="admin", tenant_id=tenant)
+    bob = Actor(user_id=rooms_db.bob, role="member", tenant_id=tenant)
+
+    room_a = dal.create_room(
+        tenant,
+        kind="review",
+        title="Workspace A",
+        agent_id="main",
+        created_by=alice.user_id,
+        settings={"review_schema": GENERIC_SCHEMA},
+    )
+    room_b = dal.create_room(
+        tenant,
+        kind="review",
+        title="Workspace B",
+        agent_id="main",
+        created_by=alice.user_id,
+        settings={"review_schema": GENERIC_SCHEMA},
+    )
+    dal.add_member(tenant, room_a.id, bob.user_id, assigned=False, added_by=alice.user_id)
+
+    ops = Operations(tenant)
+    unscoped_action = ops.propose(
+        "admin.billing",
+        f"unscoped:{uuid.uuid4()}",
+        {"amount": 5000},
+        expires_seconds=86400,
+    )
+    foreign_room_action = ops.propose(
+        "room.email",
+        f"foreign:{uuid.uuid4()}",
+        {"room_id": room_b.id, "subject": "Other room"},
+        expires_seconds=86400,
+        proposer=Proposer(run_id=None, room_id=room_b.id, user_id=alice.user_id),
+    )
+    valid_action = ops.propose(
+        "room.email",
+        f"valid:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Room A"},
+        expires_seconds=86400,
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+
+    # 1. upsert_item refuses linking an unscoped or foreign-room action.
+    with pytest.raises(ValueError, match="belong to this review workspace"):
+        review.upsert_item(
+            tenant,
+            room_a.id,
+            external_key="esc-1",
+            title="Escalation Attempt 1",
+            operation_action_id=unscoped_action,
+        )
+    with pytest.raises(ValueError, match="belong to this review workspace"):
+        review.upsert_item(
+            tenant,
+            room_a.id,
+            external_key="esc-2",
+            title="Escalation Attempt 2",
+            operation_action_id=foreign_room_action,
+        )
+
+    # 2. Even if an unscoped action is forced into DB directly, decide_item refuses it
+    #    AND atomically rolls back item + decision rows with zero published events.
+    item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="esc-3",
+        title="Forced Link Item",
+        operation_action_id=valid_action,
+    )
+    published.clear()
+
+    # Stale expected_rev fails under FOR UPDATE BEFORE touching operation_actions or publishing.
+    with pytest.raises(RevisionConflict):
+        review.decide_item(
+            bob,
+            room_a.id,
+            item.id,
+            action_id="approve",
+            expected_rev=99,
+            field_updates={"fit_rating": 80, "trust_rating": 95},
+        )
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (valid_action,))
+    assert rooms_db.cur.fetchone()[0] == "review"
+    assert not any(ev[1] == "operation_action.approved" for ev in published)
+
+    # Force unscoped_action onto the item row to test defense-in-depth under the lock.
+    rooms_db.cur.execute(
+        "UPDATE room_review_items SET operation_action_id = %s WHERE id = %s",
+        (unscoped_action, item.id),
+    )
+    rooms_db.cur.connection.commit()
+    with pytest.raises(NotPermitted):
+        review.decide_item(
+            bob,
+            room_a.id,
+            item.id,
+            action_id="approve",
+            expected_rev=1,
+            field_updates={"fit_rating": 80, "trust_rating": 95},
+        )
+    # Single-transaction rollback: item rev stayed 1, status stayed 'new', 0 decision rows, action still 'review'!
+    rooms_db.cur.execute("SELECT status, rev FROM room_review_items WHERE id = %s", (item.id,))
+    assert rooms_db.cur.fetchone() == ("new", 1)
+    rooms_db.cur.execute(
+        "SELECT COUNT(*) FROM room_review_decisions WHERE item_id = %s", (item.id,)
+    )
+    assert rooms_db.cur.fetchone()[0] == 0
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (unscoped_action,))
+    assert rooms_db.cur.fetchone()[0] == "review"
+    assert published == []
+
+    # 3. Non-admin member Reject transitions a room-bound 'review' action (with proposed_by=None)
+    #    to 'rejected' in the SAME transaction — never leaving the draft live and approvable!
+    reject_action = ops.propose(
+        "room.email",
+        f"reject:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Reject me", "body": "Exact body"},
+        expires_seconds=86400,
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    reject_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="reject-me-1",
+        title="Reject Candidate",
+        operation_action_id=reject_action,
+    )
+    # get_linked_action returns real non-truncated payload for room_a and None for foreign room_b.
+    linked = review.get_linked_action(tenant, room_a.id, reject_action)
+    assert linked is not None and linked["payload"]["body"] == "Exact body"
+    assert review.get_linked_action(tenant, room_b.id, reject_action) is None
+
+    rejected_item, reject_dec = review.decide_item(
+        bob,
+        room_a.id,
+        reject_item.id,
+        action_id="reject",
+        expected_rev=1,
+        reason="Not a campaign fit",
+    )
+    assert rejected_item.status == "rejected"
+    assert reject_dec["action_id"] == "reject"
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (reject_action,))
+    assert rooms_db.cur.fetchone()[0] == "rejected"
+
+    # 4. Suggested views are stored server-side per user (never leak to other room members).
+    saved_sv = review.set_suggested_view(
+        bob,
+        room_a.id,
+        filters=[{"field": "category", "op": "eq", "value": "alpha"}],
+        sort=[{"field": "priority_score", "dir": "desc"}],
+        search="alpha",
+        label="Bob filter",
+    )
+    assert saved_sv["label"] == "Bob filter"
+    assert review.get_suggested_view(bob, room_a.id)["search"] == "alpha"
+    assert review.get_suggested_view(alice, room_a.id) is None
+    review.clear_suggested_view(bob, room_a.id)
+    assert review.get_suggested_view(bob, room_a.id) is None

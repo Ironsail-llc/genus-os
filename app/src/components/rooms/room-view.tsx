@@ -1,12 +1,17 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BarChart3, Bot, ClipboardCheck, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
 import { ChatPanel } from "@/components/chat-panel";
 import { EditionCard } from "@/components/rooms/edition-card";
-import { ReviewWorkspace } from "@/components/rooms/review/review-workspace";
 import { DEFAULT_ROOM_SLOTS, type RoomSlotContext, type RoomViewSlots } from "@/components/rooms/room-slots";
+
+const ReviewWorkspace = dynamic(
+  () => import("@/components/rooms/review/review-workspace").then((m) => m.ReviewWorkspace),
+  { ssr: false },
+);
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { can, type RoomAction } from "@/lib/rooms/access";
 import { fetchEditions, fetchRoom, postRoomRead } from "@/lib/rooms/api";
