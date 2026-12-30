@@ -12,6 +12,8 @@ import {
   TooltipProvider,
 } from "@/components/ui/tooltip";
 import { useVisualState } from "@/hooks/use-visual-state";
+import { STORED_VIEW, onScreen } from "@/lib/views/on-screen";
+import type { ShownView } from "@/components/canvas/view-pane";
 import { useThrottle } from "@/hooks/use-throttle";
 import { MarkerInterceptor, stripMarkers } from "@/lib/engine/marker-interceptor";
 import { type ChatRecoveryRequest } from "@/components/chat-recovery";
@@ -73,6 +75,8 @@ interface ChatMessage {
   rejected?: boolean;
   /** In a room: the components this turn rendered, drawn under the reply. */
   renders?: RenderBlock[];
+  /** The stored view this turn drew or changed, to open from the reply. */
+  view?: ShownView;
 }
 
 /** One `[RENDER:…]` marker or `render` event. */
@@ -212,6 +216,8 @@ export function ChatPanel({
   const visualState = useVisualState();
   const notifyCanvas = visualState.notifyConversationUpdate;
   const renderOnCanvas = visualState.setRender;
+  const showOnCanvas = visualState.showView;
+  const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -223,6 +229,17 @@ export function ChatPanel({
       if (item.recovery?.scope) forgetRequest(item.recovery.scope, item.recovery.requestId);
       return { ...item, content: stripResidualMarkers(text), recovery: undefined };
     }));
+
+    // The dropped stream may have carried a view: the draft it left says so.
+    const sent = messagesRef.current.slice(0, messagesRef.current.findIndex((m) => m.id === id)).reverse()
+      .find((m) => m.role === "user")?.timestamp;
+    if (sent) {
+      void import("@/lib/views/api").then((m) => m.draftSince(sent)).then((view) => {
+        if (!view) return;
+        if (!roomId) showOnCanvas(view);
+        setMessages((prev) => prev.map((item) => (item.id === id ? { ...item, view } : item)));
+      }).catch(() => {}); // The reply stands without it; the view is in the Views menu once saved.
+    }
 
     const interceptor = new MarkerInterceptor();
     const first = interceptor.addChunk(text);
@@ -258,7 +275,7 @@ export function ChatPanel({
         hasAgentData ? agentData : undefined,
       );
     }
-  }, [notifyCanvas, renderOnCanvas, roomId]);
+  }, [notifyCanvas, renderOnCanvas, showOnCanvas, roomId]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
@@ -332,6 +349,7 @@ export function ChatPanel({
   // In a room, a turn's renders are kept for its reply and nothing is
   // offered to the main canvas (see `visualState` above).
   const turnRenders = useRef<RenderBlock[]>([]);
+  const turnView = useRef<ShownView | null>(null);
   const setRender = useCallback(
     (block: { component: string; props: Record<string, unknown> }) => {
       if (roomId) turnRenders.current.push({ component: block.component, props: block.props });
@@ -533,6 +551,14 @@ export function ChatPanel({
    * than a missing branch in a ladder nobody reads. */
   const handleSharedStreamEvent = useCallback(
     (eventType: string, parsed: Record<string, unknown>): boolean => {
+      if (eventType === "view") {
+        if (typeof parsed.view_id === "string" && typeof parsed.rev === "number") {
+          const view = { viewId: parsed.view_id, rev: parsed.rev, title: String(parsed.title ?? "View") };
+          turnView.current = view;
+          if (!roomId) showOnCanvas(view);
+        }
+        return true;
+      }
       if (eventType === "approval_required") {
         handleApprovalRequired(parsed);
         return true;
@@ -546,7 +572,7 @@ export function ChatPanel({
       }
       return false;
     },
-    [handleApprovalRequired],
+    [handleApprovalRequired, roomId, showOnCanvas],
   );
 
   /** Which agents this appliance will let the chat address, and which one is
@@ -1046,6 +1072,8 @@ export function ChatPanel({
     setIsStreaming(true);
     setStreamingText("");
     turnRenders.current = [];
+    turnView.current = null;
+    const uiContext = onScreen.read?.(roomId);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1071,6 +1099,8 @@ export function ChatPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text, request_id: requestIdRef.current, ...target, ...(files.length ? { attachments: files } : {}),
+          // Ids of what is open and selected; the engine reads them again as this person.
+          ...(uiContext ? { ui_context: uiContext } : {}),
           // A room message names its outbox entry, so its stored copy can be matched to its bubble.
           ...(roomId && flushing?.length === 1 ? { client_id: flushing[0].id } : {}),
         }),
@@ -1247,6 +1277,7 @@ export function ChatPanel({
         role: "assistant",
         content: stripResidualMarkers(fullResponse).trim(),
         ...(renders ? { renders } : {}),
+        ...(turnView.current ? { view: turnView.current } : {}),
         ...(fullResponse === OUTCOME_UNKNOWN ? { recovery: recoveryFor(requestIdRef.current!, requestScopes.current[requestIdRef.current!]) } : {}),
         timestamp: new Date(),
       };
@@ -1257,7 +1288,9 @@ export function ChatPanel({
       // triage+generate pipeline entirely, saving 5-11s of LLM + fetch time.
       const hasAgentData = Object.keys(collectedAgentData).length > 0;
       const isSubstantive = assistantMsg.content.length >= 200;
-      if (receivedTerminal && (hasAgentData || isSubstantive)) {
+      // A view on the canvas is not drawn over by a page nobody asked for.
+      const viewOnCanvas = turnView.current !== null || canvasHasView;
+      if (receivedTerminal && (hasAgentData || (isSubstantive && !viewOnCanvas))) {
         const recentMessages = [
           { role: userMsg.role, content: userMsg.content },
           { role: assistantMsg.role, content: assistantMsg.content },
@@ -1292,7 +1325,7 @@ export function ChatPanel({
       if (!streamSettled) noteMessages(joinedFollowups.current.map((f) => f.id), DROPPED_NOTE);
       joinedFollowups.current = [];
     }
-  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, agent, roomId, target, recoveryFor, outbox, roomKit]);
+  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, canvasHasView, agent, roomId, target, recoveryFor, outbox, roomKit]);
 
   // Another agent is another conversation: what waited for this one is not sent there.
   useEffect(() => {

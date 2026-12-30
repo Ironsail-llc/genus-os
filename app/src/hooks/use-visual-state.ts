@@ -1,7 +1,8 @@
 "use client";
 
-import { createContext, useContext, useCallback, useState } from "react";
+import { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
 import React from "react";
+import { STORED_VIEW } from "@/lib/views/on-screen";
 
 export interface ViewEntry {
   toolName: string;
@@ -28,21 +29,6 @@ export interface CanvasUpdateRequest {
 
 export type CanvasMode = "idle" | "loading" | "native" | "dashboard" | "error";
 
-/** An action request from a dashboard button/form. */
-export interface ActionRequest {
-  tool: string;
-  params: Record<string, unknown>;
-  /** Unique ID for tracking the action lifecycle */
-  id: string;
-}
-
-export interface ActionResult {
-  id: string;
-  success: boolean;
-  data?: unknown;
-  error?: string;
-}
-
 interface VisualStateContextType {
   // Legacy view stack (for native component rendering)
   viewStack: ViewEntry[];
@@ -50,6 +36,8 @@ interface VisualStateContextType {
   pushView: (view: ViewEntry) => void;
   popView: () => void;
   clearViews: () => void;
+  /** Show a stored view. One already open is replaced where it is. */
+  showView: (view: { viewId: string; rev: number; title: string }) => void;
 
   // Dashboard subagent
   dashboardRequest: DashboardRequest | null;
@@ -94,12 +82,6 @@ interface VisualStateContextType {
     last: () => CanvasUpdateRequest | null;
     remember: (request: CanvasUpdateRequest) => void;
   };
-
-  // Canvas actions (Phase 4)
-  pendingAction: ActionRequest | null;
-  lastActionResult: ActionResult | null;
-  submitAction: (action: ActionRequest) => void;
-  resolveAction: (result: ActionResult) => void;
 }
 
 const VisualStateContext = createContext<VisualStateContextType | null>(null);
@@ -115,7 +97,7 @@ export function VisualStateProvider({
   const [renderRequest, setRenderRequest] = useState<RenderRequest | null>(
     null
   );
-  const [canvasMode, setCanvasMode] = useState<CanvasMode>("idle");
+  const [canvasMode, setMode] = useState<CanvasMode>("idle");
   const [dashboardCode, setDashboardCodeState] = useState<string | null>(null);
   const [dashboardCodeType, setDashboardCodeType] = useState<
     "tsx" | "html" | null
@@ -129,52 +111,67 @@ export function VisualStateProvider({
   >(null);
   const [pendingTurn, setPendingTurn] = useState(0);
 
-  // Phase 4: Canvas actions
-  const [pendingAction, setPendingAction] = useState<ActionRequest | null>(null);
-  const [lastActionResult, setLastActionResult] = useState<ActionResult | null>(null);
-
-  const submitAction = useCallback((action: ActionRequest) => {
-    setPendingAction(action);
-    setLastActionResult(null);
+  // A generated page that arrives late (the welcome page, last turn's canvas),
+  // or its failure, does not cover a stored view. One the agent asked for, with
+  // data, does.
+  const keepView = useRef(false);
+  const setCanvasMode = useCallback((mode: CanvasMode) => {
+    if (mode === "native" || !keepView.current) setMode(mode);
   }, []);
-
-  const resolveAction = useCallback((result: ActionResult) => {
-    setLastActionResult(result);
-    setPendingAction(null);
-  }, []);
+  useEffect(() => {
+    keepView.current = viewStack.at(-1)?.toolName === STORED_VIEW;
+  }, [viewStack]);
 
   const pushView = useCallback((view: ViewEntry) => {
     setViewStack((prev) => [...prev, view]);
-    setCanvasMode("native");
+    setMode("native");
+    setDashboardRequest(null);
+    setRenderRequest(null);
+  }, []);
+
+  const showView = useCallback(({ viewId, rev, title }: { viewId: string; rev: number; title: string }) => {
+    const entry: ViewEntry = { toolName: STORED_VIEW, props: { viewId, rev }, title };
+    setViewStack((prev) => {
+      const at = prev.findIndex((v) => v.toolName === STORED_VIEW && v.props.viewId === viewId);
+      // Changed in place, and brought to the front if something stood over it.
+      return at === -1 ? [...prev, entry] : [...prev.slice(0, at), entry];
+    });
+    setMode("native");
     setDashboardRequest(null);
     setRenderRequest(null);
   }, []);
 
   const popView = useCallback(() => {
+    // Back from a page drawn over the stack is back to what it covered.
+    if (canvasMode === "dashboard") {
+      keepView.current = true;
+      setMode("native");
+      return;
+    }
     setViewStack((prev) => {
       const next = prev.slice(0, -1);
       if (next.length === 0) {
-        setCanvasMode("idle");
+        setMode("idle");
       }
       return next;
     });
-  }, []);
+  }, [canvasMode]);
 
   const clearViews = useCallback(() => {
     setViewStack([]);
-    setCanvasMode("idle");
+    setMode("idle");
   }, []);
 
   const setDashboard = useCallback((req: DashboardRequest) => {
     setDashboardRequest(req);
-    setCanvasMode("loading");
+    setMode("loading");
     setViewStack([]);
     setRenderRequest(null);
   }, []);
 
   const clearDashboard = useCallback(() => {
     setDashboardRequest(null);
-    setCanvasMode("idle");
+    setMode("idle");
   }, []);
 
   const setRender = useCallback(
@@ -196,7 +193,7 @@ export function VisualStateProvider({
       setDashboardCodeType(type);
       setCanvasMode("dashboard");
     },
-    []
+    [setCanvasMode]
   );
 
   const clearDashboardCode = useCallback(() => {
@@ -217,6 +214,7 @@ export function VisualStateProvider({
   // permanent "Updating" spinner for work nobody was doing.
   const notifyConversationUpdate = useCallback(
     (messages: Array<{ role: string; content: string }>, agentData?: Record<string, unknown>) => {
+      if (agentData && Object.keys(agentData).length > 0) keepView.current = false;
       setPendingMessages(messages);
       setPendingAgentData(agentData && Object.keys(agentData).length > 0 ? agentData : null);
       setPendingTurn((turn) => turn + 1);
@@ -281,6 +279,7 @@ export function VisualStateProvider({
         pushView,
         popView,
         clearViews,
+        showView,
         dashboardRequest,
         setDashboard,
         clearDashboard,
@@ -304,10 +303,6 @@ export function VisualStateProvider({
         canvasError,
         setCanvasError,
         canvasRequests,
-        pendingAction,
-        lastActionResult,
-        submitAction,
-        resolveAction,
       },
     },
     children

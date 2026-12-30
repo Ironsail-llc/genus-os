@@ -23,6 +23,19 @@ chat reply no longer regenerates a canvas unless that view is open. The
 "updating" flag is raised only while a mounted agent has a regeneration in
 flight, so the canvas never opens onto a spinner for work nobody is doing.
 
+### Views: live screens beside the chat
+
+A view ([docs/VIEWS.md](../docs/VIEWS.md)) is drawn by
+`components/canvas/view-renderer.tsx`: tables, boards, records, numbers, charts,
+timelines and forms over live rows, read through `/api/bridge/api/views` as the
+signed-in person. The chat stream's `event: view` names the one to show, and a
+second event for the same id changes it in place. `ViewRenderer` goes by its own
+width, not the window's: details stand beside a list only while the list keeps
+560px, and otherwise cover it with a Back button. What is open and selected goes
+with the next message as ids (`lib/views/screen.ts`). The generated HTML canvas
+stays for one-off drawings and is read-only: nothing in it can load or change
+anything.
+
 Every section degrades honestly: a data call that fails names the endpoint and
 the status ("Conversations unavailable (401)") instead of rendering an empty
 card. Server-side data fetches for the generation prompt
@@ -226,12 +239,13 @@ src/
 │   ├── dashboard/generate/ # Triage → fetch → generate HTML
 │   └── dashboard/welcome/ # Welcome dashboard on page load
 ├── components/
-│   ├── canvas/            # LiveCanvas, SrcdocRenderer
+│   ├── canvas/            # LiveCanvas, ViewRenderer and its parts, SrcdocRenderer
 │   └── chat-panel.tsx     # Chat UI with SSE streaming
 ├── hooks/
 │   ├── use-visual-state.ts  # Canvas state management
 │   └── use-dashboard-agent.ts # Background dashboard update agent
 └── lib/
+    ├── views/             # View types, API client, what is on screen
     ├── engine/            # Engine client, types, marker interceptor
     └── dashboard/         # System prompt, triage, code validator, data fetching
 ```
