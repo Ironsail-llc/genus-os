@@ -54,7 +54,7 @@ from robothor.engine.models import TriggerType
 from robothor.engine.telegram_delivery import (
     kept_answer,
     persist_and_map,
-    retain_first_failed_turn_session,
+    retain_failed_turn,
 )
 from robothor.engine.telegram_format import (
     SentMessages,
@@ -487,13 +487,13 @@ class TelegramBot(
             # Held outside the try so the error path can still account for
             # the delivery of its own reply when the run itself exists.
             run_for_delivery: Any = None
+            _tenant = ""
             try:
                 # Resolve the current sender before reading this conversation.
                 _user, _detail, _tenant = run_sender(self, chat_id, sender_info)
                 from robothor.engine.chat_history import model_history
 
                 async with _lock:
-                    started_empty = not session.history
                     if compress_idle:
                         history, cache_safe = await _compress_idle_history(
                             session_key, session.history, tenant_id=_tenant, limit=self._max_history
@@ -589,13 +589,7 @@ class TelegramBot(
                 )
 
                 sent_messages: list[Any] = await early.result_or(run)
-                await retain_first_failed_turn_session(
-                    session_key=session_key,
-                    tenant_id=_tenant,
-                    started_empty=started_empty,
-                    run=run,
-                    sent=sent_messages,
-                )
+                await retain_failed_turn(session.history, session_key, _tenant, sent_messages, run)
 
                 assistant_platform_ids = [
                     str(m.message_id)
@@ -660,6 +654,8 @@ class TelegramBot(
                 sent_error = await self.send_message(
                     chat_id, f"Internal error: {html.escape(str(e))}"
                 )
+                if _tenant and run_for_delivery is None:
+                    await retain_failed_turn(session.history, session_key, _tenant, sent_error)
                 # Only when nothing was recorded yet — a failure in the
                 # post-reply bookkeeping must not overwrite the real
                 # reply's already-verified outcome.

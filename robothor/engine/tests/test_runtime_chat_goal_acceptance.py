@@ -286,6 +286,9 @@ async def test_unfinished_goal_review_and_pause_through_normal_chat(
     monkeypatch.setattr("litellm.acompletion", outbound)
     monkeypatch.setattr(chat, "_runner", engine)
     monkeypatch.setattr(chat, "_config", engine.config)
+    # This helper is also called directly by the native reporting test.
+    # Its chat writes and revision reads use the same in-memory session.
+    request.getfixturevalue("current_chat_cache")
     monkeypatch.setattr(chat, "save_exchange_async", AsyncMock())
     monkeypatch.setattr(
         "robothor.memory.conversation_ingest.ingest_conversation_session", AsyncMock()

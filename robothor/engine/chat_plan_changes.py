@@ -82,6 +82,8 @@ async def reject_plan(
     if session.active_plan is original:
         session.active_plan = None
     if feedback:
+        from robothor.engine.chat_history import retain_local
+
         session.history.append(
             {
                 "role": "system",
@@ -90,6 +92,7 @@ async def reject_plan(
                 ),
             }
         )
+        await retain_local(session.history, 1, session_key, auth.tenant_id, feedback=True)
     return JSONResponse({"ok": True})
 
 

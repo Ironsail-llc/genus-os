@@ -49,6 +49,7 @@ from robothor.engine.chat_history import (
     as_history,
     model_exploration_output,
     model_history,
+    retain_local,
 )
 from robothor.engine.chat_history_page import history_response, shown_messages
 from robothor.engine.chat_identity import (
@@ -463,6 +464,11 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 else:
                     await chat_rooms.saved(target, saving)
 
+            elif not final_text and target.room is None:
+                await retain_local(
+                    session.history, 1, session_key, auth.tenant_id, first_channel="webchat"
+                )
+
             if _config:  # conversation memory (fire-and-forget), every exchange
                 remember_exchange(
                     session_key=session_key, history=session.history, agent_id=agent_id,
@@ -488,8 +494,10 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 user_message=turn,
                 assistant_text=f"[Internal error — run failed: {e}]",
             )
-            if len(session.history) > MAX_HISTORY:
-                session.history[:] = session.history[-MAX_HISTORY:]
+            if target.room is None:
+                await retain_local(
+                    session.history, 2, session_key, auth.tenant_id, first_channel="webchat"
+                )
             await queue.put({"event": "error", "data": {"error": str(e)}})
         finally:
             pending.extend(seal_live_inbox(session, inbox))
@@ -1179,6 +1187,7 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
                 session, original, plan, run, feedback, auth.tenant_id, session_key
             )
             append_turn(session, user_message=feedback, assistant_text=output)
+            await retain_local(session.history, 2 if output else 1, session_key, auth.tenant_id)
             if revised:
                 await queue.put(
                     {

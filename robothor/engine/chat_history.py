@@ -64,6 +64,29 @@ class ChatHistory(list):  # type: ignore[type-arg]
     def __init__(self, rows: Any = ()) -> None:
         super().__init__(_clean(row) for row in rows)
         self._pending_saves: list[asyncio.Task[Any]] = []
+        self._local: tuple[HistoryRead, list[dict[str, Any]]] | None = None
+
+    def keep_local(self, read: HistoryRead, count: int) -> None:
+        """Remember an explicitly unsaved suffix only for the revision that produced it."""
+        if count <= 0 or count > len(self):
+            return
+        suffix = self[-count:]
+        if self._local:
+            previous, rows = self._local
+            if previous == read and len(self) > count and self[-count - 1] is rows[-1]:
+                suffix = rows + suffix
+        self._local = read, suffix[-MAX_HISTORY:]
+
+    def local_rows(self, read: HistoryRead) -> list[dict[str, Any]]:
+        if self._local:
+            stamp, rows = self._local
+            if stamp == read and self and self[-1] is rows[-1]:
+                return rows
+        return []
+
+    def clear(self) -> None:
+        self._local = None
+        super().clear()
 
     def track_save(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         """Keep an ordered save visible to the next model read."""
@@ -155,6 +178,43 @@ def history_read(tenant_id: str, session_key: str) -> HistoryRead | None:
     return None
 
 
+async def retain_local(
+    history: ChatHistory,
+    count: int,
+    key: str,
+    tenant_id: str,
+    *,
+    first_channel: str | None = None,
+    feedback: bool = False,
+) -> None:
+    """Keep a retry or feedback in this process. Never index it as a fact."""
+    from robothor.engine.chat_store import load_model_history_if_withdrawn, upsert_session
+
+    if not isinstance(history, ChatHistory) or not history:
+        return
+    last = history[-1]
+    read = history_read(tenant_id, key)
+    try:
+        if feedback:
+            # Rejecting a plan is a new request, outside the prior model turn.
+            stamp = await asyncio.to_thread(
+                load_model_history_if_withdrawn, key, tenant_id=tenant_id, limit=0
+            )
+            read = stamp[0] if stamp else None
+        elif read is None and first_channel and len(history) == count:
+            # A first failed turn has no saved exchange. Anchor the retry to
+            # a session id so a later clear cannot bring a local attempt back.
+            sid = await asyncio.to_thread(
+                upsert_session, key, channel=first_channel, tenant_id=tenant_id
+            )
+            read = HistoryRead(tenant_id, key, sid, 0)
+    except Exception as exc:
+        logger.warning("Unable to retain unsaved chat context: %s", type(exc).__name__)
+        return
+    if read and history and history[-1] is last:
+        history.keep_local(read, count)
+
+
 async def model_history(
     session_key: str,
     history: list[dict[str, Any]],
@@ -197,7 +257,12 @@ async def model_history(
         return []
     read, rows = safe
     _history_read.set(read)
-    return list(as_history(rows)) if rows is not None else list(history)
+    if rows is None:
+        if isinstance(history, ChatHistory) and history._local and history._local[0] != read:
+            return []  # Same key, different session.
+        return list(history)
+    local = history.local_rows(read) if isinstance(history, ChatHistory) else []
+    return list(as_history((rows + local)[-limit:]))
 
 
 async def model_exploration_output(

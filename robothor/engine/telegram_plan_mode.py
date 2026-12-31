@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from aiogram import Bot
     from aiogram.types import Message
 
-from robothor.engine.chat_history import model_exploration_output, model_history
+from robothor.engine.chat_history import model_exploration_output, model_history, retain_local
 from robothor.engine.chat_plan_helpers import _extract_plan_text, _plan_is_expired
 from robothor.engine.chat_store import (
     clear_plan_state_async,
@@ -828,6 +828,7 @@ class PlanModeMixin:
                 session.history.append({"role": "assistant", "content": run.output_text})
             if len(session.history) > self._max_history:
                 session.history[:] = session.history[-self._max_history :]
+            await retain_local(session.history, 2 if run.output_text else 1, session_key, tenant_id)
 
             # Delete thinking message, deliver as new message
             if stream_msg_id is not None:
