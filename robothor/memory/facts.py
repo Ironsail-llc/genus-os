@@ -65,7 +65,6 @@ from robothor.memory.visibility import (
 from robothor.memory.withdrawal import (
     invalidate_fact_evidence,
     lock_fact_changes,
-    lock_source_write,
 )
 
 logger = logging.getLogger(__name__)
@@ -737,16 +736,14 @@ async def store_fact(
     def _insert() -> int:
         with get_connection() as conn:
             cur = conn.cursor()
-            if source_type == "conversation":
-                lock_source_write(cur, resolved_tenant)
-                if not source_write_allowed(
-                    cur,
-                    tenant_id=resolved_tenant,
-                    source_type=source_type,
-                    source_content=source_content,
-                    metadata=metadata or {},
-                ):
-                    raise SourceChangedError
+            if source_type == "conversation" and not source_write_allowed(
+                cur,
+                tenant_id=resolved_tenant,
+                source_type=source_type,
+                source_content=source_content,
+                metadata=metadata or {},
+            ):
+                raise SourceChangedError
             fid = _insert_fact(
                 cur,
                 (

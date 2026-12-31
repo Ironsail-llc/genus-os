@@ -74,6 +74,9 @@ def source_write_allowed(
                 or (isinstance(metadata, dict) and metadata.get("extraction") == "conversation")
             )
         )
+    from robothor.memory.withdrawal import lock_source_write
+
+    lock_source_write(cur, tenant_id)
     ref, refs = source
     cur.execute(
         "SELECT id FROM chat_sessions WHERE tenant_id = %s AND session_key = %s",

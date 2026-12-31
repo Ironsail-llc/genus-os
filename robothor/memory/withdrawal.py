@@ -244,11 +244,16 @@ _REPORT_WORDS = frozenset(
 
 def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     from robothor.memory.conflicts import compare_slots, fact_slot
+    from robothor.memory.conversation_facts import _RELATIVE_PERIOD, _negated
 
     if not original.strip() or not candidate.strip():
         return False
     if original.strip().casefold() == candidate.strip().casefold():
         return True
+    if _negated(original) != _negated(candidate):
+        return False
+    if _RELATIVE_PERIOD.findall(original.lower()) != _RELATIVE_PERIOD.findall(candidate.lower()):
+        return False
     old = fact_slot({"fact_text": original}, owner=owner)
     other = fact_slot({"fact_text": candidate}, owner=owner)
     if old is not None and other is not None:
@@ -268,7 +273,15 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     short, long = sorted((a, b), key=len)
     if long[: len(short)] == short or long[-len(short) :] == short:
         return True
-    return len(short) >= 5 and short[1:] == long[1 : len(short)]
+    # A report by the assistant can recast the speaker's verb. Never
+    # discard an arbitrary leading word, which may name another person.
+    reported = {
+        text.casefold().removeprefix("the ").partition(" ")[0]
+        for text in (original.strip(), candidate.strip())
+    }
+    return (
+        reported == {"user", "assistant"} and len(short) >= 5 and short[1:] == long[1 : len(short)]
+    )
 
 
 def _same_turn_dependents(
