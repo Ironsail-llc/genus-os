@@ -460,6 +460,93 @@ class TestDriver:
             _cleanup(run.id)
 
     @pytest.mark.asyncio
+    async def test_legacy_scheduled_wait_with_only_local_steps_can_finish(self, no_alerts):
+        """An old wait has no saved service role, but needs no dispatch to finish."""
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=context - '_resume' WHERE id=%s",
+                    (run.id,),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            assert resumed.user_role == ""
+            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+            assert await _engine(data).resume_run(run.id) is None
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "post",
+        [
+            {"id": "send", "type": "tool", "tool_name": "synthetic_noop"},
+            {"id": "send", "type": "agent", "agent_id": "synthetic"},
+            {"id": "send", "type": "llm", "prompt": "State a value"},
+            {
+                "id": "send",
+                "type": "parallel",
+                "parallel_steps": [{"id": "child", "type": "transform", "expression": "local"}],
+            },
+        ],
+    )
+    async def test_legacy_scheduled_wait_does_not_run_nonlocal_steps(self, no_alerts, post):
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        data["steps"][2] = post
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=context - '_resume' WHERE id=%s",
+                    (run.id,),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            engine = _engine(data)
+            resumed = await engine.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            engine.runner.registry.execute.assert_not_called()
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_present_invalid_saved_marker_does_not_get_legacy_local_exception(
+        self, no_alerts
+    ):
+        from psycopg2.extras import Json
+
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=jsonb_set(context, '{_resume}', %s::jsonb) "
+                    "WHERE id=%s",
+                    (Json({"resumable": True}), run.id),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
     async def test_a_quiet_sweep_is_harmless(self, no_alerts):
         data = _wf()
         counts = await _engine(data).drive_approvals()
