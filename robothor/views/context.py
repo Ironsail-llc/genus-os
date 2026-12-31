@@ -24,7 +24,7 @@ from robothor.views.refs import RecordRef, parse_ref
 from robothor.views.sources import SOURCE_OF
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from robothor.rooms.access import Actor
 
@@ -35,6 +35,8 @@ PLACES = frozenset(
 )
 MAX_SELECTION = 50
 _NAME_CHARS = 120
+#: A larger view is noted by id, and read with view_read before it is changed.
+_BLOCKS_CHARS = 4000
 #: Records with a source that needs nothing from the host process.
 _NAMED = frozenset({"person", "company", "task", "workspace", "run"})
 
@@ -77,6 +79,22 @@ def describe(actor: Actor, refs: Sequence[RecordRef]) -> list[dict[str, str]]:
     ]
 
 
+def _blocks(spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The blocks as short as they can be said: a change needs their ids,
+    filters and columns. Fixed text and figures are only named."""
+    out = []
+    for block in spec["blocks"]:
+        said = {"id": block["id"], "component": block["component"]}
+        if "source" in block:
+            source = block["source"]
+            params = {k: v for k, v in source["params"].items() if v not in ([], "", 0)}
+            said["source"] = {"name": source["name"], "params": params}
+            if block.get("props"):
+                said["props"] = block["props"]
+        out.append(said)
+    return out
+
+
 def screen(actor: Actor, raw: Any) -> dict[str, Any]:
     """The checked form of ``raw``: only what ``actor`` may see."""
     if not isinstance(raw, dict):
@@ -97,6 +115,11 @@ def screen(actor: Actor, raw: Any) -> dict[str, Any]:
             pass
         else:
             out["view"] = {"id": view["id"], "title": view["title"], "rev": view["rev"]}
+            # Their own only: a filter in a shared view is a colleague's text.
+            if view["mine"]:
+                blocks = _blocks(view["spec"])
+                if len(json.dumps(blocks)) <= _BLOCKS_CHARS:
+                    out["view"]["blocks"] = blocks
     selection = describe(actor, _refs(raw.get("selection")))
     if selection:
         out["selection"] = selection

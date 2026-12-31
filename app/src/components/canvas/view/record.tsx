@@ -129,10 +129,13 @@ export function RecordFields({
 }
 
 export function RecordBlock({ block }: { block: ViewBlock }) {
+  const params = { ...block.source!.params, limit: 1 };
+  const total = useViewQuery(block.source!.name, params).data?.total ?? 0;
   return (
     <section className="flex flex-col gap-2">
       <BlockHeading title={block.props?.title} />
-      <RecordFields source={block.source!.name} params={{ ...block.source!.params, limit: 1 }} columns={block.props?.columns as string[] | undefined} allow={block.actions} />
+      <RecordFields source={block.source!.name} params={params} columns={block.props?.columns as string[] | undefined} allow={block.actions} />
+      {total > 1 && <p className="text-xs text-muted-foreground">The first of {total.toLocaleString()} that match.</p>}
     </section>
   );
 }

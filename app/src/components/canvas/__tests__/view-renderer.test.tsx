@@ -252,6 +252,73 @@ describe("other blocks", () => {
     await waitFor(() => expect(api.calls("POST /action")[0]).toMatchObject({ action: "task.update", input: { status: "IN_PROGRESS" } }));
   });
 
+  /** 37 + 21 tasks, two to a page: more than any one answer holds. */
+  const manyTasks = (body: Record<string, unknown>) => {
+    const params = body.params as { group?: unknown; offset?: number };
+    if (params.group) {
+      return tasks({ rows: [["TODO", 37], ["IN_PROGRESS", 21]].map(([status, value]) => ({ ref: null, rev: null, cells: { status, value } })), total: 2 });
+    }
+    const at = params.offset ?? 0;
+    return tasks({ rows: [taskRow(at + 1), taskRow(at + 2, { status: "IN_PROGRESS" })], total: 58 });
+  };
+
+  it("a board counts every matching record in a lane, not the cards it has loaded", async () => {
+    const api = mockViews({ "POST /query": manyTasks });
+    const filters = [{ field: "status", op: "neq" as const, value: "DONE" }];
+    withClient(<ViewRenderer spec={live("render_task_board", { filters, search: "x", limit: 2 }, { split: "status" })} />);
+    const lane = await screen.findByRole("region", { name: "To do" });
+    await waitFor(() => expect(within(lane).getByRole("heading")).toHaveTextContent("To do 37"));
+    expect(screen.getByRole("region", { name: "In progress" })).toHaveTextContent("In progress 21");
+    expect(within(screen.getByRole("region", { name: "Done" })).getByRole("heading")).toHaveTextContent("Done 0");
+    expect(screen.getByText("2 of 58 loaded")).toBeInTheDocument();
+    const counted = api.calls("POST /query").find((b) => (b.params as { group?: unknown }).group);
+    expect(counted?.params).toEqual({ filters, search: "x", group: { field: "status", measure: "count" } });
+  });
+
+  it("a board loads the next cards beside the ones it has", async () => {
+    mockViews({ "POST /query": manyTasks });
+    withClient(<ViewRenderer spec={live("render_task_board", { limit: 2 }, { split: "status" })} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("4 of 58 loaded")).toBeInTheDocument();
+    const lane = screen.getByRole("region", { name: "To do" });
+    expect(within(lane).getByRole("button", { name: "Task 1" })).toBeInTheDocument();
+    expect(within(lane).getByRole("button", { name: "Task 3" })).toBeInTheDocument();
+  });
+
+  it("a board never shows a loaded count as the total when the totals do not come", async () => {
+    mockViews({ "POST /query": (body: Record<string, unknown>) => ((body.params as { group?: unknown }).group ? refusal(500, "no") : manyTasks(body)) });
+    withClient(<ViewRenderer spec={live("render_task_board", { limit: 2 }, { split: "status" })} />);
+    const lane = await screen.findByRole("region", { name: "To do" });
+    expect(within(lane).getByRole("heading")).toHaveTextContent("To do 1 loaded");
+  });
+
+  it("a board with every card loaded counts them and asks for nothing more", async () => {
+    const api = mockViews({ "POST /query": tasks() });
+    withClient(<ViewRenderer spec={live("render_task_board", {}, { split: "status" })} />);
+    expect(within(await screen.findByRole("region", { name: "To do" })).getByRole("heading")).toHaveTextContent("To do 1");
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    expect(api.calls("POST /query")).toHaveLength(1);
+  });
+
+  it("a chart that leaves groups out says so", async () => {
+    const rows = [{ ref: null, rev: null, cells: { status: "TODO", value: 4 } }];
+    mockViews({ "POST /query": tasks({ rows, total: 83 }) });
+    withClient(<ViewRenderer spec={live("render_metric_grid", { group: { field: "status", measure: "count" }, limit: 1 })} />);
+    expect(await screen.findByText("Showing 1 of 83 groups.")).toBeInTheDocument();
+  });
+
+  it("a timeline says how many records it leaves out", async () => {
+    mockViews({ "POST /query": tasks({ rows: [taskRow(1), taskRow(2, { created_at: null })], total: 120 }) });
+    withClient(<ViewRenderer spec={live("render_timeline")} />);
+    expect(await screen.findByText("Showing 1 of 120. The rest are further on or have no date.")).toBeInTheDocument();
+  });
+
+  it("a record block says when others match too", async () => {
+    mockViews({ "POST /query": tasks({ rows: [taskRow(1)], total: 3 }) });
+    withClient(<ViewRenderer spec={live("render_record")} />);
+    expect(await screen.findByText("The first of 3 that match.")).toBeInTheDocument();
+  });
+
   it("a record block shows its fields", async () => {
     mockViews({ "POST /query": tasks({ rows: [taskRow(1)] }) });
     withClient(<ViewRenderer spec={live("render_record", {}, { columns: ["owner"] })} />);

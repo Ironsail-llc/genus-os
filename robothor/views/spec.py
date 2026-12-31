@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.rooms.editions import COMPONENT_CHECKS, clean_text
 from robothor.views.actions import ACTIONS, get_action
-from robothor.views.errors import InvalidView
+from robothor.views.errors import Faults, InvalidView
 from robothor.views.query import validate_params
 from robothor.views.refs import parse_ref
 from robothor.views.sources import Source, source_for
@@ -40,18 +40,21 @@ _BLOCK_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
 # ─── live blocks: how to draw a source ───────────────────────────────────
 
 
-def _column(source: Source, key: Any) -> str:
-    field = source.fields.get(key) if isinstance(key, str) else None
-    if field is None or field.hidden:
-        names = ", ".join(k for k, f in source.fields.items() if not f.hidden)
-        raise InvalidView(f"{source.name} has no column {key!r}; use {names}")
-    return field.key
+def _column(source: Source, *keys: Any) -> str:
+    """The last of ``keys``. All that are no column are refused together."""
+    shown = [k for k, f in source.fields.items() if not f.hidden]
+    wrong = [key for key in keys if not isinstance(key, str) or key not in shown]
+    if wrong:
+        named = ", ".join(repr(key) for key in wrong)
+        raise InvalidView(f"{source.name} has no column {named}; use {', '.join(shown)}")
+    return str(keys[-1])
 
 
 def _columns(source: Source, value: Any) -> list[str]:
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_COLUMNS:
         raise InvalidView(f"columns must be a list of 1 to {MAX_COLUMNS} field names")
-    return list(dict.fromkeys(_column(source, key) for key in value))
+    _column(source, *value)
+    return list(dict.fromkeys(value))
 
 
 def _label(_: Source, value: Any) -> str:
@@ -96,26 +99,39 @@ def _live(actor: Actor, component: str, block: Mapping[str, Any]) -> dict[str, A
     if not isinstance(raw, dict) or not {"name"} <= set(raw) <= {"name", "params"}:
         raise InvalidView("source must be exactly {name, params}; nothing like sql or where")
     source = source_for(actor, raw["name"])
-    params = validate_params(source.name, raw.get("params"))
-    group = params.get("group")
-    if component in _GROUPED and not (group and "field" in group):
-        raise InvalidView(f"{component} needs params.group, such as {{field: status}}")
-    if component in _ROWS and group:
-        raise InvalidView(f"{component} lists records, so it takes no group")
+    faults, params, drawn = Faults(), {}, {}
+    given = raw.get("params")
+    with faults.noted():
+        params = validate_params(source.name, given)
+    grouped = isinstance(given, dict) and given.get("group")
+    if component in _GROUPED and not (params.get("group", {}).get("field") if params else grouped):
+        faults.add(
+            f"{component} needs params.group, such as {{field: {source.default_columns[1]}}}"
+        )
+    if component == "render_metric_card" and params.get("group", {}).get("field"):
+        faults.add(
+            f"{component} shows one number, so its group takes no field; "
+            "for one number per value use render_metric_grid"
+        )
+    if component in _ROWS and grouped:
+        faults.add(f"{component} lists records, so it takes no group")
     if component == "render_task_board" and not any(f.options for f in source.fields.values()):
-        raise InvalidView(f"{source.name} cannot be shown as a board")
+        faults.add(f"{source.name} cannot be shown as a board")
     props = block.get("props") or {}
-    unknown = sorted(set(props) - set(takes))
+    unknown = sorted(str(k) for k in set(props) - set(takes))
     if unknown:
-        raise InvalidView(
+        faults.add(
             f"with a live source, props take only {', '.join(takes)}; not {', '.join(unknown)}"
         )
-    out: dict[str, Any] = {
-        "source": {"name": source.name, "params": params},
-        "props": {key: takes[key](source, value) for key, value in props.items()},
-    }
+    for key, value in props.items():
+        if key in takes:
+            with faults.noted():
+                drawn[key] = takes[key](source, value)
+    out: dict[str, Any] = {"source": {"name": source.name, "params": params}, "props": drawn}
     if block.get("actions") is not None:
-        out["actions"] = _actions(source, block["actions"])
+        with faults.noted():
+            out["actions"] = _actions(source, block["actions"])
+    faults.refuse()
     return out
 
 
@@ -222,19 +238,28 @@ def validate_spec(actor: Actor, spec: Any) -> dict[str, Any]:
     blocks = spec.get("blocks")
     if not isinstance(blocks, list) or not 1 <= len(blocks) <= MAX_BLOCKS:
         raise InvalidView(f"blocks must be a list of 1 to {MAX_BLOCKS}")
-    out, seen = [], set()
+    out, seen, faults = [], set(), Faults()
+    refused: dict[str, str] = {}
     for i, raw in enumerate(_identify(blocks)):
         block_id = raw.get("id") if isinstance(raw, dict) else None
         where = f"block {block_id if isinstance(block_id, str) else i + 1}"
-        if isinstance(raw, dict) and not (isinstance(block_id, str) and _BLOCK_ID.match(block_id)):
-            raise InvalidView(f"{where}: id must be 1 to 32 letters, digits, '-' or '_'")
-        if block_id in seen:
-            raise InvalidView(f"{where}: that id is used twice")
-        seen.add(block_id)
         try:
+            if isinstance(raw, dict) and not (
+                isinstance(block_id, str) and _BLOCK_ID.match(block_id)
+            ):
+                raise InvalidView("id must be 1 to 32 letters, digits, '-' or '_'")
+            if block_id in seen:
+                raise InvalidView("that id is used twice")
+            seen.add(block_id)
             out.append(_block(actor, raw))
         except InvalidView as exc:
-            raise InvalidView(f"{where}: {exc}") from exc
+            faults.add(f"{where}: {exc}")
+            if isinstance(raw, dict) and str(raw.get("component")) in COMPONENTS:
+                source = raw.get("source")
+                name = str(source.get("name")) if isinstance(source, dict) else ""
+                refused.setdefault(raw["component"], name)
+    if faults.found:
+        raise InvalidView("; ".join(faults.found), tuple(refused.items()))
     result = {"version": VERSION, "title": title, "blocks": out}
     try:
         size = len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())

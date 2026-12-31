@@ -61,8 +61,6 @@ class Linked:
     own: str = ""
     #: Fields that are said of the same link: a role *at that company*.
     same_link: tuple[str, ...] = ()
-    #: Stored in lower case, so compared in it.
-    lower: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,7 +181,7 @@ _PEOPLE = Source(
             f"(SELECT string_agg(DISTINCT a.role, ', ' ORDER BY a.role) {ACTIVE_LINK})",
             linked=Linked(
                 ACTIVE_LINK, "a.role", f"NOT EXISTS (SELECT 1 {ACTIVE_LINK})",
-                same_link=("company", "company_id"), lower=True,
+                same_link=("company", "company_id"),
             ),
         ),
         Field("last_activity_at", "Last activity", "date", "activity.last_at"),
@@ -318,6 +316,37 @@ _TASKS = Source(
 )  # fmt: skip
 
 
+# ─── what a run's status and start may be: RunStatus and TriggerType ─────
+
+RUN_STATUSES = (
+    ("pending", "Pending"),
+    ("running", "Running"),
+    ("completed", "Completed"),
+    ("failed", "Failed"),
+    ("timeout", "Timed out"),
+    ("cancelled", "Cancelled"),
+    ("skipped", "Skipped"),
+    ("awaiting_approval", "Waiting for approval"),
+)
+RUN_TRIGGERS = (
+    ("cron", "Schedule"),
+    ("hook", "Hook"),
+    ("event", "Event"),
+    ("manual", "By hand"),
+    ("telegram", "Telegram"),
+    ("webchat", "Web chat"),
+    ("slack", "Slack"),
+    ("workflow", "Workflow"),
+    ("sub_agent", "Another agent"),
+    ("federation", "Connected instance"),
+    ("webhook", "Webhook"),
+    ("ide", "Editor"),
+    ("channel_event", "Channel event"),
+    ("channel", "Channel"),
+)
+ROOM_KINDS = (("report", "Report"), ("agent", "Agent"), ("task", "Task"), ("review", "Review"))
+
+
 # ─── workspaces ──────────────────────────────────────────────────────────
 
 
@@ -343,7 +372,7 @@ _WORKSPACES = Source(
     fields=_fields(
         Field("id", "Id", "text", "r.id", hidden=True, sortable=False),
         Field("title", "Title", "text", "r.title", searched=True),
-        Field("kind", "Kind", "badge", "r.kind"),
+        Field("kind", "Kind", "badge", "r.kind", options=ROOM_KINDS),
         Field("agent", "Agent", "text", "r.agent_id"),
         Field("paused", "Paused", "boolean", "r.paused"),
         Field("last_activity_at", "Last activity", "date", "r.last_activity_at"),
@@ -395,7 +424,7 @@ _AGENTS = Source(
         Field("department", "Department", "text", "a.department", searched=True),
         Field("model", "Model", "text", "a.model"),
         Field("enabled", "Scheduled", "boolean", "s.enabled"),
-        Field("last_status", "Last result", "badge", "s.last_status"),
+        Field("last_status", "Last result", "badge", "s.last_status", options=RUN_STATUSES),
         Field("last_run_at", "Last run", "date", "s.last_run_at"),
         Field("next_run_at", "Next run", "date", "s.next_run_at"),
         Field("runs_7d", "Runs this week", "number", _WEEK.format(more="")),
@@ -431,8 +460,8 @@ _RUNS = Source(
     fields=_fields(
         Field("id", "Id", "text", "r.id", hidden=True, sortable=False),
         Field("agent", "Agent", "text", "r.agent_id", searched=True),
-        Field("trigger", "Started by", "badge", "r.trigger_type"),
-        Field("status", "Status", "badge", "r.status"),
+        Field("status", "Status", "badge", "r.status", options=RUN_STATUSES),
+        Field("trigger", "Started by", "badge", "r.trigger_type", options=RUN_TRIGGERS),
         Field("started_at", "Started", "date", "r.started_at"),
         Field("completed_at", "Finished", "date", "r.completed_at"),
         Field("duration_ms", "Duration (ms)", "number", "r.duration_ms"),

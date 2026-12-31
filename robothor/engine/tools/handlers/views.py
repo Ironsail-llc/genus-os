@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.engine.tools.handlers.rooms import _actor
 from robothor.views import store
-from robothor.views.errors import StaleRevision, ViewError, ViewNotFound
+from robothor.views.errors import InvalidView, StaleRevision, ViewError, ViewNotFound
 from robothor.views.spec import apply_changes
+from robothor.views.wording import example, tidy, tidy_changes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -64,7 +65,10 @@ def _refused(exc: ViewError) -> dict[str, Any]:
             ),
             "current_rev": exc.current_rev,
         }
-    return {"error": str(exc)}
+    out: dict[str, Any] = {"error": str(exc)}
+    if isinstance(exc, InvalidView) and exc.blocks:
+        out["examples"] = [example(component, source) for component, source in exc.blocks[:3]]
+    return out
 
 
 def _tool(name: str) -> Callable[[Callable[[Actor, dict[str, Any]], dict[str, Any]]], None]:
@@ -106,31 +110,43 @@ def _read(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
 
 @_tool("view_show")
 def _show(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
-    if args.get("view_id"):
+    # Blocks are what was asked for: a view_id beside them is blank or made up.
+    if args.get("view_id") and not args.get("blocks"):
         return _shown(store.get_view(actor, args["view_id"]), shown=True)
-    spec = {"version": 1, "title": args.get("title"), "blocks": args.get("blocks")}
+    spec = {"version": 1, "title": args.get("title"), "blocks": tidy(args.get("blocks"))}
     return _shown(store.create_view(actor, spec), shown=True)
 
 
 @_tool("view_update")
 def _update(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
     view = store.get_view(actor, args.get("view_id"))
+    if args.get("expected_rev") is None:
+        return {
+            "error": f"expected_rev is missing. The view is at rev {view['rev']}.",
+            "current_rev": view["rev"],
+        }
     if view["rev"] != args.get("expected_rev"):
         raise StaleRevision(view["rev"])
+    blocks, kept = tidy_changes(view["spec"], args.get("blocks"))
     spec = apply_changes(
         actor,
         view["spec"],
         title=args.get("title"),
-        blocks=args.get("blocks"),
+        blocks=blocks,
         remove=args.get("remove"),
     )
+    notes = []
+    if kept:
+        notes.append(
+            f"The filter on {', '.join(kept)} was kept. To take one away, give "
+            "{field, remove: true} in filters."
+        )
     if view["state"] == "draft":
-        return _shown(store.update_view(actor, view["id"], view["rev"], spec=spec), shown=True)
-    return _shown(
-        store.create_view(actor, spec),
-        shown=True,
-        note="The saved view is unchanged; this is a draft. Offer to save it.",
-    )
+        changed = store.update_view(actor, view["id"], view["rev"], spec=spec)
+    else:
+        changed = store.create_view(actor, spec)
+        notes.append("The saved view is unchanged; this is a draft. Offer to save it.")
+    return _shown(changed, shown=True, **({"note": " ".join(notes)} if notes else {}))
 
 
 @_tool("view_save")

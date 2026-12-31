@@ -99,6 +99,21 @@ def test_what_is_not_in_the_contract_is_refused_by_name(bad, words):
     assert words in str(refused.value)
 
 
+def test_one_number_is_not_the_first_of_several():
+    by_status = {"name": "tasks", "params": {"group": {"field": "status"}}}
+    with pytest.raises(InvalidView, match="render_metric_grid"):
+        validate_spec(MEMBER, spec({"component": "render_metric_card", "source": by_status}))
+    alone = {"name": "companies", "params": {"group": {"measure": "sum", "of": "employees"}}}
+    assert validate_spec(MEMBER, spec({"component": "render_metric_card", "source": alone}))
+
+
+def test_days_are_not_cut_off_at_the_usual_page():
+    """In date order, so a short page would hold the oldest and not say so."""
+    days = {"name": "tasks", "params": {"group": {"field": "created_at", "bucket": "day"}}}
+    out = validate_spec(MEMBER, spec({"component": "render_line_chart", "source": days}))
+    assert out["blocks"][0]["source"]["params"]["limit"] == 200
+
+
 def test_a_source_for_admins_cannot_be_put_in_a_view_by_a_member():
     runs = spec(table(source={"name": "runs"}, props={"columns": ["agent"]}, actions=["open"]))
     with pytest.raises(ViewForbidden):

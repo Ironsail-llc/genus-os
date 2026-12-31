@@ -126,3 +126,13 @@ def test_every_source_is_described_in_plain_words(name):
     for column in source.default_columns:
         assert column in source.fields
     assert source.date_field in source.fields
+
+
+def test_a_run_may_be_asked_for_by_every_status_and_start_the_engine_knows():
+    from robothor.engine.models import RunStatus, TriggerType
+
+    known = lambda source, key: {v for v, _ in SOURCES[source].fields[key].options}  # noqa: E731
+    assert known("runs", "status") == known("agents", "last_status") == {s.value for s in RunStatus}
+    assert known("runs", "trigger") == {t.value for t in TriggerType}
+    with pytest.raises(InvalidView, match="failed"):
+        validate_params("runs", {"filters": [{"field": "status", "op": "eq", "value": "broken"}]})

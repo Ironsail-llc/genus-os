@@ -12,6 +12,7 @@ import ast
 import asyncio
 import inspect
 import json
+import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -70,6 +71,20 @@ def test_the_schema_lists_the_real_sources_and_fields():
         assert source.name in text
         for field in visible_columns(source):
             assert field.key in text
+
+
+def test_the_examples_in_the_schema_are_valid():
+    from robothor.engine.tools.schemas import get_engine_schemas
+    from robothor.rooms.access import Actor
+    from robothor.views.spec import validate_spec
+
+    shown = get_engine_schemas()["view_show"]["function"]["parameters"]["properties"]["blocks"]
+    examples = re.findall(r"^\{.*\}$", shown["description"], re.MULTILINE)
+    assert len(examples) >= 2
+    actor = Actor("11111111-1111-4111-8111-111111111111", "member", "acme")
+    for text in examples:
+        assert validate_spec(actor, {"title": "x", "blocks": [json.loads(text)]})
+    assert any('"company"' in text and '"filters"' in text for text in examples)
 
 
 def test_no_agent_tool_can_run_a_record_action():
@@ -195,6 +210,88 @@ def test_refusals_say_what_to_fix(ours, firms):
     viewer = _ctx(ours, "viewer")
     mine = _call("view_show", {"title": "Open", "blocks": BLOCKS}, viewer)
     assert "error" in _call("view_save", {"view_id": mine["view_id"]}, viewer)
+
+
+@pytest.mark.integration
+def test_a_view_is_drawn_from_the_words_a_model_uses(ours):
+    ctx = _ctx(ours)
+    loose = {
+        "component": "task_board",
+        "source": "tasks",
+        "filters": {"status": ["To do", "In progress"]},
+        "columns": ["title", "dueDate"],
+        "group": "status",
+    }
+    shown = _call("view_show", {"view_id": "", "title": "Open", "blocks": [loose]}, ctx)
+    [block] = shown["blocks"]
+    assert block["component"] == "render_task_board"
+    assert block["props"] == {"columns": ["title", "due_at"], "split": "status"}
+    assert block["source"]["params"]["filters"][0]["value"] == ["TODO", "IN_PROGRESS"]
+    change = {"id": "b1", "source": {"params": {"columns": ["title", "assignee"]}}}
+    changed = _call(
+        "view_update", {"view_id": shown["view_id"], "expected_rev": 1, "blocks": [change]}, ctx
+    )
+    assert changed["blocks"][0]["props"]["columns"] == ["title", "owner"]
+    assert (
+        changed["blocks"][0]["source"]["params"]["filters"] == block["source"]["params"]["filters"]
+    )
+
+
+@pytest.mark.integration
+def test_a_change_without_a_rev_is_not_told_the_view_changed(ours):
+    ctx = _ctx(ours)
+    shown = _call("view_show", {"title": "Open", "blocks": BLOCKS}, ctx)
+    refused = _call("view_update", {"view_id": shown["view_id"], "title": "New"}, ctx)
+    assert "expected_rev" in refused["error"] and "changed" not in refused["error"]
+    assert refused["current_rev"] == 1
+
+
+@pytest.mark.integration
+def test_a_filter_kept_from_before_is_said(ours):
+    ctx = _ctx(ours)
+    todo = {"field": "status", "op": "eq", "value": "TODO"}
+    block = {"component": "render_data_table", "source": {"name": "tasks", "filters": [todo]}}
+    shown = _call("view_show", {"title": "Open", "blocks": [block]}, ctx)
+
+    def change(rev, filters):
+        blocks = [{"id": "b1", "filters": filters}]
+        args = {"view_id": shown["view_id"], "expected_rev": rev, "blocks": blocks}
+        return _call("view_update", args, ctx)
+
+    urgent = {"field": "priority", "op": "eq", "value": "urgent"}
+    changed = change(1, [urgent])
+    assert changed["blocks"][0]["source"]["params"]["filters"] == [todo, urgent]
+    assert "status" in changed["note"] and "remove" in changed["note"]
+    assert "note" not in change(2, [{"field": "status", "remove": True}, urgent])
+
+
+@pytest.mark.integration
+def test_blocks_are_drawn_whatever_view_id_comes_with_them(ours):
+    """A made-up id, or one of another view: what was asked for is the blocks."""
+    ctx = _ctx(ours)
+    first = _call("view_show", {"title": "Open", "blocks": BLOCKS}, ctx)
+    for view_id in ("", "open_tasks", first["view_id"]):
+        shown = _call("view_show", {"view_id": view_id, "title": "New", "blocks": BLOCKS}, ctx)
+        assert (shown["shown"], shown["title"]) == (True, "New")
+        assert shown["view_id"] != first["view_id"]
+    assert _call("view_show", {"view_id": first["view_id"], "blocks": []}, ctx)["title"] == "Open"
+
+
+@pytest.mark.integration
+def test_a_refusal_says_every_fault_and_shows_one_right_block(ours):
+    bad = {
+        "component": "render_data_table",
+        "source": {
+            "name": "people",
+            "params": {"filters": [{"field": "shoe size", "op": "eq", "value": 9}], "limit": 0},
+        },
+        "props": {"columns": ["nope"]},
+    }
+    refused = _call("view_show", {"title": "x", "blocks": [bad]}, _ctx(ours))
+    assert all(word in refused["error"] for word in ("shoe size", "limit", "nope", "job_title"))
+    [right] = refused["examples"]
+    assert (right["component"], right["source"]["name"]) == ("render_data_table", "people")
+    assert _call("view_show", {"title": "x", "blocks": [right]}, _ctx(ours))["shown"] is True
 
 
 # ─── reaching the screen ─────────────────────────────────────────────────

@@ -21,7 +21,25 @@ export function LiveFigure({ block }: { block: ViewBlock }) {
   if (data.rows.length === 0 && block.component !== "render_metric_card") {
     return <EmptyState testId="view-empty" title="Nothing to show yet" description="Numbers appear here once there are records to count." />;
   }
-  return <ComponentRenderer toolName={block.component} props={figureProps(block, data)} />;
+  const props = figureProps(block, data);
+  const left = leftOut(block, data, props);
+  return (
+    <div className="flex flex-col gap-1">
+      <ComponentRenderer toolName={block.component} props={props} />
+      {left && <p className="text-xs text-muted-foreground">{left}</p>}
+    </div>
+  );
+}
+
+/** What is not drawn, in words: a part must not pass for the whole. */
+function leftOut(block: ViewBlock, data: QueryResult, props: Record<string, unknown>): string | null {
+  if (block.component === "render_metric_card") return null; // a number is of every record
+  const total = data.total.toLocaleString();
+  if (block.component === "render_timeline") {
+    const drawn = (props.events as unknown[]).length;
+    return drawn < data.total ? `Showing ${drawn} of ${total}. The rest are further on or have no date.` : null;
+  }
+  return data.rows.length < data.total ? `Showing ${data.rows.length} of ${total} groups.` : null;
 }
 
 export function figureProps(block: ViewBlock, data: QueryResult): Record<string, unknown> {

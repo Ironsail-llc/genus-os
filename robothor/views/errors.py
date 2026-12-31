@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 
 class ViewError(Exception):
     """Base class. ``code`` is what the bridge returns."""
@@ -18,6 +24,33 @@ class InvalidView(ViewError, ValueError):  # noqa: N818 - reads as the refusal i
     registry names and the caller's own words, never from the database."""
 
     code = "invalid_view"
+
+    def __init__(self, message: str = "", blocks: tuple[tuple[str, str], ...] = ()) -> None:
+        #: ``(component, source)`` of the blocks refused, to show a right one of.
+        self.blocks = blocks
+        super().__init__(message)
+
+
+class Faults:
+    """Collects what is wrong, so a refusal says all of it at once."""
+
+    def __init__(self) -> None:
+        self.found: list[str] = []
+
+    @contextmanager
+    def noted(self) -> Iterator[None]:
+        try:
+            yield
+        except InvalidView as exc:
+            self.add(exc.message)
+
+    def add(self, message: str) -> None:
+        if message not in self.found:
+            self.found.append(message)
+
+    def refuse(self) -> None:
+        if self.found:
+            raise InvalidView("; ".join(self.found))
 
 
 class ViewNotFound(ViewError):  # noqa: N818 - reads as the refusal it is
