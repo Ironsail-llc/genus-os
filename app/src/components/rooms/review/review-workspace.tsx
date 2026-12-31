@@ -40,6 +40,8 @@ export interface ReviewWorkspaceProps {
   chatRefresh: number;
   onActivityRead: () => void;
   currentUserId?: string;
+  /** The item a link named: open on it rather than on the first. */
+  initialItemId?: string;
 }
 
 type ViewMode = "list" | "board";
@@ -66,6 +68,7 @@ export function ReviewWorkspace({
   chatRefresh,
   onActivityRead,
   currentUserId,
+  initialItemId,
 }: ReviewWorkspaceProps) {
   const client = useAppQueryClient();
   const { data: session } = useSession();
@@ -81,7 +84,7 @@ export function ReviewWorkspace({
   const [aiSort, setAiSort] = useState<ReviewSort[] | null>(null);
   const [aiLabel, setAiLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(initialItemId ?? null);
   const lastSuggestedAtRef = useRef<string | null>(null);
   const [boardDetailOpen, setBoardDetailOpen] = useState(false);
   // Maps checked itemId -> the rev observed when the reviewer ticked it so

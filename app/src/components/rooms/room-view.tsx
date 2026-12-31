@@ -190,6 +190,9 @@ export function RoomView({
       <RoomCanvas alone={isReview}>
       {isReview ? (
         <ReviewWorkspace
+          // Another link to the same list opens its own item.
+          key={itemId}
+          initialItemId={itemId}
           room={room}
           canPost={canPost}
           canDecide={can(access, "decide_review", archived)}

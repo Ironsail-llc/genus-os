@@ -193,7 +193,11 @@ async function setupReviewMocks(page: Page) {
     if (path === `/${ROOM}/review/views` && method === "GET") return json(route, { views: [] });
     if (path === `/${ROOM}/review/items` && method === "GET") return json(route, { items: [item1, item2], count: 2 });
     if (path === `/${ROOM}/review/items/${ITEM_1}` && method === "GET") {
-      return json(route, { item: item1, decisions });
+      const linkedAction = {
+        id: "act-1", kind: "room.email", status: "review", expiresAt: "2099-01-01T00:00:00Z", decidedBy: null, decidedAt: null,
+        payload: { sender: "agent@example.com", recipient: ["jane@example.com"], subject: "Partnership inquiry", body: "Hello" },
+      };
+      return json(route, { item: item1, decisions, linkedAction });
     }
     if (path === `/${ROOM}/review/items/${ITEM_2}` && method === "GET") {
       return json(route, { item: item2, decisions: [] });
@@ -250,6 +254,8 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
   test("opens 3-pane workspace, accepts suggested fields, decides with rev lock, and shows Inbox rollup", async ({ page }) => {
     const { decidePayloads } = await setupReviewMocks(page);
 
+    await page.goto(`/?v=work&room=${ROOM}&item=${ITEM_2}`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId(`review-row-${ITEM_2}`)).toHaveAttribute("aria-selected", "true", { timeout: 15000 });
     await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
 
     const workspace = page.locator('[data-testid="review-workspace"]');
@@ -287,6 +293,8 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
   test("bulk selects items, opens side-by-side compare, runs bulk hold, and toggles board view", async ({ page }) => {
     const { bulkPayloads } = await setupReviewMocks(page);
 
+    await page.goto(`/?v=work&room=${ROOM}&item=${ITEM_2}`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId(`review-row-${ITEM_2}`)).toHaveAttribute("aria-selected", "true", { timeout: 15000 });
     await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
     const workspace = page.locator('[data-testid="review-workspace"]');
     await expect(workspace).toBeVisible({ timeout: 15000 });
