@@ -1210,7 +1210,7 @@ async def _get_object_metadata(args: dict[str, Any], ctx: ToolContext) -> dict[s
 
 @_handler("search_records")
 async def _search_records(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    from robothor.crm.dal import search_records
+    from robothor.crm.dal import search_answer, search_records
     from robothor.engine.feature_flags import data_scoping_mode
     from robothor.identity.scope import (
         log_would_drop,
@@ -1258,7 +1258,9 @@ async def _search_records(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
                 table=table,
             )
 
-    return {"results": results, "count": len(results)}
+    return search_answer(
+        results, args.get("query", ""), args.get("objectName"), args.get("limit", 20)
+    )
 
 
 # ── Conversations ──

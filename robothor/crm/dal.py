@@ -21,6 +21,7 @@ import os
 import uuid
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 import psycopg2.errors
@@ -5480,6 +5481,15 @@ _SEARCHED_ALSO = {
 }
 
 
+#: What is compared with the query, for each kind, in words.
+_SEARCHED_IN = {
+    "people": "name, email, phone, job title or company name",
+    "companies": "name or website",
+    "notes": "title or text",
+    "tasks": "title or text",
+}
+
+
 def _searched_table(object_name: str) -> str:
     name = object_name.strip().lower().removeprefix("crm_")
     table = _SEARCHED.get(_SEARCHED_ALSO.get(name, name))
@@ -5517,11 +5527,13 @@ def search_records(
         at all, so every in-tenant caller may search them regardless of
         scope — there is nothing to restrict.
     """
-    results: list[dict[str, Any]] = []
+    from robothor.crm.records import ACTIVE_LINK, PEOPLE_SEARCH, PEOPLE_TABLES
+
+    found: list[list[dict[str, Any]]] = []
     pattern = f"%{query}%"
 
-    tables = {
-        "crm_people": ("concat_ws(' ', first_name, last_name)", "email"),
+    tables: dict[str, tuple[str, ...]] = {
+        "crm_people": (),  # as the Records screen searches them, below
         "crm_companies": ("name", "domain_name"),
         "crm_notes": ("title", "body"),
         "crm_tasks": ("title", "body"),
@@ -5538,6 +5550,17 @@ def search_records(
         for table, cols in tables.items():
             conditions = " OR ".join(f"{c} ILIKE %s" for c in cols)
             params: list[Any] = [pattern] * len(cols)
+            also = ""
+            if table == "crm_people":
+                conditions = (
+                    f"id IN (SELECT p.id FROM {PEOPLE_TABLES} "
+                    f"WHERE p.tenant_id = %s AND {PEOPLE_SEARCH.format(word='%s')})"
+                )
+                params = [tenant_id, *[pattern] * PEOPLE_SEARCH.count("{word}")]
+                also = (
+                    f", (SELECT coalesce(c.name, (SELECT min(ac.name) {ACTIVE_LINK})) "
+                    f"FROM {PEOPLE_TABLES} WHERE p.id = crm_people.id) AS company_name"
+                )
             scope_clause = ""
             if restricted:
                 if table == "crm_people":
@@ -5548,14 +5571,35 @@ def search_records(
                     params.append(scope.person_id)  # type: ignore[union-attr]
                 # crm_companies: unscoped by design — see docstring.
             cur.execute(
-                f"SELECT *, '{table}' as _table FROM {table} "
+                f"SELECT *, '{table}' as _table{also} FROM {table} "
                 f"WHERE deleted_at IS NULL AND tenant_id = %s AND ({conditions}){scope_clause} "
                 f"ORDER BY updated_at DESC LIMIT %s",
                 [tenant_id, *params, limit],
             )
-            results.extend(dict(r) for r in cur.fetchall())
+            found.append([dict(r) for r in cur.fetchall()])
 
-    return results[:limit]
+    # In turn, so the people at a company do not crowd the company itself out.
+    return [row for rows in zip_longest(*found) for row in rows if row is not None][:limit]
+
+
+def search_answer(
+    results: list[dict[str, Any]], query: str, object_name: str | None, limit: int
+) -> dict[str, Any]:
+    """What a tool says of a search. An empty or cut-off list says so: read as
+    "there are none", it is told to a person as a fact."""
+    out: dict[str, Any] = {"results": results, "count": len(results)}
+    if not results:
+        kinds = [
+            k for k, t in _SEARCHED.items() if not object_name or _searched_table(object_name) == t
+        ]
+        where = "; ".join(f"{kind} by {_SEARCHED_IN[kind]}" for kind in kinds)
+        out["note"] = (
+            f"Nothing holds the words {query!r}. This looked for {where}, among the records this "
+            "person may see, and nowhere else. Say the search found nothing, not that none exist."
+        )
+    elif len(results) >= limit:
+        out["note"] = f"The first {limit} only; there may be more."
+    return out
 
 
 def check_health() -> dict[str, Any]:
