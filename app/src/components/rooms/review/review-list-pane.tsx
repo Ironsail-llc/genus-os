@@ -11,6 +11,11 @@ import type { ReviewItem, ReviewSchema, ReviewView } from "@/lib/rooms/review";
 export interface ReviewListPaneProps {
   schema: ReviewSchema;
   items: ReviewItem[];
+  /** Every matching item, loaded or not. */
+  total?: number;
+  loadingMore?: boolean;
+  /** Loads the next items; absent when all are here. */
+  onMore?: () => void;
   views: ReviewView[];
   activeViewId: string | null;
   selectedItemId: string | null;
@@ -43,6 +48,9 @@ function formatCell(value: unknown): string {
 export function ReviewListPane({
   schema,
   items,
+  total = items.length,
+  loadingMore,
+  onMore,
   views,
   activeViewId,
   selectedItemId,
@@ -89,7 +97,7 @@ export function ReviewListPane({
                 : "text-muted-foreground hover:bg-accent hover:text-foreground"
             }`}
           >
-            All ({items.length})
+            All ({total})
           </button>
           {views.map((view) => (
             <button
@@ -182,7 +190,7 @@ export function ReviewListPane({
               className="size-3.5 cursor-pointer accent-primary"
             />
             <span>
-              {checkedCount > 0 ? `${checkedCount} of ${items.length} selected` : `Select all (${items.length})`}
+              {checkedCount > 0 ? `${checkedCount} of ${items.length} selected` : total > items.length ? `Select ${items.length} shown` : `Select all (${total})`}
             </span>
           </label>
         )}
@@ -247,6 +255,16 @@ export function ReviewListPane({
               </div>
             );
           })
+        )}
+        {onMore && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground">
+            <span>
+              Showing {items.length} of {total}
+            </span>
+            <Button size="xs" variant="outline" data-testid="review-more" disabled={loadingMore} onClick={onMore}>
+              Show more
+            </Button>
+          </div>
         )}
       </div>
     </div>

@@ -213,22 +213,34 @@ async function mutateJson<T>(endpoint: string, method: string, body?: unknown): 
   return data as T;
 }
 
+export interface ReviewItemsPage {
+  items: ReviewItem[];
+  /** Every matching item, on this page or not. */
+  total: number;
+  /** The same, by status. */
+  counts: Record<string, number>;
+}
+
+/** One page of a review list. An answer without totals is the whole list. */
 export async function fetchReviewItems(
   roomId: string,
-  opts: { filters?: ReviewFilter[]; sort?: ReviewSort[]; search?: string; limit?: number } = {},
+  opts: { filters?: ReviewFilter[]; sort?: ReviewSort[]; search?: string; offset?: number } = {},
   signal?: AbortSignal,
-): Promise<ReviewItem[]> {
+): Promise<ReviewItemsPage> {
   const params = new URLSearchParams();
   if (opts.filters?.length) params.set("filters", JSON.stringify(opts.filters));
   if (opts.sort?.length) params.set("sort", JSON.stringify(opts.sort));
   if (opts.search?.trim()) params.set("search", opts.search.trim());
-  if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.offset) params.set("offset", String(opts.offset));
   const qs = params.toString();
-  const data = await getJson<{ items?: ReviewItem[] }>(
+  const data = await getJson<Partial<ReviewItemsPage>>(
     roomEndpoint(roomId, `/review/items${qs ? `?${qs}` : ""}`),
     signal,
   );
-  return Array.isArray(data?.items) ? data.items : [];
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const counts: Record<string, number> = {};
+  for (const item of items) counts[item.status] = (counts[item.status] ?? 0) + 1;
+  return { items, total: data?.total ?? items.length, counts: data?.counts ?? counts };
 }
 
 export async function fetchReviewItem(

@@ -96,7 +96,7 @@ describe("ReviewWorkspace room.review_view SSE without session.user.id", () => {
     capturedRoomEventHandler = null;
     vi.clearAllMocks();
     fetchReviewViewsMock.mockResolvedValue([]);
-    fetchReviewItemsMock.mockResolvedValue([ITEM]);
+    fetchReviewItemsMock.mockResolvedValue({ items: [ITEM], total: 1, counts: { new: 1 } });
     fetchReviewItemMock.mockResolvedValue({ item: ITEM, decisions: [], linkedAction: null });
     clearSuggestedReviewViewMock.mockResolvedValue(undefined);
   });

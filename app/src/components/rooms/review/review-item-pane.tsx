@@ -393,7 +393,8 @@ export function ReviewItemPane({
     }
     const missing = missingRequiredFields(action);
     if (missing.length > 0) {
-      setError(`Confirm required fields first: ${missing.join(", ")}`);
+      const names = missing.map((key) => editableFields.find((f) => f.key === key)?.label ?? key);
+      setError(`Required: ${names.join(", ")}.`);
       return;
     }
     if (action.requires_reason && !reason.trim()) {

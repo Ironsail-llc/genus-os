@@ -13,6 +13,7 @@ import { ReviewItemPane } from "@/components/rooms/review/review-item-pane";
 import { ReviewListPane } from "@/components/rooms/review/review-list-pane";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useReviewItems } from "@/hooks/use-review-items";
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { RoomRequestError } from "@/lib/rooms/api";
@@ -22,7 +23,6 @@ import {
   createReviewView,
   decideReviewItem,
   fetchReviewItem,
-  fetchReviewItems,
   fetchReviewViews,
   fetchSuggestedReviewView,
   type DecidePayload,
@@ -85,6 +85,7 @@ export function ReviewWorkspace({
   const [aiLabel, setAiLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(initialItemId ?? null);
+  const [named, setNamed] = useState<string | null>(initialItemId ?? null);
   const lastSuggestedAtRef = useRef<string | null>(null);
   const [boardDetailOpen, setBoardDetailOpen] = useState(false);
   // Maps checked itemId -> the rev observed when the reviewer ticked it so
@@ -112,31 +113,13 @@ export function ReviewWorkspace({
   );
   const effectiveSort = useMemo(() => aiSort ?? activeView?.sort ?? [], [aiSort, activeView]);
 
-  const itemsKey = useMemo(
-    () => ["rooms", room.id, "review-items", effectiveFilters, effectiveSort, search] as const,
-    [room.id, effectiveFilters, effectiveSort, search],
-  );
-  const itemsQuery = useQuery(
-    {
-      queryKey: itemsKey,
-      queryFn: ({ signal }) =>
-        fetchReviewItems(
-          room.id,
-          { filters: effectiveFilters, sort: effectiveSort, search },
-          signal,
-        ),
-      staleTime: 10_000,
-    },
-    client,
-  );
-  const items = useMemo(() => itemsQuery.data ?? [], [itemsQuery.data]);
+  const list = useReviewItems(room.id, effectiveFilters, effectiveSort, search);
+  const { items } = list;
 
   // Derive active selection and visible checked items cleanly without effects.
-  const effectiveSelectedId = useMemo(() => {
-    if (items.length === 0) return null;
-    if (selectedItemId && items.some((i) => i.id === selectedItemId)) return selectedItemId;
-    return items[0].id;
-  }, [items, selectedItemId]);
+  const listed = Boolean(selectedItemId) && items.some((i) => i.id === selectedItemId);
+  // An item a link or the chat named may be on a page not loaded yet: it opens by itself.
+  const effectiveSelectedId = listed || (selectedItemId && selectedItemId === named) ? selectedItemId : (items[0]?.id ?? null);
 
   const checkedIds = useMemo(() => {
     const visible = new Set(items.map((i) => i.id));
@@ -164,6 +147,24 @@ export function ReviewWorkspace({
     client,
   );
 
+  // The named item is gone, or was never here: back to the list's first.
+  const missing = detailQuery.isError || (detailQuery.isSuccess && !detailQuery.data?.item);
+  if (missing && !listed && named && effectiveSelectedId === named) setNamed(null);
+
+  /** The person chose what to list: an item named before no longer holds the pane. */
+  const chooseView = (viewId: string | null) => {
+    setNamed(null);
+    setActiveViewId(viewId);
+    setAiFilters(null);
+    setAiSort(null);
+    setAiLabel(null);
+    void clearSuggestedReviewView(room.id).catch(() => {});
+  };
+  const chooseSearch = (text: string) => {
+    setNamed(null);
+    setSearch(text);
+  };
+
   useRoomEvents(room.id, (event) => {
     if (event.type === "room.review_item" || event.type === "room.review_decision") {
       void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
@@ -186,7 +187,10 @@ export function ReviewWorkspace({
           setAiFilters(Array.isArray(suggested.filters) ? suggested.filters : []);
           setAiSort(Array.isArray(suggested.sort) ? suggested.sort : []);
           setSearch(typeof suggested.search === "string" ? suggested.search : "");
-          if (suggested.selectItemId) setSelectedItemId(suggested.selectItemId);
+          if (suggested.selectItemId) {
+            setSelectedItemId(suggested.selectItemId);
+            setNamed(suggested.selectItemId);
+          }
           setAiLabel(suggested.label || "Custom chat view");
         })
         .catch(() => {
@@ -452,32 +456,20 @@ export function ReviewWorkspace({
             <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
-                onClick={() => {
-                  setActiveViewId(null);
-                  setAiFilters(null);
-                  setAiSort(null);
-                  setAiLabel(null);
-                  void clearSuggestedReviewView(room.id).catch(() => {});
-                }}
+                onClick={() => chooseView(null)}
                 className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
                   activeViewId === null
                     ? "bg-primary/15 font-medium text-primary"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground"
                 }`}
               >
-                All ({items.length})
+                All ({list.total})
               </button>
               {views.map((view) => (
                 <button
                   key={view.id}
                   type="button"
-                  onClick={() => {
-                    setActiveViewId(view.id);
-                    setAiFilters(null);
-                    setAiSort(null);
-                    setAiLabel(null);
-                    void clearSuggestedReviewView(room.id).catch(() => {});
-                  }}
+                  onClick={() => chooseView(view.id)}
                   className={`rounded-md px-2 py-0.5 text-xs transition-colors ${
                     activeViewId === view.id
                       ? "bg-primary/15 font-medium text-primary"
@@ -495,7 +487,7 @@ export function ReviewWorkspace({
               />
               <Input
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => chooseSearch(e.target.value)}
                 placeholder="Filter items…"
                 className="h-7 pl-7 text-xs"
                 data-testid="review-board-search"
@@ -538,6 +530,9 @@ export function ReviewWorkspace({
             <ReviewListPane
               schema={schema}
               items={items}
+              total={list.total}
+              loadingMore={list.loadingMore}
+              onMore={list.hasMore ? () => void list.more() : undefined}
               views={views}
               activeViewId={activeViewId}
               selectedItemId={effectiveSelectedId}
@@ -553,14 +548,8 @@ export function ReviewWorkspace({
                 setSearch("");
                 void clearSuggestedReviewView(room.id).catch(() => {});
               }}
-              onSearchChange={setSearch}
-              onSelectView={(vid) => {
-                setActiveViewId(vid);
-                setAiFilters(null);
-                setAiSort(null);
-                setAiLabel(null);
-                void clearSuggestedReviewView(room.id).catch(() => {});
-              }}
+              onSearchChange={chooseSearch}
+              onSelectView={chooseView}
               onSelectItem={(id) => {
                 setSelectedItemId(id);
                 setCompareMode(false);
@@ -610,6 +599,9 @@ export function ReviewWorkspace({
                 <ReviewBoardPane
                   schema={schema}
                   items={items}
+                  counts={list.counts}
+                  loadingMore={list.loadingMore}
+                  onMore={list.hasMore ? (status) => void list.more(status) : undefined}
                   selectedItemId={boardDetailOpen ? effectiveSelectedId : null}
                   checkedIds={checkedIds}
                   onSelectItem={handleOpenItemFromBoard}

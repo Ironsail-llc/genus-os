@@ -1,11 +1,17 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import type { ReviewItem, ReviewSchema } from "@/lib/rooms/review";
 
 export interface ReviewBoardPaneProps {
   schema: ReviewSchema;
   items: ReviewItem[];
+  /** How many match in each status, loaded or not. */
+  counts?: Record<string, number>;
+  loadingMore?: boolean;
+  /** Loads more of one status; absent when every item is here. */
+  onMore?: (status: string) => void;
   selectedItemId: string | null;
   checkedIds: ReadonlySet<string>;
   onSelectItem: (itemId: string) => void;
@@ -26,6 +32,9 @@ function formatCell(value: unknown): string {
 export function ReviewBoardPane({
   schema,
   items,
+  counts = {},
+  loadingMore,
+  onMore,
   selectedItemId,
   checkedIds,
   onSelectItem,
@@ -45,11 +54,12 @@ export function ReviewBoardPane({
       otherItems.push(item);
     }
   }
+  const others = Object.entries(counts).reduce((n, [id, count]) => (knownIds.has(id) ? n : n + count), 0);
   const columns =
-    otherItems.length > 0
+    otherItems.length > 0 || others > 0
       ? [...schema.statuses, { id: "__other__", label: "Other", needs_decision: true }]
       : schema.statuses;
-  if (otherItems.length > 0) {
+  if (otherItems.length > 0 || others > 0) {
     grouped.set("__other__", otherItems);
   }
 
@@ -60,6 +70,7 @@ export function ReviewBoardPane({
     >
       {columns.map((status) => {
         const colItems = grouped.get(status.id) ?? [];
+        const count = Math.max(status.id === "__other__" ? others : (counts[status.id] ?? 0), colItems.length);
         return (
           <section
             key={status.id}
@@ -74,12 +85,12 @@ export function ReviewBoardPane({
                 className="font-mono text-[10px]"
                 data-testid={`review-board-count-${status.id}`}
               >
-                {colItems.length}
+                {count}
               </Badge>
             </header>
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
-              {colItems.length === 0 ? (
+              {count === 0 ? (
                 <div className="rounded-md border border-dashed border-border/70 px-2 py-4 text-center text-[11px] text-muted-foreground">
                   No items
                 </div>
@@ -141,6 +152,11 @@ export function ReviewBoardPane({
                     </div>
                   );
                 })
+              )}
+              {onMore && count > colItems.length && (
+                <Button size="xs" variant="outline" disabled={loadingMore} onClick={() => onMore(status.id)}>
+                  Show more
+                </Button>
               )}
             </div>
           </section>
