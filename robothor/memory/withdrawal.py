@@ -291,11 +291,17 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
 
     a, a_owner = _claim_parts(original)
     b, b_owner = _claim_parts(candidate)
-    # Reporting can omit the owner. When both mention them, moving the
-    # owner across another participant can reverse the relationship.
-    if a_owner and b_owner and a_owner != b_owner:
-        return False
     if min(len(a), len(b)) < 2:
+        return False
+    # Keep the owner with the same participant. An echo can exchange
+    # the two complete sides of "my contact is X", never individual names.
+    if a_owner and b_owner and a_owner != b_owner:
+        for text, other_parts in ((original, (b, b_owner)), (candidate, (a, a_owner))):
+            label, _, value = text.strip(" .!?").casefold().partition(" is ")
+            if (value.isalpha() or value == "the user") and _claim_parts(
+                f"{value} is {label}"
+            ) == other_parts:
+                return True
         return False
     if a == b:
         return True
