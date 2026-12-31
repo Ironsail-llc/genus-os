@@ -285,6 +285,8 @@ async def test_update_fact_keeps_a_private_facts_scope_in_its_hash(monkeypatch: 
     ):
         out = await facts.update_fact(1, fact_text="new text", tenant_id="t")
     assert out == {"ok": True, "fact_id": 1}  # no drift: the scope was in the recompute
+    # Updating a private source cannot change a shared preference.
+    assert not any("agent_memory_blocks" in c.args[0] for c in cur.execute.call_args_list)
     update = next(c for c in cur.execute.call_args_list if "UPDATE memory_facts" in c.args[0])
     assert compute_fact_hash(
         "new text", tenant_id="t", category="preference", person_id=ALICE,

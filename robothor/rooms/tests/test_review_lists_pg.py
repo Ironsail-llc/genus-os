@@ -1,6 +1,6 @@
 """Real PostgreSQL & RLS integration tests for generic Review List workspaces.
 
-Verifies migration 208_review_lists.sql on live PostgreSQL:
+Verifies migration 209_review_lists.sql on live PostgreSQL:
 - Forced row-level security (``tenant_isolation``) on ``room_review_items``,
   ``room_review_decisions``, and ``room_review_views`` under ``robothor_app``.
 - Cross-tenant isolation: another tenant's review items, decisions, and views

@@ -910,16 +910,16 @@ def test_room_review_set_view_tool_validates_columns_and_emits_user_event(
     assert "error" in bad
 
 
-# ─── migration 208 contract check ────────────────────────────────────────
+# ─── migration 209 contract check ────────────────────────────────────────
 
 
-def test_migration_208_review_lists_sql_contract() -> None:
+def test_migration_209_review_lists_sql_contract() -> None:
     root = Path(__file__).resolve().parents[3]
-    mig = root / "crm" / "migrations" / "208_review_lists.sql"
+    mig = root / "crm" / "migrations" / "209_review_lists.sql"
     manifest = (root / "robothor" / "migrations" / "manifest.txt").read_text()
 
-    assert mig.exists(), "crm/migrations/208_review_lists.sql must exist"
-    assert "crm/208_review_lists.sql" in manifest.splitlines()
+    assert mig.exists(), "crm/migrations/209_review_lists.sql must exist"
+    assert "crm/209_review_lists.sql" in manifest.splitlines()
     sql = mig.read_text()
     assert "'review'" in sql
     for table in ("room_review_items", "room_review_decisions", "room_review_views"):

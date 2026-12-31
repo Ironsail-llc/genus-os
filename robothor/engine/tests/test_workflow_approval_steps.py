@@ -341,6 +341,57 @@ class TestTimeout:
 
 class TestDriver:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("older", ["completed", "unloaded", "previous_gate"])
+    async def test_old_decisions_cannot_fill_the_page_before_a_ready_run(self, no_alerts, older):
+        from robothor.db.connection import get_connection
+        from robothor.engine import approvals
+
+        data = _wf()
+        earlier = _wf() if older == "unloaded" else data
+        if older == "previous_gate":
+            earlier["steps"].insert(2, {"id": "next", "type": "approval", "prompt": "Proceed?"})
+        old = await _run(_engine(earlier), earlier["id"])
+        runs = [old.id]
+        try:
+            decide_approval(
+                old.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            if older != "unloaded":
+                prior = await _engine(earlier).resume_run(old.id)
+                assert prior is not None
+                if older == "previous_gate":
+                    assert prior.status == RunStatus.AWAITING_APPROVAL
+                    assert prior.context["_resume_step"] == "next"
+                else:
+                    assert prior.status == RunStatus.COMPLETED
+
+            ready = _wf()
+            if older == "completed":
+                ready = data
+            run = await _run(_engine(ready), ready["id"])
+            runs.append(run.id)
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            engine = _engine(ready)
+            if older == "previous_gate":
+                engine._workflows[earlier["id"]] = parse_workflow(earlier)
+            # One older decision fills this whole page on its own.
+            with patch.object(approvals, "_DRIVER_BATCH", 1):
+                counts = await engine.drive_approvals()
+
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT status FROM workflow_runs WHERE id = %s", (run.id,))
+                assert cur.fetchone()[0] == "completed"
+                cur.execute("SELECT status FROM workflow_runs WHERE id = %s", (old.id,))
+                expected = "completed" if older == "completed" else "awaiting_approval"
+                assert cur.fetchone()[0] == expected
+            assert counts["resumed"] == 1
+        finally:
+            for run_id in runs:
+                _cleanup(run_id)
+
+    @pytest.mark.asyncio
     async def test_the_sweep_resumes_a_decided_run(self, no_alerts):
         """Nobody calls resume_run by hand in production. If the driver does
         not find the decision, the feature is decoration."""

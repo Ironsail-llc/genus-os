@@ -29,12 +29,13 @@ def _cmd_workflow_pending() -> int:
     """Show what is waiting on the operator, and for how much longer."""
     from datetime import UTC, datetime
 
-    from robothor.engine.approvals import list_pending_approvals
+    from robothor.engine.approvals import list_held_approvals, list_pending_approvals
     from robothor.engine.config import EngineConfig
 
     config = EngineConfig.from_env()
     pending = list_pending_approvals(tenant_id=config.tenant_id)
-    if not pending:
+    held = list_held_approvals(tenant_id=config.tenant_id)
+    if not pending and not held:
         print("Nothing awaiting approval.")
         return 0
 
@@ -47,7 +48,13 @@ def _cmd_workflow_pending() -> int:
         print(f"  robothor engine workflow approve {req.run_id} --step {req.step_id}")
         print()
 
-    print(f"{len(pending)} awaiting approval")
+    if pending:
+        print(f"{len(pending)} awaiting approval")
+    if held:
+        print("Held decisions requiring reconciliation:")
+        for req in held:
+            print(f"  approval {req.id}   run {req.run_id}   step {req.step_id}")
+        print("Inspect stored steps and actual effects before any intervention.")
     return 0
 
 
@@ -105,7 +112,7 @@ def _cmd_workflow_decide(args: argparse.Namespace, verb: str) -> int:
         print(f"Already settled ({state}) — nothing changed.")
         return 1
 
-    print(f"{verb.capitalize()}d {run_id} / {step_id}. Resuming...")
+    print(f"{verb.capitalize()}d {run_id} / {step_id}. Checking continuation...")
 
     from robothor.engine.runner import AgentRunner
 
@@ -113,8 +120,34 @@ def _cmd_workflow_decide(args: argparse.Namespace, verb: str) -> int:
     engine.load_workflows(config.workflow_dir)
     run = asyncio.run(engine.resume_run(run_id))
     if run is None:
-        print("Run was not resumable here — the engine daemon will pick it up.")
-        return 0
+        from robothor.engine.approvals import get_approval, get_held_approval, status_after_decision
+
+        held = get_held_approval(run_id, step_id, tenant_id=config.tenant_id)
+        if held is not None:
+            print(
+                f"Approval {held.id} is held for reconciliation. "
+                "Inspect stored steps and actual effects before intervening."
+            )
+        else:
+            observed = status_after_decision(run_id, step_id, tenant_id=config.tenant_id)
+            if observed is not None:
+                print(f"Status: {observed}")
+                return 0
+            receipt = get_approval(run_id, step_id, tenant_id=config.tenant_id)
+            if (
+                receipt is not None
+                and not receipt.is_pending
+                and engine.get_workflow(receipt.workflow_id) is None
+            ):
+                print(
+                    "Decision recorded. Workflow not loaded here. "
+                    "Check continuation on a worker with this definition."
+                )
+                return 0
+            print(
+                "Continuation unconfirmed. Inspect the run status and effects before intervening."
+            )
+        return 1
 
     print(f"Status: {run.status.value}")
     if run.error_message:
