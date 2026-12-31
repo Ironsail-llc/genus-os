@@ -1,3 +1,15 @@
+## [1.164.1](https://github.com/Ironsail-llc/genus-os/compare/v1.164.0...v1.164.1) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** an interrupted scheduled sweep no longer holds the next one (GEN-1573) ([#1132](https://github.com/Ironsail-llc/genus-os/issues/1132)) ([8829bfa](https://github.com/Ironsail-llc/genus-os/commit/8829bfa4512d316946c9518d32e2fe3e7e678189)), closes [#1124](https://github.com/Ironsail-llc/genus-os/issues/1124)
+* **memory:** always label paired conflict sources and guide empty recall (GEN-1532) ([#1130](https://github.com/Ironsail-llc/genus-os/issues/1130)) ([eef8674](https://github.com/Ironsail-llc/genus-os/commit/eef867426eb7e1c5c6bbf454b786bcb29f3bcff8))
+* **memory:** harden extraction prompt hygiene and strict openai_compat schemas (GEN-1500) ([#1131](https://github.com/Ironsail-llc/genus-os/issues/1131)) ([041b278](https://github.com/Ironsail-llc/genus-os/commit/041b27873240f7fe8e3adef55d9b7c64f63a809b))
+
+### Tests
+
+* **engine:** verify recovery with and without planning (GEN-1250) ([45e1791](https://github.com/Ironsail-llc/genus-os/commit/45e179119560d009444c9c7b1832aa7d8a80e9f0))
+
 ## [1.164.0](https://github.com/Ironsail-llc/genus-os/compare/v1.163.8...v1.164.0) (2026-12-31)
 
 ### Features
