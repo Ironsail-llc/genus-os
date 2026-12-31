@@ -53,6 +53,12 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # The rollup reads each tenant it is GIVEN in that tenant's scope; its
     # engine caller (handlers/org.py) passes cross_tenant.reachable_tenants.
     "robothor/tenancy/rollup.py::tenant_rollup": 1,
+    # Records at a parent: each organization it is GIVEN is read in that
+    # organization's scope, reads only. No engine code calls it; its one caller
+    # (crm/bridge/routers/people.py) passes resolve_accessible_tenants of the
+    # signed-in owner's or admin's ACTING tenant, and one tenant for a service token.
+    "robothor/tenancy/records.py::_each": 1,
+    "robothor/tenancy/records.py::_page": 1,
     # ── Benchmark sandbox: bound to the sandbox tenant, never a real child ──
     "robothor/engine/tools/handlers/benchmark.py::_execute_task_run": 1,
     "robothor/engine/benchmark_sandbox.py::_check_rows_match": 1,
