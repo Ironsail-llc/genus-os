@@ -237,3 +237,79 @@ async def test_ordinary_fact_edit_invalidates_completed_agent_evidence(db_conn, 
             await facts.update_fact(fact["id"], fact_text="Use the maple shelf.", tenant_id=tenant)
         )["ok"]
         assert not saved_memory_current(run, workflow)
+
+
+@pytest.mark.integration
+def test_saved_search_stops_on_a_new_visible_dispute(db_conn, db_cursor):
+    """A new conflict can change the meaning without changing the original text."""
+    from robothor.engine.models import WorkflowRun
+    from robothor.engine.workflow import parse_workflow
+    from robothor.engine.workflow_resume import observed_agent_memory, saved_memory_current
+    from robothor.memory import conflicts
+
+    tenant = "work-" + uuid4().hex
+    db_cursor.execute(
+        "INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Example')", (tenant,)
+    )
+
+    def store(text):
+        db_cursor.execute(
+            "INSERT INTO memory_facts (tenant_id, fact_text, category, source_type) "
+            "VALUES (%s, %s, 'routing', 'manual') "
+            "RETURNING id, fact_text, category, confidence, origin, metadata",
+            (tenant, text),
+        )
+        return dict(db_cursor.fetchone())
+
+    original = store("Use the cedar shelf.")
+    output = _format_results([original], "default")
+    data = _three_tools()
+    data["steps"][0].update(tool_name="search_memory", tool_args={"query": "shelf"})
+    direct = parse_workflow(data)
+    direct_run = WorkflowRun(
+        tenant_id=tenant, context={"steps": {"s1": {"status": "completed", "tool_output": output}}}
+    )
+    step = SimpleNamespace(
+        step_type="tool_call",
+        tool_name="search_memory",
+        tool_input={"query": "shelf"},
+        tool_output=output,
+    )
+    receipt = observed_agent_memory(SimpleNamespace(steps=[step]))
+    assert receipt
+    data["steps"][0] = {"id": "s1", "type": "agent", "agent_id": "example", "message": "Read."}
+    agent = parse_workflow(data)
+    agent_run = WorkflowRun(
+        tenant_id=tenant,
+        context={
+            "_resume": {"agent_memory": {"s1": receipt}},
+            "steps": {"s1": {"status": "completed", "output_text": "Read."}},
+        },
+    )
+
+    def current():
+        return saved_memory_current(direct_run, direct), saved_memory_current(agent_run, agent)
+
+    with (
+        patch("robothor.engine.workflow_guidance.saved_guidance_current", return_value=True),
+        patch("robothor.db.connection.get_connection", return_value=nullcontext(db_conn)),
+        patch.object(conflicts, "get_connection", return_value=nullcontext(db_conn)),
+    ):
+        assert current() == (True, True)
+        peer = store("Use the oak shelf.")["id"]
+        conflicts._mark_conflicts(peer, [original["id"]], tenant_id=tenant)
+        db_cursor.execute(
+            "UPDATE memory_facts SET scope_kind='agent', scope_id='agent:other' WHERE id=%s",
+            (peer,),
+        )
+        assert current() == (True, True)
+        db_cursor.execute(
+            "UPDATE memory_facts SET scope_kind='shared', scope_id=NULL WHERE id=%s", (peer,)
+        )
+        assert current() == (False, False)
+        db_cursor.execute(
+            """UPDATE memory_facts SET metadata=metadata || '{"forgotten":true}'::jsonb
+               WHERE id=%s""",
+            (peer,),
+        )
+        assert current() == (True, True)
