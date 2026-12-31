@@ -1305,6 +1305,12 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
             "Use the left shelf. Keep the paper dry. I work in Boston.",
         ),
         (
+            "The user stored the stamp roll in the west drawer on March 2, 2026.",
+            "The assistant recommended the user to store the stamp roll in the west drawer.",
+            "The assistant recommended Morgan to store the stamp roll in the west drawer.",
+            "I stored the stamp roll in the west drawer on March 2, 2026. Keep the paper dry.",
+        ),
+        (
             "The user said the return flight is on Friday at noon.",
             "The assistant said the return flight is on Friday.",
             "The user's daughter has a return flight on Friday.",

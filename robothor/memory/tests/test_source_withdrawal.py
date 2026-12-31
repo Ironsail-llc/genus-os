@@ -488,6 +488,28 @@ def test_placement_reply_can_omit_a_date_but_not_location_details(ending, repeat
     assert _repeats_claim(reply, claim, None) is repeated
 
 
+@pytest.mark.parametrize(
+    ("restatement", "matches"),
+    [
+        ("store the stamp roll in the west drawer", True),
+        ("store the stamp roll on the west drawer", False),
+        ("store the stamp roll in the east drawer", False),
+        ("store the stamp rack in the west drawer", False),
+        ("store the stamp roll in the west drawer on March 3, 2026", False),
+        ("store the stamp roll in the west drawer next month", False),
+        ("move the stamp roll from the west drawer", False),
+    ],
+)
+def test_storage_echo_requires_the_whole_placement(restatement, matches):
+    from robothor.memory.withdrawal import _repeats_claim
+
+    original = "The user stored the stamp roll in the west drawer on March 2, 2026."
+    reply = f"The assistant recommended the user to {restatement}."
+    assert _repeats_claim(original, reply, "user:sample") is matches
+    assert _repeats_claim(reply, original, "user:sample") is matches
+    assert not _repeats_claim(original, reply.replace("the user", "Morgan"), None)
+
+
 def test_already_withdrawn_citation_still_links_its_echo_without_rewriting_history():
     metadata = {
         "extraction": "conversation",
