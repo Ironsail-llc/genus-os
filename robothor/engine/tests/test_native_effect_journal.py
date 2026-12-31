@@ -51,8 +51,9 @@ def response(model, name):
     )
 
 
+@pytest.mark.parametrize("difficulty_class", ["simple", ""], ids=["no-plan", "automatic"])
 async def test_new_native_run_recovers_original_effect_without_another_write(
-    engine_config, sample_agent_config, monkeypatch
+    engine_config, sample_agent_config, monkeypatch, difficulty_class
 ):
     dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN", "")
     if "host=/tmp/runtime-migrated-" not in dsn:
@@ -63,6 +64,7 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
     config = replace(
         sample_agent_config,
         id="main",
+        difficulty_class=difficulty_class,
         task_protocol=False,
         max_iterations=1,
         model_fallbacks=[],
