@@ -1526,6 +1526,14 @@ class WorkflowEngine:
 
             if approval is not None:
                 run.context["_resume_step"] = step.id
+                if _scheduled_for_resume(run):
+                    # Only the host can supply the scheduled service's role.
+                    # A caller's event is not an approval receipt.
+                    run.context.pop("_resume", None)
+                    if run.user_id == f"service:workflow:{run.workflow_id}":
+                        run.context["_resume"] = {"service_role": run.user_role}
+                    else:
+                        run.context["_resume"] = {"resumable": False}
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
                 await self._commit_approval_wait(run, result, approval)
@@ -2002,21 +2010,45 @@ class WorkflowEngine:
             result.output_text = result.error_message
             return
 
+        from robothor.engine.runtime import ExecutionContext
+        from robothor.engine.runtime.current import active_context
+        from robothor.engine.runtime.effect_dispatch import scheduled_workflow_call
         from robothor.engine.tool_call_log import run_id_scope
 
-        with run_id_scope(run.id):  # names the run on the tool_call line only
-            tool_result = await self.runner.registry.execute(
-                step.tool_name,
-                rendered_args,
-                agent_id=f"workflow:{run.workflow_id}",
-                tenant_id=run.tenant_id,
-                workspace=str(self.config.workspace),
-                user_id=run.user_id,
-                user_role=run.user_role,
-                timeout=step.tool_timeout_seconds,
-                trigger_type=str(TriggerType.WORKFLOW),
-                person_driven=False,
+        # The handler still receives no AgentRun id. Effect admission alone
+        # can use this trusted workflow request after validating the scope.
+        scheduled = _scheduled_for_resume(run)
+        token = (
+            active_context.set(ExecutionContext(run.tenant_id, run.user_id, run.id))
+            if scheduled
+            else None
+        )
+        workflow_token = (
+            scheduled_workflow_call.set(
+                (run.tenant_id, run.user_id, run.id, f"workflow:{run.workflow_id}")
             )
+            if scheduled
+            else None
+        )
+        try:
+            with run_id_scope(run.id):
+                tool_result = await self.runner.registry.execute(
+                    step.tool_name,
+                    rendered_args,
+                    agent_id=f"workflow:{run.workflow_id}",
+                    tenant_id=run.tenant_id,
+                    workspace=str(self.config.workspace),
+                    user_id=run.user_id,
+                    user_role=run.user_role,
+                    timeout=step.tool_timeout_seconds,
+                    trigger_type=str(TriggerType.WORKFLOW),
+                    person_driven=False,
+                )
+        finally:
+            if workflow_token is not None:
+                scheduled_workflow_call.reset(workflow_token)
+            if token is not None:
+                active_context.reset(token)
 
         # ── [GUARDRAILS] Post-execution check (secrets in output, etc.) ──
         post = guardrails.check_post_execution(step.tool_name, tool_result)
@@ -2170,6 +2202,15 @@ class WorkflowEngine:
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
                 wf = replace(parse_workflow(data), source=started_with)
+            if (
+                _scheduled_for_resume(run)
+                and not run.user_role
+                and not _legacy_local_resume(run, wf, resume_step_id)
+            ):
+                raise ValueError(
+                    "Scheduled service role could not be verified. Check completed actions "
+                    "before starting a replacement."
+                )
             run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
@@ -2274,6 +2315,12 @@ class WorkflowEngine:
             started_at=row[7],
             context=context,
         )
+        if _scheduled_for_resume(run):
+            # The approval gate pauses this scheduled request, not its
+            # service's identity. Keep the effect fence shared with the
+            # original run and later intervals of this workflow.
+            run.user_id = f"service:workflow:{run.workflow_id}"
+            run.user_role = _saved_service_role(run)
         # Keep the attempt ledger for inspection, including the waiting
         # row used for reconciliation. Count its logical outcomes just once.
         if all(value is not None for value in row[8:11]):
@@ -2795,6 +2842,35 @@ class WorkflowEngine:
                             uncertain_wait.started_at,
                         ),
                     )
+                if (
+                    written
+                    and run.status
+                    in (
+                        RunStatus.COMPLETED,
+                        RunStatus.FAILED,
+                        RunStatus.TIMEOUT,
+                        RunStatus.CANCELLED,
+                    )
+                    and _scheduled_for_resume(run)
+                ):
+                    # Commit terminal status and unfinished direct-tool intent
+                    # together. A late result cannot turn uncertainty into
+                    # success after its workflow has stopped.
+                    cur.execute(
+                        "UPDATE agent_runtime_effects SET "
+                        "state=CASE WHEN state='prepared' THEN 'not_applied' ELSE 'uncertain' END, "
+                        "version=version+1, updated_at=now() "
+                        "WHERE tenant_id=%s AND principal_id=%s AND request_id=%s "
+                        "AND run_id=%s AND agent_id=%s "
+                        "AND state IN ('prepared','dispatching')",
+                        (
+                            run.tenant_id,
+                            run.user_id,
+                            run.id,
+                            run.id,
+                            f"workflow:{run.workflow_id}",
+                        ),
+                    )
                 conn.commit()
             if written and uncertain_wait is not None:
                 assert saved_context is not None
@@ -3122,3 +3198,44 @@ def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
                 **scope_fields(run.tenant_id),
             ),
         )
+
+
+def _scheduled_for_resume(run: WorkflowRun) -> bool:
+    """Only local hook and cron runs. A fleet schedule handles its own admission."""
+    return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
+        "fleet:"
+    )
+
+
+def _saved_service_role(run: WorkflowRun) -> str:
+    """Current permissions still apply when the tool runs."""
+    from robothor.auth.tokens import HUMAN_ROLES
+
+    marker = run.context.get("_resume")
+    if not isinstance(marker, dict) or marker.get("resumable") is False:
+        return ""
+    role = marker.get("service_role")
+    if (
+        not isinstance(role, str)
+        or not role.strip()
+        or role.strip().lower() in HUMAN_ROLES | {"guest"}
+    ):
+        return ""
+    return role
+
+
+def _legacy_local_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
+    """An unmarked old wait may finish only sequential local work, without a role."""
+    if "_resume" in run.context:
+        return False
+    for index, step in enumerate(wf.steps):
+        if step.id != step_id:
+            continue
+        if step.type != WorkflowStepType.APPROVAL or step.on_reject or step.next:
+            return False
+        return all(
+            remaining.type in (WorkflowStepType.TRANSFORM, WorkflowStepType.NOOP)
+            and not remaining.next
+            for remaining in wf.steps[index + 1 :]
+        )
+    return False

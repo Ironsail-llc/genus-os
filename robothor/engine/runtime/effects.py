@@ -332,7 +332,7 @@ def begin(
         # effect_tools.READBACK_NEEDS) keeps the window like any unverifiable one.
         unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
         cur.execute(
-            f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at
+            f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at,state,request_id
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
                  OR state='uncertain' AND (((request_id=%s OR goal_id=%s OR budget_id=%s)
