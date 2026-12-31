@@ -141,6 +141,25 @@ class TestChatSend:
 
 class TestChatHistory:
     @pytest.mark.asyncio
+    async def test_json_export_hides_stored_sender_fields_after_reload(self, client):
+        from robothor.engine.chat import ChatSession
+
+        key = "hist:main:export"
+        message = {
+            "role": "user",
+            "content": "Review my list",
+            "sender_user_id": "example-author",
+            "sender_is_service": True,
+        }
+        session = ChatSession()
+        session.history.append(message.copy())
+        _sessions[key] = session
+        res = await client.get("/chat/export", params={"format": "json", "session_key": key})
+        assert res.status_code == 200
+        assert res.json()["history"] == [{"role": "user", "content": "Review my list"}]
+        assert session.history[0] == message
+
+    @pytest.mark.asyncio
     async def test_empty_history(self, client):
         """Empty session returns empty messages."""
         res = await client.get("/chat/history?session_key=new-session")
@@ -821,6 +840,62 @@ class TestIdentityThreading:
                     "sender_is_service": True,
                 }
                 await asyncio.sleep(0)
+        finally:
+            active_context.reset(marker)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "author_service,approver_kind",
+        [("example-writer", "service"), ("example-writer", "user"), (None, "service")],
+    )
+    async def test_interrupted_plan_preserves_the_writer(self, author_service, approver_kind):
+        from types import SimpleNamespace
+
+        from robothor.auth.deps import AuthContext
+        from robothor.engine.chat import ChatSession
+        from robothor.engine.chat_delivery import deliver_plan_interruption
+        from robothor.engine.models import PlanState
+        from robothor.engine.runtime.current import active_context
+        from robothor.memory.conversation_ingest import _Authors
+
+        reviewer = AuthContext(
+            user_id="example-reviewer",
+            tenant_id="test-tenant",
+            role="service" if approver_kind == "service" else "member",
+            typ=approver_kind,
+        )
+        key = "agent:main:user:example-member"
+        plan = PlanState(
+            "example-plan", "Read the list", "Review my list", request_service_id=author_service
+        )
+        request = SimpleNamespace(
+            tenant_id=reviewer.tenant_id, principal_id=reviewer.user_id, request_id="example"
+        )
+        saved = {"text": "Work stopped", "run_id": "example"}
+        marker = active_context.set(request)
+        try:
+            with (
+                patch("robothor.engine.chat_delivery._saved_request", return_value=saved),
+                patch("robothor.engine.chat_plan_claim.finish_plan", new_callable=AsyncMock),
+                patch(
+                    "robothor.engine.chat_store.save_exchange_async", new_callable=AsyncMock
+                ) as save,
+            ):
+                await deliver_plan_interruption(
+                    asyncio.Queue(), ChatSession(), reviewer, key, plan, asyncio.CancelledError()
+                )
+                await asyncio.sleep(0)
+                save.assert_awaited_once()
+                assert save.call_args.args[1] == plan.original_message
+                extra = save.call_args.kwargs["user_extras"]
+                expected = (
+                    {"sender_user_id": author_service, "sender_is_service": True}
+                    if author_service
+                    else None
+                )
+                assert extra == expected
+                authors = _Authors(reviewer.tenant_id, "person:example", key, "agent:main:primary")
+                assert authors.is_owner(extra or {}) is (author_service is None)
         finally:
             active_context.reset(marker)
 
