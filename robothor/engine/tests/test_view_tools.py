@@ -238,6 +238,15 @@ def test_a_view_is_drawn_from_the_words_a_model_uses(ours):
 
 
 @pytest.mark.integration
+def test_a_change_without_a_rev_is_not_told_the_view_changed(ours):
+    ctx = _ctx(ours)
+    shown = _call("view_show", {"title": "Open", "blocks": BLOCKS}, ctx)
+    refused = _call("view_update", {"view_id": shown["view_id"], "title": "New"}, ctx)
+    assert "expected_rev" in refused["error"] and "changed" not in refused["error"]
+    assert refused["current_rev"] == 1
+
+
+@pytest.mark.integration
 def test_a_filter_kept_from_before_is_said(ours):
     ctx = _ctx(ours)
     todo = {"field": "status", "op": "eq", "value": "TODO"}
