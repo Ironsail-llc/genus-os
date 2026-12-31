@@ -101,15 +101,17 @@ async def _decide(args: dict[str, Any], ctx: ToolContext, decision_name: str) ->
             "message": "Already decided — nothing changed.",
         }
 
-    # The run resumes on the next watchdog tick (≤1 min). Not resuming inline
-    # keeps a long workflow from running inside a tool call and blowing the
-    # agent's own budget.
+    # This call records only the decision. A held gate or unavailable driver
+    # can leave continuation unconfirmed.
     return {
         "settled": True,
         "run_id": run_id,
         "step_id": step_id,
         "decision": decision.value,
-        "message": f"{decision.value.capitalize()} — the workflow resumes within a minute.",
+        "message": (
+            f"{decision.value.capitalize()} decision recorded. "
+            "Inspect the run and its actual effects before intervening."
+        ),
     }
 
 

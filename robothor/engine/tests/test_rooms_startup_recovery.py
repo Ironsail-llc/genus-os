@@ -47,11 +47,13 @@ async def test_engine_start_sweeps_the_tenants_orphaned_editions():
 
     with (
         patch.object(daemon, "resume_interrupted_runs", AsyncMock(return_value=0)),
+        patch("robothor.engine.approvals.recover_undispatched", return_value=0) as gates,
         patch.object(daemon, "_cleanup_stale_runs", return_value=0),
         patch("robothor.engine.repair_recovery.recover", AsyncMock()),
         patch("robothor.rooms.recovery.reap_stale_editions", reap),
     ):
         await daemon._recover_interrupted_work(MagicMock(), config)
+    gates.assert_called_once_with(tenant_id=config.tenant_id)
 
     reap.assert_called_once()
     args, kwargs = reap.call_args
@@ -67,10 +69,12 @@ async def test_a_failed_sweep_does_not_stop_the_engine():
 
     with (
         patch.object(daemon, "resume_interrupted_runs", AsyncMock(return_value=0)),
+        patch("robothor.engine.approvals.recover_undispatched", return_value=0) as gates,
         patch.object(daemon, "_cleanup_stale_runs", return_value=0),
         patch("robothor.engine.repair_recovery.recover", recover),
         patch("robothor.rooms.recovery.reap_stale_editions", side_effect=RuntimeError("db")),
     ):
         await daemon._recover_interrupted_work(MagicMock(), config)
+    gates.assert_called_once_with(tenant_id=config.tenant_id)
 
     recover.assert_awaited_once()
