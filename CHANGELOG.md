@@ -1,3 +1,9 @@
+## [1.164.0](https://github.com/Ironsail-llc/genus-os/compare/v1.163.8...v1.164.0) (2026-12-31)
+
+### Features
+
+* **app:** one app in five places, with chat beside the canvas (GEN-1564) ([#1114](https://github.com/Ironsail-llc/genus-os/issues/1114)) ([db18af0](https://github.com/Ironsail-llc/genus-os/commit/db18af0a31921af710f917d9c4b49302ac95dc56)), closes [#1120](https://github.com/Ironsail-llc/genus-os/issues/1120) [#1120](https://github.com/Ironsail-llc/genus-os/issues/1120) [#1121](https://github.com/Ironsail-llc/genus-os/issues/1121)
+
 ## [1.163.8](https://github.com/Ironsail-llc/genus-os/compare/v1.163.7...v1.163.8) (2026-12-31)
 
 ### Bug Fixes

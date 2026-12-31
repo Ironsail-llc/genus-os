@@ -1,6 +1,6 @@
 {
   "name": "app",
-  "version": "1.163.8",
+  "version": "1.164.0",
   "private": true,
   "packageManager": "pnpm@10.34.5",
   "scripts": {
