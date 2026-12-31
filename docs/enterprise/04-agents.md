@@ -276,8 +276,8 @@ record (no arguments, or only on/off switches and a `limit`), each tick
 finds its own work, so a tick that a timeout or a restart cut short does
 not hold the next one. The next tick closes the interrupted one's record as
 `superseded`. The plugin must keep its own
-record of what it already did. When its step calls another tool, that
-inner call belongs to the step and is not recorded separately.
+record of what it already did. A write the step makes through
+another tool is recorded and protected on its own.
 
 A configured retry after a command reports failure runs the command
 again. A deliberate return to a browser step also gets a fresh response.

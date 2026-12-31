@@ -514,7 +514,8 @@ PLUGIN = {
 - A tool you run as a scheduled sweep (a workflow step with no arguments, or
   only switches such as `sweep: true` and a `limit`) is not held by an earlier
   tick that was cut short. Keep your own record of the work already done, so
-  the next tick resumes it. Declare `effects` for the tool, even just
+  the next tick resumes it. A write it makes through another tool is still
+  protected on its own. Declare `effects` for the tool, even just
   `{"fence": "tool"}`, if an interrupted tick must hold the next one instead.
 - A tool that knows nothing was written (the provider refused the input) can
   say so in its result: an `error` with `"outcome_unknown": false` and

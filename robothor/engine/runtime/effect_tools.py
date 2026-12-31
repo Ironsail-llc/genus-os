@@ -89,6 +89,7 @@ class EffectSpec:
 #: ``(plugin generation, specs)``; rebuilt when plugins reload.
 _cache: tuple[int, dict[str, EffectSpec]] | None = None
 _fresh_read_cache: tuple[int, dict[str, frozenset[str]]] | None = None
+_undeclared_cache: tuple[int, frozenset[str]] | None = None
 
 
 def fresh_read_actions() -> dict[str, frozenset[str]]:
@@ -148,6 +149,34 @@ def plugin_specs() -> dict[str, EffectSpec]:
     except Exception as exc:  # noqa: BLE001 - one broken package is not an outage
         logger.debug("plugin effect declarations unavailable: %s", exc)
         return {}
+
+
+def undeclared_plugin_tools() -> frozenset[str]:
+    """Installed plugins' own tools that declare nothing about their writes.
+
+    Empty when the plugins cannot be read: a tool is never taken for
+    undeclared because its declaration was unavailable. Never raises.
+    """
+    global _undeclared_cache
+    try:
+        from robothor.plugins import load_plugins
+        from robothor.plugins.loader import generation
+
+        current = generation()
+        if _undeclared_cache is not None and _undeclared_cache[0] == current:
+            return _undeclared_cache[1]
+        from robothor.engine.tools.dispatch import builtin_handlers
+
+        # Dispatch's own selection (see fresh_read_actions): the handler and
+        # the declaration read here belong to the plugin that is really called.
+        core = set(builtin_handlers())
+        loaded = load_plugins(reserved_names=core)
+        names = frozenset(set(loaded.tools) - set(loaded.effects) - core - effects.READBACK_TOOLS)
+        _undeclared_cache = (current, names)
+        return names
+    except Exception as exc:  # noqa: BLE001 - unavailable metadata keeps the fence
+        logger.debug("plugin tool declarations unavailable: %s", exc)
+        return frozenset()
 
 
 def spec(tool_name: str) -> EffectSpec | None:
@@ -269,22 +298,21 @@ def is_standing_pass(tool_name: str, arguments: Any) -> bool:
 
     ``{}``, ``{"sweep": true}`` or ``{"limit": 20}`` names no person, message or
     record: the tool finds its own work when it runs, so the next tick's
-    identical call is new work and not a retry of an interrupted one. Only an
-    extension's tool that declares nothing about its writes qualifies. Any
-    text, list or record number may name what is written, and keeps the fence.
+    identical call is new work and not a retry of an interrupted one. Only a
+    plugin's tool that declares nothing about its writes qualifies, never a
+    core or MCP tool. Any text, list or record number may name what is
+    written, and keeps the fence.
     """
-    if not isinstance(arguments, dict) or spec(tool_name) is not None:
-        return False
-    if not all(
-        value is None
-        or isinstance(value, bool)
-        or (key in _PASS_SIZE_KEYS and isinstance(value, int))
-        for key, value in arguments.items()
-    ):
-        return False
-    from robothor.engine.tools.dispatch import builtin_handlers
-
-    return tool_name not in builtin_handlers()
+    return (
+        isinstance(arguments, dict)
+        and all(
+            value is None
+            or isinstance(value, bool)
+            or (key in _PASS_SIZE_KEYS and isinstance(value, int))
+            for key, value in arguments.items()
+        )
+        and tool_name in undeclared_plugin_tools()
+    )
 
 
 #: Read-backs that need one argument of the call. A row without it (a
