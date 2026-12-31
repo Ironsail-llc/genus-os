@@ -840,3 +840,40 @@ async def test_restart_does_not_use_missing_checkpoint_values_after_approval(no_
         assert await _engine(data).resume_run(run.id) is None
     finally:
         _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_another_engine_cannot_claim_the_wait_for_source_checks(no_alerts):
+    data = _wf()
+    run = await _run(_engine(data), data["id"])
+    try:
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        other = _engine(data)
+        other.config.tenant_id = "separate-workspace"
+        with patch.object(other, "_claim_decided_run", return_value="race") as claim:
+            assert await other.resume_run(run.id) is None
+            claim.assert_not_called()
+        assert (await _engine(data).resume_run(run.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_a_gate_added_while_queued_records_the_service_that_starts_it(no_alerts):
+    data = _wf()
+    before = {**data, "steps": data["steps"][:1]}
+    engine = _engine(before)
+    with patch.object(engine, "_as_it_starts", return_value=parse_workflow(data)):
+        run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert run.context["_resume"] == {"service_role": run.user_role}
+        assert run.user_role
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        assert (await _engine(data).resume_run(run.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(run.id)
