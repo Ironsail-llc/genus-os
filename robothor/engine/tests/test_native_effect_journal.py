@@ -113,6 +113,9 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
                 choices=[{"message": {"role": "assistant", "content": '{"plan": []}'}}],
                 usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             )
+        offered = {tool["function"]["name"] for tool in kwargs["tools"]}
+        if not {"create_note", "get_note"} <= offered:
+            pytest.fail("The recovery script needs both note tools on the request")
         provider_calls.append(kwargs)
         assert not reads, "No model calls after verified recovery"
         if phase[0] == "original":
