@@ -960,6 +960,48 @@ async def test_a_settled_decision_survives_missing_context(no_alerts, decision):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "detail"), [("manual", ""), ("api", ""), ("cron", "fleet:test")]
+)
+@pytest.mark.parametrize("dependent", [False, True])
+async def test_unrelated_redaction_does_not_stop_a_literal_acknowledgement(
+    no_alerts, trigger, detail, dependent
+):
+    from robothor.db.connection import get_connection
+
+    data = _wf()
+    if dependent:
+        data["steps"][-1]["expression"] = "{{event.password}}"
+    marker = "sensitive example"
+    run = await _engine(data).execute(
+        data["id"],
+        trigger_type=trigger,
+        trigger_detail=detail,
+        initial_context={"event": {"password": marker}},
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed is not None
+        if dependent:
+            assert resumed.status == RunStatus.FAILED
+            assert "redact" in resumed.error_message.lower()
+            assert "send" not in resumed.context["steps"]
+        else:
+            assert resumed.status == RunStatus.COMPLETED
+            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+        assert await _engine(data).resume_run(run.id) is None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context::text FROM workflow_runs WHERE id=%s", (run.id,))
+            assert marker not in cur.fetchone()[0]
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["manual", "hook", "cron"])
 async def test_ordinary_page_and_issue_fields_survive_a_gate(no_alerts, trigger):
     data = _wf()
