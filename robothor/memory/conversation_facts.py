@@ -1609,16 +1609,21 @@ _MODEL_DATES = re.compile(
 )
 
 
-def _has_statement(text: str) -> bool:
-    """A standalone reply can confirm earlier context. Beside a question,
-    a greeting or acknowledgement alone adds no claim to support an answer.
+def _has_statement(fact_text: str, cited: list[str]) -> bool:
+    """A standalone reply can confirm earlier context. When a question
+    shares words with the proposed answer, check names and numbers against
+    statements across the citations, excluding the questions themselves.
     """
-    clauses = _clauses(text)
-    if not any(clause.question for clause in clauses):
+    clauses = [clause for text in cited for clause in _clauses(text)]
+    questions = " ".join(c.text for c in clauses if c.question)
+    if not questions:
         return bool(clauses)
-    return any(
-        not clause.question and _content(clause.text) - {"hi", "hello", "hey"} for clause in clauses
-    )
+    statements = " ".join(c.text for c in clauses if not c.question)
+    if not (_content(statements) - {"hi", "hello", "hey"}):
+        return False
+    if _content(fact_text).isdisjoint(_content(questions)):
+        return True  # An unrelated question need not invalidate a translation.
+    return not _unsaid_specific(fact_text, statements, "")
 
 
 def _trust(
@@ -2223,7 +2228,7 @@ def parse_conversation_response(
             speaker_role == "assistant"
             and item.get("speaker") == "user"
             and cites.all_user
-            and any(_has_statement(read.own_text[offset + pos]) for pos in cites.positions)
+            and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
         ):
             fact["unconfirmed_statement"] = True
         if passes_quality_filter(fact, require_entities=False):
