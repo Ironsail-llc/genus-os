@@ -418,6 +418,80 @@ def format_search_result(item: dict[str, Any], *, related: bool) -> str:
     return f"{label} — {item['title']} (v{item['version']})\n{item['body']}"
 
 
+def saved_article_versions(saved: list[dict[str, Any]]) -> dict[str, tuple[int, str]] | None:
+    """Reject incomplete or contradictory saved article evidence."""
+    articles: dict[str, tuple[int, str]] = {}
+    for row in saved:
+        article = _id(row.get("knowledge_id"))
+        version = _version(row.get("version"))
+        text = row.get("fact")
+        if (
+            not article
+            or article != row.get("knowledge_id")
+            or not version
+            or not isinstance(text, str)
+            or not text
+        ):
+            return None
+        if articles.setdefault(article, (version, text)) != (version, text):
+            return None
+    return articles
+
+
+def current_articles_match(
+    cur: Any,
+    tenant_id: str,
+    articles: dict[str, tuple[int, str]],
+    questions: dict[str, set[str | None]] | None = None,
+) -> bool:
+    """Compare saved wording and recheck a literal choice when titles collide."""
+    cur.execute(
+        """
+        SELECT k.id::text AS id, k.title, k.body, k.version,
+               EXISTS (
+                   SELECT 1 FROM team_knowledge_items other
+                    WHERE other.tenant_id = k.tenant_id AND other.id <> k.id
+                      AND NOT other.staff_only AND NOT other.removed
+                      AND lower(regexp_replace(other.title, '[[:space:]]+', ' ', 'g'))
+                        = lower(regexp_replace(k.title, '[[:space:]]+', ' ', 'g'))
+               ) AS repeated
+          FROM team_knowledge_items k JOIN crm_tenants t ON t.id = k.tenant_id AND t.active
+         WHERE k.tenant_id = %s AND k.id = ANY(%s::uuid[]) AND NOT k.staff_only AND NOT k.removed
+        """,
+        (tenant_id, sorted(articles)),
+    )
+    rows = cur.fetchall()
+    if articles != {
+        row["id"]: (row["version"], format_search_result(row, related=False)) for row in rows
+    }:
+        return False
+    if not any(row.get("repeated") for row in rows):
+        return True
+
+    from robothor.knowledge.team_search import direct_match
+
+    for row in rows:
+        if not row.get("repeated"):
+            continue
+        article_id = row["id"]
+        for query in (questions or {}).get(article_id, {None}):
+            if not query or not query.strip():
+                return False
+            # Whitespace and case variants of the title are a peer choice,
+            # even when the provider's literal lookup favors one spelling.
+            normalized = " ".join(query.lower().split())
+            if normalized == " ".join(row["title"].lower().split()):
+                return False
+            matches = direct_match(cur, tenant_id, query)
+            if len(matches) != 1 or matches[0]["id"] != article_id:
+                return False
+            if (matches[0]["version"], format_search_result(matches[0], related=False)) != articles[
+                article_id
+            ]:
+                return False
+    return True
+
+
 def preview_search(*, tenant_id: str, params: dict[str, Any]) -> dict[str, Any]:
     """Describe saved shared results without returning document text or IDs."""
     query = _text(params.get("query"), 200)

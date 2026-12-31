@@ -1130,6 +1130,14 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
+        if _scheduled_for_resume(run):
+            # A caller's event cannot supply source receipts or a service role.
+            run.context.pop("_resume", None)
+            if any(step.type == WorkflowStepType.APPROVAL for step in wf.steps):
+                if run.user_id == f"service:workflow:{run.workflow_id}":
+                    run.context["_resume"] = {"service_role": run.user_role}
+                else:
+                    run.context["_resume"] = {"resumable": False}
         recorded = self._persist_run_start(run, wf)
         if require_receipt and recorded is False:
             # The queued event has not been claimed. Leave it for a later
@@ -1526,14 +1534,6 @@ class WorkflowEngine:
 
             if approval is not None:
                 run.context["_resume_step"] = step.id
-                if _scheduled_for_resume(run):
-                    # Only the host can supply the scheduled service's role.
-                    # A caller's event is not an approval receipt.
-                    run.context.pop("_resume", None)
-                    if run.user_id == f"service:workflow:{run.workflow_id}":
-                        run.context["_resume"] = {"service_role": run.user_role}
-                    else:
-                        run.context["_resume"] = {"resumable": False}
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
                 await self._commit_approval_wait(run, result, approval)
@@ -1736,7 +1736,12 @@ class WorkflowEngine:
             # Inside this scope the step's LLM chain walk is clamped to what is
             # left of the WORKFLOW's budget, so one slow model can no longer
             # spend the whole run (workflow_budget.bound_call_timeout).
-            with workflow_budget.step_scope(step.id):
+            from robothor.engine.workflow_guidance import capture_skill
+
+            with (
+                workflow_budget.step_scope(step.id),
+                capture_skill(step, _evidence_marker(run)),
+            ):
                 if step.type == WorkflowStepType.AGENT:
                     await self._run_agent_step(step, run, result)
                 elif step.type == WorkflowStepType.TOOL:
@@ -1838,6 +1843,13 @@ class WorkflowEngine:
             # Render message template — warmup handled centrally by runner.execute()
             message = _render_template(step.message, run.context)
 
+            marker = _evidence_marker(run)
+            if marker:
+                from robothor.engine.workflow_guidance import standing_version
+
+                marker.setdefault("standing", {})[step.id] = await asyncio.to_thread(
+                    standing_version, run.tenant_id, agent_config, self.config.workspace
+                )
             agent_run = await self.runner.execute(
                 agent_id=step.agent_id,
                 message=message,
@@ -1849,6 +1861,11 @@ class WorkflowEngine:
                 user_id=run.user_id,
                 user_role=run.user_role,
             )
+
+            if marker:
+                from robothor.engine.workflow_resume import observed_agent_memory
+
+                marker.setdefault("agent_memory", {})[step.id] = observed_agent_memory(agent_run)
 
             # Deliver agent output (delivery.py now handles its own DB persistence)
             await deliver(agent_config, agent_run)
@@ -2194,8 +2211,7 @@ class WorkflowEngine:
             run_id,
         )
         run.status = RunStatus.RUNNING
-        run.context.pop("_resume_step", None)
-        started_with = run.context.pop(STARTED_WITH_KEY, "")
+        started_with = run.context.get(STARTED_WITH_KEY, "")
 
         uncertain_wait = None
         try:
@@ -2212,6 +2228,16 @@ class WorkflowEngine:
                     "before starting a replacement."
                 )
             run.definition = wf
+            if _scheduled_for_resume(run):
+                from robothor.engine.workflow_resume import saved_memory_current
+
+                if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
+                    raise ValueError(
+                        "Saved workflow evidence changed or could not be verified. "
+                        "Check completed actions and current guidance before restarting."
+                    )
+            run.context.pop("_resume_step", None)
+            run.context.pop(STARTED_WITH_KEY, None)
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
             with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
@@ -3205,6 +3231,11 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
         "fleet:"
     )
+
+
+def _evidence_marker(run: WorkflowRun) -> dict[str, Any] | None:
+    """Only scheduled steps have host-issued approval receipts."""
+    return run.context.get("_resume") if _scheduled_for_resume(run) else None
 
 
 def _saved_service_role(run: WorkflowRun) -> str:
