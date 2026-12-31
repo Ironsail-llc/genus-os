@@ -6,8 +6,10 @@
  * would resume a production run.
  *
  * The mock keeps state, so the assertions are about the round trip rather than
- * a canned reply — a card the operator answers has to be gone from the NEXT
- * listing too, not merely hidden by local state.
+ * a canned reply: an item the operator answers has to be gone from the NEXT
+ * listing too, not merely hidden by local state. What only a real layout can
+ * show is proved here as well: where the panel goes, and that Back finds the
+ * list where it was.
  */
 import { test, expect, type Page, type Route } from "@playwright/test";
 
@@ -57,12 +59,37 @@ function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 }
 
+/** A pending row as `GET /api/decisions` lists it. */
+function decision(row: Pending) {
+  const group = row.kind === "question" ? row.agent_id : "weekly-report";
+  return {
+    kind: row.kind,
+    id: row.id,
+    title: row.question,
+    ref: null,
+    owner: { role: "admin" },
+    backup: { role: "owner" },
+    dueAt: row.expires_at,
+    expiresAt: row.expires_at,
+    groupKey: `${row.kind}:${group}`,
+    groupLabel: row.kind === "question" ? `Questions from ${group}` : "Approvals for Weekly report",
+    groupable: false,
+    createdAt: row.created_at,
+    state: "open",
+    reason: null,
+    rev: 0,
+    link: `/?v=inbox&item=${row.kind}:${row.id}`,
+    actions: row.kind === "question" ? ["answer"] : ["approve", "reject"],
+    item: row,
+  };
+}
+
 interface Recorded {
   answers: Array<{ kind: string; id: string; body: Record<string, unknown> }>;
 }
 
-async function setupMocks(page: Page): Promise<Recorded> {
-  const store = new Map<string, Pending>(SEED.map((row) => [row.id, { ...row }]));
+async function setupMocks(page: Page, seed: Pending[] = SEED): Promise<Recorded> {
+  const store = new Map<string, Pending>(seed.map((row) => [row.id, { ...row }]));
   const recorded: Recorded = { answers: [] };
 
   // An owner session: the listing and every answer are operator-gated.
@@ -94,8 +121,33 @@ async function setupMocks(page: Page): Promise<Recorded> {
 
   await page.route("**/api/bridge/api/approvals", (route) => {
     const pending = [...store.values()];
-    return json(route, { count: pending.length, pending });
+    return json(route, { count: pending.length, waiting: pending.length, pending });
   });
+
+  await page.route("**/api/bridge/api/decisions?*", (route) => {
+    const all = [...store.values()].map(decision);
+    const offset = Number(new URL(route.request().url()).searchParams.get("offset"));
+    const groups = [...new Set(all.map((d) => d.groupKey))].map((key) => {
+      const of = all.filter((d) => d.groupKey === key);
+      return { key, label: of[0].groupLabel, count: of.length, groupable: false };
+    });
+    return json(route, {
+      decisions: all.slice(offset, offset + 50),
+      total: all.length,
+      groups,
+      counts: { open: all.length, mine: 0, unassigned: all.length, overdue: 0, expired: 0, practice: 0 },
+      scope: "tenant",
+    });
+  });
+  await page.route("**/api/bridge/api/decisions/item/*/*", (route) => {
+    const row = store.get(new URL(route.request().url()).pathname.split("/").pop() ?? "");
+    return row ? json(route, decision(row)) : json(route, { message: "There is no such item here." }, 404);
+  });
+  await page.route("**/api/bridge/api/decisions/settings", (route) =>
+    json(route, { dailySummary: false, hour: 8, timezone: "UTC" })
+  );
+  await page.route("**/api/bridge/api/auth/me", (route) => json(route, { id: QUESTION_ID }));
+  await page.route("**/api/bridge/api/notifications?*", (route) => json(route, { notifications: [] }));
 
   await page.route("**/api/bridge/api/approvals/*/*", (route) => {
     const segments = new URL(route.request().url()).pathname.split("/");
@@ -119,78 +171,95 @@ async function setupMocks(page: Page): Promise<Recorded> {
   return recorded;
 }
 
-test.describe("Inbox › answering in place", () => {
+const at = (page: Page, id: string) => page.locator(`[data-testid="${id}"]`);
+
+/** Nothing may widen the document: that is what breaks a phone. */
+async function expectNoSidewaysScroll(page: Page) {
+  const metrics = await page.evaluate(() => ({
+    docScroll: document.documentElement.scrollWidth,
+    inner: window.innerWidth,
+  }));
+  expect(metrics.docScroll).toBeLessThanOrEqual(metrics.inner);
+}
+
+test.describe("Inbox › deciding in place", () => {
   test("answers a question and approves an approval, and the badge empties", async ({ page }) => {
     const recorded = await setupMocks(page);
     await page.goto(INBOX_URL, { waitUntil: "networkidle" });
 
-    // Both kinds, each with its own pill and the agent that raised it.
-    await expect(page.locator(`[data-testid="inbox-card-${QUESTION_ID}"]`)).toBeVisible({
-      timeout: 15000,
-    });
-    await expect(page.locator(`[data-testid="inbox-kind-${QUESTION_ID}"]`)).toHaveText("Question");
-    await expect(page.locator(`[data-testid="inbox-who-${QUESTION_ID}"]`)).toHaveText(
-      "invoice-chaser"
-    );
-    await expect(page.locator(`[data-testid="inbox-kind-${APPROVAL_ID}"]`)).toHaveText("Approval");
-    // A workflow row carries no agent, and the card says so rather than blank.
-    await expect(page.locator(`[data-testid="inbox-who-${APPROVAL_ID}"]`)).toHaveText("workflow");
-    // The short run id sits beside the Runs link; there is no per-run deep link yet.
-    await expect(page.locator(`[data-testid="inbox-run-id-${QUESTION_ID}"]`)).toHaveText(
-      "abcdef12"
-    );
+    await expect(at(page, `decision-row-${QUESTION_ID}`)).toBeVisible({ timeout: 15000 });
+    await expect(at(page, "decision-group-question:invoice-chaser")).toContainText("Questions from invoice-chaser");
+    await expect(at(page, "badge-inbox")).toHaveText("2");
 
-    await expect(page.locator('[data-testid="badge-inbox"]')).toHaveText("2");
+    // By keyboard: focus the first row, open it with Enter.
+    await at(page, `decision-row-${QUESTION_ID}`).focus();
+    await page.keyboard.press("Enter");
+    await expect(at(page, `inbox-kind-${QUESTION_ID}`)).toHaveText("Question");
+    await expect(at(page, `inbox-who-${QUESTION_ID}`)).toHaveText("invoice-chaser");
+    await expect(at(page, `inbox-run-id-${QUESTION_ID}`)).toHaveText("abcdef12");
 
-    // The question: the option the operator clicked is the answer that is sent.
-    await page.locator(`[data-testid="inbox-option-${QUESTION_ID}-1"]`).click();
-    await expect(page.locator(`[data-testid="inbox-card-${QUESTION_ID}"]`)).toHaveCount(0);
-    await expect(page.locator('[data-testid="badge-inbox"]')).toHaveText("1");
+    // The option the operator clicked is the answer that is sent.
+    await at(page, `inbox-option-${QUESTION_ID}-1`).click();
+    await expect(at(page, "decision-settled")).toContainText("Answered");
+    await expect(at(page, `decision-row-${QUESTION_ID}`)).toHaveCount(0);
+    await expect(at(page, "badge-inbox")).toHaveText("1");
 
-    // The approval: a verdict plus the note beside the button.
-    await page.locator(`[data-testid="inbox-note-${APPROVAL_ID}"]`).fill("Figures check out.");
-    await page.locator(`[data-testid="inbox-approve-${APPROVAL_ID}"]`).click();
-    await expect(page.locator(`[data-testid="inbox-card-${APPROVAL_ID}"]`)).toHaveCount(0);
+    // The next item is offered, focused, and opened with Enter.
+    await expect(at(page, "decision-next")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await at(page, `inbox-note-${APPROVAL_ID}`).fill("Figures check out.");
+    await at(page, `inbox-approve-${APPROVAL_ID}`).click();
+    await expect(at(page, `decision-row-${APPROVAL_ID}`)).toHaveCount(0);
 
     expect(recorded.answers).toEqual([
       { kind: "question", id: QUESTION_ID, body: { answer: "Bob" } },
       { kind: "workflow", id: APPROVAL_ID, body: { approved: true, note: "Figures check out." } },
     ]);
-
-    // Nothing waiting: no badge anywhere, and the empty state says where
-    // review tasks still live.
-    await expect(page.locator('[data-testid="badge-inbox"]')).toHaveCount(0);
-    await expect(page.locator('[data-testid="inbox-empty"]')).toContainText(
-      "Nothing is waiting on you."
-    );
-    await expect(page.locator('[data-testid="inbox-empty"]')).toContainText("Tasks");
+    await expect(at(page, "badge-inbox")).toHaveCount(0);
+    await expect(at(page, "inbox-empty")).toContainText("Nothing is waiting on you");
   });
 
-  test("stays usable at phone width", async ({ page }) => {
+  test("keeps the list usable beside the panel, or covers it", async ({ page }) => {
     await setupMocks(page);
+    for (const width of [1800, 1440, 1100, 820]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${INBOX_URL}&item=workflow:${APPROVAL_ID}`, { waitUntil: "networkidle" });
+      await expect(at(page, "decision-detail")).toBeVisible({ timeout: 15000 });
+      const placed = await at(page, "inbox-view").getAttribute("data-detail");
+      const list = await at(page, "inbox-list").boundingBox();
+      if (placed === "beside") expect(list?.width ?? 0).toBeGreaterThanOrEqual(560);
+      else await expect(at(page, "decision-back")).toBeVisible();
+      if (width === 1800) expect(placed).toBe("beside");
+      if (width === 820) expect(placed).toBe("covering");
+      await expectNoSidewaysScroll(page);
+    }
+  });
+
+  test("on a phone, Back returns to the same place in the list", async ({ page }) => {
+    const many = Array.from({ length: 40 }, (_, i) => ({
+      ...SEED[1],
+      id: `${String(i + 1).padStart(8, "0")}-0000-4000-8000-000000000000`,
+      question: `Approve draft ${i + 1}?`,
+    }));
+    await setupMocks(page, many);
     await page.setViewportSize({ width: 390, height: 780 });
     await page.goto(INBOX_URL, { waitUntil: "networkidle" });
 
-    const card = page.locator(`[data-testid="inbox-card-${APPROVAL_ID}"]`);
-    await expect(card).toBeVisible({ timeout: 15000 });
+    const row = at(page, `decision-row-${many[30].id}`);
+    await row.scrollIntoViewIfNeeded({ timeout: 15000 });
+    const scroll = () => at(page, "inbox-list").evaluate((el) => el.scrollTop);
+    const before = await scroll();
+    expect(before).toBeGreaterThan(200);
+    await row.click();
 
-    // The claim that actually breaks at 390 px is sideways scroll on the
-    // document, not one card's box — a long run id or an unbreakable option
-    // label widens the page, not the card that contains it.
-    const metrics = await page.evaluate(() => ({
-      docScroll: document.documentElement.scrollWidth,
-      inner: window.innerWidth,
-    }));
-    expect(metrics.docScroll).toBeLessThanOrEqual(metrics.inner);
+    await expect(at(page, `inbox-approve-${many[30].id}`)).toBeVisible();
+    await expect(at(page, `inbox-note-${many[30].id}`)).toBeVisible();
+    await expectNoSidewaysScroll(page);
+    await expect(at(page, "badge-inbox")).toHaveText("40");
 
-    const box = await card.boundingBox();
-    expect(box).not.toBeNull();
-    expect((box?.width ?? 0) + (box?.x ?? 0)).toBeLessThanOrEqual(391);
-
-    await expect(page.locator(`[data-testid="inbox-approve-${APPROVAL_ID}"]`)).toBeVisible();
-    await expect(page.locator(`[data-testid="inbox-note-${APPROVAL_ID}"]`)).toBeVisible();
-
-    // The phone tab bar carries the same count from the same poll.
-    await expect(page.locator('[data-testid="badge-inbox"]')).toHaveText("2");
+    await at(page, "decision-back").click();
+    await expect(at(page, "decision-detail")).toHaveCount(0);
+    expect(await scroll()).toBe(before);
+    await expect(row).toBeFocused();
   });
 });

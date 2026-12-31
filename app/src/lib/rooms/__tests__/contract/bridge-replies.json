@@ -4,6 +4,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": true,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -28,6 +29,7 @@
           "userId": "u-alice"
         }
       ],
+      "mine": true,
       "nextRunAt": null,
       "paused": false,
       "rev": 3,
@@ -50,6 +52,7 @@
       "access": "assigned",
       "agentId": "analyst",
       "archived": false,
+      "failedRuns": 0,
       "id": "id-1",
       "instructions": "",
       "kind": "agent",
@@ -61,6 +64,7 @@
           "userId": "u-alice"
         }
       ],
+      "mine": true,
       "nextRunAt": null,
       "paused": false,
       "rev": 1,
@@ -89,6 +93,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -105,6 +110,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": true,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 1,
@@ -170,6 +176,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "id-4",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -181,6 +188,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": true,
       "nextRunAt": null,
       "paused": true,
       "rev": 1,
@@ -345,6 +353,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "id-3",
       "instructions": "",
       "kind": "task",
@@ -356,6 +365,7 @@
           "userId": "u-alice"
         }
       ],
+      "mine": true,
       "nextRunAt": null,
       "paused": false,
       "rev": 1,
@@ -381,6 +391,7 @@
               "userId": "u-alice"
             }
           ],
+          "failedRuns": 0,
           "id": "room-report",
           "kind": "report",
           "lastActivityAt": "<time>",
@@ -404,6 +415,7 @@
               "userId": "u-bob"
             }
           ],
+          "mine": false,
           "paused": false,
           "title": "Daily sales",
           "unread": 0
@@ -417,6 +429,7 @@
               "userId": "u-alice"
             }
           ],
+          "failedRuns": 0,
           "id": "id-1",
           "kind": "agent",
           "lastActivityAt": "<time>",
@@ -427,6 +440,7 @@
               "userId": "u-alice"
             }
           ],
+          "mine": false,
           "paused": false,
           "title": "Pricing",
           "unread": 0
@@ -441,6 +455,7 @@
         {
           "agentId": "main",
           "archived": false,
+          "failedRuns": 0,
           "id": "room-report",
           "kind": "report",
           "lastActivityAt": "<time>",
@@ -452,6 +467,7 @@
             "seq": 1,
             "title": "Week 45"
           },
+          "mine": false,
           "paused": false,
           "title": "Daily sales",
           "unread": 1
@@ -541,6 +557,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -565,6 +582,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": true,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 2,
@@ -593,6 +611,7 @@
       "access": "admin",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -617,6 +636,7 @@
           "userId": "u-alice"
         }
       ],
+      "mine": false,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 3,
@@ -639,6 +659,7 @@
       "access": "assigned",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -663,6 +684,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": true,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 3,
@@ -726,6 +748,7 @@
       "access": "admin",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -750,6 +773,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": false,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 1,
@@ -782,6 +806,7 @@
       "access": "shared",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -806,6 +831,7 @@
           "userId": "u-bob"
         }
       ],
+      "mine": false,
       "nextRunAt": "<time>",
       "paused": false,
       "rev": 1,
@@ -886,6 +912,7 @@
       "access": "admin",
       "agentId": "main",
       "archived": false,
+      "failedRuns": 0,
       "id": "room-report",
       "instructions": "Summarise sales.",
       "kind": "report",
@@ -910,6 +937,7 @@
           "userId": "u-alice"
         }
       ],
+      "mine": false,
       "nextRunAt": null,
       "paused": true,
       "rev": 3,

@@ -2,7 +2,7 @@
  * Entry points into workspaces:
  * - E6: "Open as workspace" on a task: `POST /api/rooms/from-task/{id}`, then
  *   into the room. A second opener gets the same room back, so lands there.
- * - F1: "New workspace" (kind `agent`), from the rail or from an agent; a
+ * - F1: "New workspace" (kind `agent`), from Work or from an agent; a
  *   refused agent is said plainly.
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -58,7 +58,7 @@ describe("OpenAsWorkspace (E6)", () => {
     bridge(() => reply(room({ id: TASK_ID, kind: "task" })));
     render(<OpenAsWorkspace taskId={TASK_ACCEPTED} />);
     fireEvent.click(await screen.findByTestId(`open-as-workspace-${TASK_ACCEPTED}`));
-    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${TASK_ID}`));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${TASK_ID}`));
     expect(posts()[0][0]).toBe(`/api/bridge/api/rooms/from-task/${TASK_ACCEPTED}`);
   });
 
@@ -91,7 +91,7 @@ describe("NewWorkspaceButton (F1)", () => {
     fireEvent.change(await screen.findByTestId("new-workspace-agent"), { target: { value: "researcher" } });
     fireEvent.change(screen.getByTestId("new-workspace-title"), { target: { value: "Market scan" } });
     fireEvent.click(screen.getByTestId("new-workspace-create"));
-    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${AGENT_ID}`));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${AGENT_ID}`));
     const [url, init] = posts()[0];
     expect(url).toBe("/api/bridge/api/rooms");
     expect(JSON.parse(String(init.body))).toEqual({ kind: "agent", title: "Market scan", agentId: "researcher" });

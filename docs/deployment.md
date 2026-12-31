@@ -1287,13 +1287,13 @@ logs:
 
 ### Using the Observe pages
 
-The Helm's **Observe** group carries three screens over those routes. Memory
-and Logs are owner/admin; Audit also admits the read-only `auditor` role, and
-the navigation reflects that — an auditor sees Audit and not the other two.
+The Helm's **Admin** place carries three tabs over those routes. Memory is
+owner/admin; Audit and Logs also admit the read-only `auditor` role, and the
+navigation reflects that: an auditor sees those two and not Memory.
 The gating in the Helm is a convenience; the bridge checks the caller's role on
 every request regardless of what the browser shows.
 
-**Observe › Memory** lists what the instance believes, newest first, with a
+**Admin › Memory** lists what the instance believes, newest first, with a
 search box, an entity filter and an active/inactive/all switch. Browsing pages
 with a cursor; searching does not — a relevance ranking has no place to resume
 from, so the page offers a wider ranking instead of a next page, and never
@@ -1334,7 +1334,7 @@ already been replaced. It can be forgotten once. The preview shows a lower
 bound on other archived inputs to a withdrawn summary. Those inputs stay
 archived. The actual change uses current links at confirmation time.
 
-**Observe › Audit** has two tabs: the audit log itself, and the guardrail
+**Admin › Audit** has two tabs: the audit log itself, and the guardrail
 change log (every `PATCH /api/controls`, with the reason its operator typed).
 **Export CSV** is a plain download link carrying the same filters the table is
 showing, up to 5,000 rows. For the platform's operator or auditor at home it is
@@ -1343,7 +1343,7 @@ or admin, its descendants. The events tab has no cursor: "Load more"
 re-reads a larger window up to the route's 500-row ceiling, and anything bigger
 is an export.
 
-**Observe › Logs needs journald.** In a container there is none, and the page
+**Admin › Logs needs journald.** In a container there is none, and the page
 says so calmly rather than showing an error — nothing is broken. It says the
 deployment writes its logs to standard output and that they are read with the
 cluster's log tool, shows the bridge's reason underneath, and offers **Open
@@ -1359,7 +1359,7 @@ will not show.
 
 ### Using the Plugins page
 
-**Settings › Plugins** is not an Observe page and does not sit on the routes
+**Admin › Settings › Plugins** is not an Observe page and does not sit on the routes
 above — it is the operator screen over `/api/plugins`, and it is named here
 because it is the other place the Helm writes to the box. It lists one card per
 installed distribution, records the lockfile on a box nobody has shelled into,
@@ -1398,7 +1398,7 @@ instead of falling back to the root engine.
 ### The command centre
 
 An owner or admin of a tenant with child tenants, signed in to that tenant, gets
-**Command centre** at the top of the Workspace group (`?v=org`): one card per
+**Command centre** as the first tab of Admin (`?v=admin&tab=org`): one card per
 company with its status in words (OK, Needs attention, No activity, Could not
 read), runs and failures in 24 hours, the 7-day success rate, cost, failing
 agents with the classified reason, agents failing in a row, overdue schedules,

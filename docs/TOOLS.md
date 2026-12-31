@@ -43,6 +43,11 @@ The core is three things, all cut to what the agent is allowed:
   unattended run with the parent's grant), the remote tools `org_tools`,
   `org_tool_read` and `org_tool_write`. Any other run is not shown them and
   finds them through `tool_search`.
+* on a signed-in person's turn in the dashboard (the chat or a workspace), the
+  tools that draw beside it, `view_show`, `view_update` and `view_save`, for an agent that is
+  allowed them. No manifest names them, so an installed one gains them on
+  upgrade. A scheduled run, or a turn on a channel without a dashboard, is not
+  shown them. They add about 1,400 estimated schema tokens to such a turn.
 
 On a stock checkout an agent with no `tools_allowed` (so every registered tool)
 is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call
@@ -2064,8 +2069,8 @@ same way. What people see and may do in a workspace is
 
 | Tool | Does | Needs |
 |---|---|---|
-| `room_create` | `kind` report or agent, `title`, `instructions`, optional `agent_id` (default: the main agent), `schedule`, `tz`, `default_grain`, `share_with` | a staff role (not viewer) |
-| `room_update` | `room_id`, `expected_rev`, `changes` (`title`, `instructions`, `schedule_text`, `tz`, `default_grain`, `paused`, `notify_default`) | assigned, or owner/admin |
+| `room_create` | `kind` report, agent, or review, `title`, `instructions`, optional `agent_id` (default: the main agent), `schedule`, `tz`, `default_grain`, `review_schema`, `default_action_expiry_seconds`, `share_with` | a staff role (not viewer) |
+| `room_update` | `room_id`, `expected_rev`, `changes` (`title`, `instructions`, `schedule_text`, `tz`, `default_grain`, `paused`, `notify_default`, `review_schema`, `default_action_expiry_seconds`) | assigned, or owner/admin |
 | `room_list` | `scope` `mine` (default) or `all` | `all`: owner/admin |
 | `room_read` | `room_id`, `editions` (3), `messages` (10) | any access |
 | `room_share` / `room_unshare` | `room_id`, `user` (id or email), `assigned`. Re-sharing a member keeps their role unless `assigned` is given; `assigned: false` and unshare never touch the run-as user or the last assigned member | assigned, or owner/admin |
@@ -2077,7 +2082,11 @@ same way. What people see and may do in a workspace is
 | `room_task_accept` | `room_id`, `task_id`; the task becomes the caller's (`crm_tasks.assignee_id`). Someone else's is refused, naming who has it; a task workspace's own task is never taken from inside it | shared or more, not archived |
 | `room_task_dismiss` | `room_id`, `task_id`; a suggested task only, which then never returns | shared or more, not archived |
 | `room_open_task` | `task_id`; the task's own workspace, made on first open | a staff role (not viewer) to create one |
-| `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
+| `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in), optional `expires_seconds` (300–604800, default 86400); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
+| `room_review_list_items` | `room_id` (optional when inside the workspace), `filters`, `sort`, `search`, `limit`, `offset`; read-only list of items in a review list workspace, with the true `total` and the `counts` in each status | any access |
+| `room_review_get_item` | `room_id`, `item_id`; read-only detail of one review item, its evidence, AI suggestions, draft, and human decision history | any access |
+| `room_review_upsert_item` | `room_id`, `external_key`, `title`, `status`, `fields`, `suggested_fields`, `sections`, `crm_person_id`, `operation_action_id`; preserves human-confirmed editable fields and cancels superseded actions; never decides | post access or plugin/workflow call |
+| `room_review_set_view` | `room_id`, `filters`, `sort`, `search`, `select_item_id`, `label`; display-only filter/sort/highlight for the user's open review pane when asked in chat; never alters buttons or records a decision | the person's own interactive turn with read access |
 
 - **Who is asking.** Always the human on the run, from the tool context
   (`user_id`, `user_role`), never the agent. An unverified identity is refused
@@ -2116,7 +2125,7 @@ same way. What people see and may do in a workspace is
 - **What comes back is data.** `room_read` and `room_list` return text other
   people and earlier runs wrote, so their results reach the model inside the
   `<untrusted_content>` boundary (`EXTERNAL_DATA_TOOLS`), like `web_fetch`.
-- **Every result that names a room carries `link`** (`/?v=chat&room=<id>`), and
+- **Every result that names a room carries `link`** (`/?v=work&room=<id>`), and
   the descriptions tell the agent to give it.
 
 **Tasks in workspaces** (`robothor/rooms/tasks.py`, which the bridge's task
@@ -2164,6 +2173,50 @@ open, read and share, use `room_create` with a schedule. Use
 workspace, no sharing, no editions and no run-as user. Before `room_create`,
 restate the title, the period, the schedule, the data sources and who it is
 shared with, and get a yes; before `room_update`, show the change.
+
+### Views (`view_*`)
+
+A view is the live, interactive screen beside the chat: tables, boards,
+records, numbers, charts, timelines and forms. The main agent draws one for the
+person it is talking to and changes it as they talk. The rules live in
+`robothor/views/`, which the bridge's `/api/views` routes call as well. What a
+view may contain is [Views](VIEWS.md).
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `view_show` | `title` and `blocks`, or `view_id` alone to open an existing one | Makes a draft only this person can see |
+| `view_update` | `view_id`, `expected_rev`, any of `title`, `blocks`, `remove` | Changes blocks by id, in place. A saved view is left alone: the change is a new draft |
+| `view_save` | `view_id`, optional `title`, `visibility` (`private` or `shared`), `replaces` | Only when the person asks. Asking for the whole company is their yes to `shared`. Not for a `viewer` |
+| `view_list` | none | The person's saved views and the shared ones |
+| `view_read` | `view_id` | The definition and its `rev`, never the records |
+
+- **Which to use.** `view_show`, straight away, when the person wants to see,
+  count, compare or work through records. Their screen fetches the rows, so
+  looking them up first is wasted: filter by the names they used. It does not
+  tell you what the rows are: use `search_records`, `list_my_tasks` and the
+  other read tools when you need the content to answer.
+  In a scheduled workspace run nobody is looking, so publish with
+  `room_publish_edition`. For a one-off drawing with no records in it, the
+  free-form canvas stays.
+- **What they accept.** The [contract](VIEWS.md#the-shape-of-a-view), and close
+  spellings of it with one meaning: `columns` among the params, `jobTitle` for
+  `job_title`, a sort without a direction, a board grouped by its status
+  (`robothor/views/wording.py`). A filter that cannot be read is refused, never
+  dropped. A refusal names every fault with what is allowed, and `examples`
+  holds one right block per component. In `view_update`, `filters` are added to
+  the ones there, field by field: `{field, remove: true}` takes one away and an
+  empty list all of them. Blocks win over a `view_id` beside them.
+- **Saved or not.** Every result has `saved`, and a draft's `note` says that it
+  is not saved and that `view_save` keeps it. A new title is not a save.
+- **It cannot act.** No view tool, and no other agent tool, runs a record's
+  action. A view offers actions; the server decides which ones this person may
+  take, and only the person can press them.
+- **As the person.** Every tool needs a verified person on the run. A view
+  another company, or another person privately, holds is "not found".
+- **How they reach an agent.** Opt-in (`VIEW_TOOLS` in `OPT_IN_TOOLS`), always
+  given to the main agent, like the workspace tools. Migration 210 seeds the
+  roles, tool by tool: `member` has all five and `viewer` all but `view_save`
+  (`user` already has every tool).
 
 ### Knowledge base (`kb_*`)
 
@@ -2730,6 +2783,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
+| Views | [`view_show`, `view_update`, `view_save`, `view_list`, `view_read`](#views-view_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
 | Desktop | `desktop_*` (a real screen) |
 | n8n automations | `n8n_list_workflows`, `n8n_recent_failures` (the n8n monitor's snapshot — see above) |

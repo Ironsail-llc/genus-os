@@ -97,8 +97,8 @@ async def _decide(args: dict[str, Any], ctx: ToolContext, decision_name: str) ->
         existing = await asyncio.to_thread(get_approval, run_id, step_id, tenant_id=tenant_id)
         return {
             "settled": False,
-            "status": existing.status if existing else "unknown",
-            "message": "Already decided — nothing changed.",
+            "status": existing.outcome if existing else "unknown",
+            "message": "Already decided or expired — nothing changed.",
         }
 
     # This call records only the decision. A held gate or unavailable driver

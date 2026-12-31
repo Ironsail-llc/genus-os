@@ -115,6 +115,15 @@ describe("POST /api/vitals", () => {
     }
   );
 
+  // A browser has six connections to this server. Beacons that waited for Redis
+  // held them all, and the next screen's code queued behind them for seconds.
+  it("answers without waiting for Redis", async () => {
+    mockWriteVital.mockReturnValue(new Promise(() => {}));
+    const late = new Promise((done) => setTimeout(() => done("still waiting"), 500));
+    expect(await Promise.race([POST(post(LCP)), late])).toMatchObject({ status: 204 });
+    expect(webVitalLines(logSpy)).toHaveLength(1);
+  });
+
   it("still logs and answers 204 when Redis is down", async () => {
     mockWriteVital.mockRejectedValue(new Error("ECONNREFUSED"));
 

@@ -101,6 +101,13 @@ describe("the chat routes in a room", () => {
     expect(resolveChatAgent).not.toHaveBeenCalled();
   });
 
+  it("forwards what is on screen beside the room id", async () => {
+    const { send } = await routes();
+    const ui = { place: "work", selection: [{ type: "task", id: "t1" }] };
+    await send(post({ message: "these", room: ROOM, request_id: "r-1", ui_context: ui }));
+    expect(engine.chatSend).toHaveBeenCalledWith("these", "", "r-1", false, undefined, ROOM, undefined, ui);
+  });
+
   it("forwards the outbox entry's client id with a room message, and only a well-formed one", async () => {
     const { send } = await routes();
     const CLIENT = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";

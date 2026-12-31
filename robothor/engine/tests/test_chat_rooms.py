@@ -950,3 +950,26 @@ async def test_the_activity_bump_runs_off_the_loop(client, fake, monkeypatch, mo
     assert res.status_code == 200
     await probe.settle()
     probe.assert_loop_free()
+
+
+@pytest.mark.parametrize(("own", "read"), [(None, None), ("list-view", "list-view")])
+def test_a_canvas_view_is_not_read_as_the_review_lists_view(own, read):
+    """One send carries both: what is on the canvas, and what the review list has open."""
+    from robothor.engine.chat_rooms import _ui_context
+
+    merged = {
+        "place": "work",
+        "roomId": "r1",
+        "viewId": "canvas-view",
+        "selection": [{"type": "task", "id": "t1"}],
+        "workspace_kind": "review",
+        "selected_item_id": "i1",
+        "view_id": own,
+        "filters": [{"field": "status", "op": "eq", "value": "new"}],
+    }
+    out = _ui_context({"ui_context": merged}) or {}
+    assert out.get("view_id") == read
+    assert (out["workspace_kind"], out["selected_item_id"]) == ("review", "i1")
+    assert out["filters"] == merged["filters"]
+    # On its own, the list may still spell its view in camelCase.
+    assert (_ui_context({"ui_context": {"viewId": "v1"}}) or {})["view_id"] == "v1"

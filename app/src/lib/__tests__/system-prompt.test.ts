@@ -19,6 +19,15 @@ describe("getVisualCanvasPrompt without workspaces", () => {
   });
 });
 
+describe("getVisualCanvasPrompt and views", () => {
+  it("sends records to a view, changes it in place, and saves only when asked", () => {
+    const bare = getVisualCanvasPrompt();
+    expect(bare).toMatch(/view_show/);
+    expect(bare).toMatch(/view_update with the same view_id/);
+    expect(bare).toMatch(/ask to save or keep it, call view_save, and only then/);
+  });
+});
+
 describe("getVisualCanvasPrompt with workspaces", () => {
   it("keeps the canvas markers it has always described", () => {
     expect(prompt).toContain("[DASHBOARD:");
@@ -27,7 +36,7 @@ describe("getVisualCanvasPrompt with workspaces", () => {
 
   it("tells the agent to link workspaces with markdown links to the room route", () => {
     expect(prompt).toMatch(/workspace/i);
-    expect(prompt).toContain("/?v=chat&room=");
+    expect(prompt).toContain("/?v=work&room=");
     expect(prompt).toMatch(/markdown link/i);
   });
 

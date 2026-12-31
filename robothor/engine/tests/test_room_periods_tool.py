@@ -83,7 +83,7 @@ async def test_a_started_run_returns_the_edition_and_the_link(fake):
     assert result["started"] is True
     assert result["edition"]["periodStart"] == "2026-11-20"
     assert result["edition"]["status"] == "building"
-    assert result["link"] == f"/?v=chat&room={ROOM}"
+    assert result["link"] == f"/?v=work&room={ROOM}"
     assert fake.calls[0][1:] == (ROOM, "day", "2026-11-20")
 
 

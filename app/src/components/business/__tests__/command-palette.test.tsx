@@ -17,7 +17,7 @@ describe("CommandPalette", () => {
   });
 
   it("filters commands as you type", () => {
-    render(<CommandPalette onNavigate={vi.fn()} />);
+    render(<CommandPalette onNavigate={vi.fn()} role="owner" />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.change(screen.getByTestId("command-input"), { target: { value: "flee" } });
     expect(screen.getByTestId("command-item-fleet")).toBeTruthy();
@@ -26,30 +26,29 @@ describe("CommandPalette", () => {
 
   it("navigates and closes when a command is chosen", () => {
     const onNavigate = vi.fn();
-    render(<CommandPalette onNavigate={onNavigate} />);
+    render(<CommandPalette onNavigate={onNavigate} role="owner" navContext={{ rootAtHome: true }} />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(screen.getByTestId("command-item-runs"));
-    expect(onNavigate).toHaveBeenCalledWith("runs", undefined);
+    expect(onNavigate).toHaveBeenCalledWith("admin", "runs", {});
     expect(screen.queryByTestId("command-palette")).toBeNull();
   });
 
   it("runs Enter on the first visible command", () => {
     const onNavigate = vi.fn();
-    render(<CommandPalette onNavigate={onNavigate} />);
+    render(<CommandPalette onNavigate={onNavigate} role="owner" navContext={{ rootAtHome: true }} />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const input = screen.getByTestId("command-input");
     fireEvent.change(input, { target: { value: "health" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(onNavigate).toHaveBeenCalledWith("health", undefined);
+    expect(onNavigate).toHaveBeenCalledWith("admin", "health", {});
   });
   it("derives its entries from the nav config, gate included", () => {
     const { unmount } = render(<CommandPalette onNavigate={vi.fn()} role="owner" />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
-    // Memory, Audit and Inbox WERE absent here; all three are built screens now.
     expect(screen.getByTestId("command-item-memory")).toBeTruthy();
     expect(screen.getByTestId("command-item-audit")).toBeTruthy();
     expect(screen.getByTestId("command-item-inbox")).toBeTruthy();
-    expect(screen.getByTestId("command-item-workflows").textContent).toContain("Automations");
+    expect(screen.getByTestId("command-item-automations").textContent).toContain("Automations");
     unmount();
 
     // ⌘K is a nav surface like any other, so it obeys the same per-item gate.
@@ -76,7 +75,7 @@ describe("CommandPalette", () => {
     render(<CommandPalette onNavigate={onNavigate} role="admin" />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(screen.getByTestId("command-item-settings-flags"));
-    expect(onNavigate).toHaveBeenCalledWith("settings", "flags");
+    expect(onNavigate).toHaveBeenCalledWith("admin", "settings", { settingsPage: "flags" });
   });
 
   it("moves a highlight with the arrow keys and runs the highlighted command on Enter", () => {
@@ -101,7 +100,7 @@ describe("CommandPalette", () => {
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(screen.getAllByRole("option")[2]);
     expect(onNavigate.mock.calls[1]).toEqual(viaKeys);
-    expect(viaKeys).not.toEqual(["home", undefined]);
+    expect(viaKeys).not.toEqual(["chat", undefined, {}]);
   });
 
   it("wraps from the first item to the last with ArrowUp, and back with ArrowDown", () => {

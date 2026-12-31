@@ -2,7 +2,7 @@
  * "All company workspaces" (G4, A6): an owner or admin sees every workspace
  * in the company with its assigned people and its paused or archived state,
  * reassigns one, restores an archived one, and opens any of them. The entry
- * point on the rail is offered to owners and admins only (G6).
+ * point in Work is offered to owners and admins only (G6).
  */
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,8 +16,7 @@ vi.mock("next-auth/react", () => ({
 }));
 
 import { AllRoomsAdmin, AllRoomsAdminEntry } from "@/components/rooms/all-rooms-admin";
-import { RoomRail } from "@/components/rooms/room-rail";
-import { ARCHIVED_ID, REPORT_ID, SUMMARIES, reply, room, summary } from "@/lib/rooms/__tests__/fixtures";
+import { ARCHIVED_ID, REPORT_ID, reply, room, summary } from "@/lib/rooms/__tests__/fixtures";
 import { mockBridge, withClient } from "./controls-harness";
 
 let bridge: ReturnType<typeof mockBridge>;
@@ -119,7 +118,7 @@ describe("all company workspaces", () => {
   });
 });
 
-describe("the rail entry point", () => {
+describe("the entry point", () => {
   it("is offered to an admin and an owner", () => {
     withClient(<AllRoomsAdminEntry onOpenRoom={vi.fn()} />);
     expect(screen.getByTestId("rooms-admin-entry")).toHaveTextContent(/all company workspaces/i);
@@ -142,24 +141,5 @@ describe("the rail entry point", () => {
     withClient(<AllRoomsAdminEntry onOpenRoom={vi.fn()} />);
     fireEvent.click(screen.getByTestId("rooms-admin-entry"));
     expect(await screen.findByTestId("rooms-admin")).toBeInTheDocument();
-  });
-});
-
-describe("on the rail", () => {
-  it("sits on the rail for an admin and opens the chosen workspace through it", async () => {
-    const onSelect = vi.fn();
-    withClient(<RoomRail rooms={SUMMARIES} activeRoomId={null} onSelect={onSelect} />);
-    fireEvent.click(await screen.findByTestId("rooms-admin-entry"));
-    const row = await screen.findByTestId(`rooms-admin-row-${REPORT_ID}`);
-    fireEvent.click(within(row).getByRole("button", { name: /open/i }));
-    expect(onSelect).toHaveBeenCalledWith(REPORT_ID);
-  });
-
-  it("is absent from a member's rail", async () => {
-    sessionRole = "member";
-    withClient(<RoomRail rooms={SUMMARIES} activeRoomId={null} onSelect={vi.fn()} />);
-    await screen.findByTestId("room-rail-main");
-    await new Promise((r) => setTimeout(r, 50));
-    expect(screen.queryByTestId("rooms-admin-entry")).toBeNull();
   });
 });

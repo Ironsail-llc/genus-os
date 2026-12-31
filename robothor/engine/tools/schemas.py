@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from robothor.engine.prompts import EVIDENCE_OUTRANKS_NAMES
@@ -2559,19 +2560,19 @@ _ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
     "room_create": _room_tool(
         "room_create",
         "Create a workspace (shown to people as a Workspace) for the person you are talking "
-        "to: kind 'report' (a scheduled report with editions) or 'agent' (another "
-        "conversation with an agent). BEFORE calling, restate the title, the period each "
-        "run covers, the schedule and time zone, the data sources the instructions use "
-        "and who it will be shared with, and get a yes. The person becomes its assigned "
-        "owner and scheduled runs use their permissions. For a scheduled report a person "
-        "will read, use this rather than register_user_cron, which re-runs you with a "
-        "prompt and has no workspace, sharing or editions. Without a schedule it exists unscheduled; tell them how to "
-        "add one." + _ROOM_LINK_RULE,
+        "to: kind 'report' (a scheduled report with editions), 'agent' (another conversation "
+        "with an agent), or 'review' (a structured review list with review_schema). BEFORE "
+        "calling, restate the title, the period each run covers, the schedule and time zone, "
+        "the data sources the instructions use and who it will be shared with, and get a yes. "
+        "The person becomes its assigned owner and scheduled runs use their permissions. For "
+        "a scheduled report a person will read, use this rather than register_user_cron, "
+        "which re-runs you with a prompt and has no workspace, sharing or editions. Without a "
+        "schedule it exists unscheduled; tell them how to add one." + _ROOM_LINK_RULE,
         {
             "kind": {
                 "type": "string",
-                "enum": ["report", "agent"],
-                "description": "report or agent",
+                "enum": ["report", "agent", "review"],
+                "description": "report, agent, or review",
             },
             "title": {"type": "string", "description": "Short title"},
             "instructions": {
@@ -2588,6 +2589,18 @@ _ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "enum": ["day", "week", "month", "custom"],
                 "description": "The period an edition covers",
+            },
+            "review_schema": {
+                "type": "object",
+                "description": (
+                    "Required for kind='review': item_kind, columns, statuses "
+                    "([{id, label, needs_decision}] with at least one needs_decision: true), "
+                    "editable_fields, and actions"
+                ),
+            },
+            "default_action_expiry_seconds": {
+                "type": "integer",
+                "description": "Optional approval expiry in seconds for kind='review' (300..604800; default 172800)",
             },
             "share_with": {
                 "type": "array",
@@ -2856,6 +2869,143 @@ _ROOM_RUN_SCHEMAS: dict[str, dict[str, Any]] = {
 
 # Rooms (workspaces): tasks. Handler: handlers/room_tasks.py.
 _ROOM_TASK_ID = {"type": "string", "description": "The CRM task id, never a title"}
+# ── Views (`view_*`, robothor/engine/tools/handlers/views.py) ───────────────
+
+_VIEW_ID = {"type": "string", "description": "The view id a view tool returned, never a title"}
+
+
+def _view_blocks() -> dict[str, Any]:
+    """The blocks argument. The sources and their fields are read from the
+    registry the server checks against, so the two cannot disagree."""
+    from robothor.views.actions import ACTIONS
+    from robothor.views.query import ALL_OPS, MEASURES
+    from robothor.views.sources import SOURCES, visible_columns
+    from robothor.views.wording import EXAMPLES
+
+    def named(field: Any) -> str:
+        choices = [value for value, _ in field.options]
+        # A long list is told when one is refused.
+        return f"{field.key}({'|'.join(choices)})" if 0 < len(choices) <= 8 else str(field.key)
+
+    sources = "; ".join(
+        f"{s.name}: {', '.join(named(f) for f in visible_columns(s))}" for s in SOURCES.values()
+    )
+    examples = "\n".join(json.dumps(block, separators=(",", ":")) for block in EXAMPLES)
+    return {
+        "type": "array",
+        "items": {"type": "object"},
+        "description": (
+            "Each block is {id?, component, source, props, actions?}. "
+            "source is {name, params: {filters: [{field, op, value}], sort: [{field, dir}], "
+            "search, limit, group: {field, measure, of, bucket: day|week|month}}}: what to "
+            "fetch. props: how to draw it. "
+            f"op: {', '.join(ALL_OPS)}. Dates may be today, today-7d, now. "
+            f"measure: {', '.join(MEASURES)}. "
+            "Components and their props: render_data_table and render_record {columns}, "
+            "render_task_board {split, columns}, render_timeline {date, heading, detail}, "
+            "render_metric_card (the number of matches), and with params.group: "
+            "render_bar_chart, render_line_chart, render_pie_chart, render_metric_grid. "
+            "columns is a list of field names. All take props.title. "
+            "render_form takes props {action, target: {type, id}}. Text and fixed figures: "
+            "{component, props} as in room_publish_edition. "
+            f"actions (default: all the person may take): {', '.join(ACTIONS)}. "
+            f"Sources and fields: {sources}. agents and runs need an owner or admin. "
+            f"Examples:\n{examples}"
+        ),
+    }
+
+
+def _view_schemas() -> dict[str, dict[str, Any]]:
+    return {
+        "view_show": _room_tool(
+            "view_show",
+            "Show the person a live view beside the chat: a table they can sort, filter and "
+            "act in, a board, a record, a number, charts, a timeline. Call it straight away "
+            "when they ask to see, open, list, count (how many) or compare people, companies, "
+            "tasks, workspaces, agents or runs. Their screen fetches the rows, so do not look "
+            "records up first: filter by the names they used, no ids needed. You are not told "
+            "the rows; use the read tools only when you must speak about them. Pass title and "
+            "blocks for a new view, or view_id alone to open an existing one. To change what "
+            "is on screen use view_update. Only the person can act on a record in it; never "
+            "say you did. Where they have no dashboard open, give them the link.",
+            {
+                "title": {"type": "string", "description": "Short title in plain words"},
+                "blocks": _view_blocks(),
+                "view_id": _VIEW_ID,
+            },
+            [],
+        ),
+        "view_update": _room_tool(
+            "view_update",
+            "Change the view on screen in place: add a column, a filter, a sort or a block. "
+            "Its id, rev and blocks are with the person's message; if not, call view_read. "
+            "Changing a saved view shows a draft and leaves the saved one as it was. This never "
+            "saves, not even a new title: view_save does.",
+            {
+                "view_id": _VIEW_ID,
+                "expected_rev": {"type": "integer", "description": "The rev you last got"},
+                "title": {"type": "string", "description": "A new title"},
+                "blocks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Only what changes, as in view_show. With the id of a block on screen "
+                        "that block is changed: props and source.params key by key, null "
+                        "removes a key. filters are added to the ones there, field by field; "
+                        "{field, remove: true} takes one away. columns and sort replace the "
+                        "old list. A new block, such as a chart, is "
+                        "whole and added at the end; give it the same filters if it is about "
+                        "the same records."
+                    ),
+                },
+                "remove": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Block ids to take away",
+                },
+            },
+            ["view_id", "expected_rev"],
+        ),
+        "view_save": _room_tool(
+            "view_save",
+            "Keep the view on screen under the person's saved views: when they ask to save or "
+            "keep it, and only then. visibility shared lets the whole company open it. Asking to "
+            "save it for the whole company, everyone or the team is their yes: do not ask again. "
+            "Never share unasked. Live "
+            "blocks show each person only the records they may see; text shows as written, and "
+            "a view with fixed figures cannot be shared. replaces overwrites one of their saved views.",
+            {
+                "view_id": _VIEW_ID,
+                "title": {"type": "string", "description": "The name to keep it under"},
+                "visibility": {
+                    "type": "string",
+                    "enum": ["private", "shared"],
+                    "description": "private (default) or shared",
+                },
+                "replaces": {
+                    "type": "string",
+                    "description": "The id of the saved view to overwrite, when they ask for that",
+                },
+            },
+            ["view_id"],
+        ),
+        "view_list": _room_tool(
+            "view_list",
+            "List the person's saved views and the ones shared with them, with ids and links. "
+            "Use it to find a view they name.",
+            {},
+            [],
+        ),
+        "view_read": _room_tool(
+            "view_read",
+            "Read a view's definition: its blocks, filters, columns and rev, not its records. "
+            "Call it before view_update when you do not have the current rev.",
+            {"view_id": _VIEW_ID},
+            ["view_id"],
+        ),
+    }
+
+
 _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
     "room_task_accept": _room_tool(
         "room_task_accept",
@@ -2898,6 +3048,10 @@ _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "subject": {"type": "string", "description": "One line"},
             "body": {"type": "string", "description": "Plain text"},
+            "expires_seconds": {
+                "type": "integer",
+                "description": "Optional approval expiry in seconds (300..604800; defaults to workspace setting or 24h)",
+            },
         },
         ["to", "subject", "body"],
     ),
@@ -2911,6 +3065,122 @@ _ROOM_TASK_SCHEMAS: dict[str, dict[str, Any]] = {
         ["task_id"],
     ),
 }
+
+# Rooms (workspaces): review lists. Handler: handlers/room_review.py.
+# Deliberately omits any decision tool: only humans click fixed decision buttons.
+_ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
+    "room_review_list_items": _room_tool(
+        "room_review_list_items",
+        "List items in a review list workspace with optional schema-validated filters, "
+        "search, and sort order. Read-only." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "filters": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string"},
+                        "op": {"type": "string"},
+                        "value": {},
+                    },
+                    "required": ["field", "op"],
+                },
+            },
+            "sort": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string"},
+                        "dir": {"type": "string", "enum": ["asc", "desc"]},
+                    },
+                    "required": ["field"],
+                },
+            },
+            "search": {"type": "string"},
+            "limit": {"type": "integer"},
+            "offset": {"type": "integer", "description": "How many to skip; see total"},
+        },
+        [],
+    ),
+    "room_review_get_item": _room_tool(
+        "room_review_get_item",
+        "Read one review item's full fields, AI suggestions, structured evidence sections, "
+        "linked draft, and human decision history. Read-only." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "item_id": {
+                "type": "string",
+                "description": "UUID of the review item; omit to read the item currently selected in the review UI",
+            },
+        },
+        [],
+    ),
+    "room_review_upsert_item": _room_tool(
+        "room_review_upsert_item",
+        "Create or refresh an item in a review list workspace. Keeps AI-suggested fields "
+        "separate from human-confirmed fields and cancels superseded draft actions. "
+        "Never decides an item." + _ROOM_LINK_RULE,
+        {
+            "room_id": {"type": "string", "description": "The review workspace id"},
+            "external_key": {"type": "string", "description": "Stable unique key per item"},
+            "title": {"type": "string"},
+            "subtitle": {"type": "string"},
+            "status": {"type": "string"},
+            "priority_score": {"type": "number"},
+            "fields": {"type": "object"},
+            "suggested_fields": {"type": "object"},
+            "sections": {
+                "type": "array",
+                "description": (
+                    "Structured display sections. Supported kinds: "
+                    "summary {kind, title?, text}, "
+                    "markdown {kind, title?, content}, "
+                    "reasons {kind, title?, items: string[]}, "
+                    "evidence_links {kind, title?, links: [{label, url, note?}]}, "
+                    "metrics {kind, title?, items: [{label, value, note?}]}, "
+                    "key_value {kind, title?, rows: [{label, value}]}, "
+                    "draft_email {kind, title?, body, from?, reply_to?, to?, subject?}"
+                ),
+                "items": {"type": "object"},
+            },
+            "crm_person_id": {"type": "string"},
+            "crm_company_id": {"type": "string"},
+            "operation_action_id": {"type": "string"},
+        },
+        ["external_key", "title"],
+    ),
+    "room_review_set_view": _room_tool(
+        "room_review_set_view",
+        "Dynamically filter, sort, search, or highlight an item in the user's currently "
+        "open review list workspace when they ask in chat (e.g. 'only show items over 75'). "
+        "Display-only: never changes decision buttons or takes a decision." + _ROOM_LINK_RULE,
+        {
+            "room_id": {
+                "type": "string",
+                "description": "The review workspace id; omit when inside that workspace",
+            },
+            "filters": {"type": "array", "items": {"type": "object"}},
+            "sort": {"type": "array", "items": {"type": "object"}},
+            "search": {"type": "string"},
+            "select_item_id": {"type": "string"},
+            "label": {"type": "string", "description": "Short label describing the applied filter"},
+        },
+        [],
+    ),
+}
+
+
+def _workspace_schemas() -> dict[str, dict[str, Any]]:
+    """Workspaces, their tasks and review lists, and views."""
+    return _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS | _ROOM_REVIEW_SCHEMAS | _view_schemas()
 
 
 def _contact_360_schemas() -> dict[str, dict[str, Any]]:
@@ -6347,7 +6617,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
-    return schemas | SALES_SCHEMAS | _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS
+    return schemas | SALES_SCHEMAS | _workspace_schemas()
 
 
 _A2A_SCHEMAS: dict[str, dict[str, Any]] = {

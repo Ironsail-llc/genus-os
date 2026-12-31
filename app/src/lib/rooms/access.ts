@@ -11,6 +11,7 @@ export type RoomAction =
   | "run"
   | "request_period"
   | "accept_task"
+  | "decide_review"
   | "edit_definition"
   | "share"
   | "archive"
@@ -20,7 +21,15 @@ export type RoomAction =
   | "list_all";
 
 const VIEWER: RoomAction[] = ["read"];
-const SHARED: RoomAction[] = ["read", "post", "run", "request_period", "accept_task", "duplicate"];
+const SHARED: RoomAction[] = [
+  "read",
+  "post",
+  "run",
+  "request_period",
+  "accept_task",
+  "decide_review",
+  "duplicate",
+];
 const ASSIGNED: RoomAction[] = [...SHARED, "edit_definition", "share", "archive", "restore_revision"];
 const ADMIN: RoomAction[] = [...ASSIGNED, "reassign", "list_all"];
 

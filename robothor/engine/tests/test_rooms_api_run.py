@@ -240,7 +240,7 @@ class TestTool:
         result = await self._call({"room_id": ROOM, "preview": True}, _ctx())
 
         assert result["started"] is True and result["joined"] is False
-        assert result["link"] == f"/?v=chat&room={ROOM}"
+        assert result["link"] == f"/?v=work&room={ROOM}"
         assert result["edition"]["id"] == _edition().id
         call = fake.calls[0]
         assert call["actor"].user_id == ALICE and call["preview"] is True

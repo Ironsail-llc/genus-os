@@ -316,8 +316,18 @@ ROOM_TOOLS = frozenset(
         "room_open_task",
         # Proposes an email for the person to approve; never sends.
         "room_propose_email",
+        # Review list workspaces (handlers/room_review.py); never exposes decide.
+        "room_review_list_items",
+        "room_review_get_item",
+        "room_review_upsert_item",
+        "room_review_set_view",
     }
 )
+
+# View tools (robothor/engine/tools/handlers/views.py): draw on the screen of the
+# person being talked to. Opt-in and the main agent's, like ROOM_TOOLS. None can
+# act on a record: that is a signed-in person's request to the bridge.
+VIEW_TOOLS = frozenset({"view_list", "view_read", "view_show", "view_update", "view_save"})
 
 # Tools that change how an agent or a workflow behaves, for an owner or admin who
 # asks in the chat (robothor/engine/operator_access.py; each handler asks that
@@ -652,6 +662,11 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # Workspaces: listing and reading one changes nothing.
         "room_list",
         "room_read",
+        # Views: likewise.
+        "view_list",
+        "view_read",
+        "room_review_list_items",
+        "room_review_get_item",
     }
 )
 
@@ -711,6 +726,9 @@ WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({"run_workflow"})
 # users get `room_*` but not `room_admin_*`, viewers `room_list` and
 # `room_read`), and every handler re-checks the room's own access.
 #
+# The view tools (`view_*`) follow the workspace tools: the main agent's, with
+# their RBAC half in migration 210 (a viewer is shown views but keeps none).
+#
 # Spelled out rather than imported from robothor.sales so this module stays
 # import-light; test_opt_in_tools_are_not_default pins the two together.
 OPT_IN_TOOLS: frozenset[str] = frozenset(
@@ -733,6 +751,7 @@ OPT_IN_TOOLS: frozenset[str] = frozenset(
         *WORKFLOW_WRITE_TOOLS,
         *A2A_OPT_IN_TOOLS,
         *ROOM_TOOLS,
+        *VIEW_TOOLS,
         *DATADOG_TOOLS,
     }
 )

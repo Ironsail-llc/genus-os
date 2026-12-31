@@ -1,5 +1,5 @@
 /**
- * The hub lane's library: which rooms are "new", how a room's tasks split
+ * The hub lane's library: how a room's tasks split
  * into suggested and taken, in-app navigation for workspace links, and the
  * Bridge API calls the hub makes (tasks, accept/dismiss, create, open a task).
  */
@@ -12,10 +12,10 @@ import {
   fetchRoomTasks,
   openTaskRoom,
 } from "@/lib/rooms/api";
-import { splitRoomTasks, unreadRooms } from "@/lib/rooms/hub";
+import { splitRoomTasks } from "@/lib/rooms/hub";
 import { appRouteOf, navigateTo } from "@/lib/rooms/navigate";
 import { roomLink } from "@/lib/rooms/room-id";
-import { AGENT_ID, REPORT_ID, TASK_ID, reply, room, summary } from "./fixtures";
+import { AGENT_ID, REPORT_ID, TASK_ID, reply, room } from "./fixtures";
 import { ROOM_TASKS, TASK_ACCEPTED, TASK_DISMISSED, TASK_OLDER, TASK_SUGGESTED, roomTask } from "./hub-fixtures";
 
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -25,27 +25,6 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 afterEach(() => vi.unstubAllGlobals());
-
-describe("unreadRooms (C1)", () => {
-  it("lists only live rooms with unread activity, newest activity first", () => {
-    const rooms = [
-      summary({ id: REPORT_ID, unread: 2, lastActivityAt: "2026-11-20T09:00:00Z" }),
-      summary({ id: AGENT_ID, kind: "agent", unread: 1, lastActivityAt: "2026-11-21T09:00:00Z" }),
-      summary({ id: TASK_ID, kind: "task", unread: 0, lastActivityAt: "2026-11-21T10:00:00Z" }),
-      summary({ id: "44444444-4444-4444-8444-444444444444", unread: 5, archived: true }),
-    ];
-    expect(unreadRooms(rooms).map((r) => r.id)).toEqual([AGENT_ID, REPORT_ID]);
-  });
-
-  it("leaves out the room that is open", () => {
-    const rooms = [summary({ id: REPORT_ID, unread: 2 }), summary({ id: AGENT_ID, unread: 1 })];
-    expect(unreadRooms(rooms, REPORT_ID).map((r) => r.id)).toEqual([AGENT_ID]);
-  });
-
-  it("is empty when nothing is new", () => {
-    expect(unreadRooms([summary({ unread: 0 })])).toEqual([]);
-  });
-});
 
 describe("splitRoomTasks", () => {
   it("separates open suggestions from taken tasks and drops dismissed ones", () => {
@@ -64,7 +43,7 @@ describe("splitRoomTasks", () => {
 
 describe("in-app links (H1)", () => {
   it("recognises a workspace link and any other dashboard route", () => {
-    expect(appRouteOf(roomLink(REPORT_ID))).toBe(`/?v=chat&room=${REPORT_ID}`);
+    expect(appRouteOf(roomLink(REPORT_ID))).toBe(`/?v=work&room=${REPORT_ID}`);
     expect(appRouteOf("/?v=tasks")).toBe("/?v=tasks");
     expect(appRouteOf(`${window.location.origin}/?v=chat&room=${REPORT_ID}`)).toBe(`/?v=chat&room=${REPORT_ID}`);
   });
@@ -82,8 +61,8 @@ describe("in-app links (H1)", () => {
     const heard = vi.fn();
     window.addEventListener("popstate", heard);
     navigateTo(roomLink(REPORT_ID));
-    expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${REPORT_ID}`);
-    expect(window.location.search).toBe(`?v=chat&room=${REPORT_ID}`);
+    expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${REPORT_ID}`);
+    expect(window.location.search).toBe(`?v=work&room=${REPORT_ID}`);
     expect(heard).toHaveBeenCalledTimes(1);
     window.removeEventListener("popstate", heard);
     push.mockRestore();

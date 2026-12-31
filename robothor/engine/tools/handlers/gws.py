@@ -417,6 +417,7 @@ def _record_sent_email(
                 return  # already linked — don't duplicate participants/timeline
 
             # 3. participants per role. Sender is the operator (ROBOTHOR_EMAIL).
+            told: set[str] = set()
             for role, addrs in (("to", recipients), ("cc", cc_recipients)):
                 for addr in addrs:
                     pid = _resolve_person_by_email(addr, tenant_id=tenant_id)
@@ -429,7 +430,10 @@ def _record_sent_email(
                         (tenant_id, message_id, role, pid, addr),
                     )
                     # 4. timeline_activity for resolved recipients.
-                    if pid:
+                    # One row each: the table keeps one per source id.
+                    if pid and pid not in told:
+                        source_id = f"{message_id}:{pid}" if told else str(message_id)
+                        told.add(pid)
                         cur.execute(
                             """
                             INSERT INTO timeline_activity
@@ -443,7 +447,7 @@ def _record_sent_email(
                             (
                                 tenant_id,
                                 pid,
-                                str(message_id),
+                                source_id,
                                 subject or None,
                                 snippet or None,
                             ),

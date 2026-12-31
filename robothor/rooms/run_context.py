@@ -61,6 +61,8 @@ class RoomRun:
     #: runs, request periods or change workspaces: a run that starts runs is
     #: a loop. A person's interactive turn leaves it False.
     unattended: bool = False
+    #: Optional read-only UI focus sent by the workspace (selected item, active view/filters).
+    ui_context: dict[str, Any] = field(default_factory=dict)
     #: Editions this turn published, for the reply the chat store saves.
     _published: list[str] = field(default_factory=list, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)

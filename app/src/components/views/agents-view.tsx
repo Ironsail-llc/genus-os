@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useMemo } from "react";
+import { Activity } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { MetricGrid } from "@/components/business/metric-grid";
 import { AgentStatus } from "@/components/business/agent-status";
 import { AgentManifests } from "@/components/views/agents/agent-manifests";
@@ -22,6 +24,8 @@ interface AgentsViewProps {
   role?: string | null;
   /** The session has not resolved yet, so the role is unknown — not "denied". */
   roleLoading?: boolean;
+  /** Opens one agent's recent runs. Absent, no card offers them. */
+  onOpenActivity?: (agent: { id: string; name: string }) => void;
 }
 
 const tierOrder: Record<string, number> = {
@@ -39,6 +43,7 @@ export function AgentsView({
   isLoading,
   role,
   roleLoading,
+  onOpenActivity,
 }: AgentsViewProps) {
   const [sortBy, setSortBy] = useState<SortMode>("score");
 
@@ -109,10 +114,21 @@ export function AgentsView({
             agents={sortedAgents}
             summary={summary}
             renderActions={(agent) =>
-              // Only a row that names its manifest id can start a workspace:
-              // the display name is renamable and is not an agent id.
+              // Only a row that names its manifest id can start a workspace or
+              // show its runs: the display name is renamable and is not an id.
               agent.agentId ? (
-                <div className="pt-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 pt-1.5 [&>button]:h-auto [&>button]:max-w-full [&>button]:whitespace-normal">
+                  {onOpenActivity && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onOpenActivity({ id: agent.agentId!, name: agent.name })}
+                      data-testid={`agent-activity-${agent.agentId}`}
+                    >
+                      <Activity aria-hidden />
+                      Activity
+                    </Button>
+                  )}
                   <NewWorkspaceButton
                     agentId={agent.agentId}
                     agentName={agent.name}

@@ -178,7 +178,7 @@ class TestWhatTheyHear:
         await fanout.fan_out_edition(room, edition)
 
         text = env.sent[0]["text"]
-        assert f"[{room.title}](/?v=chat&room={room.id})" in text
+        assert f"[{room.title}](/?v=work&room={room.id})" in text
         assert len(text) <= fanout.MAX_NOTE_CHARS + 200 + len(room.title) + 64
         assert "SECRET TABLE" not in text
         assert LONG not in text
@@ -322,7 +322,7 @@ class TestTheRealInboxRow:
         assert (to, kind) == (env.db.bob, "info")
         assert metadata["room_id"] == room.id and metadata["edition_id"] == edition.id
         assert room.session_key not in str(metadata)
-        assert f"(/?v=chat&room={room.id})" in body
+        assert f"(/?v=work&room={room.id})" in body
         env.db.cur.execute(
             "SELECT session_key FROM chat_sessions WHERE tenant_id = %s", (env.db.tenant,)
         )

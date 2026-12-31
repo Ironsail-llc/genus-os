@@ -26,7 +26,7 @@ test.afterAll(async () => {
 
 test("Dana sees every company workspace, archived ones included (G4, A6)", async ({ browser }) => {
   const { page } = await signedIn(browser, "dana");
-  await page.goto("/?v=chat");
+  await page.goto("/?v=work");
   await page.getByTestId("rooms-admin-entry").click();
   const admin = page.getByTestId("rooms-admin");
   await expect(admin.getByTestId(`rooms-admin-row-${kept}`)).toBeVisible({ timeout: 30000 });
@@ -36,7 +36,7 @@ test("Dana sees every company workspace, archived ones included (G4, A6)", async
 test("Dana reassigns a workspace to Bob: he is assigned and it runs as him (G4)", async ({ browser }) => {
   const p = people();
   const { page } = await signedIn(browser, "dana");
-  await page.goto("/?v=chat");
+  await page.goto("/?v=work");
   await page.getByTestId("rooms-admin-entry").click();
   await page.getByTestId(`rooms-admin-reassign-${kept}`).click();
   await page.getByTestId(`rooms-admin-reassign-to-${kept}`).selectOption(p.bob.id);
@@ -50,7 +50,7 @@ test("Dana reassigns a workspace to Bob: he is assigned and it runs as him (G4)"
 
 test("Dana restores an archived workspace; it comes back paused (A6)", async ({ browser }) => {
   const { page } = await signedIn(browser, "dana");
-  await page.goto("/?v=chat");
+  await page.goto("/?v=work");
   await page.getByTestId("rooms-admin-entry").click();
   await page.getByTestId(`rooms-admin-restore-${archived}`).click();
   await expect

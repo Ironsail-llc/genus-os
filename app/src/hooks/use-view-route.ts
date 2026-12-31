@@ -1,68 +1,82 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
-  ALL_VIEW_IDS,
+  LEGACY_VIEWS,
+  places,
   settingsPages,
+  type PlaceId,
   type SettingsPageId,
-  type ViewId,
+  type TabId,
 } from "@/components/layout/nav-config";
 import { isLogSince } from "@/lib/observe/log-since";
 import { isRoomId } from "@/lib/rooms/room-id";
 
 /**
- * The active view lives in the query string (`?v=<view>&s=<settings page>`) so a
+ * Where the Helm is lives in the query string (`?v=<place>&tab=<tab>`), so a
  * reload or a shared link lands on the same screen and back/forward work.
  *
  * Deliberately hand-rolled on `history` + `popstate` rather than
  * next/navigation: the Helm is a single client shell (no App Router routes per
  * view), and this keeps the shell renderable in jsdom without a router
  * provider, which is how every existing test mounts it.
+ *
+ * The address bar is the only state. Every caller of `useViewRoute` reads it,
+ * so a view that calls the hook itself always agrees with the shell.
  */
 
-export const DEFAULT_VIEW: ViewId = "chat";
+export const DEFAULT_PLACE: PlaceId = "chat";
 export const DEFAULT_SETTINGS_PAGE: SettingsPageId = settingsPages[0].id;
 
 export interface ViewRoute {
-  view: ViewId;
+  place: PlaceId;
+  /** Absent when the link names none: the place opens on its first tab. */
+  tab?: TabId;
   settingsPage: SettingsPageId;
-  /**
-   * A workspace (room) open on the chat view: `?v=chat&room={id}`, the link
-   * every room tool answers with. Absent — the key itself, not just its value —
-   * for the main conversation, so that route reads exactly as it always has.
-   */
+  /** The workspace (room) that is open: `?v=work&room={id}`. */
   room?: string;
-  /**
-   * A search handed to the Logs page: `?v=logs&q={query}`, the link the run
-   * drawer's "Logs for this run" opens. Absent, the key itself, for every
-   * other route.
-   */
+  /** The run whose details are open: `?v=admin&tab=runs&run={id}`. */
+  run?: string;
+  /** A saved view for the canvas: `?v=chat&view={id}`. The shell opens it and takes it out of the address. */
+  view?: string;
+  /** A search handed to Logs: `?v=admin&tab=logs&q={query}`. */
   query?: string;
   /**
    * The window that search opens on (`&since=`), a relative age or an
-   * ISO-8601 timestamp as the bridge reads them: a run's link opens a little
-   * before the run started. Only with a query; absent otherwise.
+   * ISO-8601 timestamp as the bridge reads them. Only with a query.
    */
   since?: string;
 }
 
 const VIEW_PARAM = "v";
-const SUB_PARAM = "s";
+const TAB_PARAM = "tab";
+const SETTINGS_PARAM = "s";
 const ROOM_PARAM = "room";
+const RUN_PARAM = "run";
+const CANVAS_VIEW_PARAM = "view";
 const QUERY_PARAM = "q";
 const SINCE_PARAM = "since";
 
-const viewIds = new Set<string>(ALL_VIEW_IDS);
-const settingsPageIds = new Set<string>(settingsPages.map((p) => p.id));
-
 /**
- * Views that used to have their own id and no longer do. Links minted by the
- * previous Helm keep working instead of silently landing on chat.
+ * The parameters that name an open record, and the place that reads them.
+ * They are kept while a link is being tidied and dropped on leaving, so no
+ * record of one place follows somebody into another.
  */
-const VIEW_ALIASES: Record<string, ViewRoute> = {
-  controls: { view: "settings", settingsPage: "flags" },
-  canvas: { view: DEFAULT_VIEW, settingsPage: DEFAULT_SETTINGS_PAGE },
+const RECORD_PARAMS: Readonly<Record<string, readonly PlaceId[]>> = {
+  task: ["work"],
+  view: ["work", "chat"],
+  item: ["work", "inbox"],
+  type: ["records"],
+  id: ["records"],
+  agent: ["agents"],
 };
+
+const RUN_ID = /^[\w-]{1,64}$/;
+/**
+ * Announces an address changed from code the way the browser announces Back, so
+ * a view that reads the address itself needs to listen for one event only.
+ */
+const announce = () => window.dispatchEvent(new PopStateEvent("popstate"));
 
 function toParams(search: string): URLSearchParams {
   return new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
@@ -72,150 +86,144 @@ function toParams(search: string): URLSearchParams {
 export function parseViewRoute(search: string): ViewRoute {
   const params = toParams(search);
   const rawView = params.get(VIEW_PARAM) ?? "";
+  const legacy = Object.hasOwn(LEGACY_VIEWS, rawView) ? LEGACY_VIEWS[rawView] : undefined;
+  let place = legacy?.place ?? places.find((p) => p.id === rawView)?.id ?? DEFAULT_PLACE;
 
-  const alias = VIEW_ALIASES[rawView];
-  if (alias) return alias;
+  const rawTab = legacy?.tab ?? params.get(TAB_PARAM);
+  let tab = places.find((p) => p.id === place)?.tabs.find((t) => t.id === rawTab)?.id;
 
-  const view = viewIds.has(rawView) ? (rawView as ViewId) : DEFAULT_VIEW;
-
-  const rawSub = params.get(SUB_PARAM) ?? "";
-  const settingsPage =
-    view === "settings" && settingsPageIds.has(rawSub)
-      ? (rawSub as SettingsPageId)
-      : DEFAULT_SETTINGS_PAGE;
-
-  // Only the chat view opens a room, and only an id of a room id's shape.
+  // A workspace opens in Work. It used to open on Chat, and every link a tool
+  // or a stored message carries still says so.
   const rawRoom = params.get(ROOM_PARAM);
-  if (view === "chat" && isRoomId(rawRoom)) return { view, settingsPage, room: rawRoom };
-
-  // Only the logs view reads a search, and only a non-empty one.
-  const rawQuery = params.get(QUERY_PARAM);
-  if (view === "logs" && rawQuery) {
-    const rawSince = params.get(SINCE_PARAM);
-    return rawSince && isLogSince(rawSince)
-      ? { view, settingsPage, query: rawQuery, since: rawSince }
-      : { view, settingsPage, query: rawQuery };
+  const roomPlace = place === "chat" || (place === "work" && (!tab || tab === "workspaces"));
+  const room = roomPlace && isRoomId(rawRoom) ? rawRoom : undefined;
+  if (room) {
+    place = "work";
+    tab = "workspaces";
   }
 
-  return { view, settingsPage };
+  const rawRun = params.get(RUN_PARAM) ?? "";
+  const run = place === "admin" && (!tab || tab === "runs") && RUN_ID.test(rawRun) ? rawRun : undefined;
+  if (run) tab = "runs";
+
+  const view = (place === "chat" && params.get(CANVAS_VIEW_PARAM)) || undefined;
+
+  const rawSettings = params.get(SETTINGS_PARAM);
+  const settingsPage =
+    tab === "settings"
+      ? (legacy?.settingsPage ?? settingsPages.find((p) => p.id === rawSettings)?.id ?? DEFAULT_SETTINGS_PAGE)
+      : DEFAULT_SETTINGS_PAGE;
+
+  // Only Logs reads a search, and only a non-empty one.
+  const query = (tab === "logs" && params.get(QUERY_PARAM)) || undefined;
+  const rawSince = params.get(SINCE_PARAM);
+  const since = query && rawSince && isLogSince(rawSince) ? rawSince : undefined;
+
+  return {
+    place,
+    ...(tab && { tab }),
+    settingsPage,
+    ...(room && { room }),
+    ...(run && { run }),
+    ...(view && { view }),
+    ...(query && { query }),
+    ...(since && { since }),
+  };
 }
 
 /**
  * Renders a route back into a query string. `currentSearch`, when given, is
- * preserved so unrelated parameters survive navigation.
+ * preserved, so unrelated parameters survive navigation.
  */
 export function formatViewRoute(route: ViewRoute, currentSearch = ""): string {
   const params = toParams(currentSearch);
-  params.set(VIEW_PARAM, route.view);
-  if (route.view === "settings") {
-    params.set(SUB_PARAM, route.settingsPage);
-  } else {
-    params.delete(SUB_PARAM);
-  }
-  // Written for the room that is open and dropped otherwise: leaving a room,
-  // or the chat view, is going back to the main conversation.
-  if (route.view === "chat" && route.room && isRoomId(route.room)) {
-    params.set(ROOM_PARAM, route.room);
-  } else {
-    params.delete(ROOM_PARAM);
-  }
-  if (route.view === "logs" && route.query) {
-    params.set(QUERY_PARAM, route.query);
-  } else {
-    params.delete(QUERY_PARAM);
-  }
-  if (route.view === "logs" && route.query && route.since) {
-    params.set(SINCE_PARAM, route.since);
-  } else {
-    params.delete(SINCE_PARAM);
+  const write = (name: string, value: string | undefined) =>
+    value ? params.set(name, value) : params.delete(name);
+
+  params.set(VIEW_PARAM, route.place);
+  // A workspace's link is `?v=work&room=`: the room already says which tab.
+  write(TAB_PARAM, route.room ? undefined : route.tab);
+  write(SETTINGS_PARAM, route.tab === "settings" ? route.settingsPage : undefined);
+  write(ROOM_PARAM, route.room);
+  write(RUN_PARAM, route.run);
+  write(QUERY_PARAM, route.query);
+  write(SINCE_PARAM, route.query ? route.since : undefined);
+  for (const [name, owners] of Object.entries(RECORD_PARAMS)) {
+    if (!owners.includes(route.place)) params.delete(name);
   }
   return `?${params.toString()}`;
 }
 
-/** The link to the Logs page with `query` prefilled and run (over `since`), for an `href`. */
+/** The link to Logs with `query` prefilled and run (over `since`), for an `href`. */
 export function logsLink(query: string, since?: string): string {
-  return formatViewRoute({ view: "logs", settingsPage: DEFAULT_SETTINGS_PAGE, query, since });
+  return formatViewRoute({ place: "admin", tab: "logs", settingsPage: DEFAULT_SETTINGS_PAGE, query, since });
 }
 
+/** What a navigation opens besides the place and the tab. */
+export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "query" | "since">>;
+
 export interface ViewRouteApi extends ViewRoute {
-  navigate: (view: ViewId, settingsPage?: SettingsPageId) => void;
-  /** Open a workspace on the chat view, or (null) go back to the main conversation. */
+  navigate: (place: PlaceId, tab?: TabId, extra?: RouteExtra) => void;
+  /** Open a workspace in Work, or (null) go back to the main conversation. */
   openRoom: (roomId: string | null) => void;
-  /** Open the Logs page with `query` prefilled and run, over `since` when given. */
+  /** Open Logs with `query` prefilled and run, over `since` when given. */
   openLogs: (query: string, since?: string) => void;
 }
 
+function subscribe(onChange: () => void): () => void {
+  window.addEventListener("popstate", onChange);
+  return () => window.removeEventListener("popstate", onChange);
+}
+
+const readSearch = () => window.location.search;
+// The server cannot see the query string and renders the default; the real
+// address is adopted right after hydration, so the two renders agree.
+const readServerSearch = () => "";
+
+function go(next: ViewRoute) {
+  const params = toParams(window.location.search);
+  // Somebody going somewhere leaves the record they had open.
+  for (const name of Object.keys(RECORD_PARAMS)) params.delete(name);
+  const search = formatViewRoute(next, params.toString());
+  // Re-selecting where you already are must not stack a history entry —
+  // otherwise Back does nothing visible for several presses.
+  if (search === window.location.search) return;
+  window.history.pushState(null, "", `${window.location.pathname}${search}`);
+  announce();
+}
+
 export function useViewRoute(): ViewRouteApi {
-  // SSR renders the default; the effect below adopts the real URL on mount so
-  // the server and first client render agree.
-  const [route, setRoute] = useState<ViewRoute>({
-    view: DEFAULT_VIEW,
-    settingsPage: DEFAULT_SETTINGS_PAGE,
-  });
+  const search = useSyncExternalStore(subscribe, readSearch, readServerSearch);
+  const route = useMemo(() => parseViewRoute(search), [search]);
 
-  // navigate() needs the route that is showing without depending on the render
-  // that produced it, so the callback stays stable and the history write stays
-  // out of the state updater (updaters must be pure — StrictMode runs them twice).
-  const routeRef = useRef(route);
+  // A link carrying an unknown or old view is rewritten to where it actually
+  // landed, so the old address does not survive a copy or a reload. A bare URL
+  // is left alone — nothing to correct there.
+  useEffect(() => {
+    const current = window.location.search;
+    const params = toParams(current);
+    if (!params.has(VIEW_PARAM) && !params.has(ROOM_PARAM)) return;
+    const canonical = formatViewRoute(parseViewRoute(current), current);
+    // Compared as parameters: another encoding of the same link is not a wrong link.
+    if (canonical !== `?${params.toString()}`) {
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}${canonical}`);
+      announce();
+    }
+  }, [search]);
 
-  const applyRoute = useCallback((next: ViewRoute) => {
-    routeRef.current = next;
-    setRoute(next);
+  const navigate = useCallback((place: PlaceId, tab?: TabId, extra: RouteExtra = {}) => {
+    go({ settingsPage: DEFAULT_SETTINGS_PAGE, ...extra, place, ...(tab && { tab }) });
   }, []);
 
-  useEffect(() => {
-    const sync = () => applyRoute(parseViewRoute(window.location.search));
-
-    // A link carrying an unknown or retired view is rewritten to where it
-    // actually landed, so the bad URL does not survive a copy or a reload. A
-    // bare URL is left alone — nothing to correct there.
-    const search = window.location.search;
-    if (toParams(search).has(VIEW_PARAM)) {
-      const canonical = formatViewRoute(parseViewRoute(search), search);
-      if (canonical !== search) {
-        window.history.replaceState(null, "", `${window.location.pathname}${canonical}`);
-      }
-    }
-    sync();
-
-    window.addEventListener("popstate", sync);
-    return () => window.removeEventListener("popstate", sync);
-  }, [applyRoute]);
-
-  const go = useCallback(
-    (next: ViewRoute) => {
-      if (typeof window !== "undefined") {
-        const search = formatViewRoute(next, window.location.search);
-        // Re-selecting the view you are already on must not stack a history
-        // entry — otherwise Back does nothing visible for several presses.
-        if (search !== window.location.search) {
-          window.history.pushState(null, "", `${window.location.pathname}${search}`);
-        }
-      }
-
-      applyRoute(next);
-    },
-    [applyRoute]
-  );
-
-  const navigate = useCallback(
-    (view: ViewId, settingsPage?: SettingsPageId) =>
-      go({ view, settingsPage: settingsPage ?? routeRef.current.settingsPage }),
-    [go]
-  );
-
   const openRoom = useCallback(
-    (roomId: string | null) => {
-      const settingsPage = routeRef.current.settingsPage;
-      go(roomId && isRoomId(roomId) ? { view: "chat", settingsPage, room: roomId } : { view: "chat", settingsPage });
-    },
-    [go]
+    (roomId: string | null) =>
+      roomId && isRoomId(roomId) ? navigate("work", "workspaces", { room: roomId }) : navigate("chat"),
+    [navigate],
   );
 
   const openLogs = useCallback(
-    (query: string, since?: string) =>
-      go({ view: "logs", settingsPage: routeRef.current.settingsPage, query, since }),
-    [go]
+    (query: string, since?: string) => navigate("admin", "logs", { query, since }),
+    [navigate],
   );
 
   return { ...route, navigate, openRoom, openLogs };

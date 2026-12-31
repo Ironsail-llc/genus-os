@@ -17,6 +17,8 @@ model:
   primary: openai/stack-fake
 tools_eager:
   - sample_sales_figures
+  - sample_draft_email
+  - room_review_upsert_item
   - room_create
   - room_list
   - room_read

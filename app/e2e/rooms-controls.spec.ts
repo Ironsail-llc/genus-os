@@ -283,9 +283,10 @@ test.describe("Workspaces — controls", () => {
     expect(sent.filter((r) => r.path === `/${ROOM}/periods`)[0]?.body).toEqual({ grain: "day", anchor: "2026-11-17" });
   });
 
-  test("an admin opens all company workspaces from the rail and reassigns one", async ({ page }) => {
+  test("an admin opens all company workspaces from the list and reassigns one", async ({ page }) => {
     const { sent } = await setupMocks(page, { access: "admin", role: "admin" });
     await openRoom(page);
+    await page.getByRole("button", { name: "Back to workspaces" }).click();
     await page.getByTestId("rooms-admin-entry").click();
     const row = page.getByTestId(`rooms-admin-row-${ROOM}`);
     await expect(row).toContainText("Weekly sales");
@@ -300,11 +301,11 @@ test.describe("Workspaces — controls", () => {
 test.describe("Workspaces — controls at phone width (C8)", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("the rail collapses, the dashboard stacks above the conversation, and every control is usable", async ({ page }) => {
+  test("the workspace covers the list, the dashboard stacks above the conversation, and every control is usable", async ({ page }) => {
     await setupMocks(page, { access: "assigned" });
     await openRoom(page);
 
-    await expect(page.getByTestId("room-rail-toggle").first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Back to workspaces" })).toBeVisible();
     const pane = await page.getByTestId("room-editions").boundingBox();
     const input = page.locator('[data-testid="room-view"] [data-testid="chat-input"]');
     await expect(input).toBeVisible();

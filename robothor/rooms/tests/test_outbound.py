@@ -57,7 +57,18 @@ def mail(db, monkeypatch):
     monkeypatch.setattr(outbound, "send_raw", send_raw)
     db.sent, db.mail_state = sent, state
     yield db
-    db.cur.execute("DELETE FROM crm_people WHERE tenant_id = %s", (db.tenant,))
+    for table in (
+        "message_participant",
+        "message",
+        "message_thread",
+        "contact_identifiers",
+        "crm_people",
+        "crm_companies",
+    ):
+        db.cur.execute(
+            f"DELETE FROM {table} WHERE tenant_id = ANY(%s)",  # noqa: S608 - constants only
+            ([db.tenant, db.other],),
+        )
 
 
 def bobs_room(db, **kw):
@@ -231,6 +242,116 @@ def test_delivering_again_sends_nothing_more(mail):
 
     assert len(mail.sent) == 1
     assert len(notes(mail, room)) == 1
+
+
+def _known(db, tenant: str, address: str) -> str:
+    person = str(uuid.uuid4())
+    db.cur.execute(
+        "INSERT INTO crm_people (id, tenant_id, first_name, email) VALUES (%s, %s, 'Known', %s)",
+        (person, tenant, address),
+    )
+    return person
+
+
+def _history(db, person: str) -> list[tuple[Any, ...]]:
+    db.cur.execute(
+        "SELECT activity_type, direction, title, snippet, metadata FROM timeline_activity "
+        "WHERE person_id = %s",
+        (person,),
+    )
+    return db.cur.fetchall()
+
+
+def test_a_sent_email_is_in_the_history_of_each_known_recipient_once(mail):
+    from robothor.rooms import outbound
+
+    carol, dave = _known(mail, mail.tenant, TO[0]), _known(mail, mail.tenant, TO[1].upper())
+    elsewhere = _known(mail, mail.other, CC[0])
+    room = bobs_room(mail)
+    proposed = approved(mail, room)
+    assert _history(mail, carol) == [], "approved is not sent"
+
+    assert outbound.deliver(mail.tenant, proposed.action_id) == "sent"
+    outbound.deliver(mail.tenant, proposed.action_id)
+    outbound.sweep(mail.tenant)
+
+    row = ("email", "outbound", "Approved by Bob", None, {"room_id": room.id})
+    assert [_history(mail, p) for p in (carol, dave, elsewhere)] == [[row], [row], []]
+
+
+def test_no_reader_of_a_person_learns_what_a_workspace_email_said(mail):
+    """More people may open the person than the workspace it was written in."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from robothor.crm import dal as crm_dal
+    from robothor.crm.records import get_company_timeline
+    from robothor.engine.tools.handlers import crm as tools
+    from robothor.rooms import outbound
+    from robothor.workspace.ingest.crm import dal_interaction_logger, interaction_payload
+
+    carol, company = _known(mail, mail.tenant, TO[0]), str(uuid.uuid4())
+    mail.cur.execute(
+        "INSERT INTO crm_companies (id, tenant_id, name) VALUES (%s, %s, 'Acme')",
+        (company, mail.tenant),
+    )
+    mail.cur.execute("UPDATE crm_people SET company_id = %s WHERE id = %s", (company, carol))
+    proposed = approved(mail, bobs_room(mail))
+    outbound.deliver(mail.tenant, proposed.action_id)
+    # Mailbox sync meets the copy in the assistant's own mailbox. It files mail
+    # under who sent it, so the recipient gets no second row and no subject.
+    entry = {"from": f"Assistant <{ASSISTANT}>", "subject": "Renewal follow-up"}
+    asyncio.run(dal_interaction_logger(mail.tenant)(interaction_payload(entry)))
+
+    t = mail.tenant
+    ctx = SimpleNamespace(
+        tenant_id=t, user_id=mail.carol, user_role="member", agent_id="main", identity=None,
+        run_id=None, accessible_tenant_ids=(), scope=None,
+    )  # fmt: skip
+    ask = {"id": carol}
+    read = {
+        "history": crm_dal.get_person_timeline(carol, contact_only=True, tenant_id=t),
+        "company": get_company_timeline(company, contact_only=True, tenant_id=t),
+        "summary": crm_dal.get_person_summary(carol, tenant_id=t, contact_only=True),
+        "messages": crm_dal.get_person_messages(carol, contact_only=True, tenant_id=t),
+        "all": crm_dal.get_contact_360(carol, tenant_id=t),
+        "tool 360": asyncio.run(tools.HANDLERS["get_contact_360"](ask, ctx)),
+        "tool messages": asyncio.run(tools.HANDLERS["list_contact_messages"](ask, ctx)),
+    }
+    assert [r["title"] for r in read["history"]] == ["Approved by Bob"]
+    assert [r["title"] for r in read["company"]] == ["Approved by Bob"]
+    assert read["summary"]["counts"] == {"email": 1}
+    assert read["tool 360"]["summary"]["counts"] == {"email": 1}
+    assert read["messages"] == []
+    for reader, answer in read.items():
+        text = json.dumps(answer, default=str)
+        assert "Renewal" not in text and "Shall we renew" not in text, reader
+
+
+def test_history_that_was_not_written_is_written_by_the_sweep(mail, monkeypatch):
+    """The engine stopped after the send and before its receipt."""
+    from robothor.rooms import outbound
+
+    carol = _known(mail, mail.tenant, TO[0])
+    proposed = approved(mail, bobs_room(mail))
+    with monkeypatch.context() as stopped:
+        stopped.setattr(outbound, "_note", lambda *a, **k: None)
+        assert outbound.deliver(mail.tenant, proposed.action_id) == "sent"
+    assert _history(mail, carol) == []
+    outbound.sweep(mail.tenant)
+    outbound.sweep(mail.tenant)
+    assert len(_history(mail, carol)) == 1
+
+
+def test_an_email_that_failed_is_in_nobodys_history(mail):
+    from robothor.rooms import outbound
+
+    carol = _known(mail, mail.tenant, TO[0])
+    proposed = approved(mail, bobs_room(mail))
+    mail.mail_state["fail"] = RuntimeError("no route")
+    assert outbound.deliver(mail.tenant, proposed.action_id) == "failed"
+    assert _history(mail, carol) == []
 
 
 def test_concurrent_executors_send_once(mail):

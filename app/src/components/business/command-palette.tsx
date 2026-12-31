@@ -3,11 +3,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Keyboard, Moon, Search } from "lucide-react";
 import { useTheme } from "next-themes";
-import {
-  visibleNavGroups,
-  type SettingsPageId,
-  type ViewId,
-} from "@/components/layout/nav-config";
+import { navCommands, type NavContext } from "@/components/layout/nav-config";
+import type { ViewRouteApi } from "@/hooks/use-view-route";
 import { isTypingTarget, ShortcutsHelp } from "@/components/business/shortcuts-help";
 import { useListNavigation } from "@/components/business/use-list-navigation";
 
@@ -25,17 +22,14 @@ type Command = {
  * jsdom-testable.
  */
 interface CommandPaletteProps {
-  onNavigate: (view: ViewId, settingsPage?: SettingsPageId) => void;
-  /** Session role — the palette shows exactly what the sidebar shows. UX gate only. */
+  onNavigate: ViewRouteApi["navigate"];
+  /** Session role — the palette offers exactly what the places offer. UX gate only. */
   role?: string | null;
-  /**
-   * The parent tenant's owner or admin, at home (`useHasChildTenants`): shows
-   * the command centre. UX gate only; the bridge authorizes.
-   */
-  hasChildTenants?: boolean;
+  /** What else decides which tabs exist (`NavContext`). UX gate only; the bridge authorizes. */
+  navContext?: NavContext;
 }
 
-export function CommandPalette({ onNavigate, role, hasChildTenants }: CommandPaletteProps) {
+export function CommandPalette({ onNavigate, role, navContext }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
@@ -70,23 +64,21 @@ export function CommandPalette({ onNavigate, role, hasChildTenants }: CommandPal
     if (open) inputRef.current?.focus();
   }, [open]);
 
-  // Entries are derived from the one nav config the sidebar and the mobile
-  // sheet read, so the palette can never drift from the navigation.
+  // Entries are derived from the one nav config the sidebar and the places
+  // read, so the palette can never drift from the navigation.
   const commands = useMemo<Command[]>(() => {
-    const nav = visibleNavGroups(role, { hasChildTenants }).flatMap((group) =>
-      group.items
-        .filter((item) => !item.soon)
-        .map((item) => ({
-          id: item.id,
-          label:
-            group.label === item.label
-              ? `Go to ${item.label}`
-              : `Go to ${group.label} \u203a ${item.label}`,
-          hint: "Navigate",
-          icon: <item.icon className="size-4" />,
-          run: () => onNavigate(item.view, item.sub),
-        }))
-    );
+    const nav = navCommands(role, navContext).map((command) => ({
+      id: command.id,
+      label: command.label,
+      hint: "Navigate",
+      icon: <command.icon className="size-4" />,
+      run: () =>
+        onNavigate(
+          command.place,
+          command.tab,
+          command.settingsPage ? { settingsPage: command.settingsPage } : {},
+        ),
+    }));
     return [
       ...nav,
       {
@@ -104,7 +96,7 @@ export function CommandPalette({ onNavigate, role, hasChildTenants }: CommandPal
         run: () => setHelpOpen(true),
       },
     ];
-  }, [onNavigate, resolvedTheme, setTheme, role, hasChildTenants]);
+  }, [onNavigate, resolvedTheme, setTheme, role, navContext]);
 
   const visible = commands.filter((c) =>
     c.label.toLowerCase().includes(query.trim().toLowerCase())

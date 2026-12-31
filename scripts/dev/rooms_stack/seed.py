@@ -9,6 +9,8 @@ account that exists keeps its id and gets its password set again.
   Dana (admin) and Carol (member, shared nothing). Hal reaches it only by
   switching in.
 
+The holding also gets a review list with one item.
+
 Every account signs in by email (``<name>@example.com``) with the password
 given as the first argument. Prints the accounts as JSON for the Playwright
 specs.
@@ -61,21 +63,23 @@ def _tenants() -> None:
         conn.commit()
 
 
-def _grant_fixture_tool() -> None:
-    """The company's staff may call the dry run's data tool (a tenant row beside
+def _grant_fixture_tools() -> None:
+    """Both companies' staff may call the dry run's own tools (a tenant row beside
     the platform's default permissions, which deny tools not listed)."""
     from robothor.db.connection import get_connection
 
     with get_connection() as conn:
         cur = conn.cursor()
-        for role in ("owner", "admin", "member", "user"):
-            cur.execute(
-                "INSERT INTO role_permissions (tenant_id, role, tool_pattern, access) "
-                "SELECT %s, %s, 'sample_sales_figures', 'allow' WHERE NOT EXISTS ("
-                "SELECT 1 FROM role_permissions WHERE tenant_id = %s AND role = %s "
-                "AND tool_pattern = 'sample_sales_figures')",
-                (COMPANY, role, COMPANY, role),
-            )
+        staff = ("owner", "admin", "member", "user")
+        for tenant, role in ((t, r) for t in (HOLDING, COMPANY) for r in staff):
+            for tool in ("sample_sales_figures", "sample_draft_email"):
+                cur.execute(
+                    "INSERT INTO role_permissions (tenant_id, role, tool_pattern, access) "
+                    "SELECT %s, %s, %s, 'allow' WHERE NOT EXISTS ("
+                    "SELECT 1 FROM role_permissions WHERE tenant_id = %s AND role = %s "
+                    "AND tool_pattern = %s)",
+                    (tenant, role, tool, tenant, role, tool),
+                )
         conn.commit()
 
 
@@ -90,6 +94,53 @@ def _account(tenant_id: str, email: str, role: str, name: str) -> dict[str, str]
     return {"id": str(row["id"]), "tenant": tenant_id, "role": role, "name": name}
 
 
+def _holding_list(owner_id: str) -> dict[str, str]:
+    """A review list of the holding's own, with one item and its draft: the
+    dry run's engine serves the company, so no conversation can add one there."""
+    from uuid import uuid4
+
+    from robothor.operations.proposer import Proposer
+    from robothor.operations.store import Operations
+    from robothor.rooms import dal, review
+
+    schema = {
+        "item_kind": "example.partner",
+        "columns": [{"key": "category", "label": "Category", "type": "badge"}],
+        "statuses": [
+            {"id": "new", "label": "Needs review", "needs_decision": True},
+            {"id": "approved", "label": "Approved", "needs_decision": False},
+        ],
+        "actions": [
+            {
+                "id": "approve",
+                "label": "Approve",
+                "style": "primary",
+                "next_status": "approved",
+                "approves_action": True,
+            }
+        ],
+    }
+    room = dal.create_room(
+        HOLDING,
+        kind="review",
+        title="The holding's list",
+        agent_id="main",
+        created_by=owner_id,
+        settings={"review_schema": review.validate_review_schema(schema)},
+    )
+    key = str(uuid4())
+    action = Operations(HOLDING).propose(
+        "example.draft",
+        f"holding:{key}",
+        {"note": "Example"},
+        proposer=Proposer(run_id=None, user_id=owner_id, room_id=room.id),
+    )
+    item = review.upsert_item(
+        HOLDING, room.id, external_key=key, title="A partner", operation_action_id=action
+    )
+    return {"room": room.id, "item": item.id, "action": action}
+
+
 def main() -> None:
     _refuse_outside_a_dry_run()
     from robothor.auth import local_login
@@ -98,14 +149,20 @@ def main() -> None:
     if len(password) < local_login.MIN_PASSWORD_LENGTH:
         sys.exit("rooms stack: give a password of 12 characters or more")
     _tenants()
-    _grant_fixture_tool()
+    _grant_fixture_tools()
     people = {}
     for key, (tenant_id, role, name) in PEOPLE.items():
         email = f"{key}@example.com"
         person = _account(tenant_id, email, role, name)
         local_login.set_password(person["id"], password)
         people[key] = {**person, "email": email}
-    print(json.dumps({"holding": HOLDING, "company": COMPANY, "people": people}, indent=2))
+    seeded = {
+        "holding": HOLDING,
+        "company": COMPANY,
+        "people": people,
+        "holdingList": _holding_list(people["owen"]["id"]),
+    }
+    print(json.dumps(seeded, indent=2))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from "react";
+import { useContext, useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { useRuntimeConfig } from "@/components/runtime-config";
 import { reloadPage } from "@/lib/reload-page";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,9 @@ import {
   TooltipProvider,
 } from "@/components/ui/tooltip";
 import { useVisualState } from "@/hooks/use-visual-state";
+import { STORED_VIEW, messageContext } from "@/lib/views/on-screen";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
+import type { ShownView } from "@/components/canvas/view-pane";
 import { useThrottle } from "@/hooks/use-throttle";
 import { MarkerInterceptor, stripMarkers } from "@/lib/engine/marker-interceptor";
 import { type ChatRecoveryRequest } from "@/components/chat-recovery";
@@ -73,6 +76,8 @@ interface ChatMessage {
   rejected?: boolean;
   /** In a room: the components this turn rendered, drawn under the reply. */
   renders?: RenderBlock[];
+  /** The stored view this turn drew or changed, to open from the reply. */
+  view?: ShownView;
 }
 
 /** One `[RENDER:…]` marker or `render` event. */
@@ -120,6 +125,8 @@ export interface ChatRoomTarget {
    * queued message again).
    */
   refreshKey?: number;
+  /** Optional read-only workspace UI state (selected item, active view/filters) shared with the agent. */
+  uiContext?: Record<string, unknown>;
 }
 
 interface ActivePlan {
@@ -169,14 +176,17 @@ interface ChatPanelProps {
    * first message); "dock" beside another view (a compact empty state).
    */
   variant?: "page" | "dock";
-  /** The owner's first name, for the landing's greeting. */
-  ownerName?: string;
+  /** What an empty chat opens on when it has the page to itself; the shell's Today. */
+  landing?: ReactNode;
+  /**
+   * Whether this role may read the agent listing: only then is it asked for.
+   * Null while the role is not known yet.
+   */
+  mayListAgents?: boolean | null;
   /** When true, the panel is docked beside another view and offers to collapse itself */
   docked?: boolean;
   /** Called by the header's collapse control; only used when `docked` */
   onCollapse?: () => void;
-  /** A landing quick action opened its view (the shell decides where to show it). */
-  onViewOpened?: () => void;
   /**
    * Point the panel at a room instead of the main conversation. Absent, the
    * panel is exactly what it always was. Present, it names the room by id on
@@ -189,10 +199,10 @@ interface ChatPanelProps {
 export function ChatPanel({
   mobile = false,
   variant = "dock",
-  ownerName,
+  landing,
+  mayListAgents = true,
   docked = false,
   onCollapse,
-  onViewOpened,
   room,
 }: ChatPanelProps) {
   const roomId = room?.id;
@@ -212,6 +222,16 @@ export function ChatPanel({
   const visualState = useVisualState();
   const notifyCanvas = visualState.notifyConversationUpdate;
   const renderOnCanvas = visualState.setRender;
+  // A workspace has a canvas of its own; the main conversation has the shell's,
+  // which is only drawn on while another place has the screen.
+  const showBeside = useContext(ShowViewContext);
+  const showOnCanvas = showBeside ?? (roomId ? null : visualState.showView);
+  const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
+  // On a phone the canvas is another face of this screen.
+  const canvasView = useRef<string | null>(null);
+  useEffect(() => {
+    canvasView.current = mobile && canvasHasView ? String(visualState.currentView?.props.viewId) : null;
+  });
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -223,6 +243,17 @@ export function ChatPanel({
       if (item.recovery?.scope) forgetRequest(item.recovery.scope, item.recovery.requestId);
       return { ...item, content: stripResidualMarkers(text), recovery: undefined };
     }));
+
+    // The dropped stream may have carried a view: the draft it left says so.
+    const sent = messagesRef.current.slice(0, messagesRef.current.findIndex((m) => m.id === id)).reverse()
+      .find((m) => m.role === "user")?.timestamp;
+    if (sent) {
+      void import("@/lib/views/api").then((m) => m.draftSince(sent)).then((view) => {
+        if (!view) return;
+        showOnCanvas?.(view);
+        setMessages((prev) => prev.map((item) => (item.id === id ? { ...item, view } : item)));
+      }).catch(() => {}); // The reply stands without it; the view is in the Views menu once saved.
+    }
 
     const interceptor = new MarkerInterceptor();
     const first = interceptor.addChunk(text);
@@ -258,7 +289,7 @@ export function ChatPanel({
         hasAgentData ? agentData : undefined,
       );
     }
-  }, [notifyCanvas, renderOnCanvas, roomId]);
+  }, [notifyCanvas, renderOnCanvas, showOnCanvas, roomId]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
@@ -332,10 +363,12 @@ export function ChatPanel({
   // In a room, a turn's renders are kept for its reply and nothing is
   // offered to the main canvas (see `visualState` above).
   const turnRenders = useRef<RenderBlock[]>([]);
+  const turnView = useRef<ShownView | null>(null);
   const setRender = useCallback(
     (block: { component: string; props: Record<string, unknown> }) => {
       if (roomId) turnRenders.current.push({ component: block.component, props: block.props });
-      else visualState.setRender(block);
+      // A view drawn in this turn stays: a drawing beside it says the same thing, and less.
+      else if (!turnView.current) visualState.setRender(block);
     },
     [roomId, visualState],
   );
@@ -474,6 +507,7 @@ export function ChatPanel({
   const { containerRef: scrollRef, onScroll: onPinnedScroll } = usePinnedScroll<HTMLDivElement>(
     [messages, throttledStreamingText, activePlan, isDeepReasoning],
     lastSentId,
+    messages.length > 0 || isStreaming,
   );
   const { visible: visibleMessages, hiddenCount, showEarlier } = useMessageWindow(messages);
   const rememberScroll = usePrependAnchor(scrollRef, visibleMessages[0]?.id, visibleMessages.at(-1)?.id);
@@ -533,6 +567,14 @@ export function ChatPanel({
    * than a missing branch in a ladder nobody reads. */
   const handleSharedStreamEvent = useCallback(
     (eventType: string, parsed: Record<string, unknown>): boolean => {
+      if (eventType === "view") {
+        if (typeof parsed.view_id === "string" && typeof parsed.rev === "number") {
+          const view = { viewId: parsed.view_id, rev: parsed.rev, title: String(parsed.title ?? "View") };
+          turnView.current = view;
+          showOnCanvas?.(view);
+        }
+        return true;
+      }
       if (eventType === "approval_required") {
         handleApprovalRequired(parsed);
         return true;
@@ -546,7 +588,7 @@ export function ChatPanel({
       }
       return false;
     },
-    [handleApprovalRequired],
+    [handleApprovalRequired, showOnCanvas],
   );
 
   /** Which agents this appliance will let the chat address, and which one is
@@ -560,7 +602,7 @@ export function ChatPanel({
    * is the right way for this to degrade. */
   useEffect(() => {
     // A room's agent is the room's: no switcher, and no remembered agent adopted.
-    if (roomId) return;
+    if (roomId || !mayListAgents) return;
     let cancelled = false;
     fetch("/api/bridge/api/agent-manifests")
       .then((res) => {
@@ -611,7 +653,7 @@ export function ChatPanel({
     return () => {
       cancelled = true;
     };
-  }, [roomId]);
+  }, [roomId, mayListAgents]);
 
   /** Point the chat at another agent. Its history replaces what is on screen.
    *
@@ -1046,6 +1088,8 @@ export function ChatPanel({
     setIsStreaming(true);
     setStreamingText("");
     turnRenders.current = [];
+    turnView.current = null;
+    const uiContext = roomId ? messageContext(roomId) : messageContext(undefined, canvasView.current);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1071,6 +1115,9 @@ export function ChatPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text, request_id: requestIdRef.current, ...target, ...(files.length ? { attachments: files } : {}),
+          // Ids of what is open and selected; the engine reads them again as this person.
+          // A review list adds its own keys to the same object.
+          ...(uiContext || room?.uiContext ? { ui_context: { ...uiContext, ...room?.uiContext } } : {}),
           // A room message names its outbox entry, so its stored copy can be matched to its bubble.
           ...(roomId && flushing?.length === 1 ? { client_id: flushing[0].id } : {}),
         }),
@@ -1247,6 +1294,7 @@ export function ChatPanel({
         role: "assistant",
         content: stripResidualMarkers(fullResponse).trim(),
         ...(renders ? { renders } : {}),
+        ...(turnView.current ? { view: turnView.current } : {}),
         ...(fullResponse === OUTCOME_UNKNOWN ? { recovery: recoveryFor(requestIdRef.current!, requestScopes.current[requestIdRef.current!]) } : {}),
         timestamp: new Date(),
       };
@@ -1257,7 +1305,9 @@ export function ChatPanel({
       // triage+generate pipeline entirely, saving 5-11s of LLM + fetch time.
       const hasAgentData = Object.keys(collectedAgentData).length > 0;
       const isSubstantive = assistantMsg.content.length >= 200;
-      if (receivedTerminal && (hasAgentData || isSubstantive)) {
+      // A view on the canvas is not drawn over by a page nobody asked for.
+      const viewOnCanvas = turnView.current !== null || canvasHasView;
+      if (receivedTerminal && (hasAgentData || (isSubstantive && !viewOnCanvas))) {
         const recentMessages = [
           { role: userMsg.role, content: userMsg.content },
           { role: assistantMsg.role, content: assistantMsg.content },
@@ -1292,7 +1342,7 @@ export function ChatPanel({
       if (!streamSettled) noteMessages(joinedFollowups.current.map((f) => f.id), DROPPED_NOTE);
       joinedFollowups.current = [];
     }
-  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, agent, roomId, target, recoveryFor, outbox, roomKit]);
+  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, canvasHasView, agent, roomId, room?.uiContext, target, recoveryFor, outbox, roomKit]);
 
   // Another agent is another conversation: what waited for this one is not sent there.
   useEffect(() => {
@@ -1676,11 +1726,11 @@ export function ChatPanel({
           )}
           {!roomId && messages.length === 0 && !isStreaming && variant === "page" && historySettledFor === agentQuery && (
             <ChatLanding
-              ownerName={ownerName}
               suggestedPrompts={landingPrompts}
               onPrompt={applyPrompt}
-              onViewOpened={onViewOpened}
-            />
+            >
+              {landing}
+            </ChatLanding>
           )}
           {!roomId && messages.length === 0 && !isStreaming && variant === "dock" && (
             <div className="space-y-4" data-testid="empty-state">
@@ -1952,7 +2002,7 @@ export function ChatPanel({
               <Brain className="w-3.5 h-3.5" />
               Deep
             </button>
-            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused} mobile />
+            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused || mayListAgents === false} mobile />
           </div>
         ) : null}
 
@@ -2019,7 +2069,7 @@ export function ChatPanel({
             </TooltipProvider>
           )}
           {!mobile && !roomId && (
-            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused} />
+            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused || mayListAgents === false} />
           )}
           <AttachButton
             onFiles={(files) => void attachments.add(files)}

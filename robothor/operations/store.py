@@ -17,6 +17,7 @@ from psycopg2.extras import Json, RealDictCursor
 
 from robothor.db.connection import get_connection
 from robothor.events import bus
+from robothor.operations.practice import PRACTICE_SQL, is_practice
 from robothor.operations.proposer import Proposer, current_proposer
 
 if TYPE_CHECKING:
@@ -29,6 +30,10 @@ ACTION_APPROVED = "operation_action.approved"
 
 #: The most rows one ``list_actions`` call returns.
 MAX_LIST_ACTIONS = 1000
+
+#: The most drafts ``list_review`` returns. The Inbox pages through all of them
+#: with ``robothor.decisions``; this bounds the older whole-list callers.
+MAX_LIST_REVIEW = 500
 
 
 class Conflict(ValueError):  # noqa: N818
@@ -408,9 +413,11 @@ class Operations:
         key: str,
         payload: dict[str, Any],
         *,
-        expires_seconds: int = 86400,
+        expires_seconds: int | None = None,
         proposed_by: str | None = None,
         proposer: Proposer | None = None,
+        groupable: bool = False,
+        renewable: bool = False,
         cur: Any = None,
     ) -> str:
         """Create an immutable draft. Changed content needs a new key and approval.
@@ -421,8 +428,17 @@ class Operations:
 
         ``proposer`` (default: the run this is called in,
         ``robothor.operations.proposer``) records ``proposed_by_run_id``,
-        ``proposed_for_user_id`` and ``room_id``. A replayed key keeps the
-        attribution of its first proposal.
+        ``proposed_for_user_id`` and ``room_id``. When ``expires_seconds`` is
+        omitted and ``room_id`` names a ``review`` workspace, the workspace's
+        ``default_action_expiry_seconds`` (default 48h, max 7d) is applied
+        automatically. A replayed key keeps the attribution of its first
+        proposal.
+
+        ``groupable`` declares that a person may decide this draft together
+        with others of its kind; ``renewable`` that proposing it again
+        unchanged after it expired is safe (nothing in it goes stale). Both
+        default to no, and a send is never decided in a group whatever it says
+        (``robothor.decisions.rules``).
         """
         if proposed_by is not None and not proposed_by.strip():
             raise ValueError("Proposer must be a plugin name or None")
@@ -435,15 +451,35 @@ class Operations:
                     expires_seconds=expires_seconds,
                     proposed_by=proposed_by,
                     proposer=proposer,
+                    groupable=groupable,
+                    renewable=renewable,
                     cur=cursor,
                 )
         who = proposer if proposer is not None else current_proposer()
+        effective_expiry = 86400 if expires_seconds is None else expires_seconds
+        if expires_seconds is None and who and who.room_id:
+            cur.execute(
+                "SELECT kind, settings FROM rooms WHERE tenant_id=%s AND id=%s",
+                (self.tenant, who.room_id),
+            )
+            room_row = cur.fetchone()
+            if room_row and room_row.get("kind") == "review":
+                settings = room_row.get("settings") or {}
+                raw_exp = settings.get("default_action_expiry_seconds")
+                if (
+                    isinstance(raw_exp, int)
+                    and not isinstance(raw_exp, bool)
+                    and 300 <= raw_exp <= 604800
+                ):
+                    effective_expiry = raw_exp
+                else:
+                    effective_expiry = 172800
         action = str(uuid4())
         cur.execute(
             "INSERT INTO operation_actions"
             "(id,tenant_id,kind,dedup_key,payload,payload_hash,expires_at,proposed_by,"
-            "proposed_by_run_id,proposed_for_user_id,room_id) "
-            "VALUES(%s,%s,%s,%s,%s,%s,now()+%s*interval '1 second',%s,%s,%s,%s) "
+            "proposed_by_run_id,proposed_for_user_id,room_id,groupable,renewable) "
+            "VALUES(%s,%s,%s,%s,%s,%s,now()+%s*interval '1 second',%s,%s,%s,%s,%s,%s) "
             "ON CONFLICT DO NOTHING RETURNING id",
             (
                 action,
@@ -452,11 +488,13 @@ class Operations:
                 key,
                 Json(payload),
                 digest(payload),
-                expires_seconds,
+                effective_expiry,
                 proposed_by,
                 who.run_id if who else None,
                 who.user_id if who else None,
                 who.room_id if who else None,
+                bool(groupable),
+                bool(renewable),
             ),
         )
         row = cur.fetchone()
@@ -477,14 +515,16 @@ class Operations:
             raise Conflict("Draft key already bound to a different proposer")
         return str(row["id"])
 
-    def list_review(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        """Drafts still waiting on a human verdict: in review and not expired."""
+    def list_review(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Drafts still waiting on a human verdict: in review, not expired, and
+        not practice (``robothor.operations.practice``). At most
+        ``MAX_LIST_REVIEW``, soonest to expire first."""
         with self.transaction() as cur:
             cur.execute(
-                "SELECT id,kind,payload,created_at,expires_at FROM operation_actions "
-                "WHERE tenant_id=%s AND status='review' AND expires_at>now() "
+                "SELECT id,kind,payload,room_id,created_at,expires_at FROM operation_actions "
+                f"a WHERE tenant_id=%s AND status='review' AND expires_at>now() AND NOT {PRACTICE_SQL} "
                 "ORDER BY expires_at LIMIT %s",
-                (self.tenant, limit),
+                (self.tenant, MAX_LIST_REVIEW if limit is None else limit),
             )
             return [dict(row) for row in cur.fetchall()]
 
@@ -498,6 +538,43 @@ class Operations:
             row = cur.fetchone()
             return dict(row) if row else None
 
+    def renew(self, action: str, actor: str) -> str:
+        """Propose an expired draft again, unchanged, as a new draft.
+
+        The old row stays as it is and can never be approved. The new one is in
+        review with its own id and the same payload, proposer and attribution,
+        and it needs its own verdict. It lives as long as the first did, from
+        one hour to seven days. Idempotent: an expired draft is proposed again
+        once, whoever asks. The caller checks that its kind may be renewed.
+        """
+        with self.transaction() as cur:
+            cur.execute(
+                "SELECT * FROM operation_actions WHERE tenant_id=%s AND id=%s AND status='review' "
+                "AND expires_at<=now() FOR UPDATE",
+                (self.tenant, action),
+            )
+            row = cur.fetchone()
+            if row is None or is_practice(row["payload"]):
+                raise Conflict("Only an expired, undecided draft can be proposed again")
+            lifetime = (row["expires_at"] - row["created_at"]).total_seconds()
+            fresh = self.propose(
+                row["kind"],
+                f"renewed:{action}",
+                row["payload"],
+                expires_seconds=int(min(max(lifetime, 3600), 7 * 86400)),
+                proposed_by=row["proposed_by"],
+                proposer=Proposer(
+                    run_id=row["proposed_by_run_id"],
+                    user_id=str(row["proposed_for_user_id"] or "") or None,
+                    room_id=str(row["room_id"] or "") or None,
+                ),
+                groupable=row["groupable"],
+                renewable=row["renewable"],
+                cur=cur,
+            )
+            self.audit(cur, action, "action.renewed", actor, {"renewed_as": fresh})
+            return fresh
+
     def decide(
         self,
         action: str,
@@ -505,7 +582,10 @@ class Operations:
         actor: str,
         *,
         member_check: Callable[[Any, dict[str, Any]], dict[str, Any] | bool | None] | None = None,
-    ) -> None:
+        shared_workspace_member: bool = False,
+        cur: Any = None,
+        announce: bool = True,
+    ) -> dict[str, Any] | None:
         """Persist a decision by an operator, a member, or the proposing plugin's policy.
 
         ``operator:<id>`` is a human; the caller must authenticate it before
@@ -514,9 +594,14 @@ class Operations:
         non-operator deciding their own action: it needs ``member_check``,
         called under the draft's row lock with ``(cursor, row)``, which returns
         the audit detail (truthy) when the member rule still holds; the draft
-        must also have been proposed for that user. Otherwise ``NotPermitted``.
-        An approval publishes ``operation_action.approved`` on the
-        ``operations`` stream once it has committed.
+        must also have been proposed for that user (or bound to a shared review
+        workspace when ``shared_workspace_member=True`` and ``room_id`` is set).
+        Otherwise ``NotPermitted``. A practice draft
+        (``robothor.operations.practice``) is refused to every person; only its
+        own policy may settle it. An approval publishes
+        ``operation_action.approved`` on the ``operations`` stream once it has
+        committed (or returns the announcement payload when running inside a
+        caller-owned cursor ``cur`` so the caller publishes post-commit).
         """
         policy = _policy(actor)
         member = actor.partition(":")[2] if actor.startswith("member:") else None
@@ -524,39 +609,66 @@ class Operations:
             raise NotPermitted("A member decision needs the member rule")
         if policy is None and member is None and not actor.startswith("operator:"):
             raise Conflict("Human operator decision required")
-        with self.transaction() as cur:
-            cur.execute(
-                "SELECT id,kind,proposed_by,proposed_for_user_id FROM operation_actions "
-                "WHERE tenant_id=%s AND id=%s AND status='review' AND expires_at>now() FOR UPDATE",
-                (self.tenant, action),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise Conflict("Draft is missing, expired, or already decided")
-            if policy is not None and row["proposed_by"] != policy[0]:
-                raise Conflict("A policy may decide only its own plugin's drafts")
-            detail: dict[str, Any] | None = None
-            if member is not None and member_check is not None:
-                if str(row["proposed_for_user_id"] or "") != member:
-                    raise NotPermitted("A member may decide only an action proposed for them")
-                checked = member_check(cur, dict(row))
-                if not checked:
-                    raise NotPermitted("The member rule does not allow this decision")
-                detail = dict(checked) if isinstance(checked, dict) else None
-            cur.execute(
-                "UPDATE operation_actions SET status=%s,approved_hash=payload_hash,decided_by=%s,decided_at=now() "
-                "WHERE tenant_id=%s AND id=%s AND status='review' AND expires_at>now()",
-                ("approved" if approved else "rejected", actor, self.tenant, action),
-            )
-            if cur.rowcount != 1:
-                raise Conflict("Draft is missing, expired, or already decided")
-            if policy:
-                detail = {"policy": policy[0], "version": policy[1]}
-            self.audit(
-                cur, action, "action.approved" if approved else "action.rejected", actor, detail
-            )
+
+        if cur is None:
+            with self.transaction() as own_cur:
+                notice = self.decide(
+                    action,
+                    approved,
+                    actor,
+                    member_check=member_check,
+                    shared_workspace_member=shared_workspace_member,
+                    cur=own_cur,
+                    announce=False,
+                )
+            if approved and announce and notice is not None:
+                self._announce_approval(
+                    notice["action_id"], notice["kind"], notice["proposed_by"], actor
+                )
+            return notice
+
+        cur.execute(
+            "SELECT id,kind,payload,proposed_by,proposed_for_user_id,room_id FROM operation_actions "
+            "WHERE tenant_id=%s AND id=%s AND status='review' AND expires_at>now() FOR UPDATE",
+            (self.tenant, action),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise Conflict("Draft is missing, expired, or already decided")
+        if policy is not None and row["proposed_by"] != policy[0]:
+            raise Conflict("A policy may decide only its own plugin's drafts")
+        if policy is None and is_practice(row["payload"]):
+            raise Conflict("A practice draft is not a decision")
+        detail: dict[str, Any] | None = None
+        if member is not None and member_check is not None:
+            if shared_workspace_member:
+                if not row.get("room_id"):
+                    raise NotPermitted(
+                        "A shared workspace member may decide only a room-bound action"
+                    )
+            elif str(row["proposed_for_user_id"] or "") != member:
+                raise NotPermitted("A member may decide only an action proposed for them")
+            checked = member_check(cur, dict(row))
+            if not checked:
+                raise NotPermitted("The member rule does not allow this decision")
+            detail = dict(checked) if isinstance(checked, dict) else None
+        cur.execute(
+            "UPDATE operation_actions SET status=%s,approved_hash=payload_hash,decided_by=%s,decided_at=now() "
+            "WHERE tenant_id=%s AND id=%s AND status='review' AND expires_at>now()",
+            ("approved" if approved else "rejected", actor, self.tenant, action),
+        )
+        if cur.rowcount != 1:
+            raise Conflict("Draft is missing, expired, or already decided")
+        if policy:
+            detail = {"policy": policy[0], "version": policy[1]}
+        self.audit(cur, action, "action.approved" if approved else "action.rejected", actor, detail)
         if approved:
-            self._announce_approval(action, row["kind"], row["proposed_by"], actor)
+            return {
+                "action_id": action,
+                "kind": row["kind"],
+                "proposed_by": row["proposed_by"],
+            }
+        return None
 
     def _announce_approval(self, action: str, kind: str, proposer: str | None, actor: str) -> None:
         """Tell hook workflows a committed approval is ready to execute.
@@ -719,47 +831,90 @@ class Operations:
         *,
         proposed_by: str | None = None,
         actor: str | None = None,
+        cur: Any = None,
+        room_id: str | None = None,
     ) -> None:
         """Withdraw a draft or an unclaimed approval: superseded or refused.
 
         A plugin's action is withdrawn by its proposer: ``proposed_by`` must
         name it. An action proposed without one is withdrawn only by a named
-        human, ``actor="operator:<id>"``, which the audit records. Claimed and
-        settled actions cannot be cancelled; an executor records its own
-        outcome with ``finish_action``.
+        human, ``actor="operator:<id>"`` (or a verified ``member:<id>`` when
+        ``room_id`` matches ``operation_actions.room_id`` inside a review
+        decision transaction), which the audit records. Claimed and settled
+        actions cannot be cancelled; an executor records its own outcome with
+        ``finish_action``.
         """
         if not reason or not reason.strip():
             raise ValueError("Cancellation reason required")
-        with self.transaction() as cur:
-            cur.execute(
-                "SELECT status,proposed_by FROM operation_actions WHERE tenant_id=%s AND id=%s "
-                "FOR UPDATE",
-                (self.tenant, action),
+        if cur is None:
+            with self.transaction() as own_cur:
+                self.cancel_action(
+                    action,
+                    reason,
+                    proposed_by=proposed_by,
+                    actor=actor,
+                    cur=own_cur,
+                    room_id=room_id,
+                )
+            return
+        cur.execute(
+            "SELECT status,proposed_by,room_id FROM operation_actions WHERE tenant_id=%s AND id=%s "
+            "FOR UPDATE",
+            (self.tenant, action),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise Conflict("Action is missing")
+        if row["proposed_by"] is not None:
+            is_review_human_cancel = (
+                proposed_by is None
+                and room_id is not None
+                and str(row.get("room_id") or "") == room_id
+                and (
+                    (actor or "").startswith("operator:")
+                    or (
+                        (actor or "").startswith("member:")
+                        and bool((actor or "").partition(":")[2])
+                    )
+                )
             )
-            row = cur.fetchone()
-            if not row:
-                raise Conflict("Action is missing")
-            if row["proposed_by"] is not None:
-                if proposed_by != row["proposed_by"]:
-                    raise Conflict("Only the proposer may cancel an action")
+            if is_review_human_cancel:
+                audited = str(actor)
+            elif proposed_by == row["proposed_by"]:
                 audited = f"plugin:{proposed_by}"
             else:
-                if proposed_by is not None or not (actor or "").startswith("operator:"):
-                    raise Conflict("Human operator decision required")
-                audited = str(actor)
-            if row["status"] not in {"review", "approved"}:
-                raise Conflict("Only a draft or an unclaimed approval can be cancelled")
-            cur.execute(
-                "UPDATE operation_actions SET status='cancelled' WHERE tenant_id=%s AND id=%s",
-                (self.tenant, action),
+                raise Conflict("Only the proposer may cancel an action")
+        else:
+            is_room_member = (
+                room_id is not None
+                and str(row.get("room_id") or "") == room_id
+                and (actor or "").startswith("member:")
+                and bool((actor or "").partition(":")[2])
             )
-            self.audit(
-                cur,
-                action,
-                "action.cancelled",
-                audited,
-                {"reason": reason[:500], "previous_status": row["status"]},
+            is_review_refresh = (
+                room_id is not None
+                and str(row.get("room_id") or "") == room_id
+                and actor == "system:review_refresh"
+                and row["status"] == "review"
             )
+            if proposed_by is not None or not (
+                (actor or "").startswith("operator:") or is_room_member or is_review_refresh
+            ):
+                raise Conflict("Human operator decision required")
+            audited = str(actor)
+        if row["status"] not in {"review", "approved"}:
+            raise Conflict("Only a draft or an unclaimed approval can be cancelled")
+        cur.execute(
+            "UPDATE operation_actions SET status='cancelled' WHERE tenant_id=%s AND id=%s",
+            (self.tenant, action),
+        )
+        self.audit(
+            cur,
+            action,
+            "action.cancelled",
+            audited,
+            {"reason": reason[:500], "previous_status": row["status"]},
+        )
 
     def finish_action(
         self,

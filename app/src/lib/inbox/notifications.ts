@@ -11,6 +11,7 @@
  * has one recipient, so it changes nothing for anybody else.
  */
 import { FetchRefused } from "@/lib/query/fetch-refused";
+import { appRouteOf } from "@/lib/rooms/navigate";
 import { isRoomId } from "@/lib/rooms/room-id";
 
 const BRIDGE = "/api/bridge/api";
@@ -87,4 +88,10 @@ export async function markNotificationRead(id: string): Promise<boolean> {
 export function roomOfNotification(note: Pick<InboxNotification, "metadata">): string | null {
   const id = note.metadata.room_id ?? note.metadata.roomId;
   return isRoomId(id) ? id : null;
+}
+
+/** The in-app page a note opens (`metadata.link`: a reminder's decision), or null. */
+export function linkOfNotification(note: Pick<InboxNotification, "metadata">): string | null {
+  const link = note.metadata.link;
+  return typeof link === "string" ? appRouteOf(link) : null;
 }

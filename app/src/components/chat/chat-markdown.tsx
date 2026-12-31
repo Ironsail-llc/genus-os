@@ -16,7 +16,7 @@ export const CHAT_PROSE = "prose prose-sm dark:prose-invert max-w-none break-wor
 
 const components: Components = {
   // Same-page anchors (footnote references and back-links) stay in the tab.
-  // A link to a dashboard route (a workspace's `/?v=chat&room={id}`, the link
+  // A link to a dashboard route (a workspace's `/?v=work&room={id}`, the link
   // every room tool answers with) opens in place, client-side: a plain click
   // moves the view route, a modified one is left to the browser. Every other
   // link opens a new tab.

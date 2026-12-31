@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useContext, useState } from "react";
 import dynamic from "next/dynamic";
 import { Loader2, Plus, SquareArrowOutUpRight } from "lucide-react";
+import { ShellContext } from "@/components/layout/places/shell-context";
 import { Button } from "@/components/ui/button";
 import { ROOMS_QUERY_KEY, useRooms } from "@/hooks/use-rooms";
 import { openTaskRoom, type RoomOpened } from "@/lib/rooms/api";
@@ -19,14 +20,15 @@ const NewWorkspaceDialog = dynamic(() => import("./new-workspace-dialog").then((
 /**
  * Whether to offer workspaces at all: only once the rooms list has answered,
  * and never where it answers 404 (nothing serves workspaces here, the same
- * rule that hides the shell's rail). Reads the shared rooms cache.
+ * rule that hides Work's Workspaces tab). Reads the shared rooms cache.
  */
 export function useWorkspacesServed(): boolean {
-  const { available, isLoading } = useRooms();
+  const shell = useContext(ShellContext);
+  const { available, isLoading } = useRooms({ role: shell?.roleLoading ? null : shell?.role });
   return available && !isLoading;
 }
 
-/** After a room was made or found: the rail lists it, and the room opens. */
+/** After a room was made or found: the list has it, and the room opens. */
 export function useEnterRoom() {
   const client = useAppQueryClient();
   return (result: RoomOpened) => {
@@ -99,8 +101,6 @@ export interface NewWorkspaceButtonProps {
   /** Its display name, for the default title. */
   agentName?: string;
   label?: string;
-  /** "rail" draws it as the rail's own nav row; "inline" as a small button. */
-  variant?: "rail" | "inline";
 }
 
 /**
@@ -112,35 +112,16 @@ export function NewWorkspaceButton({
   agentId,
   agentName,
   label = `New ${ROOM_LABEL.singular}`,
-  variant = "inline",
 }: NewWorkspaceButtonProps) {
   const served = useWorkspacesServed();
   const [open, setOpen] = useState(false);
   if (!served) return null;
   return (
     <>
-      {variant === "rail" ? (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="flex w-full items-center gap-2.5 rounded-md border border-dashed border-border px-2 py-1.5 text-left text-[13px] text-muted-foreground transition-colors hover:border-primary/30 hover:bg-muted/60 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          data-testid="new-workspace-button"
-        >
-          <Plus className="size-4 shrink-0" aria-hidden />
-          <span className="truncate">{label}</span>
-        </button>
-      ) : (
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          onClick={() => setOpen(true)}
-          data-testid="new-workspace-button"
-        >
-          <Plus aria-hidden />
-          {label}
-        </Button>
-      )}
+      <Button type="button" size="xs" variant="outline" onClick={() => setOpen(true)} data-testid="new-workspace-button">
+        <Plus aria-hidden />
+        {label}
+      </Button>
       {open && (
         <NewWorkspaceDialog
           initialAgentId={agentId}

@@ -862,17 +862,13 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "search_records",
-            "description": "Search across CRM tables by keyword.",
+            "description": "Search people (also by company name), companies, notes, tasks. First matches only, so never count them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search keyword"},
-                    "objectName": {"type": "string", "description": "Limit to specific table"},
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max results (default 20)",
-                        "default": 20,
-                    },
+                    "query": {"type": "string"},
+                    "objectName": {"type": "string", "description": "One kind only"},
+                    "limit": {"type": "integer", "default": 20},
                 },
                 "required": ["query"],
             },
@@ -1665,14 +1661,22 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
         return get_object_metadata(arguments.get("objectName", "")) or {"error": "Object not found"}
 
     elif name == "search_records":
-        from robothor.crm.dal import search_records
+        from robothor.crm.dal import search_answer, search_records
 
-        results = search_records(
-            query=arguments.get("query", ""),
-            object_name=arguments.get("objectName"),
-            limit=arguments.get("limit", 20),
+        try:
+            results = search_records(
+                query=arguments.get("query", ""),
+                object_name=arguments.get("objectName"),
+                limit=arguments.get("limit", 20),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return search_answer(
+            results,
+            arguments.get("query", ""),
+            arguments.get("objectName"),
+            arguments.get("limit", 20),
         )
-        return {"results": results, "count": len(results)}
 
     # ── CRM Conversations ──
 

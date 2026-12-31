@@ -539,7 +539,7 @@ def _age_days(row: dict[str, Any], as_of: datetime) -> int | None:
 #: The optional argument every allowlisted tool's schema advertises.
 TENANT_PROPERTY: dict[str, Any] = {
     "type": "string",
-    "description": "Optional: a child tenant's id (see org_overview) to run this call there.",
+    "description": "A child tenant's id (org_overview) to run it there.",
 }
 
 

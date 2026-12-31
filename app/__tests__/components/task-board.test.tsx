@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { TaskBoard } from "@/components/business/task-board";
 
 const mockTasks = [
@@ -266,5 +266,23 @@ describe("TaskBoard", () => {
     expect(screen.queryByTestId("review-actions")).toBeNull();
     fireEvent.click(screen.getByTestId("override-toggle"));
     expect(screen.getByTestId("review-actions")).toBeDefined();
+  });
+
+  it("resolves on its own with the parameter the action route reads", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<TaskBoard tasks={[mockTasks[0]]} />);
+    fireEvent.click(screen.getByTestId("resolve-button"));
+    fireEvent.change(screen.getByTestId("resolution-input"), { target: { value: "Paid" } });
+    fireEvent.click(screen.getByTestId("confirm-resolve-button"));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/actions/execute",
+        expect.objectContaining({
+          body: JSON.stringify({ tool: "resolve_task", params: { task_id: "1", resolution: "Paid" } }),
+        }),
+      ),
+    );
+    vi.unstubAllGlobals();
   });
 });

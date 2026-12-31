@@ -26,7 +26,14 @@ import { isRoomEventType, roomIdOf } from "@/lib/rooms/events";
 import { isRoomId } from "@/lib/rooms/room-id";
 
 /** The payload fields a room event may carry to the browser. */
-export const ROOM_EVENT_FIELDS = ["room_id", "tenant_id", "message_id", "edition_id", "task_id"] as const;
+export const ROOM_EVENT_FIELDS = [
+  "room_id",
+  "tenant_id",
+  "message_id",
+  "edition_id",
+  "task_id",
+  "user_id",
+] as const;
 
 interface GateableEvent {
   type?: string;
