@@ -347,6 +347,52 @@ async def test_digest_levels_never_reach_a_fallback(
     assert [row["notification_type"] for row in notification_rows] == ["alert_digest"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [None, "email", "pager"])
+async def test_joined_entries_all_get_the_page(
+    configure, channels, no_telegram, notification_rows, broken
+):
+    """``+`` means "as well as": one of them failing neither stops nor repeats the other."""
+    configure(fallback=f"email:{FALLBACK_TARGET}, +pager:team-a, slack:C0123456")
+    for name in ("email", "pager", "slack"):
+        channels[name] = FakeChannel(name, lands=name != broken)
+
+    assert await alerts.alert("critical", "t", "b") is True
+    assert [len(channels[n].sends) for n in ("email", "pager", "slack")] == [1, 1, 0]
+    assert notification_rows == []
+
+
+@pytest.mark.asyncio
+async def test_two_people_on_one_channel_both_get_the_page(configure, channels, no_telegram):
+    configure(fallback=f"email:{FALLBACK_TARGET},+email:second@example.com")
+    email = channels["email"] = FakeChannel("email")
+
+    assert await alerts.alert("critical", "t", "b") is True
+    assert [target for target, _, _ in email.sends] == [FALLBACK_TARGET, "second@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_the_next_entry_is_tried_when_no_joined_one_delivers(
+    configure, channels, no_telegram
+):
+    configure(fallback=f"email:{FALLBACK_TARGET},+pager:team-a,slack:C0123456")
+    channels["email"] = FakeChannel("email", lands=False)
+    channels["pager"] = FakeChannel("pager", can_send=False)
+    slack = channels["slack"] = FakeChannel("slack")
+
+    assert await alerts.alert("critical", "t", "b") is True
+    assert len(slack.sends) == 1
+
+
+def test_a_plus_joins_the_entry_before_it() -> None:
+    assert alerts.parse_fallback_groups(
+        "+email:a@x.com, + email:b@x.com,slack:C1,bad,+pager:t"
+    ) == [
+        [("email", "a@x.com"), ("email", "b@x.com")],
+        [("slack", "C1"), ("pager", "t")],
+    ]
+
+
 def test_the_fallback_list_parses_in_order() -> None:
     assert alerts.parse_fallback_channels(
         f" email:{FALLBACK_TARGET} , slack:C0123456,, plugin-pager:team-a "
