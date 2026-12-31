@@ -1908,8 +1908,10 @@ least as well as the assistant's. Otherwise the parser uses the lower
   to a user turn in the new window and the owner's words must include a
   statement. A greeting or acknowledgement beside a question can leave
   no statement to support the claim. When the question and proposed
-  answer share content words, the writer checks names and numbers against
-  the cited statements alone. A retained claim has no owner subject link.
+  answer share content words, the writer skips a claim made entirely of
+  words from the question. It checks specific details against the cited
+  turns, and names and numbers against the statements alone. A retained
+  claim has no owner subject link.
 
 If neither condition holds, the writer skips the claim and continues with
 the others. A question alone cannot establish its answer. This relies on
