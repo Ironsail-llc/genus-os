@@ -168,6 +168,28 @@ async def test_an_acting_admin_cannot_name_an_organization_outside_the_one_acted
     assert r.status_code == 404
 
 
+@pytest.mark.parametrize("path", [*(path for path, _ in LISTS), "/api/affiliations/roles"])
+@pytest.mark.parametrize("unknown_below", ["parent", "a"])
+async def test_an_unreadable_hierarchy_is_an_error_and_never_a_shorter_list(
+    test_client, world, monkeypatch, path, unknown_below
+):
+    from robothor.crm import dal
+
+    whole = dal.list_tenants
+
+    def broken(parent_id=None, active_only=True):
+        if parent_id == world.tenants[unknown_below]:
+            raise RuntimeError("connection pool exhausted")
+        return whole(parent_id=parent_id, active_only=active_only)
+
+    monkeypatch.setattr(dal, "list_tenants", broken)
+    r = await test_client.get(
+        f"{path}?includeBelow=true", headers=_headers(world, "parent", "admin")
+    )
+    assert r.status_code == 503
+    assert "could not be read" in r.json()["error"]
+
+
 async def test_a_service_token_keeps_its_one_tenant(test_client, world):
     from robothor.auth import tokens
 

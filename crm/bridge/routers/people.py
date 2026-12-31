@@ -139,13 +139,14 @@ def _reach(request: Request, tenant_id: str) -> list[str]:
 
     Rooted at the ACTING tenant: someone who switched into a child gets that
     child's part of the tree and not the parent's. A service token gets its own
-    tenant, as everywhere."""
+    tenant, as everywhere. Raises when the tree cannot be read: a shorter list
+    would look complete."""
     from robothor.engine.permissions import resolve_accessible_tenants
 
     auth = getattr(request.state, "auth", None)
     if auth is None or auth.is_service:
         return [tenant_id]
-    return list(resolve_accessible_tenants(tenant_id, auth.role))
+    return list(resolve_accessible_tenants(tenant_id, auth.role, strict=True))
 
 
 def _across(
@@ -159,7 +160,14 @@ def _across(
 
     Every other organization read is audited, filed under that organization, as
     the command centre's reads are."""
-    tenants = _reach(request, tenant_id)
+    try:
+        tenants = _reach(request, tenant_id)
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the list would be incomplete
+        logger.warning("organizations below not read: %s", type(exc).__name__)
+        return JSONResponse(
+            {"error": "The organizations below yours could not be read. Try again."},
+            status_code=503,
+        )
     if organization and organization not in tenants:
         return JSONResponse({"error": "organization not found"}, status_code=404)
     try:
