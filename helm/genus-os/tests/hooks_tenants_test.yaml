@@ -132,6 +132,17 @@ tests:
       - notExists: {path: 'spec.selector["genus-os/tenant"]'}
         documentIndex: 1
 
+  - it: can be scaled to zero before it is removed, with the root's Service still narrowed
+    set:
+      tenants: [{id: child-a, hooks: {enabled: true, replicaCount: 0, channels: {example: {stream: example-events}}}}]
+    asserts:
+      - equal: {path: spec.replicas, value: 0}
+        template: hooks/tenants.yaml
+        documentIndex: 1
+      - equal: {path: 'spec.selector["genus-os/tenant"]', value: default}
+        template: hooks/workload.yaml
+        documentIndex: 1
+
   - it: restarts when its provider class rotates
     template: vaultstaticsecret.yaml
     documentSelector:

@@ -871,6 +871,11 @@ selecting on `genus-os/tenant`, so it never reaches a cell's pods. Upgrade the
 chart first and add receivers in a later sync: in one step that Service has no
 endpoints until the relabelled root pods are ready.
 
+To remove a receiver, move its public route away, set its
+`replicaCount: 0` and sync, then disable it in a later sync. Disabling the last
+one makes the root's Service select every receiver again, and it would reach the
+cell's pods for as long as they are still there.
+
 With `networkPolicy.enabled`, the hooks pods admit the ingress controller
 (`networkPolicy.traefikNamespace` / `traefikPodSelector`) and the Helm smoke
 pod on `hooks.port`, whether or not `hooks.ingress` is on, since the public
