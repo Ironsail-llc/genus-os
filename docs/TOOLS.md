@@ -442,6 +442,12 @@ not the total. Neither counts a task snoozed until a future follow-up. Use
 `list_my_tasks` for an agent's own inbox. The convention (field mapping, hand-offs) is the "Cases" section of
 `docs/CRM_DATA_FABRIC.md`.
 
+### Rejected task updates
+
+If a task transition is refused, `update_task` returns `success: false`, an
+`error` and the task ID. The `from` and `to` fields identify the transition
+that was rejected. Read the current task before choosing the next valid step.
+
 ### Follow-ups: `followUpAt` on `create_task` and `update_task`
 
 `followUpAt` sets when to come back to a task: an ISO 8601 date-time with a
