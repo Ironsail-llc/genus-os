@@ -89,8 +89,9 @@ def test_their_expired_list_goes_back_ninety_days(db, email, alice):  # noqa: F8
             (age, email),
         )
         assert _ids(alice, "expired") == listed
-    # A link still opens it.
+    # A link still opens it, and it can still be put away.
     assert alice.get(f"/api/decisions/item/action/{email}").status_code == 200
+    assert alice.post(f"/api/decisions/item/action/{email}/dismiss").json() == {"dismissed": True}
 
 
 def test_they_put_their_expired_one_away(db, email, alice):  # noqa: F811

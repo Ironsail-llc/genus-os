@@ -21,7 +21,7 @@ browser renders them as text.
 from __future__ import annotations
 
 import logging
-from datetime import datetime  # noqa: TC003 - pydantic reads it at runtime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
@@ -30,7 +30,15 @@ from pydantic import BaseModel, Field
 
 from robothor.db.connection import tenant_scope
 from robothor.decisions.rules import inner_payload
-from robothor.decisions.store import MAX_PAGE, STATES, Decisions, NotFound, Refused, item_link
+from robothor.decisions.store import (
+    EXPIRED_DAYS,
+    MAX_PAGE,
+    STATES,
+    Decisions,
+    NotFound,
+    Refused,
+    item_link,
+)
 from robothor.operations.store import Conflict
 from robothor.rooms.access import Actor
 from robothor.rooms.approvals import list_member_actions, member_actor_id
@@ -229,6 +237,16 @@ def _user_id(request: Request) -> str:
     return str(request.state.auth.user_id)
 
 
+def _own_listed(me: Actor, state: str) -> list[dict[str, Any]]:
+    """Their rows as a list shows them: expired ones go back ``EXPIRED_DAYS``.
+    An older one is still theirs to open and to dismiss (``_own_rows``)."""
+    rows = _own_rows(me, state)
+    if state != "expired":
+        return rows
+    since = datetime.now(UTC) - timedelta(days=EXPIRED_DAYS)
+    return [r for r in rows if r["expires_at"] > since]
+
+
 def _own_rows(me: Actor, state: str) -> list[dict[str, Any]]:
     if state == "practice":
         return []
@@ -321,10 +339,10 @@ def _list_own(me: Actor, state: str, q: str, limit: int, offset: int) -> Any:
     """A member's own actions. A check that cannot be made lists nothing (503)."""
     try:
         with tenant_scope(me.tenant_id):
-            rows = [decision_json(r) for r in _own_rows(me, state)]
+            rows = [decision_json(r) for r in _own_listed(me, state)]
             lines = _summaries(me) if state == "open" else []
             waiting = rows if state == "open" else _own_rows(me, "open")
-            expired = rows if state == "expired" else _own_rows(me, "expired")
+            expired = rows if state == "expired" else _own_listed(me, "expired")
     except Exception:
         logger.exception("member decisions could not be listed")
         return _message("Your Inbox could not be read. Try again.", 503)
