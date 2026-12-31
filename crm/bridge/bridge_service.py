@@ -54,6 +54,7 @@ from routers.automations import router as automations_router
 from routers.channel_access import router as channel_access_router
 from routers.controls import router as controls_router
 from routers.conversations import router as conversations_router
+from routers.decisions import router as decisions_router
 from routers.flag_audit import router as flag_audit_router
 from routers.fleet import router as fleet_router
 from routers.health import router as health_router
@@ -82,6 +83,7 @@ from routers.team_knowledge import router as team_knowledge_router
 from routers.telemetry import router as telemetry_router
 from routers.tenants import router as tenants_router
 from routers.users import router as users_router
+from routers.views import router as views_router
 from routers.workflow_control import router as workflow_control_router
 from routers.workflows import router as workflows_router
 
@@ -273,6 +275,9 @@ app.include_router(automations_router)
 # ask_user question (a row) and a permission escalation (a proxy to the engine,
 # where the pending request actually lives).
 app.include_router(approvals_router)
+# The same queue as the Inbox shows it: one paged list with owners, due dates,
+# what expired, and group review. Answers still go through approvals and tasks.
+app.include_router(decisions_router)
 # Personal automation, behind the instance-level switch that governs the rest
 # of the feature. `require_personal_owner` inside the router checks role and
 # identity; it does not ask whether this appliance offers the feature at all,
@@ -312,6 +317,9 @@ app.include_router(setup_router)
 # Workspaces ("rooms"): per-room access, decided in each handler by
 # robothor.rooms.access; the router answers its own refusals in one shape.
 app.include_router(rooms_router)
+# Views: live lists, the actions a signed-in person may take on a record, and
+# saved views. Decided in robothor.views; a service token is refused.
+app.include_router(views_router)
 
 # A 422 on the provider/vault routes must not reflect the request body:
 # on those routes the body is a credential.

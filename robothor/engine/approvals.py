@@ -109,6 +109,14 @@ class ApprovalRequest:
         return self.status == "pending"
 
     @property
+    def outcome(self) -> str:
+        """``status``, or ``expired`` from the deadline on: nobody can answer
+        any more, even before the driver has stamped the row."""
+        if self.is_pending and self.expires_at <= datetime.now(UTC):
+            return ApprovalDecision.EXPIRED.value
+        return self.status
+
+    @property
     def approved(self) -> bool:
         return self.status == "approved"
 
@@ -278,7 +286,8 @@ def decide_approval(
     second operator, a double-tap on a Telegram button, or a retried tool
     call all return False and change nothing. Returning False is not an
     error — it means "already decided", which callers should report rather
-    than treat as a failure.
+    than treat as a failure. A question past its deadline is also False, even
+    before the driver has stamped it expired: nothing is approved late.
     """
     from robothor.db.connection import get_connection
 
@@ -287,7 +296,8 @@ def decide_approval(
         cur.execute(
             """UPDATE workflow_approvals
                   SET status = %s, decided_by = %s, decided_at = NOW(), decision_note = %s
-                WHERE run_id = %s AND step_id = %s AND tenant_id = %s AND status = 'pending'""",
+                WHERE run_id = %s AND step_id = %s AND tenant_id = %s AND status = 'pending'
+                  AND expires_at > NOW()""",
             (
                 decision.value,
                 decided_by,
@@ -334,7 +344,7 @@ def decide_approval_by_id(
         cur.execute(
             """UPDATE workflow_approvals
                   SET status = %s, decided_by = %s, decided_at = NOW(), decision_note = %s
-                WHERE id = %s AND tenant_id = %s AND status = 'pending'""",
+                WHERE id = %s AND tenant_id = %s AND status = 'pending' AND expires_at > NOW()""",
             (decision.value, decided_by, note, approval_id, tenant_id or DEFAULT_TENANT),
         )
         settled = bool(cur.rowcount > 0)
@@ -382,8 +392,10 @@ def expire_overdue_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[Approva
 
 
 def list_pending_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalRequest]:
-    """Open questions, oldest deadline first — what the operator is holding up."""
-    return _list("status = 'pending'", "expires_at ASC", tenant_id)
+    """Open questions, oldest deadline first — what the operator is holding up.
+
+    One past its deadline is left out: it can no longer be answered."""
+    return _list("status = 'pending' AND expires_at > NOW()", "expires_at ASC", tenant_id)
 
 
 def begin_continuation(run: WorkflowRun, step_id: str) -> bool:

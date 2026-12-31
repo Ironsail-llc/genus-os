@@ -26,10 +26,15 @@
  * is shared with the agents and providers pages.
  */
 
-/** The kinds this screen may render and answer. */
-export type PendingKind = "workflow" | "question" | "action";
+/** Every read of the Inbox. Invalidate it after anything that waits was settled. */
+export const DECISIONS_QUERY_KEY = ["inbox", "decisions"] as const;
+/** The badge's own entry, which the Inbox's list keeps in step. */
+export const WAITING_QUERY_KEY = [...DECISIONS_QUERY_KEY, "waiting"] as const;
 
-const ANSWERABLE_KINDS: readonly string[] = ["workflow", "question", "action"];
+/** The kinds this screen may render and answer. */
+export type PendingKind = "workflow" | "question" | "action" | "review_summary";
+
+const ANSWERABLE_KINDS: readonly string[] = ["workflow", "question", "action", "review_summary"];
 
 /** One row of `GET /api/approvals` — see `_pending`. */
 export interface PendingItem {
@@ -138,6 +143,11 @@ export function relativeTime(iso: string | null | undefined, now: number = Date.
   return delta >= 0 ? `in ${spelled}` : `${spelled} ago`;
 }
 
+/** Whether an instant has passed. A missing one has not. */
+export function isPast(iso: string | null | undefined, now: number = Date.now()): boolean {
+  return Date.parse(iso ?? "") <= now;
+}
+
 /** The same instant spelled out, for the hover title beside the relative one. */
 export function absoluteTime(iso: string | null | undefined): string {
   const at = Date.parse(iso ?? "");
@@ -202,23 +212,8 @@ export function normalizePending(body: unknown): PendingItem[] {
       created_at: optionalText(row.created_at),
       ...(optionalText(row.room_id) ? { room_id: text(row.room_id) } : {}),
       ...(optionalText(row.task_id) ? { task_id: text(row.task_id) } : {}),
-      ...(own ? { mine: true } : {}),
+      ...(own || row.mine ? { mine: true } : {}),
     });
   }
   return out;
-}
-
-/**
- * How many people the ROUTE says are waiting, which is the number the badge owes.
- *
- * Deliberately not `normalizePending(body).length`. The route counts rows this
- * screen may have had to drop — an id-less row today, a third `kind` tomorrow —
- * and a badge derived from what rendered would make every such row vanish
- * twice: once from the list and once from the number that is supposed to admit
- * the list is incomplete.
- */
-export function routeCount(body: unknown, fallback: number): number {
-  const raw = (body as { count?: unknown } | null)?.count;
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return fallback;
-  return Math.floor(raw);
 }

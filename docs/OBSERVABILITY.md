@@ -213,7 +213,7 @@ that cannot be reached at all, not about one retry.
 
 ## Run truth in the Helm — ran, delivered, completed
 
-The Helm's **Automations** view (`?v=workflows`) shows one card per scheduled
+The Helm's **Automations** tab (Agents › Automations, `?v=agents&tab=automations`) shows one card per scheduled
 agent and answers three independent questions about its last run, because
 collapsing them into one status pill is how a nightly briefing goes days
 without arriving behind a green badge:
@@ -298,7 +298,7 @@ steps, so its run shows the value the job returned instead (the detail route's
 
 ## Runs in the Helm — every run, and what one run did
 
-The Helm's **Runs** view (Observe › Runs, `?v=runs`) is operator-only and
+The Helm's **Runs** view (Admin › Runs, `?v=admin&tab=runs`) is operator-only and
 read-only. It has four parts:
 
 - **A summary strip** over the chosen period: runs, failed (failed or timed
@@ -381,7 +381,7 @@ writes it twice:
   dashboard's own views never read it.
 
 `rating` is web-vitals' own `good` / `needs-improvement` / `poor`. `path` is the
-pathname without its query string and `view` is the dashboard view (`?v=`);
+pathname without its query string and `view` is the place and its tab (`work-tasks`);
 no tenant, user or session is recorded. A Redis outage loses the stream entry,
 never the log line, and never fails the page.
 
@@ -531,7 +531,7 @@ query and the counts, never the log lines, spans or monitor text.
 
 ### For people: the Logs page
 
-**Observe › Logs** searches the organization's own logs in the shared account.
+**Admin › Logs** searches the organization's own logs in the shared account.
 Owners, admins and auditors of the organization the session acts in can open
 it; a member or viewer is not offered it, and the bridge refuses them anyway. A
 root admin who switched into a child organization sees that child's logs.
@@ -602,12 +602,12 @@ that opens the Traces tab on that trace. The id is Datadog's reserved
 `trace_id=<hex>` in the message. Most ordinary requests have no kept trace (see
 Traces above), so the link often lands on the not-found sentence.
 
-**Logs for this run.** In Observe › Runs, the run drawer links to the Logs page
+**Logs for this run.** In Admin › Runs, the run drawer links to the Logs page
 with the search `"run_id=<id>"` filled in and run, since the engine's
 structured lines carry `run_id=<id>`. The search covers the time from five
 minutes before the run started until now, so an older run still shows its
 lines; the range picker shows that start as *Since …*. The link is
-`/?v=logs&q=<query>&since=<timestamp>`, so it can be bookmarked or shared. Only
+`/?v=admin&tab=logs&q=<query>&since=<timestamp>`, so it can be bookmarked or shared. Only
 roles that can open the Logs page see it.
 
 **Organizations.** The root organization's owner or admin, at home, with child

@@ -34,7 +34,9 @@ import { ROOMS_QUERY_KEY } from "@/hooks/use-rooms";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import type { RoomAction } from "@/lib/rooms/access";
 import { archiveRoom, duplicateRoom, runRoom, unarchiveRoom } from "@/lib/rooms/api";
-import { goToRoom, refusalText } from "@/components/rooms/controls-shared";
+import { refusalText } from "@/components/rooms/controls-shared";
+import { roomLink } from "@/lib/rooms/room-id";
+import { navigateTo } from "@/lib/rooms/navigate";
 import type { Edition } from "@/lib/rooms/types";
 
 
@@ -116,7 +118,7 @@ export function RoomHeaderActions({ ctx }: { ctx: RoomSlotContext }) {
       async () => {
         const copy = await duplicateRoom(room.id);
         reloadLists();
-        if (copy?.id) goToRoom(copy.id);
+        if (copy?.id) navigateTo(roomLink(copy.id));
       },
       "duplicate it",
       () => setPanel(null),
@@ -410,7 +412,7 @@ function ArchiveConfirm({
         <DialogHeader>
           <DialogTitle>Archive “{title}”?</DialogTitle>
           <DialogDescription>
-            It leaves everyone&apos;s rail and its schedule stops. Its history, editions and tasks are kept, and an
+            It leaves everyone&apos;s list and its schedule stops. Its history, editions and tasks are kept, and an
             admin can restore it.
           </DialogDescription>
         </DialogHeader>

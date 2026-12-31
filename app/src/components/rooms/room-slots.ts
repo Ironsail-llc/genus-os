@@ -20,6 +20,8 @@ export interface RoomSlotContext {
   editions: Edition[];
   /** Show this edition in the pinned place (a period the selector resolved). */
   showEdition: (edition: Edition) => void;
+  /** The item a link into this workspace named (`&item=`), if any. */
+  itemId?: string;
   /** Read the room and its editions again (after a run, a share, a settings change). */
   refresh: () => void;
 }
@@ -37,7 +39,6 @@ export interface RoomSlotContext {
  * Lane 11 (hub, inbox, tasks tab, open as thread):
  * - `sections`: below the edition pane and above the conversation — the
  *   room's tasks tab.
- * - The rail's "new in your workspaces" digest is `RoomRail`'s `header` prop.
  * - Thread links are `roomLink(id)` in `lib/rooms/room-id.ts`.
  */
 export interface RoomViewSlots {

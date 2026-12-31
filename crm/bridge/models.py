@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime  # noqa: TC003 - pydantic resolves the fields at runtime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
@@ -45,6 +47,8 @@ class UpdatePersonRequest(BaseModel):
     # Outreach opt-out (migration 113). Tri-state on purpose: None means
     # "not mentioned in this PATCH", True sets the flag, False clears it.
     doNotContact: bool | None = None
+    # The ``updatedAt`` the editor was looking at: a newer row is a conflict.
+    expectedUpdatedAt: datetime | None = None
 
 
 class MergeRequest(BaseModel):
@@ -62,13 +66,22 @@ class MergeRequest(BaseModel):
 # ─── Companies ───────────────────────────────────────────────────────────
 
 
+class CreateCompanyRequest(BaseModel):
+    name: str = Field(max_length=300)
+    domainName: str | None = Field(default=None, max_length=300)
+    address: str | None = Field(default=None, max_length=500)
+    employees: int | None = Field(default=None, ge=0, le=10_000_000)
+
+
 class UpdateCompanyRequest(BaseModel):
     name: str | None = None
     domainName: str | None = None
-    employees: int | None = None
+    # "" clears the number, as it clears every other field.
+    employees: int | Literal[""] | None = None
     address: str | None = None
     linkedinUrl: str | None = None
     idealCustomerProfile: bool | None = None
+    expectedUpdatedAt: datetime | None = None
 
 
 # ─── Affiliations ────────────────────────────────────────────────────────
@@ -314,6 +327,9 @@ class AnswerQuestionRequest(BaseModel):
     answer: str
     advanceTo: str | None = None
     channel: str = "helm"
+    #: Refuse (422) when the task no longer waits on a person, so a second
+    #: answer to the same question changes nothing.
+    onlyIfWaiting: bool = False
 
 
 # ─── Notifications ──────────────────────────────────────────────────────

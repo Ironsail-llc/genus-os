@@ -2,11 +2,14 @@
 
 import { useEffect, useRef, useCallback, useState } from "react";
 import { useVisualState } from "@/hooks/use-visual-state";
+import { STORED_VIEW } from "@/lib/views/on-screen";
 import { useDashboardAgent } from "@/hooks/use-dashboard-agent";
 import { ComponentRenderer } from "@/components/component-renderer";
 import { DefaultDashboard } from "@/components/business/default-dashboard";
 import { WelcomeSkeleton } from "./welcome-skeleton";
 import { SrcdocRenderer } from "./srcdoc-renderer";
+import { ViewPane } from "./view-pane";
+import { ViewsMenu } from "./view/views-menu";
 import { Button } from "@/components/ui/button";
 import { AlertCircle, ArrowLeft, RefreshCw, Loader2 } from "lucide-react";
 import { reportDashboardError } from "@/lib/dashboard/error-reporter";
@@ -17,6 +20,7 @@ export function LiveCanvas() {
     viewStack,
     popView,
     clearViews,
+    showView,
     canvasMode,
     setCanvasMode,
     dashboardCode,
@@ -169,13 +173,15 @@ export function LiveCanvas() {
     loadWelcome({ restore: false });
   }, [loadWelcome]);
 
+  const storedView = canvasMode === "native" && currentView?.toolName === STORED_VIEW ? currentView : null;
+
   return (
     <div
       className="h-full w-full flex flex-col relative"
       data-testid="live-canvas"
     >
       {/* Navigation bar */}
-      {viewStack.length > 0 && (
+      {viewStack.length > 0 && !storedView && (
         <div className="flex items-center gap-2 p-2 border-b border-border">
           <Button
             variant="ghost"
@@ -198,6 +204,13 @@ export function LiveCanvas() {
               Dashboard
             </Button>
           )}
+        </div>
+      )}
+
+      {/* A stored view brings its own menu; every other page offers it here. */}
+      {!storedView && (
+        <div className="flex justify-end px-2 pt-1">
+          <ViewsMenu onOpen={(view) => showView({ viewId: view.id, rev: view.rev, title: view.title })} />
         </div>
       )}
 
@@ -260,9 +273,21 @@ export function LiveCanvas() {
       )}
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto">
+      {storedView && (
+        <div className="min-h-0 flex-1">
+          <ViewPane
+            viewId={storedView.props.viewId}
+            rev={storedView.props.rev}
+            title={storedView.title}
+            onShow={showView}
+            onClose={popView}
+            closeButton
+          />
+        </div>
+      )}
+      <div className={storedView ? "hidden" : "flex-1 overflow-y-auto"}>
         {/* Native component mode */}
-        {canvasMode === "native" && currentView && (
+        {canvasMode === "native" && currentView && !storedView && (
           <div className="p-4">
             <ComponentRenderer
               toolName={currentView.toolName}

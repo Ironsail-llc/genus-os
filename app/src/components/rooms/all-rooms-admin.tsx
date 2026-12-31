@@ -20,7 +20,7 @@ const ADMIN_ROLES = new Set(["owner", "admin"]);
 const LIST_LABEL = `All company ${ROOM_LABEL.plural.toLowerCase()}`;
 
 /**
- * The rail's way in to every workspace in the company, for owners and
+ * Work's way in to every workspace in the company, for owners and
  * admins only (the session's role; the bridge checks again). Nothing is
  * fetched until it is opened.
  */

@@ -197,7 +197,7 @@ async def test_an_edition_for_a_period_is_published(env) -> None:
             ),
             ctx(env),
         )
-    assert result["edition_id"] and result["link"] == f"/?v=chat&room={r.id}"
+    assert result["edition_id"] and result["link"] == f"/?v=work&room={r.id}"
     e = dal.get_edition(env.db.tenant, result["edition_id"], viewer_id=None)
     assert (e.status, e.kind, e.preview, e.seq, e.revision) == ("published", "edition", False, 1, 1)
     assert (e.grain, e.period_start, e.period_end) == (

@@ -44,6 +44,10 @@ is refused — also writes exactly one ``audited`` event, identifiers only, so t
 free-text answer never lands in the audit store that gets exported to a SIEM.
 The listing does not: it changes nothing, and a read that writes a row per poll
 would bury the decisions in the same table an auditor is reading them from.
+
+``GET /api/approvals`` is the older whole-list read, kept for its callers. The
+Inbox itself reads ``/api/decisions`` (``routers/decisions.py``), which pages,
+adds tasks and owners, and answers through the POST route here.
 """
 
 from __future__ import annotations
@@ -60,6 +64,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from robothor.db.connection import tenant_scope
+from robothor.decisions import rules
+from robothor.decisions.store import Decisions
 from robothor.engine.agent_questions import answer_question, get_question, list_pending_questions
 from robothor.engine.approvals import (
     ApprovalDecision,
@@ -68,6 +74,7 @@ from robothor.engine.approvals import (
     list_pending_approvals,
 )
 from robothor.operations.store import Conflict, NotPermitted, Operations
+from robothor.rooms import review as room_review
 from robothor.rooms.access import Actor
 from robothor.rooms.approvals import decide_member_action, list_member_actions, member_actor_id
 from routers._audit import audited
@@ -127,16 +134,6 @@ class AnswerRequest(BaseModel):
 
 def _iso(value: Any) -> Any:
     return value.isoformat() if hasattr(value, "isoformat") else value
-
-
-def _action_summary(kind: str, payload: Any) -> str:
-    """One line naming what the proposal would do, from the payload if it says."""
-    if isinstance(payload, dict):
-        for key in ("summary", "subject", "title"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"{kind}: {value.strip()}"
-    return f"Proposed {kind}"
 
 
 def _action_envelope(payload: Any) -> dict[str, str]:
@@ -222,7 +219,7 @@ def _action_row(row: dict) -> dict:
         "run_id": "",
         "agent_id": "",
         "action_kind": row["kind"],
-        "question": _action_summary(row["kind"], row["payload"]),
+        "question": rules.action_title(str(row["kind"]), row["payload"]),
         "detail": _action_detail(str(row["kind"]), row["payload"]),
         "envelope": _action_envelope(row["payload"]),
         "options": [],
@@ -231,7 +228,21 @@ def _action_row(row: dict) -> dict:
     }
 
 
-def _pending(tenant_id: str) -> list[dict]:
+def _review_summaries(actor: Actor) -> list[dict[str, Any]]:
+    try:
+        return room_review.inbox_summaries(actor)
+    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
+        return []
+
+
+def _review_linked_action_ids(tenant_id: str) -> set[str]:
+    try:
+        return room_review.review_linked_action_ids(tenant_id)
+    except Exception:  # noqa: BLE001 — degrade gracefully when rooms table absent in minimal unit tests
+        return set()
+
+
+def _pending(tenant_id: str, *, actor: Actor | None = None) -> list[dict]:
     """Everything waiting on a person in ``tenant_id``, newest deadline last.
 
     Composed rather than unioned in SQL: the two tables have different columns
@@ -268,9 +279,35 @@ def _pending(tenant_id: str) -> list[dict]:
         }
         for q in list_pending_questions(tenant_id=tenant_id)
     )
-    out.extend(_action_item(row) for row in Operations(tenant_id).list_review())
+    linked_actions = _review_linked_action_ids(tenant_id)
+    for row in Operations(tenant_id).list_review():
+        aid = str(row.get("id") or "")
+        if aid and aid in linked_actions:
+            continue
+        out.append(_action_item(row))
+    if actor is not None:
+        out.extend(_review_summaries(actor))
     out.sort(key=lambda item: str(item["expires_at"] or ""))
     return out
+
+
+def _totals(tenant_id: str, pending: list[dict]) -> dict[str, int]:
+    """``count``: how many of these kinds wait, listed here or not (each source
+    lists a bounded number). ``waiting``: everything the Inbox shows, tasks
+    that wait on a person included, which is the figure its badge owes.
+
+    When the count cannot be made, the rows that were listed are counted."""
+    try:
+        waiting = Decisions(tenant_id).open_by_kind()
+    except Exception:  # noqa: BLE001 - a listing must not fail over a figure
+        logger.warning("waiting decisions could not be counted", exc_info=True)
+        return {"count": len(pending)}
+    extra = sum(1 for item in pending if item["kind"] not in _UUID_KINDS)
+    listed = sum(waiting.get(kind, 0) for kind in _UUID_KINDS)
+    return {
+        "count": max(listed + extra, len(pending)),
+        "waiting": max(sum(waiting.values()) + extra, len(pending)),
+    }
 
 
 @router.get("")
@@ -286,9 +323,16 @@ def list_approvals(request: Request) -> Any:
     if not is_tenant_operator(request):
         return _list_own(_member(request))
     who = require_tenant_operator(request)
+    auth = getattr(request.state, "auth", None)
+    op_actor = (
+        Actor.from_auth(auth)
+        if auth is not None
+        else Actor(user_id=who.actor_id, role="admin", tenant_id=who.tenant_id)
+    )
     with tenant_scope(who.tenant_id):
-        pending = _pending(who.tenant_id)
-    return {"count": len(pending), "pending": pending}
+        pending = _pending(who.tenant_id, actor=op_actor)
+        totals = _totals(who.tenant_id, pending)
+    return {**totals, "pending": pending}
 
 
 def _member(request: Request) -> Actor:
@@ -303,13 +347,17 @@ def _list_own(me: Actor) -> Any:
     try:
         with tenant_scope(me.tenant_id):
             rows = list_member_actions(me)
+            linked_actions = _review_linked_action_ids(me.tenant_id)
+            summaries = _review_summaries(me)
     except Exception:
         logger.exception("member approvals could not be listed")
         return JSONResponse({"error": "approvals_unavailable"}, status_code=503)
     pending = [
         {**_action_item(row), "room_id": str(row["room_id"]), "task_id": str(row["task_id"])}
         for row in rows
+        if str(row.get("id") or "") not in linked_actions
     ]
+    pending.extend(summaries)
     return {"count": len(pending), "pending": pending, "scope": "own"}
 
 
@@ -416,7 +464,7 @@ async def _decide_workflow(
         decision=decision.value,
     )
     if not settled:
-        return {"settled": False, "message": "Already decided — nothing changed."}
+        return {"settled": False, "message": "Already decided or expired — nothing changed."}
     # The run resumes on the engine's next approval-driver tick (≤1 min).
     return {"settled": True, "kind": "workflow", "id": approval_id, "decision": decision.value}
 

@@ -17,10 +17,12 @@ The flow, on the operations ledger (``operation_actions``):
    sending mailbox and the do-not-contact list are checked again, the email
    goes out through the workspace mail provider, and ``finish_action``
    records the provider's receipt. A failed send is recorded and not retried.
-4. **Receipt.** One assistant turn in the workspace conversation (``kind:
+4. **History.** A sent email joins the history of every recipient who is a
+   person in the CRM, once.
+5. **Receipt.** One assistant turn in the workspace conversation (``kind:
    "room_email_receipt"``) says what happened, and ``room.message`` is
    published. Rejection, expiry, refusal and an unconfirmed send get one too.
-5. **The task is done.** A sent email's receipt completes the task it was for
+6. **The task is done.** A sent email's receipt completes the task it was for
    (``DONE``, its resolution naming the email); any other outcome leaves the
    task open. It is its own step after the receipt, recorded by its own audit
    row (``room.email.task_settled``): a failure there never holds back the
@@ -44,7 +46,7 @@ from email.policy import SMTP
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 
 from robothor.db.connection import effective_tenant, get_connection, tenant_scope
 from robothor.operations.proposer import Proposer
@@ -230,6 +232,7 @@ def propose_email(
     subject: Any,
     body: Any,
     attachments: Any = None,
+    expires_seconds: int | None = None,
 ) -> ProposedEmail:
     """Propose an email from the member's own turn in their task workspace.
 
@@ -258,11 +261,19 @@ def propose_email(
         "room_id": turn["room_id"],
         "task_id": turn["task_id"],
     }
+    effective_expiry = 86400 if expires_seconds is None else expires_seconds
+    if (
+        isinstance(effective_expiry, bool)
+        or not isinstance(effective_expiry, int)
+        or not 300 <= effective_expiry <= 604800
+    ):
+        raise EmailRefused("expires_seconds must be between 300 and 604800 seconds")
     ops = Operations(actor.tenant_id)
     action = ops.propose(
         KIND,
         f"room-email:{uuid4()}",
         payload,
+        expires_seconds=effective_expiry,
         proposer=Proposer(
             run_id=str(canonical_uuid(run_id)),
             user_id=sender.on_behalf_of.user_id,
@@ -552,6 +563,45 @@ def _settle_task_logged(tenant_id: str, action_id: str) -> None:
         )
 
 
+def _record_history(cur: Any, tenant_id: str, receipt: dict[str, Any]) -> None:
+    """A sent email, in the history of each recipient who is a known person: once,
+    in the receipt's own transaction.
+
+    More people may read that history than the workspace, so it says only that an
+    email went out and who approved it, and names the workspace (or the review
+    item) for the screen to link to. The subject and the text stay behind the
+    workspace's own access check; so nothing is written to ``message`` either.
+    """
+    from robothor.engine.tools.handlers.gws import _resolve_person_by_email
+
+    addresses = receipt["to"] + receipt["cc"]
+    known = {_resolve_person_by_email(a, tenant_id=tenant_id) for a in addresses} - {None}
+    if not known:
+        return
+    cur.execute(
+        "SELECT id FROM room_review_items WHERE tenant_id = %s AND operation_action_id = %s",
+        (tenant_id, receipt["action_id"]),
+    )
+    item = cur.fetchone()
+    about = {"room_id": receipt["room_id"], **({"item_id": str(item["id"])} if item else {})}
+    who = (receipt["approved_by"] or {}).get("display_name")
+    for person in sorted(str(p) for p in known):
+        cur.execute(
+            "INSERT INTO timeline_activity (tenant_id, person_id, occurred_at, activity_type, "
+            "source_table, source_id, channel, direction, title, metadata) "
+            "VALUES (%s, %s, %s, 'email', 'operation_actions', %s, 'email', 'outbound', %s, %s) "
+            "ON CONFLICT (tenant_id, source_table, source_id) DO NOTHING",
+            (
+                tenant_id,
+                person,
+                receipt["sent_at"],
+                f"{receipt['action_id']}:{person}",
+                f"Approved by {who}" if who else "Approved",
+                Json(about),
+            ),
+        )
+
+
 def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
     from robothor.engine import chat_store
     from robothor.events import bus
@@ -575,6 +625,8 @@ def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
         receipt = _receipt(tenant_id, dict(row), error) if row else None
         if receipt is None:
             return
+        if receipt["status"] == "sent":
+            _record_history(cur, tenant_id, receipt)
         room = dal.get_room(tenant_id, str(receipt["room_id"] or ""))
         if room is None:
             if effective_tenant() not in ("", tenant_id):

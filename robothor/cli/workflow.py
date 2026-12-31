@@ -108,7 +108,7 @@ def _cmd_workflow_decide(args: argparse.Namespace, verb: str) -> int:
         from robothor.engine.approvals import get_approval
 
         existing = get_approval(run_id, step_id, tenant_id=config.tenant_id)
-        state = existing.status if existing else "unknown"
+        state = existing.outcome if existing else "unknown"
         print(f"Already settled ({state}) — nothing changed.")
         return 1
 

@@ -136,9 +136,15 @@ function errorText(status: number): string {
 
 export function RunsView({
   visible = true,
+  runId,
+  onRunChange,
   openLogs,
 }: {
   visible?: boolean;
+  /** The run a link names (`?run=`): its details open. */
+  runId?: string;
+  /** Told which run is open, or null, so the address can say so. Without it the page keeps its own. */
+  onRunChange?: (runId: string | null) => void;
   /** Opens the Logs page on a search; only for a role that may open it. */
   openLogs?: (query: string, since?: string) => void;
 }) {
@@ -155,7 +161,9 @@ export function RunsView({
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [agents, setAgents] = useState<string[]>([]);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [ownOpenId, setOwnOpenId] = useState<string | null>(null);
+  const openId = onRunChange ? (runId ?? null) : ownOpenId;
+  const setOpenId = onRunChange ?? setOwnOpenId;
   // Only the newest request may write: a slow answer to an old filter must
   // not overwrite the list for the filter the operator is looking at.
   const generation = useRef(0);

@@ -177,7 +177,13 @@ def _unknown(identifier: Any, message: str) -> dict[str, Any]:
 
 
 def effect_run_id(ctx: ToolContext) -> str | None:
-    """The same dispatch identity for admission and native write receipts."""
+    """The same dispatch identity for admission and native write receipts.
+
+    The engine names the trigger of the step it runs. A handler that reaches a
+    second tool through the registry passes the job's identity and may leave
+    the trigger out; its call is recorded under the same workflow request. A
+    trigger that says something else, or any other identity, is not the job's.
+    """
     if ctx.run_id:
         return ctx.run_id
     context = active_context.get()
@@ -188,7 +194,7 @@ def effect_run_id(ctx: ToolContext) -> str | None:
         and scheduled_workflow_call.get()
         == (context.tenant_id, context.principal_id, context.request_id, ctx.agent_id)
         and ctx.user_id == context.principal_id
-        and ctx.trigger_type == "workflow"
+        and ctx.trigger_type in ("workflow", "")
     ):
         return context.request_id
     return None
@@ -295,9 +301,21 @@ async def invoke(
     return result
 
 
-def _begin_outcome(*args: Any) -> dict[str, Any] | effects.EffectPendingError:
+def _begin_outcome(
+    context: ExecutionContext, run_id: str, agent_id: str, name: str, args: dict[str, Any]
+) -> dict[str, Any] | effects.EffectPendingError:
+    from robothor.engine.runtime.effect_tools import is_standing_pass
+
+    scheduled = scheduled_workflow_call.get() == (
+        context.tenant_id,
+        context.principal_id,
+        context.request_id,
+        agent_id,
+    )
     try:
-        return effects.begin(*args)
+        if scheduled and is_standing_pass(name, args):
+            return effects.begin(context, run_id, agent_id, name, args, standing_pass=True)
+        return effects.begin(context, run_id, agent_id, name, args)
     except effects.EffectPendingError as exc:
         return exc
 

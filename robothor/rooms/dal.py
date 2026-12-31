@@ -225,6 +225,8 @@ def _summary(row: Mapping[str, Any]) -> RoomSummary:
         unread=int(row["unread"]),
         last_activity_at=row["last_activity_at"],
         latest_edition=latest,
+        mine=bool(row["mine"]),
+        failed_runs=int(row["consecutive_failures"]),
     )
 
 
@@ -405,8 +407,8 @@ def _locked_room(cur: Any, tenant_id: str, room_id: str) -> Room:
 
 _SUMMARY_SELECT = """
 SELECT r.tenant_id, r.id, r.kind, r.title, r.agent_id, r.paused, r.archived_at,
-       r.last_activity_at, r.created_at,
-       {unread} AS unread,
+       r.last_activity_at, r.created_at, r.consecutive_failures,
+       {unread} AS unread, {mine} AS mine,
        le.id AS le_id, le.seq AS le_seq, le.published_seq AS le_published_seq,
        le.title AS le_title,
        le.period_start AS le_start, le.period_end AS le_end
@@ -451,6 +453,7 @@ def list_rooms_for_user(
         return []
     query = _SUMMARY_SELECT.format(
         unread="msg.n + ed.n",
+        mine="m.assigned",
         source="room_members m JOIN rooms r ON r.id = m.room_id AND r.tenant_id = m.tenant_id",
         extra=_UNREAD_JOINS,
         where="AND m.user_id = %(user)s",
@@ -462,8 +465,9 @@ def list_rooms_for_user(
 
 
 def list_all_rooms(tenant_id: str, *, include_archived: bool = False) -> list[RoomSummary]:
-    """Every room of the tenant (an admin's view). ``unread`` is 0: there is no reader."""
-    query = _SUMMARY_SELECT.format(unread="0", source="rooms r", extra="", where="")
+    """Every room of the tenant (an admin's view). ``unread`` is 0 and ``mine``
+    false: there is no reader."""
+    query = _SUMMARY_SELECT.format(unread="0", mine="FALSE", source="rooms r", extra="", where="")
     with get_connection(read_only=True) as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(query, {"tenant": tenant_id, "archived": include_archived})
@@ -589,7 +593,12 @@ def restore_revision(
 
 
 def duplicate_room(
-    tenant_id: str, room_id: str, created_by: str, *, title: str | None = None
+    tenant_id: str,
+    room_id: str,
+    created_by: str,
+    *,
+    title: str | None = None,
+    strip_setting_keys: tuple[str, ...] = (),
 ) -> Room:
     """A new room with this room's definition only: no members but the creator
     (assigned), no editions, no tasks. A task room's copy is an agent room."""
@@ -597,6 +606,9 @@ def duplicate_room(
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         source = _locked_room(cur, tenant_id, room_id)
+        copied_settings = dict(source.settings)
+        for key in strip_setting_keys:
+            copied_settings.pop(key, None)
         room = _insert_room(
             cur,
             tenant_id,
@@ -605,7 +617,7 @@ def duplicate_room(
             agent_id=source.agent_id,
             created_by=creator,
             instructions=source.instructions,
-            settings=dict(source.settings),
+            settings=copied_settings,
             task_id=None,
             run_as_user_id=None,
         )
@@ -1681,7 +1693,9 @@ def dismiss_suggestion(
         )
         cur.execute(
             "UPDATE crm_tasks SET resolved_at = now(), resolution = 'dismissed', updated_at = now() "
-            "WHERE tenant_id = %s AND id = %s AND resolved_at IS NULL",
+            "WHERE tenant_id = %s AND id = %s AND "
+            # One that was reopened keeps its old resolved_at.
+            "(resolved_at IS NULL OR COALESCE(status, '') NOT IN ('DONE', 'CANCELED'))",
             (tenant_id, task),
         )
         conn.commit()
@@ -1780,6 +1794,7 @@ def room_summary(tenant_id: str, room_id: str, user_id: str) -> RoomSummary | No
         return None
     query = _SUMMARY_SELECT.format(
         unread="COALESCE(msg.n + ed.n, 0)",
+        mine="COALESCE(m.assigned, FALSE)",
         source=(
             "rooms r LEFT JOIN room_members m ON m.tenant_id = r.tenant_id "
             "AND m.room_id = r.id AND m.user_id = %(user)s"

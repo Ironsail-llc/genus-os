@@ -44,6 +44,9 @@ function json(route: Route, body: unknown, status = 200) {
 }
 
 async function setupMocks(page: Page, asked: string[]) {
+  await page.route("**/api/auth/session", (route) =>
+    json(route, { user: { id: "u-alice", name: "Alice Example" }, role: "owner", expires: "2099-01-01T00:00:00.000Z" }),
+  );
   await page.route("**/api/bridge/api/agent-manifests", (route) => json(route, MANIFESTS));
   await page.route("**/api/bridge/api/agents/*/tools", (route) => {
     const agent = new URL(route.request().url()).pathname.split("/").at(-2) ?? "";

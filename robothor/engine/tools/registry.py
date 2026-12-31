@@ -21,6 +21,7 @@ from robothor.engine.tools.constants import (
     SPAWN_TOOLS,
     TODO_TOOLS,
     TOOLSEARCH_TOOLS,
+    VIEW_TOOLS,
 )
 from robothor.engine.tools.dispatch import _execute_tool
 from robothor.engine.tools.schemas import get_engine_schemas
@@ -1193,6 +1194,7 @@ class ToolRegistry:
             names.extend(n for n in sorted(TOOL_NAMES) if n in self._schemas and n not in names)
             # The workspace tools are the main agent's, for every staff role.
             names.extend(n for n in sorted(ROOM_TOOLS) if n in self._schemas and n not in names)
+            names.extend(n for n in sorted(VIEW_TOOLS) if n in self._schemas and n not in names)
             names.extend(
                 n for n in sorted(OPERATOR_ACCESS_TOOLS) if n in self._schemas and n not in names
             )

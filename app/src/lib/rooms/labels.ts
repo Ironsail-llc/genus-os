@@ -13,8 +13,9 @@ export const ROOM_LABEL = {
   title: "Workspace",
 } as const;
 
-/** The rail's groups, in the order they are shown. */
+/** The list's groups, in the order they are shown. */
 export const ROOM_GROUP_LABELS: Record<RoomKind, string> = {
+  review: "Review lists",
   report: "Reports",
   agent: "Agents",
   task: "Tasks",
@@ -22,6 +23,7 @@ export const ROOM_GROUP_LABELS: Record<RoomKind, string> = {
 
 /** One room's kind, as its header says it. */
 export const ROOM_KIND_LABELS: Record<RoomKind, string> = {
+  review: "Review list",
   report: "Report",
   agent: "Agent",
   task: "Task",

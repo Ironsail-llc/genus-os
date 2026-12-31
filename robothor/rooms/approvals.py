@@ -160,7 +160,12 @@ def _member(actor: Actor) -> str | None:
 
 
 def _eligible_in(
-    cur: Any, actor: Actor, action_id: str | None, *, pending_only: bool = False
+    cur: Any,
+    actor: Actor,
+    action_id: str | None,
+    *,
+    pending_only: bool = False,
+    expired_only: bool = False,
 ) -> list[dict[str, Any]]:
     """The eligible actions (one, or all) on ``cur``; the SQL half of the rule."""
     user = _member(actor)
@@ -178,6 +183,8 @@ def _eligible_in(
         params["id"] = action_id
     if pending_only:
         sql += " AND a.status = 'review' AND a.expires_at > now()"
+    if expired_only:
+        sql += " AND a.status = 'review' AND a.expires_at <= now()"
     sql += " ORDER BY a.expires_at, a.id"
     cur.execute(sql, params)
     return [
@@ -200,13 +207,14 @@ def _can_post(actor: Actor, room_id: str) -> bool:
     return True
 
 
-def list_member_actions(actor: Actor) -> list[dict[str, Any]]:
+def list_member_actions(actor: Actor, *, expired: bool = False) -> list[dict[str, Any]]:
     """The caller's own actions waiting for their verdict, soonest to expire
-    first: ``{id, kind, payload, created_at, expires_at, room_id, task_id}``."""
+    first: ``{id, kind, payload, created_at, expires_at, room_id, task_id}``.
+    ``expired`` lists instead the ones nobody decided in time."""
     if _member(actor) is None:
         return []
     with Operations(actor.tenant_id).transaction() as cur:
-        rows = _eligible_in(cur, actor, None, pending_only=True)
+        rows = _eligible_in(cur, actor, None, pending_only=not expired, expired_only=expired)
     return [
         {k: v for k, v in row.items() if k != "proposed_by_run_id"}
         for row in rows

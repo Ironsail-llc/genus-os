@@ -34,6 +34,22 @@ describe("RunsView", () => {
     expect(block.className).toMatch(/warning/i);
   });
 
+  it("opens the run a link names, and hands the address back when it closes", async () => {
+    vi.spyOn(global, "fetch").mockImplementation((url: string | URL | Request) =>
+      Promise.resolve({
+        ok: true,
+        json: async () => (isList(String(url)) ? [] : { run: { id: "r9", agent_id: "main", status: "completed" } }),
+      } as Response),
+    );
+    const onRunChange = vi.fn();
+    const { rerender } = render(<RunsView visible runId="r9" onRunChange={onRunChange} />);
+    expect(await screen.findByTestId("run-detail")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByTestId("run-detail-drawer"), { key: "Escape" });
+    expect(onRunChange).toHaveBeenCalledWith(null);
+    rerender(<RunsView visible onRunChange={onRunChange} />);
+    await waitFor(() => expect(screen.queryByTestId("run-detail-drawer")).toBeNull());
+  });
+
   it("marks a retried LLM attempt as an attempt, not a second call", async () => {
     vi.spyOn(global, "fetch").mockImplementation((url: string | URL | Request) => {
       const u = String(url);

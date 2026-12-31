@@ -18,7 +18,7 @@ describe("WebVitals", () => {
     reporter = null;
     sendBeacon.mockClear();
     Object.defineProperty(navigator, "sendBeacon", { value: sendBeacon, configurable: true });
-    window.history.replaceState(null, "", "/?v=settings&s=flags&token=secret");
+    window.history.replaceState(null, "", "/?v=admin&tab=settings&s=flags&token=secret");
   });
 
   it("beacons each metric to /api/vitals with the path and view, no query string", async () => {
@@ -38,7 +38,7 @@ describe("WebVitals", () => {
       id: "v1-9",
       navigation_type: "navigate",
       path: "/",
-      view: "settings",
+      view: "admin-settings",
     });
   });
 });

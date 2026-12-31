@@ -6,7 +6,7 @@
  * back.
  */
 const WORKSPACE_RULES = `Workspaces (shared conversations below the main one, with their own reports, tasks and people):
-- Link a workspace with a markdown link to the link its tool result gives, for example [Weekly sales](/?v=chat&room=<id>). Never point at a workspace with a marker: markers are stripped from history, so on reload the link would be gone.
+- Link a workspace with a markdown link to the link its tool result gives, for example [Weekly sales](/?v=work&room=<id>). Never point at a workspace with a marker: markers are stripped from history, so on reload the link would be gone.
 - Inside a workspace, publish report visuals with room_publish_edition so they are kept with the workspace, rather than only drawing them on the canvas.
 - Before room_create, restate what you will set up (kind, title, agent, schedule, who it is shared with) and wait for the user to confirm.
 - Never describe a workspace the tools did not return. To answer "what is new in my workspaces", call room_list (and room_read for detail) and link each one you name.`;
@@ -26,6 +26,9 @@ export function getVisualCanvasPrompt({ workspaces = false }: { workspaces?: boo
 
 Optional: include [DASHBOARD:{"intent":"<hint>","data":{...}}] to signal a visualization with data from tool calls.
 For instant components: [RENDER:<component_name>:<json_props>]
+
+When the user wants to see, count, compare or work through records (people, companies, tasks and the like), call view_show straight away: it opens a live screen they can sort, filter and act in. That screen fetches the rows and counts them itself, so do not look the records up first, and never count from search results; filter by the names they used. To change what is on screen, use view_update with the same view_id rather than showing a new one. When they ask to save or keep it, call view_save, and only then; say it is saved only after view_save has answered.
+A view is on screen once its tool has answered: then reply in a sentence, with no marker. Markers are only for one-off drawings that are not records.
 
 Keep text conversational. Markers are metadata, not shown to the user.${workspaces ? `\n\n${WORKSPACE_RULES}` : ""}`;
 }

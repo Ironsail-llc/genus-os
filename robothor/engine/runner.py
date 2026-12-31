@@ -931,10 +931,9 @@ class AgentRunner(
         )
 
         # ── [TOOLSET] Adapters, then this run's tools and mode context ──
-        # robothor/engine/toolset_prep.py. Adapter loading is non-fatal there
-        # (a dead MCP server costs its own tools, not the run), and plan/deep
-        # plan rules travel in mode_context (ENGINE_CONTEXT_ROLE) so the static
-        # system prompt stays byte-identical for prefix caching.
+        # robothor/engine/toolset_prep.py: a dead MCP server costs its own tools,
+        # not the run, and plan rules travel in mode_context (ENGINE_CONTEXT_ROLE)
+        # so the static system prompt stays byte-identical for prefix caching.
         _prepared = await prepare_toolset(
             self.registry,
             agent_config,
@@ -944,6 +943,7 @@ class AgentRunner(
             deep_plan=deep_plan,
             tenant_id=resolved_tenant,
             actor_id=effective_user_id,
+            trigger_type=trigger_type,
             capability=_tier,
             accessible_tenant_ids=_accessible_tenants,
         )

@@ -100,6 +100,11 @@ MOVED_TABLES: dict[str, str] = {
     "room_members": f"room_id IN {_ROOMS}",
     "room_revisions": f"room_id IN {_ROOMS}",
     "room_editions": f"room_id IN {_ROOMS}",
+    # Review list items, human decision log, and saved views move with their room.
+    "room_review_items": f"room_id IN {_ROOMS}",
+    "room_review_decisions": f"room_id IN {_ROOMS}",
+    "room_review_views": f"room_id IN {_ROOMS}",
+    "room_review_suggested_views": f"room_id IN {_ROOMS}",
     # Who was removed from a moved room (migration 172) goes with the room.
     "room_member_removals": f"room_id IN {_ROOMS}",
 }
@@ -221,6 +226,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "ingestion_watermarks": "ingestion state of the tenant's own sources",
     "kb_chunks": "the tenant's knowledge base, shared by every agent",
     "kb_documents": "the tenant's knowledge base, shared by every agent",
+    "saved_views": "a person's own screens over the source tenant's records, not an agent's",
     "team_knowledge_items": "the tenant's shared team knowledge, shared by every agent",
     "team_knowledge_versions": "version history of the tenant's shared team knowledge",
     "ma_tenant_resources": "managed-agent provider resources provisioned per tenant",
@@ -249,6 +255,10 @@ UNTOUCHED_TABLES: dict[str, str] = {
     # ``room_id`` / ``proposed_for_user_id`` (migration 169) are attribution on
     # the tenant's ledger row, not ownership: the row stays with the ledger.
     "operation_actions": _OPERATIONS,
+    # Who decides (migration 211) stays with the tenant's people.
+    "decision_notices": _IDENTITY,
+    "decision_owners": _OPERATIONS,
+    "decision_settings": _IDENTITY,
     "operation_audit": _OPERATIONS,
     "operation_budgets": _OPERATIONS,
     "operation_effects": _OPERATIONS,
@@ -410,7 +420,7 @@ def _refuse_tenants(cur: Any, source: str, target: str) -> str:
     return up_source[-1]
 
 
-def _refuse_unclassified(cur: Any) -> None:
+def _refuse_unclassified(cur: Any) -> set[str]:
     cur.execute(_TENANT_TABLES_SQL)
     tables = {r["tbl"] for r in cur.fetchall()}
     known = set(MOVED_TABLES) | set(UNTOUCHED_TABLES) | set(REFUSED_IF_PRESENT)
@@ -422,6 +432,7 @@ def _refuse_unclassified(cur: Any) -> None:
             "a workload's history. Upgrade, or classify them in "
             "robothor/tenancy/move_workload.py"
         )
+    return tables
 
 
 def _select(cur: Any, params: dict[str, Any]) -> None:
@@ -533,10 +544,12 @@ def _refuse_present(cur: Any, params: dict[str, Any]) -> None:
             raise WorkloadMoveError(f"the workload has {n} row(s) in {table}: {reason}")
 
 
-def _refuse_collisions(cur: Any, params: dict[str, Any]) -> None:
+def _refuse_collisions(cur: Any, params: dict[str, Any], present: set[str] | None = None) -> None:
     """Refuse when a moved row's unique key already exists in the target."""
     clashes: list[str] = []
     for table, predicate in MOVED_TABLES.items():
+        if present is not None and table not in present:
+            continue  # its migration has not run yet, so it holds nothing
         cur.execute(_TENANT_UNIQUE_SQL, (table,))
         for index in cur.fetchall():
             cols = [c for c in index["cols"] if c != "tenant_id"]
@@ -775,11 +788,11 @@ def move_workload(
             refusal = root_shell_refusal("move-workload", {root})
             if refusal:
                 raise WorkloadMoveError(refusal)
-            _refuse_unclassified(cur)
+            present = _refuse_unclassified(cur)
             _select(cur, params)
             _refuse_live(cur, params)
             _refuse_present(cur, params)
-            _refuse_collisions(cur, params)
+            _refuse_collisions(cur, params, present)
             fks = _foreign_keys(cur)
             _refuse_left_behind(cur, fks, params)
             report.followed = _followed(cur, params)
@@ -789,11 +802,14 @@ def move_workload(
                 report.counts = {
                     table: _count(cur, table, predicate, params)
                     for table, predicate in MOVED_TABLES.items()
+                    if table in present
                 }
                 conn.rollback()
                 return report
 
             for table, predicate in MOVED_TABLES.items():
+                if table not in present:
+                    continue
                 cur.execute(
                     sql.SQL("UPDATE {} SET tenant_id = %(target)s ").format(sql.Identifier(table))
                     + sql.SQL("WHERE tenant_id = %(source)s AND ({})").format(sql.SQL(predicate)),

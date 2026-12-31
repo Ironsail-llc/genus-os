@@ -31,7 +31,7 @@ from psycopg2.extras import RealDictCursor, execute_values  # noqa: E402
 REPO = Path(__file__).resolve().parents[3]
 MIGRATION = "187_memory_segments"
 # Indexing also checks that its source turns have not been withdrawn.
-THROUGH = "209_chat_memory_withdrawal"
+THROUGH = "212_chat_memory_withdrawal"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 

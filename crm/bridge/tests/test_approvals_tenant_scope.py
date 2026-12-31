@@ -457,3 +457,22 @@ def test_an_engine_escalation_is_answered_on_the_acting_tenants_engine(child_adm
     engine.assert_awaited_once()
     assert engine.await_args.kwargs["tenant"] == CHILD
     assert engine.await_args.args[1] == "/api/admin/approvals/escalation/a1b2c3d4e5f6"
+
+
+@pytest.mark.parametrize(
+    ("payload", "title"),
+    [
+        ({"subject": "Hello 5", "body": "x"}, "Hello 5"),
+        ({"summary": "Send the note", "subject": "Hello"}, "Send the note"),
+        ({"body": "x"}, "Example email"),
+    ],
+)
+def test_an_action_is_named_by_its_subject_not_its_kind(payload, title):
+    """The kind is a label of its own on the card, never a prefix of the title."""
+    from routers.approvals import _action_item
+
+    row = {
+        "id": "a-1", "kind": "example.email", "payload": payload,
+        "expires_at": None, "created_at": None, "room_id": None, "task_id": None,
+    }  # fmt: skip
+    assert _action_item(row)["question"] == title

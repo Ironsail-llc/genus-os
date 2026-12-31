@@ -29,7 +29,7 @@ export const ROOM_SLOTS_WITH_CONTROLS: RoomViewSlots = {
 
 const ADMIN_ROLES = new Set(["owner", "admin"]);
 
-/** The rail's "All company workspaces" entry: loaded only for an owner or admin. */
+/** Work's "All company workspaces" entry: loaded only for an owner or admin. */
 export function RailAdminEntry({ onOpenRoom }: { onOpenRoom: (roomId: string) => void }) {
   const { data: session } = useSession();
   if (!ADMIN_ROLES.has(String(session?.role ?? ""))) return null;

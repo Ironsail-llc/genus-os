@@ -2,7 +2,7 @@
 
 import dynamic, { type DynamicOptionsLoadingProps } from "next/dynamic";
 import { Loader2, Lock } from "lucide-react";
-import { PageHeader } from "@/components/business/page-header";
+import { PageHeader, PageTitleShown } from "@/components/business/page-header";
 import { ThemeToggle } from "@/components/business/theme-toggle";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { isChunkLoadError } from "@/lib/chunk-load-error";
@@ -125,7 +125,7 @@ function PageBody({
   if (page.id === "flags") {
     // The governed flags, with the verdict beside each one. It replaced the
     // standalone Controls view; `?v=controls` still lands here, via
-    // `use-view-route.ts`'s alias table.
+    // `LEGACY_VIEWS` in `nav-config.ts`.
     return <FlagsPage visible role={role} />;
   }
 
@@ -305,7 +305,10 @@ export function SettingsView({
             key={active.id}
             fallback={(error) => (isChunkLoadError(error) ? <PageLoadFailed /> : <PageFailed />)}
           >
-            <PageBody page={active} role={role} onPageChange={onPageChange} />
+            {/* The tab says Settings, not which page: each page draws its own title. */}
+            <PageTitleShown value={false}>
+              <PageBody page={active} role={role} onPageChange={onPageChange} />
+            </PageTitleShown>
           </ErrorBoundary>
         </div>
       </div>

@@ -282,8 +282,16 @@ def begin(
     agent_id: str,
     tool_name: str,
     arguments: Any,
+    *,
+    standing_pass: bool = False,
 ) -> dict[str, Any]:
-    """Reserve one dispatch or return an already reconciled result for this request."""
+    """Reserve one dispatch or return an already reconciled result for this request.
+
+    ``standing_pass``: a scheduled pass that finds its own work
+    (``effect_tools.is_standing_pass``). An earlier tick whose outcome is
+    unknown does not hold it, and is closed as ``superseded``; a live one, and
+    its own request's, still hold it.
+    """
     from robothor.engine.runtime import effect_tools
 
     digest = fingerprint(tool_name, arguments)
@@ -334,6 +342,7 @@ def begin(
         cur.execute(
             f"""SELECT id,tool_name,target,fingerprint,goal_id,created_at,state,request_id
                FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
+               AND (NOT %s OR state<>'uncertain' OR request_id=%s)
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
                  OR state='uncertain' AND (((request_id=%s OR goal_id=%s OR budget_id=%s)
                      AND (NOT %s OR (tool_name=%s AND (%s OR target_key IS NULL OR target_key=%s))))
@@ -345,6 +354,8 @@ def begin(
             (
                 context.tenant_id,
                 context.principal_id,
+                standing_pass,
+                context.request_id,
                 digest,
                 context.request_id,
                 context.goal_id,
@@ -369,6 +380,29 @@ def begin(
                 record=dict(pending),
                 same_action=pending["fingerprint"] == digest,
                 verifiable=effect_tools.has_verifier(pending["tool_name"]),
+            )
+        if standing_pass:
+            # One unresolved row per identical call (a unique index): this tick
+            # takes over from the interrupted one, whose row keeps saying so.
+            cur.execute(
+                """UPDATE agent_runtime_effects SET state='finished',resolution=%s,
+                   version=version+1,updated_at=now()
+                   WHERE tenant_id=%s AND principal_id=%s AND fingerprint=%s
+                     AND goal_id IS NULL AND state='uncertain'""",
+                (
+                    Json(
+                        {
+                            "source": "superseded",
+                            "verified": False,
+                            "actor": "system:scheduled-pass",
+                            "note": f"outcome unknown; the next scheduled pass, run {run_id}, "
+                            "took over the waiting work",
+                        }
+                    ),
+                    context.tenant_id,
+                    context.principal_id,
+                    digest,
+                ),
             )
         identifier = str(uuid4())
         cur.execute(

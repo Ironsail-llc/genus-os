@@ -22,7 +22,7 @@ describe("room ids", () => {
   });
 
   it("links to the chat view with the room parameter, as every room tool result does", () => {
-    expect(roomLink(REPORT_ID)).toBe(`/?v=chat&room=${REPORT_ID}`);
+    expect(roomLink(REPORT_ID)).toBe(`/?v=work&room=${REPORT_ID}`);
   });
 });
 
@@ -116,6 +116,11 @@ describe("the user-facing name", () => {
   it("says Workspaces, from one place", () => {
     expect(ROOM_LABEL.plural).toBe("Workspaces");
     expect(ROOM_LABEL.singular).toBe("workspace");
-    expect(ROOM_GROUP_LABELS).toEqual({ report: "Reports", agent: "Agents", task: "Tasks" });
+    expect(ROOM_GROUP_LABELS).toEqual({
+      review: "Review lists",
+      report: "Reports",
+      agent: "Agents",
+      task: "Tasks",
+    });
   });
 });

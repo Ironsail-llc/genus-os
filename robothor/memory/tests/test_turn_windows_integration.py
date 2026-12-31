@@ -41,7 +41,7 @@ def test_the_migration_is_in_the_manifest() -> None:
 @pytest.fixture
 def pg(scratch_db, monkeypatch):
     # Current indexing and backfill both exclude withdrawn chat.
-    db, dsn = scratch_db(through="209_chat_memory_withdrawal")
+    db, dsn = scratch_db(through="212_chat_memory_withdrawal")
 
     from robothor.db.connection import _apply_ann_scan_mode
 

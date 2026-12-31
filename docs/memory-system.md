@@ -1052,7 +1052,7 @@ The chat transcript is still available for display. Manual notes, an
 unrelated conversation, an unrecognized paraphrase or a record without
 precise source links can still repeat the old wording. This change applies to new edits and
 forget requests. It does not rewrite past withdrawals. Apply migration
-209 before starting the new engines. If you roll back, keep the column
+212 before starting the new engines. If you roll back, keep the column
 and pause chat indexing until you restore a reader and writer that
 respect the withdrawal marks.
 

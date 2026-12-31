@@ -260,7 +260,7 @@ describe("duplicate and archive (A8, A6)", () => {
     header("shared");
     fireEvent.click(within(openMenu()).getByTestId("room-menu-duplicate"));
     await waitFor(() => expect(bridge.calls("POST", `/rooms/${REPORT_ID}/duplicate`)).toHaveLength(1));
-    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=chat&room=${COPY}`));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(null, "", `/?v=work&room=${COPY}`));
     push.mockRestore();
   });
 
