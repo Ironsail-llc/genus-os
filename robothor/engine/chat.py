@@ -567,9 +567,9 @@ async def chat_inject(request: Request) -> JSONResponse:
 
     session.history.append({"role": "system", "content": _redact_text(message)})
 
-    # Persist to DB (fire-and-forget)
+    # Finish the ordered write before the next history request reads the store.
     if _config:
-        asyncio.create_task(
+        await asyncio.shield(
             save_message_async(
                 session_key,
                 "system",
@@ -650,9 +650,9 @@ async def chat_clear(request: Request) -> JSONResponse:
     session.active_plan = None
     session.plan_mode = False
 
-    # Persist to DB (fire-and-forget)
+    # Finish the ordered write before the next history request reads the store.
     if _config:
-        asyncio.create_task(
+        await asyncio.shield(
             clear_session_async(
                 session_key,
                 tenant_id=auth.tenant_id,
