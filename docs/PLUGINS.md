@@ -511,6 +511,14 @@ PLUGIN = {
   uncertain call and on its periodic sweep; a verifier that raises leaves the
   write uncertain. A tool with a verifier is never released by time alone,
   but `genus effects resolve` still works.
+- A tool you run as a scheduled sweep (a workflow step with no arguments, or
+  only switches such as `sweep: true` and a `limit`) is not held by an earlier
+  tick that was cut short. Keep your own record of the work already done, so
+  the next tick resumes it. A write it makes through another tool is still
+  protected on its own, and the same write with the same arguments runs once
+  per tick: a second call gets the first answer back, so pass what differs, or
+  declare the tool read-only if it only reads. Declare `effects` for the tool, even just
+  `{"fence": "tool"}`, if an interrupted tick must hold the next one instead.
 - A tool that knows nothing was written (the provider refused the input) can
   say so in its result: an `error` with `"outcome_unknown": false` and
   `"applied": false`. The engine then records the call as not applied, which

@@ -305,6 +305,11 @@ that could repeat it, **before anything is sent**:
 | The same tool on the **same target** in a later request, however it is worded | Yes, for 24 hours for a tool nothing can read back; until settled for one that can |
 | The same tool on a **different** target, or any other tool, in a later request | No, when the tool declares its target; a tool that declares none waits on any later call of it, as every tool did before |
 
+A scheduled sweep is the one exception across runs: a plugin tool's workflow
+step whose arguments name nothing (`{}`, `{"sweep": true}`) finds its own work
+on each tick, so an interrupted tick does not hold the next
+([Agents](enterprise/04-agents.md)).
+
 The *target* is what a write acts on: a thread, a recipient, a record. A plugin
 declares it for its own write tools ([Plugins](PLUGINS.md#a-write-tools-target-and-read-back)).
 Only a declared target narrows the fence: one guessed from the arguments would
