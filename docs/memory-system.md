@@ -1951,8 +1951,9 @@ owner's own sentence in a turn that also quotes or pastes anything is never
 Webchat records `sender_is_service` on new turns from a service, including
 plan requests and approvals, deep runs and interrupted deliveries. These
 turns count as someone else's words, even in the main session. The chat
-history page hides the marker along with the sender IDs. Earlier turns
-keep their original attribution data.
+history page and JSON export hide the marker and sender IDs. In a room,
+new messages and plan requests show a human author's name. A service has
+no display author. Earlier turns keep their original attribution data.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
