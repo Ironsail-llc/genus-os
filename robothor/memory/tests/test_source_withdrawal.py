@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from robothor.memory import source_withdrawal
 
 
@@ -404,6 +406,45 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     assert not _repeats_claim(
         "The user signed the permit in May.", "The user signed the permit in May last year.", None
     )
+
+
+@pytest.mark.parametrize("owner", [None, "person:sample"])
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("The user has a dog.", "The user's daughter has a dog."),
+        ("The user lives in Boston.", "The user's daughter lives in Boston."),
+        ("The user is attending the Denver offsite.", "Bob is attending the Denver offsite."),
+        ("I keep a red notebook.", "Morgan and I keep a red notebook."),
+        (
+            "The user said Alice handles the weekend supply orders.",
+            "The assistant said Morgan handles the weekend supply orders.",
+        ),
+    ],
+)
+def test_another_subject_can_share_a_predicate_in_either_direction(owner, first, second):
+    from robothor.memory.withdrawal import _repeats_claim
+
+    assert not _repeats_claim(first, second, owner)
+    assert not _repeats_claim(second, first, owner)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("Use the left shelf.", "The left shelf is recommended."),
+        ("The user has a dog.", "The assistant confirmed that the user has a dog."),
+        (
+            "The user placed the yellow stamp roll in the back drawer on Tuesday.",
+            "The assistant recommended the user to keep the yellow stamp roll in the back drawer.",
+        ),
+    ],
+)
+def test_explicit_reporting_phrases_still_link_both_directions(first, second):
+    from robothor.memory.withdrawal import _repeats_claim
+
+    assert _repeats_claim(first, second, None)
+    assert _repeats_claim(second, first, None)
 
 
 def test_already_withdrawn_citation_still_links_its_echo_without_rewriting_history():
