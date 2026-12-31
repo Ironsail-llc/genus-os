@@ -72,7 +72,7 @@ _delivered_at: dict[str, float] = {}
 
 
 def parse_fallback_groups(raw: str) -> list[list[tuple[str, str]]]:
-    """``"email:a@x.com, +email:b@x.com, slack:C1"`` -> two groups: both emails, then Slack.
+    """``"email:a@example.com, +email:b@example.com, slack:C1"`` -> two groups: both emails, then Slack.
 
     Groups are tried in order. An entry that starts with ``+`` joins the one
     before it, and everyone in a group is sent the alert. Split on the FIRST colon, so a target may carry colons of its own. An entry
