@@ -125,6 +125,31 @@ async def test_native_fact_output_survives_label_and_feedback_drift(db_conn, db_
         )
         assert saved_memory_current(direct_run, direct)
         assert saved_memory_current(agent_run, agent)
+        expanded = _format_results([{**rows[0], "source": "entity_expansion"}], "default")
+        assert expanded["results"][0]["source"] == "entity_expansion"
+        expanded_direct = WorkflowRun(
+            tenant_id=tenant,
+            context={"steps": {"read": {"status": "completed", "tool_output": expanded}}},
+        )
+        expanded_receipt = observed_agent_memory(
+            SimpleNamespace(
+                steps=[
+                    RunStep(
+                        step_type=StepType.TOOL_CALL,
+                        tool_name="search_memory",
+                        tool_input={"query": "cedar shelf"},
+                        tool_output=expanded,
+                    )
+                ]
+            )
+        )
+        assert expanded_receipt and expanded_receipt[0]["source"] == "entity_expansion"
+        agent_run.context["_resume"]["agent_memory"]["observe"] = expanded_receipt
+        assert (
+            saved_memory_current(expanded_direct, direct),
+            saved_memory_current(agent_run, agent),
+        ) == (True, True)
+        agent_run.context["_resume"]["agent_memory"]["observe"] = receipt
         from robothor.memory.recall import truncate_row
 
         shortened = _format_results([truncate_row(rows[0], 16)], "default")
@@ -153,11 +178,19 @@ async def test_native_fact_output_survives_label_and_feedback_drift(db_conn, db_
         db_cursor.execute("UPDATE memory_facts SET confidence = 0.6 WHERE id = %s", (fid,))
         assert saved_memory_current(direct_run, direct)
         assert saved_memory_current(agent_run, agent)
+        assert saved_memory_current(expanded_direct, direct)
+        agent_run.context["_resume"]["agent_memory"]["observe"] = expanded_receipt
+        assert saved_memory_current(agent_run, agent)
+        agent_run.context["_resume"]["agent_memory"]["observe"] = receipt
         db_cursor.execute(
             "UPDATE memory_facts SET fact_text = 'Use the oak shelf.' WHERE id = %s", (fid,)
         )
         assert not saved_memory_current(direct_run, direct)
         assert not saved_memory_current(agent_run, agent)
+        assert not saved_memory_current(expanded_direct, direct)
+        agent_run.context["_resume"]["agent_memory"]["observe"] = expanded_receipt
+        assert not saved_memory_current(agent_run, agent)
+        agent_run.context["_resume"]["agent_memory"]["observe"] = receipt
         db_cursor.execute("UPDATE memory_facts SET is_active = FALSE WHERE id = %s", (fid,))
         assert not saved_memory_current(direct_run, direct)
         assert not saved_memory_current(agent_run, agent)
@@ -260,12 +293,31 @@ def test_related_article_agent_receipt_and_old_receipt_hold(db_conn, db_cursor):
             "steps": {"observe": {"status": "completed", "output_text": "Beside the shed."}},
         },
     )
+    direct = parse_workflow(
+        {
+            "id": "article-direct",
+            "steps": [
+                {
+                    "id": "read",
+                    "type": "tool",
+                    "tool_name": "search_memory",
+                    "tool_args": {"source": "team_knowledge", "query": "garden packing"},
+                },
+                {"id": "after", "type": "transform", "expression": "continued"},
+            ],
+        }
+    )
+    direct_run = WorkflowRun(
+        tenant_id=tenant,
+        context={"steps": {"read": {"status": "completed", "tool_output": output}}},
+    )
     with (
         patch("robothor.db.connection.get_connection", return_value=nullcontext(db_conn)),
         patch("robothor.engine.workflow_guidance.saved_guidance_current", return_value=True),
         patch("robothor.engine.services.get_service", return_value=team.team_knowledge),
     ):
         assert saved_memory_current(run, workflow)
+        assert saved_memory_current(direct_run, direct)
         older = dict(receipt[0])
         older.pop("digest_version", None)
         run.context["_resume"]["agent_memory"]["observe"] = [older]
@@ -277,6 +329,7 @@ def test_related_article_agent_receipt_and_old_receipt_hold(db_conn, db_cursor):
             (tenant, article["id"]),
         )
         assert not saved_memory_current(run, workflow)
+        assert not saved_memory_current(direct_run, direct)
 
 
 def test_unsupported_segment_source_stays_held():
