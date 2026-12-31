@@ -78,6 +78,7 @@ from robothor.engine.chat_store import (
     save_exchange_async,
     save_message_async,
     save_plan_state_async,
+    service_sender,
     with_sender,
 )
 
@@ -782,6 +783,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                         channel="webchat",
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
+                        user_extras=service_sender(auth),
                     )
                 )
 
@@ -952,6 +954,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                             channel="webchat",
                             model_override=session.model_override,
                             tenant_id=auth.tenant_id,
+                            user_extras=service_sender(auth),
                         )
                     )
 
@@ -1060,6 +1063,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                             channel="webchat",
                             model_override=session.model_override,
                             tenant_id=auth.tenant_id,
+                            user_extras=service_sender(auth),
                         )
                     )
 
@@ -1370,6 +1374,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                         channel="webchat",
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
+                        user_extras=service_sender(auth),
                     )
                 )
 

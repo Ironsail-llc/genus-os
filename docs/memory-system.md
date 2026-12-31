@@ -1936,7 +1936,8 @@ that", "the Sony a6400" for "the Sony") takes the assistant's word, and the
 owner's own sentence in a turn that also quotes or pastes anything is never
 `user_stated`.
 
-Webchat records `sender_is_service` on new turns from a service. These
+Webchat records `sender_is_service` on new turns from a service, including
+plan requests and approvals, deep runs and interrupted deliveries. These
 turns count as someone else's words, even in the main session. The chat
 history page hides the marker along with the sender IDs. Earlier turns
 keep their original attribution data.

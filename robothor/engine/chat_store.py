@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
     from datetime import datetime
 
+    from robothor.auth.deps import AuthContext
+
 logger = logging.getLogger(__name__)
 
 #: How long an un-pinned, unreferenced chat turn is kept (lifecycle step 10).
@@ -180,6 +182,15 @@ def with_sender(
         **({"sender_user_id": str(user_id)} if user_id else {}),
         **({"sender_is_service": True} if is_service else {}),
     }
+
+
+def service_sender(
+    auth: AuthContext, extras: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Preserve service provenance without inferring authorship from a plan approval."""
+    if not getattr(auth, "is_service", False):
+        return extras
+    return with_sender(extras, user_id=auth.user_id, is_service=True)
 
 
 @contextlib.contextmanager
