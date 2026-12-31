@@ -353,16 +353,19 @@ async def test_delayed_source_write_takes_locks_before_touching_any_fact(monkeyp
         def execute(self, sql, params=()):
             if "pg_advisory_xact_lock_shared" in sql:
                 calls.append("writer lock")
+            if "FOR SHARE" in sql:
+                calls.append("source")
+
+        def fetchone(self):
+            return (9,)
+
+        def fetchall(self):
+            return [(10, None)]
 
     conn = SimpleNamespace(cursor=WriteCursor)
     monkeypatch.setattr(facts, "get_connection", lambda: nullcontext(conn))
     monkeypatch.setattr(facts, "_insert_fact", lambda *a, **kw: calls.append("fact") or 77)
 
-    def allow(*a, **kw):
-        calls.append("source")
-        return True
-
-    monkeypatch.setattr(source_withdrawal, "source_write_allowed", allow)
     saved = await facts.store_fact(
         {"fact_text": "The user lives in Boston.", "category": "personal"},
         "conversation:session-a#10-10",
@@ -383,3 +386,19 @@ async def test_delayed_source_write_takes_locks_before_touching_any_fact(monkeyp
     )
     assert saved == 77
     assert calls == ["writer lock", "source", "fact", "close"]
+
+
+def test_shared_subject_words_alone_do_not_prove_a_copy():
+    from robothor.memory.withdrawal import _repeats_claim
+
+    assert not _repeats_claim(
+        "Alice manages all incoming workshop supply orders.",
+        "Morgan manages all incoming workshop supply orders.",
+        None,
+    )
+    assert not _repeats_claim(
+        "The user ordered a blue folder.", "The user never ordered a blue folder.", None
+    )
+    assert not _repeats_claim(
+        "The user signed the permit in May.", "The user signed the permit in May last year.", None
+    )
