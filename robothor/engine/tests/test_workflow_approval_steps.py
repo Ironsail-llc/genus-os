@@ -547,6 +547,27 @@ class TestDriver:
             _cleanup(run.id)
 
     @pytest.mark.asyncio
+    async def test_new_noncanonical_scheduled_caller_gets_an_explicit_hold_marker(self, no_alerts):
+        data = _wf()
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="cron",
+            user_id="synthetic-caller",
+            initial_context={"_resume": {"service_role": "service"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            assert run.context["_resume"] == {"resumable": False}
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
     async def test_a_quiet_sweep_is_harmless(self, no_alerts):
         data = _wf()
         counts = await _engine(data).drive_approvals()
