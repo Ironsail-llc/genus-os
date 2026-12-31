@@ -266,7 +266,17 @@ finish times.
 step now records a protected write under the workflow's service identity.
 An unconfirmed dispatch can block the same action in a later run. Check
 the destination and reconcile that action before trying again. A
-confirmed write does not block the next scheduled interval.
+confirmed write does not block the next scheduled interval. For two
+overlapping intervals with identical work, the second waits within its
+tool deadline for the first to settle. If the outcome is still unknown,
+it cannot send the action again.
+
+A configured retry after a command reports failure runs the command
+again. A deliberate return to a browser step also gets a fresh response.
+An interrupted command or browser action may already have changed the
+destination, so check that outcome before repeating it. The built-in
+review worker and intake poll keep their own queue and pick up new work
+without waiting on a previous tick's tool reply.
 
 An approval continues with the saved service role. An older wait without
 that record can finish a simple sequence of local transforms or no-ops.

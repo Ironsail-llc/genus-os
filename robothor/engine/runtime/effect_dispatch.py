@@ -208,7 +208,8 @@ async def invoke(
             "error": "Trusted runtime identity is required for effect admission",
             "retryable": False,
         }
-    if not ctx.run_id:
+    scheduled = not ctx.run_id
+    if scheduled:
         scheduled_id = effect_run_id(ctx)
         if not scheduled_id:
             return {
@@ -231,10 +232,26 @@ async def invoke(
     if name not in builtin_handlers() and name in await asyncio.to_thread(declared_read_only_tools):
         return await dispatch()
     try:
-        record = await _reserve(context, name, args, ctx)
-    except effects.EffectPendingError as exc:
-        _audit_held(name, args, ctx, exc)
-        return _refused(exc)
+        # Wait only for another live interval of this workflow. The
+        # registry deadline still bounds the call. Admission must recheck
+        # after the wait: a live write can become uncertain as it finishes.
+        delay = 0.1
+        while True:
+            try:
+                record = await _reserve(context, name, args, ctx)
+                break
+            except effects.EffectPendingError as exc:
+                if (
+                    scheduled
+                    and exc.same_action
+                    and exc.record.get("state") in {"prepared", "dispatching"}
+                    and exc.record.get("request_id") != context.request_id
+                ):
+                    await asyncio.sleep(delay)
+                    delay = min(2.0, delay * 2)
+                    continue
+                _audit_held(name, args, ctx, exc)
+                return _refused(exc)
     except Exception as exc:
         missing = _schema_behind(exc)
         if missing is not None:
