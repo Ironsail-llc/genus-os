@@ -227,7 +227,6 @@ _REPORT_WORDS = frozenset(
         "it",
         "s",
         "user",
-        "assistant",
         "i",
         "my",
         "me",
@@ -244,7 +243,7 @@ _REPORT_WORDS = frozenset(
 
 def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     from robothor.memory.conflicts import compare_slots, fact_slot
-    from robothor.memory.conversation_facts import _RELATIVE_PERIOD, _negated
+    from robothor.memory.conversation_facts import _RELATIVE_PERIOD, _SAME_DAY, _negated
 
     if not original.strip() or not candidate.strip():
         return False
@@ -262,7 +261,12 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     def words(text: str) -> list[str]:
         # Accept reporting syntax, never an arbitrary subject or object
         # attached to the same predicate. Keep modifiers such as "daughter".
-        text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text.casefold())
+        text = re.sub(
+            r"^(?:the )?assistant (?=(?:said|stated|reported|confirmed|recommended)\b)",
+            "",
+            text.strip().casefold(),
+        )
+        text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text)
         text = re.sub(r"\bin other words[.!?]*$", "", text.strip())
         return [w for w in re.findall(r"\w+", text) if w not in _REPORT_WORDS]
 
@@ -275,6 +279,15 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
         (original, candidate, a, b),
         (candidate, original, b, a),
     ):
+        # An echo can omit a trailing clock time. Compare the entire
+        # remaining clause, keeping different times and other qualifiers.
+        clause, at, clock = first.strip(" .!?").casefold().rpartition(" at ")
+        if (
+            at
+            and (clock in {"noon", "midnight"} or _SAME_DAY.fullmatch(f"at {clock}"))
+            and words(clause) == right
+        ):
+            return True
         # An instruction and its passive recommendation can differ by
         # "use". An arbitrary leading word could name a different person.
         if (
