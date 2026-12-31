@@ -1307,6 +1307,7 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
     target = make_fact(original, tenant=platform)
     copied = make_fact("The left shelf is recommended.", tenant=platform)
     independent = make_fact(separate, tenant=platform)
+    second_copy = make_fact("The user said keep the paper dry.", tenant=platform)
     other = make_fact("The user works in Boston.", tenant=platform)
     with db_conn.cursor() as cur:
         cur.execute(
@@ -1336,7 +1337,7 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
             (
                 f"conversation:{key}#{turn}-{turn}",
                 Json({"extraction": "conversation", "source": source}),
-                [target, copied, independent, other],
+                [target, copied, independent, second_copy, other],
             ),
         )
         cur.execute(
@@ -1368,6 +1369,18 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
         with db_conn.cursor() as cur:
             cur.execute("SELECT is_active FROM memory_episodes WHERE id=%s", (episode,))
             assert not cur.fetchone()[0]
+
+        # Removing one statement already withheld the whole chat turn.
+        # A second withdrawal must still find copies of the other claim.
+        assert _row(db_conn, second_copy)["is_active"] is True
+        second = f"{FACTS}/{independent}/forget"
+        preview = controls_client_as_operator.post(second + "/preview").json()
+        assert preview["would_deactivate"] == [independent, second_copy]
+        removed = controls_client_as_operator.post(second, json={"reason": "outdated"})
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["withdrawn_copy_ids"] == [second_copy]
+        assert _row(db_conn, second_copy)["is_active"] is False
+        assert _row(db_conn, other)["is_active"] is True
     finally:
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM chat_messages WHERE session_id=%s", (session_id,))
