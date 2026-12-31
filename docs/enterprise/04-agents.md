@@ -262,6 +262,17 @@ pass times it out after two hours. Check held decisions again then.
 For waits longer than the duration field can represent, use the start and
 finish times.
 
+**Scheduled actions.** For local hook and cron workflows, a direct tool
+step now records a protected write under the workflow's service identity.
+An unconfirmed dispatch can block the same action in a later run. Check
+the destination and reconcile that action before trying again. A
+confirmed write does not block the next scheduled interval.
+
+An approval continues with the saved service role. An older wait without
+that record can finish a simple sequence of local transforms or no-ops.
+If the next step needs a tool, an agent or a routing decision, check the
+run and any earlier actions before starting a replacement.
+
 ## Changing a workflow
 
 A workflow is a text: what starts it, its steps, and what each step tells an
