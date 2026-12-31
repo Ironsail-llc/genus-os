@@ -1055,3 +1055,24 @@ async def test_the_original_gate_is_available_when_validating_a_saved_query(no_a
         assert "_resume_step" not in resumed.context and "_definition" not in resumed.context
     finally:
         _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_gate_replaced_by_an_action_cannot_run(no_alerts):
+    data = _wf()
+    run = await _run(_engine(data), data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        data["steps"][1] = {"id": "gate", "type": "tool", "tool_name": "example_write"}
+        after = _engine(data)
+        after.runner.registry.execute = AsyncMock(return_value={"ok": True})
+        resumed = await after.resume_run(run.id)
+        assert resumed.status == RunStatus.FAILED
+        assert "approval gate" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        after.runner.registry.execute.assert_not_awaited()
+    finally:
+        _cleanup(run.id)

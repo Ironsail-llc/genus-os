@@ -661,3 +661,14 @@ def test_unmodified_checkpoint_keeps_large_synthetic_data_for_resume() -> None:
     assert (
         json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context))) == context
     )
+
+
+def test_ordinary_issue_names_do_not_make_arbitrary_values_safe() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    for name in ("issue_key", "project_key", "session_key", "next_page_token", "credential_status"):
+        value = "not an ordinary identifier"
+        context = {"event": {name: value, "echo": "Received " + value}}
+        saved = _run_context_json(WorkflowRun(workflow_id="test", context=context))
+        assert value not in saved
+        assert json.loads(saved)["_checkpoint_redacted"] is True
