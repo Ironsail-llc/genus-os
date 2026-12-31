@@ -297,3 +297,28 @@ def test_repeated_event_value_stays_out_of_the_run_summary_and_other_steps(clien
     assert response.json()["status"] == "failed"
     assert response.json()["steps"][0]["tool_output"]["count"] == 9
     assert context == before
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("vault_set", {"key": "sample", "value": "sample receipt text"}),
+        ("tool_call", {"name": "vault_set", "arguments": {"value": "sample receipt text"}}),
+        ("tool_call", {"name": "vault_set", "arguments": '{"value":"sample receipt text"}'}),
+        ("vault_set", '{"value":"sample receipt text"}'),
+    ],
+)
+def test_effective_argument_does_not_reappear_in_a_later_step(client, monkeypatch, tool, arguments):
+    import sys
+
+    first = dict(_STEPS[0], tool_name=tool, tool_input=arguments)
+    last = dict(
+        _STEPS[1],
+        output_text="received sample receipt text",
+        tool_output={"other": "unchanged", "echo": "saved sample receipt text"},
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [first, last])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert "sample receipt text" not in response.text
+    assert response.json()["steps"][1]["tool_output"]["other"] == "unchanged"
