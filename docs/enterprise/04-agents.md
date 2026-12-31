@@ -291,6 +291,9 @@ instructions and skills used in completed steps with their current
 versions. It does not repeat a completed search or agent step.
 
 A changed fact, a withdrawn article or a missing skill can stop the run.
+If a saved fact now conflicts with another current fact the workflow can
+read, the workflow stops even if the original text has stayed the same.
+Resolve the dispute and check earlier actions before restarting.
 An edit followed by a restore can also change the recorded version.
 A change in a fact's confidence alone does not count as a correction.
 Some saved results lack enough evidence to check. An empty search,

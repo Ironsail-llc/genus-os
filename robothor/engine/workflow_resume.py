@@ -182,19 +182,30 @@ def _current_evidence(cur: Any, tenant_id: str, kind: str, ids: list[int]) -> li
         return [episode_for_recall(dict(row)) for row in cur.fetchall()]
     if kind != "fact":
         raise ValueError("Unknown saved evidence kind")
+    from robothor.memory.facts import _open_dispute_ids
+
+    visible = f"""
+        FROM memory_facts
+        WHERE tenant_id = %s AND id = ANY(%s)
+          AND {shared_only_sql()} AND person_id IS NULL
+          AND is_active AND superseded_by IS NULL
+          AND (valid_from IS NULL OR valid_from <= now())
+          AND (valid_to IS NULL OR valid_to > now())
+          AND COALESCE(metadata->'forgotten', 'null'::jsonb) = 'null'::jsonb
+    """
     cur.execute(
-        f"""
-        SELECT id, fact_text, category, confidence, origin, metadata
-          FROM memory_facts
-         WHERE tenant_id = %s AND id = ANY(%s)
-           AND {shared_only_sql()} AND person_id IS NULL
-           AND is_active AND superseded_by IS NULL
-           AND (valid_from IS NULL OR valid_from <= now())
-           AND (valid_to IS NULL OR valid_to > now())
-        """,
+        f"SELECT id, fact_text, category, confidence, origin, metadata {visible}",
         (tenant_id, ids),
     )
-    return [dict(row) for row in cur.fetchall()]
+    rows = [dict(row) for row in cur.fetchall()]
+    # The text and ID can survive a new dispute. A visible alternative
+    # requires reconciliation even when the original result is still active.
+    peers = sorted({peer for row in rows for peer in _open_dispute_ids(row)})
+    if peers:
+        cur.execute(f"SELECT 1 {visible} LIMIT 1", (tenant_id, peers))
+        if cur.fetchone():
+            return []
+    return rows
 
 
 def _rows_current(cur: Any, tenant_id: str, kind: str, saved: list[dict[str, Any]]) -> bool:
