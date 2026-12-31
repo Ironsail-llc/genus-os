@@ -379,6 +379,47 @@ async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous", "answer", "text"),
+    [
+        ("Do you live in Lakeside?", "Yes.", "The user lives in Lakeside."),
+        ("Do you live in Lakeside?", "Yes, I live in Lakeside.", "The user lives in Lakeside."),
+        (None, "Ich bevorzuge ruhige Arbeitsräume.", "The user prefers quiet workspaces."),
+        (None, "I bought a road bike.", "The user purchased a bicycle."),
+    ],
+)
+async def test_unconfirmed_statement_keeps_its_lower_origin(previous, answer, text) -> None:
+    prior = [_turn(11, "assistant", previous)] if previous else []
+    turns = [_turn(12, "user", answer)]
+    store = Store([*prior, *turns], scope=("user", f"person:{ALICE}"))
+    store.watermark = 11
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": text,
+                    "turns": [len(prior) + 1],
+                    "speaker": "user",
+                    "about_user": True,
+                }
+            ]
+        }
+    )
+    parsed = parse_conversation_response(output, turns, context=prior)
+    assert parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    [(context, claim)] = _written(write)
+    assert context.origin == Origin.AGENT_GENERATED
+    assert claim["fact_text"] == text
+    assert claim["metadata"]["source"]["turn_refs"] == [12]
+    assert "subject" not in claim["metadata"]
+    assert out is not None and len(out["fact_ids"]) == 1
+    assert store.watermark == 12
+
+
+@pytest.mark.asyncio
 async def test_only_an_actually_cited_assistant_turn_can_source_its_recommendation() -> None:
     turns = [
         _turn(41, "user", "I prefer dark roast coffee."),
