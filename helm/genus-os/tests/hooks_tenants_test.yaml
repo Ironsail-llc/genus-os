@@ -1,0 +1,173 @@
+suite: hooks per tenant (a webhook receiver for a tenant cell)
+templates:
+  - hooks/tenants.yaml
+  - hooks/workload.yaml
+  - vaultstaticsecret.yaml
+release:
+  name: gos
+  namespace: genus
+set:
+  vaultKey.enabled: true
+  vault.secrets.vault-key.path: genus-os/test/vault-key
+  vault.secrets.engine-providers-child-a.path: genus-os/test/engine-providers-child-a
+  hooks.enabled: true
+  hooks.channels:
+    root-only: {stream: root-events, secret_env: ROOT_WEBHOOK_SECRET}
+  tenants:
+    - id: child-a
+      secretRefs: [database, cache, auth-signing, engine-providers-child-a]
+      hooks:
+        enabled: true
+        channels:
+          example: {stream: example-events, secret_env: EXAMPLE_WEBHOOK_SECRET}
+    - id: child-b
+tests:
+  - it: a cell without hooks.enabled gets no receiver, and the other gets one of its own
+    template: hooks/tenants.yaml
+    asserts:
+      - hasDocuments: {count: 4}
+      - isKind: {of: ConfigMap}
+        documentIndex: 0
+      - equal: {path: metadata.name, value: gos-genus-os-hooks-child-a-webhooks}
+        documentIndex: 0
+      - isKind: {of: Deployment}
+        documentIndex: 1
+      - equal: {path: metadata.name, value: gos-genus-os-hooks-child-a}
+        documentIndex: 1
+      - isKind: {of: Service}
+        documentIndex: 2
+      - equal: {path: metadata.name, value: gos-genus-os-hooks-child-a}
+        documentIndex: 2
+      - isKind: {of: PodDisruptionBudget}
+        documentIndex: 3
+
+  - it: keeps answering through a rollout
+    template: hooks/tenants.yaml
+    documentIndex: 1
+    asserts:
+      - equal: {path: spec.replicas, value: 2}
+      - equal: {path: spec.strategy.rollingUpdate.maxUnavailable, value: 0}
+      - notExists: {path: spec.template.spec.initContainers}
+
+  - it: publishes as its tenant, whatever its env says
+    template: hooks/tenants.yaml
+    documentIndex: 1
+    set:
+      tenants:
+        - id: child-a
+          hooks:
+            enabled: true
+            channels: {example: {stream: example-events}}
+            env: {ROBOTHOR_TENANT_ID: someone-else}
+      hooks.env.HTTPS_PROXY: http://proxy.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: ROBOTHOR_TENANT_ID, value: child-a}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: ROBOTHOR_DEFAULT_TENANT, value: child-a}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: HTTPS_PROXY, value: http://proxy.example.com}
+
+  - it: serves only its own channels
+    template: hooks/tenants.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex: {path: 'data["webhooks.yaml"]', pattern: "example:"}
+      - notMatchRegex: {path: 'data["webhooks.yaml"]', pattern: root-only}
+
+  - it: mounts its own channels
+    template: hooks/tenants.yaml
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: webhooks
+            configMap: {name: gos-genus-os-hooks-child-a-webhooks}
+
+  - it: reads the classes its engine reads, less the ones a receiver has no use for
+    template: hooks/tenants.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].envFrom
+          value:
+            - secretRef: {name: gos-genus-os-cache}
+            - secretRef: {name: gos-genus-os-engine-providers-child-a}
+
+  - it: selects on its tenant, so no other receiver's traffic reaches it
+    template: hooks/tenants.yaml
+    asserts:
+      - equal: {path: 'spec.selector.matchLabels["genus-os/tenant"]', value: child-a}
+        documentIndex: 1
+      - equal: {path: 'spec.template.metadata.labels["app.kubernetes.io/component"]', value: hooks}
+        documentIndex: 1
+      - equal: {path: 'spec.selector["genus-os/tenant"]', value: child-a}
+        documentIndex: 2
+      - equal: {path: 'spec.selector.matchLabels["genus-os/tenant"]', value: child-a}
+        documentIndex: 3
+
+  - it: the root receiver's Service stops matching every receiver once a cell has one
+    template: hooks/workload.yaml
+    asserts:
+      - notExists: {path: 'spec.selector.matchLabels["genus-os/tenant"]'}
+        documentIndex: 0
+      - equal: {path: 'spec.template.metadata.labels["genus-os/tenant"]', value: default}
+        documentIndex: 0
+      - equal: {path: 'spec.selector["genus-os/tenant"]', value: default}
+        documentIndex: 1
+      - equal: {path: 'spec.selector.matchLabels["genus-os/tenant"]', value: default}
+        documentIndex: 2
+
+  - it: labels the root receiver first and narrows its Service only when a cell has a receiver
+    template: hooks/workload.yaml
+    set:
+      tenants: [{id: child-a}]
+    asserts:
+      - equal: {path: 'spec.template.metadata.labels["genus-os/tenant"]', value: default}
+        documentIndex: 0
+      - notExists: {path: 'spec.selector["genus-os/tenant"]'}
+        documentIndex: 1
+
+  - it: restarts when its provider class rotates
+    template: vaultstaticsecret.yaml
+    documentSelector:
+      path: metadata.name
+      value: gos-genus-os-engine-providers-child-a
+    asserts:
+      - contains:
+          path: spec.rolloutRestartTargets
+          content: {kind: Deployment, name: gos-genus-os-hooks-child-a}
+
+  - it: refuses another tenant's provider class
+    template: hooks/tenants.yaml
+    set:
+      vault.secrets.engine-providers-child-b.path: genus-os/test/engine-providers-child-b
+      tenants:
+        - id: child-a
+          hooks:
+            enabled: true
+            channels: {example: {stream: example-events}}
+            secretRefs: [cache, engine-providers-child-b]
+    asserts:
+      - failedTemplate:
+          errorMessage: 'hooks.secretRefs forbids secret class "engine-providers-child-b"'
+
+  - it: refuses a receiver with no channels
+    template: hooks/tenants.yaml
+    set:
+      tenants: [{id: child-a, hooks: {enabled: true}}]
+    asserts:
+      - failedTemplate:
+          errorMessage: 'tenants[0].hooks.enabled needs tenants[0].hooks.channels: a cell never inherits hooks.channels, and a receiver with none answers every delivery 404'
+
+  - it: refuses a cell receiver without the hooks component
+    template: hooks/tenants.yaml
+    set:
+      hooks.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: 'tenants[0].hooks.enabled needs hooks.enabled: the ServiceAccount and NetworkPolicies of the hooks component are rendered only with it'

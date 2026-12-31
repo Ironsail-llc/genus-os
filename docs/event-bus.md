@@ -395,6 +395,10 @@ status=... reason=...`), never the payload.
 | `ROBOTHOR_HOOKS_HOST` | `0.0.0.0` | Address the receiver binds to. |
 | `ROBOTHOR_HOOKS_PORT` | `18801` | Port the receiver listens on. |
 
+It publishes as the tenant it is configured for, exactly as an engine does: with
+`ROBOTHOR_TENANT_ID` set, its events are that tenant's, and unset they are the
+root tenant's. Run one receiver per tenant that has an engine of its own.
+
 The receiver needs the same Redis settings as the engine and each channel's
 `secret_env` variable. Point the public webhook path at the receiver instead of
 the engine; the engine's own route keeps working, so either can take a delivery

@@ -1,1 +1,10 @@
-{{- include "genus-os.pythonWorkload" (dict "root" . "component" "hooks") -}}
+{{- /*
+The root tenant's receiver. Its Deployment selector is immutable and has no
+tenant, so its pods carry the label and its Service selects on it once a cell
+has a receiver too (hooks/tenants.yaml), exactly as the root engine does.
+*/ -}}
+{{- $cellReceiver := false -}}
+{{- range .Values.tenants | default list -}}
+{{- if (.hooks | default dict).enabled -}}{{- $cellReceiver = true -}}{{- end -}}
+{{- end -}}
+{{- include "genus-os.pythonWorkload" (dict "root" . "component" "hooks" "podTenant" (include "genus-os.rootTenant" .) "narrowService" $cellReceiver) -}}

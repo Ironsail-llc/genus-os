@@ -831,11 +831,45 @@ which this component does not need. A webhook-only secret class is a planned
 follow-up; until then, treat the hooks pods as holding engine-provider
 credentials.
 
-The hooks pods belong to the root tenant: an event they publish carries no
+These pods belong to the root tenant: an event they publish carries no
 tenant, and every engine treats an untagged event as the root tenant's, so a
-tenant cell's engine ignores it. Route a child tenant's webhooks to that
-cell's engine Service (`<release>-engine-<id>`, port 18800), whose own
-receiver tags each event with the cell's tenant, not to the hooks Service.
+tenant cell's engine ignores it. Never route a child tenant's webhooks to this
+Service. Give the cell a receiver of its own:
+
+```yaml
+hooks:
+  enabled: true                  # required: the component's ServiceAccount and NetworkPolicies
+tenants:
+  - id: child-a
+    hooks:
+      enabled: true
+      channels:                  # required; never inherited from hooks.channels
+        example:
+          stream: example
+          secret_env: EXAMPLE_WEBHOOK_SECRET
+          signature_scheme: hmac_hex
+```
+
+That renders `<fullname>-hooks-<id>` (Deployment, Service, PodDisruptionBudget)
+and its channels ConfigMap. Its events carry the cell's tenant, so that cell's
+engine works them, after a restart too. Other settings come from `hooks:`;
+`env` is merged over `hooks.env`, and `replicaCount`, `resources`,
+`podLabels`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity`
+replace it. `secretRefs` defaults to the cell engine's own list, less the
+classes a receiver may not read, so each `secret_env` resolves as it does in
+that engine. Copy the channels from the cell's own `docs/webhooks.yaml` and
+`docs/webhooks.d/`, and keep the two identical.
+
+Without one, a cell's webhooks go to its engine Service
+(`<release>-engine-<id>`, port 18800) and fail while that engine restarts.
+Move the public route only once the cell's receiver pods are ready. Deliveries
+already accepted are not repeated: both receivers share the delivery ids in
+the cache.
+
+When the first cell gets a receiver, the root tenant's hooks Service starts
+selecting on `genus-os/tenant`, so it never reaches a cell's pods. Upgrade the
+chart first and add receivers in a later sync: in one step that Service has no
+endpoints until the relabelled root pods are ready.
 
 With `networkPolicy.enabled`, the hooks pods admit the ingress controller
 (`networkPolicy.traefikNamespace` / `traefikPodSelector`) and the Helm smoke
