@@ -311,6 +311,20 @@ def test_a_review_summary_has_a_place(admin, monkeypatch):
     assert admin.get("/api/decisions?offset=1").json()["decisions"][0]["kind"] == "action"
 
 
+def test_a_proposal_a_review_list_does_not_show_stays_in_the_inbox(admin, db_conn):
+    """Made in the workspace, but behind none of its items: here or nowhere."""
+    room, action = str(uuid.uuid4()), _action()
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO rooms (tenant_id, id, kind, title, agent_id, session_key, created_by) "
+            "VALUES (%s, %s, 'review', 'Vendors', 'main', %s, %s)",
+            (CHILD, room, f"room:{room}", ALICE),
+        )
+        cur.execute("UPDATE operation_actions SET room_id = %s WHERE id = %s", (room, action))
+    body = admin.get("/api/decisions").json()
+    assert [d["id"] for d in body["decisions"]] == [action]
+
+
 def test_a_review_workspace_is_one_line_and_its_proposals_are_not_counted_again(
     admin, member, db_conn
 ):

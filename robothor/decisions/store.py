@@ -78,14 +78,15 @@ _INNER = (
     "THEN a.payload->'payload' ELSE a.payload END"
 )
 
-#: A proposal made in a review list belongs to that list, which shows its own
-#: one line here (``SUMMARY_SOURCES`` in the bridge router). So does one made
-#: elsewhere while it is what an item of a live list waits on.
+#: A proposal behind an undecided item of a live review list is decided there,
+#: and that list shows its own one line here (``SUMMARY_SOURCES`` in the bridge
+#: router). One the list does not show stays here. The same rule as
+#: ``robothor.rooms.review.review_linked_action_ids``.
 _IN_REVIEW_LIST = (
-    "(EXISTS (SELECT 1 FROM rooms r WHERE r.tenant_id = a.tenant_id AND r.id = a.room_id "
-    "AND r.kind = 'review') OR EXISTS (SELECT 1 FROM room_review_items i JOIN rooms r "
+    "EXISTS (SELECT 1 FROM room_review_items i JOIN rooms r "
     "ON r.tenant_id = i.tenant_id AND r.id = i.room_id WHERE i.tenant_id = a.tenant_id "
-    "AND i.operation_action_id = a.id AND i.needs_decision AND r.archived_at IS NULL))"
+    "AND i.operation_action_id = a.id AND i.needs_decision AND r.kind = 'review' "
+    "AND r.archived_at IS NULL)"
 )
 
 _WHERE: dict[str, dict[str, str]] = {

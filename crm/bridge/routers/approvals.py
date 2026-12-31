@@ -64,6 +64,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from robothor.db.connection import tenant_scope
+from robothor.decisions import rules
 from robothor.decisions.store import Decisions
 from robothor.engine.agent_questions import answer_question, get_question, list_pending_questions
 from robothor.engine.approvals import (
@@ -133,16 +134,6 @@ class AnswerRequest(BaseModel):
 
 def _iso(value: Any) -> Any:
     return value.isoformat() if hasattr(value, "isoformat") else value
-
-
-def _action_summary(kind: str, payload: Any) -> str:
-    """One line naming what the proposal would do, from the payload if it says."""
-    if isinstance(payload, dict):
-        for key in ("summary", "subject", "title"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"{kind}: {value.strip()}"
-    return f"Proposed {kind}"
 
 
 def _action_envelope(payload: Any) -> dict[str, str]:
@@ -228,7 +219,7 @@ def _action_row(row: dict) -> dict:
         "run_id": "",
         "agent_id": "",
         "action_kind": row["kind"],
-        "question": _action_summary(row["kind"], row["payload"]),
+        "question": rules.action_title(str(row["kind"]), row["payload"]),
         "detail": _action_detail(str(row["kind"]), row["payload"]),
         "envelope": _action_envelope(row["payload"]),
         "options": [],
