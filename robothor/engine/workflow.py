@@ -893,6 +893,7 @@ class WorkflowEngine:
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
                     if await self._may_start(run, on_start):
                         wf = run.definition = self._as_it_starts(wf)
+                        _begin_approval_evidence(run, wf)
                         self._mark_run_running(run)
                         with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
                             async with asyncio.timeout(wf.timeout_seconds):
@@ -1134,11 +1135,6 @@ class WorkflowEngine:
         if _scheduled_for_resume(run):
             # A caller's event cannot supply source receipts or a service role.
             run.context.pop("_resume", None)
-            if any(step.type == WorkflowStepType.APPROVAL for step in wf.steps):
-                if run.user_id == f"service:workflow:{run.workflow_id}":
-                    run.context["_resume"] = {"service_role": run.user_role}
-                else:
-                    run.context["_resume"] = {"resumable": False}
         recorded = self._persist_run_start(run, wf)
         if require_receipt and recorded is False:
             # The queued event has not been claimed. Leave it for a later
@@ -2307,8 +2303,8 @@ class WorkflowEngine:
                 """SELECT workflow_id, tenant_id, trigger_type, trigger_detail,
                           correlation_id, status, context, started_at,
                           steps_completed, steps_failed, steps_skipped
-                     FROM workflow_runs WHERE id = %s""",
-                (run_id,),
+                     FROM workflow_runs WHERE id = %s AND tenant_id = %s""",
+                (run_id, self.config.tenant_id),
             )
             row = cur.fetchone()
             if row is None:
@@ -3309,6 +3305,16 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
         "fleet:"
     )
+
+
+def _begin_approval_evidence(run: WorkflowRun, wf: WorkflowDef) -> None:
+    """Use the definition selected on admission, which can change in the queue."""
+    if _scheduled_for_resume(run) and any(s.type == WorkflowStepType.APPROVAL for s in wf.steps):
+        run.context["_resume"] = (
+            {"service_role": run.user_role}
+            if run.user_id == f"service:workflow:{run.workflow_id}"
+            else {"resumable": False}
+        )
 
 
 def _evidence_marker(run: WorkflowRun) -> dict[str, Any] | None:

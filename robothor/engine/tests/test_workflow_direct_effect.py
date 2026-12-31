@@ -216,7 +216,9 @@ def test_scheduled_approval_resume_keeps_the_workflows_service_principal(effect_
                 "context=context || %s::jsonb WHERE id=%s",
                 (Json(context), run_id),
             )
-        loaded = WorkflowEngine._load_suspended_run(WorkflowEngine.__new__(WorkflowEngine), run_id)
+        engine = WorkflowEngine.__new__(WorkflowEngine)
+        engine.config = SimpleNamespace(tenant_id=tenant)
+        loaded = engine._load_suspended_run(run_id)
         assert loaded is not None
         run, gate = loaded
         assert gate == "gate"
