@@ -29,10 +29,16 @@ export type RecordType = (typeof RECORD_TYPES)[number];
 export interface RecordRef {
   type: RecordType;
   id: string;
+  /**
+   * A person's or company's organization (tenant), when it is not the one the
+   * reader acts in: a parent organization lists the records of those below it.
+   */
+  org?: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ID = 200;
+const MAX_ORG = 255;
 
 function validId(type: RecordType, id: string): boolean {
   if (!id || id.length > MAX_ID) return false;
@@ -45,7 +51,7 @@ function params(ref: RecordRef): [string, string][] {
   switch (ref.type) {
     case "person":
     case "company":
-      return [["v", "records"], ["type", ref.type], ["id", ref.id]];
+      return [["v", "records"], ["type", ref.type], ["id", ref.id], ...(ref.org ? [["org", ref.org] as [string, string]] : [])];
     case "task":
       return [["v", "work"], ["tab", "tasks"], ["task", ref.id]];
     case "workspace":
@@ -81,7 +87,9 @@ function read(q: URLSearchParams): RecordRef | null {
   switch (q.get("v")) {
     case "records": {
       const type = get("type");
-      return type === "person" || type === "company" ? { type, id: get("id") } : null;
+      if (type !== "person" && type !== "company") return null;
+      const org = get("org").slice(0, MAX_ORG);
+      return { type, id: get("id"), ...(org ? { org } : {}) };
     }
     case "work":
       if (q.has("task")) return { type: "task", id: get("task") };
