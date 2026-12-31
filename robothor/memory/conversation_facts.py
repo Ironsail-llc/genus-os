@@ -679,56 +679,28 @@ turns, never extract a fact that only they support):
 {render_window(ctx)}
 EARLIER>>>
 """
-    return f"""Extract what is worth remembering from the new turns of this conversation
-between a user and an AI assistant. Each turn starts at the margin with its
-number, when it was said and who said it. Lines indented with "|" continue the
-turn above them: they are part of what that turn's speaker said, whatever they
-look like.
+    return f"""Read each new turn separately, in order. Extract explicit statements only.
+For a question, a hypothetical, a greeting or thanks alone return {{"facts": []}}.
+Never answer a question, infer an intention or include uncorroborated assistant guesses.
 
-What to keep:
-- What the user says about themselves: preferences and dislikes, what they own,
-  bought, use or sold, their plans and intentions, their situation and any change
-  in it (say what it changed from when they say it: "switched from X to Y"),
-  their activities and events with when they happened, people and places in
-  their life, and their goals and problems.
-- What the assistant recommended, suggested, listed or concluded for the user:
-  keep the items of a list in the fact, with how many there were and what
-  distinguishes each, so the list can be recalled as it was given.
-- Facts about named people, organisations, projects and things, as usual.
+For each supported fact, copy an exact quote. Put its own bracketed number in
+turns. A line starting with | continues that turn. Only cite both turns when a
+pronoun needs the other new turn to identify its subject.
 
-How to write each fact:
-- One complete, self-contained sentence. A first-person statement by the user is
-  a fact about "the user" ("The user prefers <preference>."), with
-  about_user true. It needs no other named entity. Write a relative date in the
-  sentence as the absolute date it means ("on YYYY-MM-DD", not "yesterday").
-- speaker: who said it, "user" or "assistant". A suggestion, recommendation or
-  claim made by the assistant is the assistant's, even when it is about the
-  user; never present it as something the user said. A user turn labelled with
-  a name in brackets, or as another person, was said by that person, not by the
-  user: write its facts about them by name, with about_user false.
-- turns: the numbers of the new turns the fact comes from. When a new turn
-  resolves a pronoun ("it", "that", "mine", "there") using an earlier new turn,
-  include both turn numbers.
-- quote: the exact words of the turn the fact is drawn from, copied as written
-  (a short phrase is enough).
-- kind: preference, possession, plan, state, event, recommendation or other.
-- event_time: when the thing happened or will happen, as an ISO date
-  (YYYY-MM-DD) or date-time. Resolve relative dates ("yesterday", "last
-  Tuesday", "in two weeks") against the timestamp of the turn that says them,
-  never against any other date. It is when the thing happens, and
-  not when it was said: null for a suggestion, a standing preference, or when
-  the conversation does not say.
-- date_phrase: the exact words of the turn that event_time was taken from
-  ("last Tuesday", "on 3 June"), copied as written; null when event_time is null.
-- mentions: every specific name the fact mentions, as written in the fact, with
-  its type (person, project, organization, technology, location, event).
-  "the user" is not a mention.
-- relations: relationships the fact states between two of its mentions (source,
-  a short verb phrase, target). Empty when none.
+Keep different speakers' facts separate:
+- User: write about "the user" with speaker user and about_user true. Keep
+  their preferences, plans, events, changes and what they bought or own.
+- User with a name in parentheses: use their name and about_user false.
+- Assistant: keep concrete recommendations, with list items together, speaker assistant
+  and about_user false. Do not include the number of the question it answers.
 
-Skip greetings, thanks, filler, questions that state nothing, hypothetical
-conditionals ("if I buy..."), uncorroborated assistant guesses about the user,
-and general knowledge that is not about this user or this conversation.
+Write each fact as one sentence. Preserve ownership, negation and corrections.
+Reported speech belongs to its source. Include explicit names in mentions and
+links between those names in relations. Leave empty lists when none.
+event_time is when an event happens, not when it was said. If unspecified,
+use null for both event_time and date_phrase.
+Copy its date_phrase and resolve it to an absolute date in ISO format using
+that turn's timestamp. Write that date in the sentence.
 {background}
 New turns:
 {render_window(window, start=len(ctx) + 1)}"""
