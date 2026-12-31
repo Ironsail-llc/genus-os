@@ -217,3 +217,60 @@ class TestRunDetailAuth:
         response, _ = _get(client, headers=self._bearer(role))
         assert response.status_code == 200
         assert response.json()["steps"][0]["tool_name"] == "search_records"
+
+
+def test_run_details_bound_and_redact_the_legacy_context(client, monkeypatch):
+    """Previously saved context must not undo redaction on the step columns."""
+    import json
+    import sys
+
+    from robothor.engine.workflow import STEP_IO_MAX_BYTES
+
+    marker = "sk-" + "a" * 32
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = {
+        "event": {"password": "fictional-password"},
+        "steps": {"first": {"tool_output": {"reply": marker, "data": "z" * 120_000}}},
+    }
+    run[_RUN_COLS.index("error_message")] = f"failed with {marker}"
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert marker not in response.text and "fictional-password" not in response.text
+    context = response.json()["context"]
+    assert len(context.encode()) <= STEP_IO_MAX_BYTES
+    assert json.loads(context)["_truncated"] is True
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_legacy_step_details_hide_named_values_and_their_text_copy(client, monkeypatch):
+    import sys
+
+    reply = {"password": "tip", "rows": 1}
+    step = dict(
+        _STEPS[0],
+        tool_name="vault_set",
+        tool_input={"key": "test", "value": "abc123"},
+        tool_output=reply,
+        output_text=str(reply),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert "abc123" not in response.text and "tip" not in response.text
+    assert response.json()["steps"][0]["tool_output"]["rows"] == 1
+
+
+def test_legacy_event_echoes_stay_out_of_displayed_steps(client, monkeypatch):
+    import sys
+
+    code = "fictional word pair"
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = {"event": {"password": code}}
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    step = dict(_STEPS[0], tool_input={"query": code}, tool_output={"note": code, "rows": 1})
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert code not in response.text
+    assert response.json()["steps"][0]["tool_output"]["rows"] == 1
