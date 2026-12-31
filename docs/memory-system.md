@@ -968,11 +968,11 @@ owns, visited, uses, speaks, plays): never closes.
   Both must belong to the same scope. A related graph node alone cannot
   trigger the change.
 - The correction takes the extraction's place if it would be missing or
-  later. The pair stays marked as unresolved. A moved correction and its
-  rival show their sources. A pair already in the right order keeps its
-  wording. The extraction can follow if there is room. If the correction
-  does not fit, the shorter extraction cannot appear alone. Other matches
-  keep their places. Historical searches retain their usual order.
+  later. The pair stays marked as unresolved. Both rows of the pair show
+  their sources, whether or not the correction had to move. The extraction
+  can follow if there is room. If the correction does not fit, the shorter
+  extraction cannot appear alone. Other matches keep their places. Historical
+  searches retain their usual order.
 - After a rewrite, recall stops using the old pair for labels and ordering.
   Both links remain available to the nightly sweep, which checks the revised
   wording under the same rules. Rewriting the correction leaves the

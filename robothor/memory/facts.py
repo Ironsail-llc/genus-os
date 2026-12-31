@@ -2319,13 +2319,11 @@ async def _place_missing_corrections(
             continue
         original = present_rows.get(correction["id"])
         if original is not None:
-            # Already ranked. Keep its evidence and scores. The final ordering
-            # step below also applies after a later temporal sort.
+            # Already ranked. Keep its evidence and scores. Always apply the
+            # dispute_source labels below so the caller can distinguish a
+            # confirmed correction from a conflicting chat extraction even when
+            # the correction already ranked first.
             edit = original
-            if any(kept is original for kept in out):
-                # Preserve an already correctly ordered result byte for byte.
-                # Pair metadata still protects it on later sorting or truncation.
-                edit["keep_dispute_text"] = row["keep_dispute_text"] = True
         else:
             # Do not transfer the extraction's vector or reranker scores.
             edit = dict(pool_rows.get(correction["id"]) or correction)
