@@ -427,12 +427,50 @@ async def test_unrelated_statement_cannot_rescue_a_question_only_claim(question,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("speaker", "message", "quote"),
+    [
+        ("user", "Thanks for the help.", "I work in a home office."),
+        ("user", "Thanks!", "Thanks!"),
+        ("user", "Ok, thank you.", None),
+        ("assistant", "Acknowledged.", "Acknowledged."),
+    ],
+)
+async def test_a_courtesy_alone_cannot_support_a_claim(speaker, message, quote) -> None:
+    turns = [_turn(32, speaker, message)]
+    store = Store(turns, scope=("user", f"person:{ALICE}"))
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": "The user works in a home office.",
+                    "turns": [1],
+                    "speaker": speaker,
+                    "quote": quote,
+                    "about_user": True,
+                }
+            ]
+        }
+    )
+    # The trust floor is not evidence, even with an accurate quotation.
+    parsed = parse_conversation_response(output, turns)
+    assert parsed and parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert not _written(write)
+    assert out is not None and out["facts_without_speaker"] == 1
+    assert store.watermark == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("previous", "answer", "text"),
     [
         ("Do you live in Lakeside?", "Yes.", "The user lives in Lakeside."),
         ("Do you live in Lakeside?", "Yes, I live in Lakeside.", "The user lives in Lakeside."),
         (None, "Ich bevorzuge ruhige Arbeitsräume.", "The user prefers quiet workspaces."),
         (None, "I bought a road bike.", "The user purchased a bicycle."),
+        (None, "Thanks! I bought a road bike.", "The user purchased a bicycle."),
         (None, "I bought a road bike. Any tips?", "The user purchased a bicycle."),
         (None, "I bought a road bike. Which bicycle lock fits?", "The user purchased a bicycle."),
         (
