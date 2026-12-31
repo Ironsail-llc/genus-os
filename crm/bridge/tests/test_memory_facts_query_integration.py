@@ -1311,6 +1311,12 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
             "I am Morgan's backup and Morgan is mine. Keep the paper dry.",
         ),
         (
+            "The user is Morgan's backup.",
+            "Morgan's backup is you.",
+            "Morgan is your backup.",
+            "I am Morgan's backup and Morgan is mine. Keep the paper dry.",
+        ),
+        (
             "Use the left shelf.",
             "The left shelf is recommended.",
             "The user works in Boston.",
