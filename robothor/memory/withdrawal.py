@@ -260,28 +260,43 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
         return compare_slots(other, old) == "repeat"
 
     def words(text: str) -> list[str]:
-        return [w for w in re.findall(r"\w+", text.casefold()) if w not in _REPORT_WORDS]
+        # Accept reporting syntax, never an arbitrary subject or object
+        # attached to the same predicate. Keep modifiers such as "daughter".
+        text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text.casefold())
+        text = re.sub(r"\bin other words[.!?]*$", "", text.strip())
+        return [w for w in re.findall(r"\w+", text) if w not in _REPORT_WORDS]
 
     a, b = words(original), words(candidate)
     if min(len(a), len(b)) < 2:
         return False
-    # Keep distinct values, negatives and named subjects. A full phrase
-    # repeated within a longer report is sufficient. For longer paraphrases,
-    # require the same sequence of substantive words after the lead verb.
-    if set(a) == set(b):
-        return a == b or len(a) == len(b) == 2
-    short, long = sorted((a, b), key=len)
-    if long[: len(short)] == short or long[-len(short) :] == short:
+    if a == b or (len(a) == 2 and a == b[::-1]):
         return True
-    # A report by the assistant can recast the speaker's verb. Never
-    # discard an arbitrary leading word, which may name another person.
-    reported = {
-        text.casefold().removeprefix("the ").partition(" ")[0]
-        for text in (original.strip(), candidate.strip())
-    }
-    return (
-        reported == {"user", "assistant"} and len(short) >= 5 and short[1:] == long[1 : len(short)]
-    )
+    for first, second, left, right in (
+        (original, candidate, a, b),
+        (candidate, original, b, a),
+    ):
+        # An instruction and its passive recommendation can differ by
+        # "use". An arbitrary leading word could name a different person.
+        if (
+            re.match(r"^use\s", first.strip(), re.IGNORECASE)
+            and re.search(r"\bis recommended[.!?]*$", second.strip(), re.IGNORECASE)
+            and left[1:] == right
+        ):
+            return True
+        # A reply may name the same stored object and location without
+        # repeating the date. Only strip explicit placement verbs.
+        if (
+            re.match(r"^(?:the )?user (?:put|placed|stored|left) ", first.strip(), re.IGNORECASE)
+            and re.match(
+                r"^(?:the )?assistant recommended (?:the )?user to keep ",
+                second.strip(),
+                re.IGNORECASE,
+            )
+            and len(right) >= 5
+            and left[1 : len(right)] == right[1:]
+        ):
+            return True
+    return False
 
 
 def _same_turn_dependents(
