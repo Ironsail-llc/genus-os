@@ -134,6 +134,21 @@ async function setupReviewMocks(page: Page) {
     suggestedFields: { fit_rating: 70, trust_rating: 85 },
   };
 
+  let linkedAction = {
+    id: "act-1",
+    kind: "outreach.email",
+    status: "review",
+    payload: {
+      sender: "agent@example.com",
+      reply_to: "bob@example.com",
+      recipient: ["jane@example.com"],
+      subject: "Partnership inquiry",
+      body: "Hello Dr. Jane, we enjoyed your recent post.",
+    },
+    expiresAt: "2027-01-06T10:00:00Z",
+    createdAt: "2026-12-30T09:00:00Z",
+  };
+
   const decisions: Array<Record<string, unknown>> = [];
   const decidePayloads: Array<Record<string, unknown>> = [];
   const bulkPayloads: Array<Record<string, unknown>> = [];
@@ -193,14 +208,10 @@ async function setupReviewMocks(page: Page) {
     if (path === `/${ROOM}/review/views` && method === "GET") return json(route, { views: [] });
     if (path === `/${ROOM}/review/items` && method === "GET") return json(route, { items: [item1, item2], count: 2 });
     if (path === `/${ROOM}/review/items/${ITEM_1}` && method === "GET") {
-      const linkedAction = {
-        id: "act-1", kind: "room.email", status: "review", expiresAt: "2099-01-01T00:00:00Z", decidedBy: null, decidedAt: null,
-        payload: { sender: "agent@example.com", recipient: ["jane@example.com"], subject: "Partnership inquiry", body: "Hello" },
-      };
       return json(route, { item: item1, decisions, linkedAction });
     }
     if (path === `/${ROOM}/review/items/${ITEM_2}` && method === "GET") {
-      return json(route, { item: item2, decisions: [] });
+      return json(route, { item: item2, decisions: [], linkedAction: null });
     }
     if (path === `/${ROOM}/review/items/bulk-decide` && method === "POST") {
       const payload = JSON.parse(route.request().postData() || "{}");
@@ -229,6 +240,7 @@ async function setupReviewMocks(page: Page) {
         decidedBy: "u-bob",
         decidedAt: "2026-12-30T10:05:00Z",
       };
+      linkedAction = { ...linkedAction, status: "approved" };
       const rec = {
         id: "dec-1",
         itemId: ITEM_1,
@@ -263,6 +275,7 @@ test.describe("Review List workspace — 3-pane flow & Inbox rollup", () => {
     await expect(workspace.getByTestId(`review-row-${ITEM_1}`)).toBeVisible();
     await expect(workspace.getByRole("heading", { name: "Dr. Jane Example" })).toBeVisible();
     await expect(page.locator('[data-testid="review-section-draft"]')).toContainText("Partnership inquiry");
+    await expect(page.locator('[data-testid="review-linked-action"]')).toContainText("Partnership inquiry");
 
     // Accept both AI-suggested ratings into human-confirmed inputs
     const acceptButtons = workspace.getByRole("button", { name: /^Accept\b/i });
