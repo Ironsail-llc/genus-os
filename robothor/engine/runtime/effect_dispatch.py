@@ -217,8 +217,8 @@ async def invoke(
                 "retryable": False,
             }
         # These native queue workers claim and resume individual tasks.
-        # The same empty poll on the next tick can refer to different work.
-        if name in {"pr_review_work", "pr_review_intake"}:
+        # The same stage or poll on the next tick can refer to different work.
+        if name in {"pr_review_work", "pr_review_intake", "sales_process_queue"}:
             return await dispatch()
         ctx = replace(ctx, run_id=scheduled_id)
     # Native admission resolves delegated/restored identity after the outer runtime

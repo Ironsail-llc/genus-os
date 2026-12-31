@@ -275,8 +275,9 @@ A configured retry after a command reports failure runs the command
 again. A deliberate return to a browser step also gets a fresh response.
 An interrupted command or browser action may already have changed the
 destination, so check that outcome before repeating it. The built-in
-review worker and intake poll keep their own queue and pick up new work
-without waiting on a previous tick's tool reply.
+review worker, intake poll and sales queue driver keep their own records
+of pending work. Each tick checks the queue again instead of relying on
+the previous tick's tool reply.
 
 An approval continues with the saved service role. An older wait without
 that record can finish a simple sequence of local transforms or no-ops.
