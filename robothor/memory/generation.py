@@ -751,6 +751,37 @@ async def _local_leg(
     return result
 
 
+_STRICT_SCALAR_TYPES = frozenset({"string", "number", "integer", "boolean", "null"})
+_UNSUPPORTED_STRICT_KEYWORDS = frozenset(
+    {"anyOf", "oneOf", "allOf", "$ref", "$defs", "definitions"}
+)
+
+
+def _is_strict_schema(schema: Any) -> bool:
+    """Return True only when every node is provably OpenAI strict-schema compatible."""
+    if not isinstance(schema, dict):
+        return False
+    if _UNSUPPORTED_STRICT_KEYWORDS.intersection(schema.keys()):
+        return False
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        return bool(kind) and all(isinstance(t, str) and t in _STRICT_SCALAR_TYPES for t in kind)
+    if kind == "object":
+        if schema.get("additionalProperties") is not False:
+            return False
+        props = schema.get("properties")
+        req = schema.get("required")
+        if not isinstance(props, dict) or not isinstance(req, list):
+            return False
+        if set(props.keys()) != set(req):
+            return False
+        return all(_is_strict_schema(sub) for sub in props.values())
+    if kind == "array":
+        items = schema.get("items")
+        return isinstance(items, dict) and _is_strict_schema(items)
+    return isinstance(kind, str) and kind in _STRICT_SCALAR_TYPES
+
+
 def _build_response_format(
     format: Any | None,  # noqa: A002 — parity with ollama.chat
     *,
@@ -829,8 +860,11 @@ async def _openai_compat_chat(
         payload["reasoning_effort"] = effort
     elif not think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    strict_schema = (
+        isinstance(format, dict) and format.get("type") == "object" and _is_strict_schema(format)
+    )
     response_format, wrapped_array = _build_response_format(
-        format, wrap_non_object=True, strict=False
+        format, wrap_non_object=True, strict=strict_schema
     )
     if response_format is not None:
         payload["response_format"] = response_format
