@@ -1028,6 +1028,7 @@ class TestMissingCorrection:
         result = await self._lexical(monkeypatch, limit=1)
         assert [r["id"] for r in result] == ([old] if rewrite else [current])
         if rewrite:
+            assert result[0].get("previously_disputed")
             assert not result[0].get("dispute_source")
             assert not result[0].get("conflict_open")
             assert not result[0].get("conflict_with")
@@ -1055,6 +1056,10 @@ class TestMissingCorrection:
         assert [r["id"] for r in rows] == [old]
         assert not rows[0].get("conflict_with")
         assert not rows[0].get("dispute_source")
+        from robothor.memory.recall import row_text
+
+        assert ("current value unverified" in row_text(rows[0]).lower()) == newer
+        assert "blue bag" not in row_text(rows[0]).lower()
         pair = _rows()
         assert pair[old]["metadata"]["conflict_open"] == [current]
         assert pair[current]["metadata"]["conflict_open"] == [old]

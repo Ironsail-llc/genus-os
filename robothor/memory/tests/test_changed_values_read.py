@@ -342,6 +342,24 @@ class TestDisputedCorrection:
         for limit in (cap - 2, cap, cap + 4, 1):
             assert sum(len(row_text(r)) for r in pack_rows(rows, limit)) <= limit
 
+    @pytest.mark.asyncio
+    async def test_a_rewritten_link_never_restores_the_extraction_to_a_settled_answer(self):
+        from robothor.engine.tools.handlers.memory import _format_results
+        from robothor.memory import router
+        from robothor.memory.recall import pack_rows, row_chars
+
+        earlier = _cur(1, "The box is under the bench.", previously_disputed=True)
+        with patch("robothor.memory.facts.search_facts", AsyncMock(return_value=[earlier])):
+            result = await router.recall("Where is the box now?", limit=1)
+        rows = result["results"]
+        receipt = _format_results(rows, result["query_class"])["results"][0]
+        text = receipt["fact"]
+        assert "current value unverified" in text.lower() and "under the bench" in text
+        assert not receipt.get("conflict_with") and not receipt.get("conflict_open")
+        assert len(text) == row_chars(rows[0])
+        for limit in (1, len(text) - 1, len(text)):
+            assert sum(len(row_text(r)) for r in pack_rows(rows, limit)) <= limit
+
     def test_too_little_room_for_the_correction_cannot_leave_only_the_extraction(self):
         from robothor.memory.recall import pack_rows
 
