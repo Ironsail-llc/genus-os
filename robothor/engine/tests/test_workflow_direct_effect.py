@@ -914,6 +914,28 @@ async def test_a_scheduled_tool_can_read_through_another_tool(
         _forget(effect_db, tenant)
 
 
+async def test_an_identical_inner_write_runs_once_in_a_tick_and_again_in_the_next(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, writes = str(uuid4()), []
+
+    async def write():
+        writes.append(1)
+        return {"n": len(writes)}
+
+    async def work(name, args):
+        first = await _inner(tenant, "synthetic_write", {"q": "open"}, write)
+        second = await _inner(tenant, "synthetic_write", {"q": "open"}, write)
+        return {"first": first["n"], "second": second["n"]}
+
+    try:
+        tick = [await _tick(engine_config, tenant, "synthetic_sweep", {}, work) for _ in range(2)]
+        assert tick == [{"first": 1, "second": 1}, {"first": 2, "second": 2}]
+    finally:
+        _forget(effect_db, tenant)
+
+
 async def test_the_next_sweep_never_repeats_a_send_the_lost_one_may_have_made(
     effect_db, engine_config, monkeypatch
 ):
