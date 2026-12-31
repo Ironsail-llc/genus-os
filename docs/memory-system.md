@@ -1900,7 +1900,8 @@ owner turn relays someone else's words, or another person's words carry it at
 least as well as the assistant's. Otherwise the parser uses the lower
 `agent_generated` label. This label covers two cases.
 
-- A claim attributed to the assistant needs a cited assistant turn.
+- A claim attributed to the assistant needs a cited assistant turn that
+  says more than a bare acknowledgement.
 - A claim attributed to the user can fall short of `user_stated` even
   when the owner made a statement. For example, the owner may confirm a
   question from the preceding window or the model may translate the
@@ -1912,6 +1913,12 @@ least as well as the assistant's. Otherwise the parser uses the lower
   words from the question. It checks specific details against the cited
   turns, and names and numbers against the statements alone. A retained
   claim has no owner subject link.
+
+A greeting or thanks alone cannot supply evidence for a new claim.
+The writer recognizes a small set of common English courtesies using the
+whole cited turn. Quoting the greeting exactly gives it no extra weight.
+A statement in the same turn can still support a fact. A short answer
+such as "yes" can confirm something said earlier.
 
 If neither condition holds, the writer skips the claim and continues with
 the others. A question alone cannot establish its answer. This relies on
