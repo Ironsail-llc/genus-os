@@ -2215,29 +2215,28 @@ class WorkflowEngine:
         self, run: WorkflowRun, wf: WorkflowDef, gate: WorkflowStepResult, next_index: int
     ) -> None:
         """Only a continuation can consume an old result or need a service role."""
-        if (
-            _scheduled_for_resume(run)
-            and not run.user_role
-            and not _legacy_local_resume(run, wf, gate.step_id)
-        ):
+        scheduled = _scheduled_for_resume(run)
+        if scheduled and not run.user_role and not _legacy_local_resume(run, wf, gate.step_id):
             raise ValueError(
                 "Scheduled service role could not be verified. Check completed actions "
                 "before starting a replacement."
             )
-        if (gate.tool_output or {}).get("approved") is False and all(
+        rejected = (gate.tool_output or {}).get("approved") is False
+        if (rejected or not scheduled) and all(
             step.type in (WorkflowStepType.TRANSFORM, WorkflowStepType.NOOP)
             and not step.next
             and "{{" not in step.transform_expr
             for step in wf.steps[next_index:]
         ):
-            # A literal negative acknowledgement cannot consume stored context.
+            # These steps only emit constants. Keep scheduled approvals
+            # subject to the saved-source contract even for a literal reply.
             return
         if run.context.get("_checkpoint_redacted"):
             raise ValueError(
                 "Sensitive data was redacted from the checkpoint. "
                 "Review completed actions before starting a replacement."
             )
-        if _scheduled_for_resume(run):
+        if scheduled:
             from robothor.engine.workflow_resume import saved_memory_current
 
             if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
