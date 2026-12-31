@@ -1135,7 +1135,12 @@ def _time_order(new_event: Any, old: Mapping[str, Any]) -> str:
     return "earlier" if new is not None and old_at is not None and new < old_at else "later"
 
 
-def _reinforce_fact(fact_id: int, *, tenant_id: str = "") -> None:
+def _reinforce_fact(
+    fact_id: int,
+    *,
+    tenant_id: str = "",
+    source_evidence: tuple[str, str, dict[str, Any]] | None = None,
+) -> bool:
     """Strengthen an existing fact instead of forking a near-duplicate.
 
     Repeated mentions of the same event (the dominant churn source) should raise
@@ -1152,6 +1157,19 @@ def _reinforce_fact(fact_id: int, *, tenant_id: str = "") -> None:
     """
     with get_connection() as conn:
         cur = conn.cursor()
+        if source_evidence is not None:
+            from robothor.memory.source_withdrawal import source_write_allowed
+
+            source_content, source_type, metadata = source_evidence
+            if not source_write_allowed(
+                cur,
+                tenant_id=tenant_id or DEFAULT_TENANT,
+                source_type=source_type,
+                source_content=source_content,
+                metadata=metadata,
+            ):
+                conn.rollback()
+                return False
         cur.execute(
             """
             UPDATE memory_facts
@@ -1162,6 +1180,7 @@ def _reinforce_fact(fact_id: int, *, tenant_id: str = "") -> None:
             """,
             (fact_id, tenant_id or DEFAULT_TENANT),
         )
+    return True
 
 
 def _supersede_fact(old_id: int, new_id: int, *, tenant_id: str = "") -> None:
@@ -1315,6 +1334,7 @@ async def _resolve_slot(
     origin: str | None,
     event_time: str | None,
     deadline: float | None,
+    source_evidence: tuple[str, str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Decide a fact that fills a slot against the slot's current values.
 
@@ -1357,6 +1377,7 @@ async def _resolve_slot(
                 origin=origin,
                 event_time=event_time,
                 deadline=deadline,
+                source_evidence=source_evidence,
                 verdicts=verdicts,
                 budget=budget,
             )
@@ -1408,6 +1429,7 @@ async def _reinforce_or_sight(
     *,
     tenant_id: str,
     reasoning: str,
+    source_evidence: tuple[str, str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """A repeat: reinforce the existing fact, unless the source ranks below it.
 
@@ -1435,7 +1457,11 @@ async def _reinforce_or_sight(
             **common,
         )
         return {"action": "skipped", "existing_id": existing["id"], "sighted": True}
-    await asyncio.to_thread(_reinforce_fact, existing["id"], tenant_id=tenant_id)
+    changed = await asyncio.to_thread(
+        _reinforce_fact, existing["id"], tenant_id=tenant_id, source_evidence=source_evidence
+    )
+    if not changed:
+        return {"action": "skipped", "source_changed": True}
     await asyncio.to_thread(
         record_conflict_decision, action="reinforced", reasoning=reasoning, **common
     )
@@ -1458,6 +1484,7 @@ async def _decide_slot(
     origin: str | None,
     event_time: str | None,
     deadline: float | None,
+    source_evidence: tuple[str, str, dict[str, Any]] | None,
     verdicts: dict[int, dict[str, Any]],
     budget: list[int],
 ) -> dict[str, Any] | None:
@@ -1515,7 +1542,12 @@ async def _decide_slot(
         ):
             return None
         out = await _reinforce_or_sight(
-            repeat, fact, origin, tenant_id=tenant_id, reasoning=f"{where}, same value"
+            repeat,
+            fact,
+            origin,
+            tenant_id=tenant_id,
+            reasoning=f"{where}, same value",
+            source_evidence=source_evidence,
         )
         return {**out, "slot": "repeat"}
 
@@ -2049,6 +2081,9 @@ async def resolve_and_store(
             origin=origin,
             event_time=event_time,
             deadline=deadline,
+            source_evidence=(source_content, source_type, metadata or {})
+            if source_type == "conversation"
+            else None,
         )
         if decided is not None:
             return decided
@@ -2084,6 +2119,9 @@ async def resolve_and_store(
             origin,
             tenant_id=tenant_id,
             reasoning="similarity >= reinforce threshold, same category",
+            source_evidence=(source_content, source_type, metadata or {})
+            if source_type == "conversation"
+            else None,
         )
 
     # An obvious duplicate needs no model call: the same text once case and

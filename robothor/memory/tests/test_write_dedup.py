@@ -87,8 +87,8 @@ class TestReinforceNotFork:
         fact = {"fact_text": "X happened", "category": "event", "entities": [], "confidence": 1.0}
         similar = [{"id": 42, "fact_text": "X occurred", "category": "event", "similarity": 0.95}]
         monkeypatch.setattr(cf, "find_similar_facts", AsyncMock(return_value=similar))
-        seen: dict[str, int] = {}
-        monkeypatch.setattr(cf, "_reinforce_fact", lambda fid, **_k: seen.update(id=fid))
+        reinforce = MagicMock(return_value=True)
+        monkeypatch.setattr(cf, "_reinforce_fact", reinforce)
         store = AsyncMock()
         classify = AsyncMock()
         monkeypatch.setattr(cf, "store_fact", store)
@@ -97,7 +97,8 @@ class TestReinforceNotFork:
         out = await cf.resolve_and_store(fact, "src", "conversation")
         assert out["action"] == "reinforced"
         assert out["existing_id"] == 42
-        assert seen["id"] == 42
+        reinforce.assert_called_once()
+        assert reinforce.call_args.args == (42,)
         store.assert_not_awaited()  # no new row
         classify.assert_not_awaited()  # skipped the LLM classify
 
@@ -108,14 +109,15 @@ class TestReinforceNotFork:
         fact = {"fact_text": "X happened", "category": "event", "entities": [], "confidence": 1.0}
         similar = [{"id": 42, "fact_text": "X occurred", "category": "event", "similarity": 0.95}]
         monkeypatch.setattr(cf, "find_similar_facts", AsyncMock(return_value=similar))
-        seen: dict[str, int] = {}
-        monkeypatch.setattr(cf, "_reinforce_fact", lambda fid, **_k: seen.update(id=fid))
+        reinforce = MagicMock(return_value=True)
+        monkeypatch.setattr(cf, "_reinforce_fact", reinforce)
         store = AsyncMock()
         monkeypatch.setattr(cf, "store_fact", store)
         monkeypatch.setattr(cf, "classify_relationship", AsyncMock())
         out = await cf.resolve_and_store(fact, "src", "conversation")
         assert out["action"] == "reinforced"
-        assert seen["id"] == 42
+        reinforce.assert_called_once()
+        assert reinforce.call_args.args == (42,)
         store.assert_not_awaited()
 
 

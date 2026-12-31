@@ -561,7 +561,7 @@ def _load_conversation(
         query = """
             SELECT id, message, created_at, embedding::text AS embedding
             FROM chat_messages
-            WHERE session_id = %s AND id >= %s AND id <= %s
+            WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id >= %s AND id <= %s
               AND created_at >= NOW() - make_interval(days => %s)
             ORDER BY id
             """
@@ -573,7 +573,7 @@ def _load_conversation(
             """
             SELECT id, message, created_at, embedding::text AS embedding
             FROM chat_messages
-            WHERE session_id = %s AND id > %s
+            WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id > %s
               AND created_at >= NOW() - make_interval(days => %s)
             ORDER BY id
             LIMIT %s
@@ -626,7 +626,7 @@ def _window_context(
     cur.execute(
         """
         SELECT MAX(id) AS start FROM chat_messages
-        WHERE session_id = %s AND id <= %s AND message->>'role' = 'user'
+        WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id <= %s AND message->>'role' = 'user'
           AND created_at >= NOW() - make_interval(days => %s)
         """,
         (session_id, resume_from, retention_days),
@@ -639,7 +639,7 @@ def _window_context(
             """
             SELECT id, message, created_at, embedding::text AS embedding
             FROM chat_messages
-            WHERE session_id = %s AND id >= %s AND id < %s
+            WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id >= %s AND id < %s
               AND created_at >= NOW() - make_interval(days => %s)
             ORDER BY id
             """,
@@ -712,6 +712,12 @@ def _write_segments(
             (tenant_id, session_key),
         )
         current = cur.fetchone()[0]
+        from robothor.memory.source_withdrawal import source_turns_available
+
+        source_refs = [turn.ref for turn in (*conversation.lead, *conversation.turns)]
+        if not source_turns_available(cur, conversation.session_id, source_refs):
+            conn.rollback()
+            return 0
         if current is not None and current > segs[-1].end_ref:
             conn.rollback()
             return 0

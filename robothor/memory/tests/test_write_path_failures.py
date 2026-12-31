@@ -270,6 +270,7 @@ async def test_update_fact_keeps_a_private_facts_scope_in_its_hash(monkeypatch: 
     cur = MagicMock()
     cur.fetchone.side_effect = [
         ("old text", "t", "preference", ALICE, stored, "user", sid),
+        ("manual", "", {}),  # no original chat turns
         ("user", sid),  # source of the linked recall lookup
         (None,),  # no successor
         None,  # no shared evidence to refresh

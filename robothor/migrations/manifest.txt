@@ -223,3 +223,4 @@ crm/208_workflow_resume_claim.sql
 crm/209_review_lists.sql
 crm/210_saved_views.sql
 crm/211_decision_owners.sql
+crm/212_chat_memory_withdrawal.sql

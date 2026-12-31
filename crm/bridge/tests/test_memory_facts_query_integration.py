@@ -1292,3 +1292,169 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
     assert reviewed.status_code == 200
     assert not still_current()
     assert [event["event_type"] for event in audit_rows] == ["memory.edit", "memory.edit"]
+
+
+@pytest.mark.parametrize("operation", ["forget", "edit"])
+@pytest.mark.parametrize(
+    "original,copy_text,other_text,words",
+    [
+        (
+            "The user helps Morgan.",
+            "The assistant confirmed that the user helps Morgan.",
+            "Morgan helps the user.",
+            "I help Morgan and Morgan helps me. Keep the paper dry.",
+        ),
+        (
+            "The user is Morgan's backup.",
+            "The assistant confirmed that the user is Morgan's backup.",
+            "Morgan is the user's backup.",
+            "I am Morgan's backup and Morgan is mine. Keep the paper dry.",
+        ),
+        (
+            "The user is Morgan's backup.",
+            "Morgan's backup is you.",
+            "Morgan is your backup.",
+            "I am Morgan's backup and Morgan is mine. Keep the paper dry.",
+        ),
+        (
+            "Use the left shelf.",
+            "The left shelf is recommended.",
+            "The user works in Boston.",
+            "Use the left shelf. Keep the paper dry. I work in Boston.",
+        ),
+        (
+            "The user stored the stamp roll in the west drawer on March 2, 2026.",
+            "The assistant recommended the user to store the stamp roll in the west drawer.",
+            "The assistant recommended Morgan to store the stamp roll in the west drawer.",
+            "I stored the stamp roll in the west drawer on March 2, 2026. Keep the paper dry.",
+        ),
+        (
+            "The user said the return flight is on Friday at noon.",
+            "The assistant said the return flight is on Friday.",
+            "The user's daughter has a return flight on Friday.",
+            "We both travel back on Friday. My flight is at noon. Keep the paper dry.",
+        ),
+        (
+            "The user has a dog.",
+            "The assistant confirmed the user has a dog.",
+            "The user's daughter has a dog.",
+            "My daughter and I each have a dog. Keep the paper dry.",
+        ),
+        (
+            "The user's daughter has a dog.",
+            "The assistant confirmed the user's daughter has a dog.",
+            "The user has a dog.",
+            "My daughter and I each have a dog. Keep the paper dry.",
+        ),
+        (
+            "The user has a ticket from Denver to Boston.",
+            "The assistant confirmed the user has a ticket from Denver to Boston.",
+            "The user has a ticket to Denver from Boston.",
+            "I have my Denver to Boston ticket and my return ticket. Keep the paper dry.",
+        ),
+        (
+            "The assistant recommended the user to keep the red box on the top shelf.",
+            "The assistant recommended the user to keep the red box on the top shelf!",
+            "The user put the red box on the top shelf of the west cabinet.",
+            "The top shelf was suggested. I put it in the west cabinet. Keep the paper dry.",
+        ),
+    ],
+)
+def test_preview_includes_same_turn_copies_and_their_dependents(
+    controls_client_as_operator,
+    live_db,
+    make_fact,
+    tenants,
+    db_conn,
+    operation,
+    original,
+    copy_text,
+    other_text,
+    words,
+):
+    from psycopg2.extras import Json
+
+    platform, _ = tenants
+    key = "chat:" + uuid.uuid4().hex
+    separate = "Keep the paper dry."
+    target = make_fact(original, tenant=platform)
+    copied = make_fact(copy_text, tenant=platform)
+    independent = make_fact(separate, tenant=platform)
+    second_copy = make_fact("The user said keep the paper dry.", tenant=platform)
+    other = make_fact(other_text, tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO chat_sessions (tenant_id, session_key, channel) "
+            "VALUES (%s, %s, 'webchat') RETURNING id",
+            (platform, key),
+        )
+        session_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO chat_messages (session_id, message) VALUES (%s, %s) RETURNING id",
+            (
+                session_id,
+                Json({"role": "user", "content": words}),
+            ),
+        )
+        turn = cur.fetchone()[0]
+        source = {
+            "kind": "conversation",
+            "ref": key,
+            "turn_refs": [turn],
+            "start_ref": turn,
+            "end_ref": turn,
+        }
+        cur.execute(
+            "UPDATE memory_facts SET source_type='conversation', source_content=%s, metadata=%s "
+            "WHERE id=ANY(%s)",
+            (
+                f"conversation:{key}#{turn}-{turn}",
+                Json({"extraction": "conversation", "source": source}),
+                [target, copied, independent, second_copy, other],
+            ),
+        )
+        cur.execute(
+            "INSERT INTO memory_episodes "
+            "(tenant_id, start_time, end_time, title, summary, fact_ids) "
+            "VALUES (%s, now(), now(), 'ep', 'ep', %s) RETURNING id",
+            (platform, [copied]),
+        )
+        episode = cur.fetchone()[0]
+    try:
+        url = f"{FACTS}/{target}/forget"
+        body = controls_client_as_operator.post(url + "/preview").json()
+        assert _row(db_conn, copied)["is_active"] is True
+        assert body["would_deactivate"] == [target, copied]
+        assert body["references"]["episodes"] == 1
+        if operation == "forget":
+            result = controls_client_as_operator.post(url, json={"reason": "outdated"})
+        else:
+            result = controls_client_as_operator.patch(
+                f"{FACTS}/{target}",
+                json={"fact_text": "Use the right shelf.", "reason": "outdated"},
+            )
+        assert result.status_code == 200, result.text
+        assert result.json()["withdrawn_copy_ids"] == [copied]
+        assert result.json()["withdrawn_summary_ids"] == []
+        assert _row(db_conn, other)["is_active"] is True
+        assert _row(db_conn, copied)["is_active"] is False
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT is_active FROM memory_episodes WHERE id=%s", (episode,))
+            assert not cur.fetchone()[0]
+
+        # Removing one statement already withheld the whole chat turn.
+        # A second withdrawal must still find copies of the other claim.
+        assert _row(db_conn, second_copy)["is_active"] is True
+        second = f"{FACTS}/{independent}/forget"
+        preview = controls_client_as_operator.post(second + "/preview").json()
+        assert preview["would_deactivate"] == [independent, second_copy]
+        removed = controls_client_as_operator.post(second, json={"reason": "outdated"})
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["withdrawn_copy_ids"] == [second_copy]
+        assert _row(db_conn, second_copy)["is_active"] is False
+        assert _row(db_conn, other)["is_active"] is True
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM chat_messages WHERE session_id=%s", (session_id,))
+            cur.execute("DELETE FROM chat_sessions WHERE id=%s", (session_id,))
