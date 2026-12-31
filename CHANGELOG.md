@@ -1,3 +1,9 @@
+## [1.163.8](https://github.com/Ironsail-llc/genus-os/compare/v1.163.7...v1.163.8) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** match skill instructions to available tools (GEN-1499) ([ae2f711](https://github.com/Ironsail-llc/genus-os/commit/ae2f711b0e5595b2a07ae257439f5c64ce2ba764))
+
 ## [1.163.7](https://github.com/Ironsail-llc/genus-os/compare/v1.163.6...v1.163.7) (2026-12-31)
 
 ### Bug Fixes
