@@ -536,10 +536,9 @@ async def chat_history(request: Request, limit: int = 50) -> JSONResponse:
     auth = _auth_context(request)
     if isinstance(target := await _target(auth, request.query_params), JSONResponse):
         return target
-    session_key = target.key
-    session = _get_session(session_key)
+    session = _get_session(target.key)
 
-    body = await history_response(session.history, session_key, limit, request.query_params, auth)
+    body = await history_response(session.history, target.key, limit, request.query_params, auth)
     return JSONResponse(
         chat_rooms.history_body(target, body), headers={"Cache-Control": "no-store"}
     )
