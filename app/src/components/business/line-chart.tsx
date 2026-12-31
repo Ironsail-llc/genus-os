@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { AXIS, CHART_COLORS, GRID, TOOLTIP } from "./chart-theme";
 
 interface LineChartProps {
   title: string;
@@ -24,7 +25,7 @@ export function LineChart({
   data,
   dataKey,
   nameKey = "name",
-  color = "oklch(0.65 0.2 265)",
+  color = CHART_COLORS[0],
 }: LineChartProps) {
   return (
     <Card className="glass-panel" data-testid="line-chart">
@@ -34,17 +35,10 @@ export function LineChart({
       <CardContent>
         <ResponsiveContainer width="100%" height={300}>
           <RechartsLineChart data={data}>
-            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
-            <XAxis dataKey={nameKey} stroke="rgba(255,255,255,0.5)" fontSize={12} />
-            <YAxis stroke="rgba(255,255,255,0.5)" fontSize={12} />
-            <Tooltip
-              contentStyle={{
-                backgroundColor: "oklch(0.18 0.006 285.885)",
-                border: "1px solid rgba(255,255,255,0.1)",
-                borderRadius: "8px",
-                color: "white",
-              }}
-            />
+            <CartesianGrid {...GRID} />
+            <XAxis dataKey={nameKey} {...AXIS} />
+            <YAxis {...AXIS} />
+            <Tooltip {...TOOLTIP} />
             <Line
               type="monotone"
               dataKey={dataKey}

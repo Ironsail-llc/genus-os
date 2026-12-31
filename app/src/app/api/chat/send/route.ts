@@ -27,6 +27,8 @@ interface SendBody {
   /** A room message's outbox entry (a UUID), for the stored row to name. */
   client_id?: string;
   join_running?: boolean;
+  /** What the sender has on screen, as ids. The engine checks each one. */
+  ui_context?: unknown;
   attachments?: AttachmentPayload[];
 }
 
@@ -80,6 +82,14 @@ async function readBody(req: Request): Promise<SendBody | Response> {
   return json(400, { error: "the request body is not valid JSON", request_admitted: false });
 }
 
+/** A small object, or nothing: a message is never refused for its context. */
+const MAX_SCREEN_CHARS = 16_000;
+
+function screenOf(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return JSON.stringify(raw).length <= MAX_SCREEN_CHARS ? (raw as Record<string, unknown>) : undefined;
+}
+
 export async function POST(req: Request) {
   // Refused before it is read: three files at the limit, base64'd, fit well
   // inside this, so a larger body can only be one the checks below would refuse.
@@ -126,6 +136,8 @@ export async function POST(req: Request) {
     return json(400, { error: "client_id must be a UUID, and only with a room", request_admitted: false });
   }
 
+  const uiContext = screenOf(body.ui_context);
+
   const client = getEngineClient();
 
   try {
@@ -151,10 +163,14 @@ export async function POST(req: Request) {
     const engineRes = await (roomId
       ? client.chatSend(
           message, "", body.request_id, body.join_running === true, hasFiles ? attachments : undefined, roomId,
-          ...(clientId ? [clientId] : []),
+          ...(clientId || uiContext ? [clientId] : []), ...(uiContext ? [uiContext] : []),
         )
       : body.join_running === true
       ? client.chatSend(message, sessionKey, body.request_id, true)
+      : uiContext
+      ? client.chatSend(
+          message, sessionKey, body.request_id, false, hasFiles ? attachments : undefined, undefined, undefined, uiContext,
+        )
       : hasFiles
         ? client.chatSend(message, sessionKey, body.request_id, false, attachments)
         : body.request_id === undefined

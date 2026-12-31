@@ -161,6 +161,8 @@ def test_actions_are_exactly_the_contracts() -> None:
         "run",
         "request_period",
         "accept_task",
+        "decide_review",
+        "manage_views",
         "edit_definition",
         "share",
         "archive",
@@ -172,7 +174,15 @@ def test_actions_are_exactly_the_contracts() -> None:
 
 
 _VIEWER = {"read"}
-_SHARED = _VIEWER | {"post", "run", "request_period", "accept_task", "duplicate"}
+_SHARED = _VIEWER | {
+    "post",
+    "run",
+    "request_period",
+    "accept_task",
+    "decide_review",
+    "manage_views",
+    "duplicate",
+}
 _ASSIGNED = _SHARED | {"edit_definition", "share", "archive", "restore_revision"}
 _ADMIN = _ASSIGNED | {"reassign", "list_all"}
 GRANTS: dict[str, set[str]] = {
@@ -345,4 +355,4 @@ def test_room_busy_names_who_is_answering() -> None:
 
 
 def test_a_room_carries_its_link() -> None:
-    assert _room().link == f"/?v=chat&room={ROOM_ID}"
+    assert _room().link == f"/?v=work&room={ROOM_ID}"

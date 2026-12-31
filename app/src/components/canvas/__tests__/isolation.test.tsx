@@ -1,27 +1,25 @@
 import { render, screen } from "@testing-library/react";
 import { describe, it, expect } from "vitest";
 import { SrcdocRenderer } from "../srcdoc-renderer";
-import { CANVAS_SHIM_SOURCE } from "@/lib/canvas-shim";
+
+const srcdocOf = (html: string): string => {
+  render(<SrcdocRenderer html={html} />);
+  return screen.getByTestId("srcdoc-renderer").getAttribute("srcdoc") ?? "";
+};
 
 describe("canvas isolation invariants", () => {
-  it("the iframe is allow-scripts only — never allow-same-origin", () => {
-    render(<SrcdocRenderer html="<div>x</div>" bootstrap={CANVAS_SHIM_SOURCE} />);
-    const iframe = screen.getByTestId("srcdoc-renderer");
-    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
-    expect(iframe.getAttribute("sandbox") ?? "").not.toContain("allow-same-origin");
-  });
-
-  it("the trusted shim carries no credential and does no direct network I/O", () => {
-    expect(CANVAS_SHIM_SOURCE).not.toMatch(/bearer|authorization|token|cookie/i);
-    expect(CANVAS_SHIM_SOURCE).not.toMatch(/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource/);
-    // the shim talks ONLY to parent via postMessage
-    expect(CANVAS_SHIM_SOURCE).toMatch(/parent\.postMessage/);
+  it("the iframe is allow-scripts only, never allow-same-origin", () => {
+    render(<SrcdocRenderer html="<div>x</div>" />);
+    expect(screen.getByTestId("srcdoc-renderer").getAttribute("sandbox")).toBe("allow-scripts");
   });
 
   it("the srcdoc keeps connect-src 'none' (no network from inside the frame)", () => {
-    const { container } = render(<SrcdocRenderer html="<div>x</div>" bootstrap={CANVAS_SHIM_SOURCE} />);
-    const iframe = container.querySelector("iframe") as HTMLIFrameElement;
-    const srcdoc = iframe.getAttribute("srcdoc") ?? "";
-    expect(srcdoc).toMatch(/connect-src 'none'/);
+    expect(srcdocOf("<div>x</div>")).toMatch(/connect-src 'none'/);
+  });
+
+  it("the only script in it is our own: no page can read or propose anything", () => {
+    const srcdoc = srcdocOf(`<div data-read="get_fleet" data-propose="set_flag" onclick="x()">x</div><script>alert(2)</script>`);
+    expect(srcdoc.match(/<script/g)).toHaveLength(1);
+    expect(srcdoc).not.toMatch(/window\.robothor|data-read|data-propose|onclick|alert\(2\)/);
   });
 });

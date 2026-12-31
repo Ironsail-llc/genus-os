@@ -111,6 +111,17 @@ person who sends no key is unchanged: the owner gets the main session, and a
 member gets the session the rules above give them. A service that must write into the main session on purpose names
 `agent:main:primary` explicitly.
 
+## What the person has on screen
+
+`/chat/send` takes an optional `ui_context`:
+`{place, roomId?, viewId?, selection: [{type, id}]}`. It carries ids only. The
+engine reads each record again as the sender (`robothor/engine/chat_screen.py`),
+drops what they may not see, and adds the names to the model's copy of that one
+message; history keeps the message as it was typed. When the agent draws or
+changes a [view](../VIEWS.md), the stream carries
+`event: view` with `{view_id, rev, title}`, and the browser reads the view
+itself.
+
 ## Chat in a workspace (a room)
 
 What a workspace is and who may do what in one: [Workspaces](../WORKSPACES.md).
@@ -192,7 +203,7 @@ run's tenant is `failed:room_unknown_target`, an archived one
 When a workspace's run publishes an edition, each member with an active account
 who has not muted the workspace gets a note (`robothor.rooms.fanout`): the
 edition's title, its summary cut to 280 characters, and
-`[<workspace title>](/?v=chat&room=<id>)`, written into their main conversation
+`[<workspace title>](/?v=work&room=<id>)`, written into their main conversation
 and inbox through this channel. The inbox row is type `info`, addressed to the
 user id, with `room_id` and `edition_id` in its `metadata` and never the session
 key. Each member's notification settings for the workspace decide where it
@@ -407,10 +418,43 @@ deliverable contract in `enforce` mode turns the reply into the failure notice
 before `done` goes out. A failure in the background finalization is logged and
 noted on the run's `error_message`; the reply you already have stands.
 
+## Chat and its canvas
+
+Chat is what the Helm opens on, with the **canvas** beside it. Until something
+is drawn there it shows **Today**: what needs you, the workspaces that moved
+last, and any agent in trouble. Today is built from listings the Helm already
+reads, so it asks no model for anything. What the agent draws takes its place,
+and **Today** at the top brings it back; **Draw a view with AI** asks for a
+generated page.
+
+The **Canvas** button in the header collapses it, and each person's choice is
+remembered in that browser. On a phone, **Chat** and **Canvas** at the top take
+turns at full width; a dot on **Canvas** says the agent drew something.
+
+A workspace opens under **Work** (`?v=work&room=<id>`). Links written earlier as
+`?v=chat&room=<id>` open the same page. A view the agent draws in a workspace
+opens beside that conversation; see [Views](../VIEWS.md#where-a-view-opens).
+
+## The places
+
+| Place | What is in it |
+|---|---|
+| **Chat** | The main conversation and its canvas |
+| **Inbox** | Everything that waits on a person ([Decisions](../DECISIONS.md)) |
+| **Work** | Workspaces, tasks, goals, sales and saved views |
+| **Records** | People and companies, and for owners and admins what the company knows |
+| **Agents** | The team, automations and the marketplace |
+| **Admin** | Runs, fleet, memory, audit, logs, health and settings. Without an admin role it is called **Status** and holds what you may see |
+
+Goals, sales and knowledge are for owners and admins; an auditor has no saved
+views. The number on **Inbox** is the total its list shows, and the one Today
+gives. Links and bookmarks from before the places open the right screen.
+
 ## The docked chat panel
 
-Chat is the Helm's home view. On any other view the chat stays docked as a
-panel on the right, so the conversation is one glance away. To give that view
+On any place other than Chat, the chat stays docked as a
+panel on the right, so the conversation is one glance away. (Not while a
+workspace is open: it has a conversation of its own.) To give the page
 the whole width, collapse the panel with the button at the right of its header
 or with **Chat panel** at the foot of the sidebar. A collapsed panel leaves a
 slim tab at the right edge; click it to bring the chat back.

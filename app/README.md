@@ -23,6 +23,19 @@ chat reply no longer regenerates a canvas unless that view is open. The
 "updating" flag is raised only while a mounted agent has a regeneration in
 flight, so the canvas never opens onto a spinner for work nobody is doing.
 
+### Views: live screens beside the chat
+
+A view ([docs/VIEWS.md](../docs/VIEWS.md)) is drawn by
+`components/canvas/view-renderer.tsx`: tables, boards, records, numbers, charts,
+timelines and forms over live rows, read through `/api/bridge/api/views` as the
+signed-in person. The chat stream's `event: view` names the one to show, and a
+second event for the same id changes it in place. `ViewRenderer` goes by its own
+width, not the window's: details stand beside a list only while the list keeps
+560px, and otherwise cover it with a Back button. What is open and selected goes
+with the next message as ids (`lib/views/screen.ts`). The generated HTML canvas
+stays for one-off drawings and is read-only: nothing in it can load or change
+anything.
+
 Every section degrades honestly: a data call that fails names the endpoint and
 the status ("Conversations unavailable (401)") instead of rendering an empty
 card. Server-side data fetches for the generation prompt
@@ -83,30 +96,41 @@ downloaded and mounted the first time it is shown, then kept mounted and shown
 or hidden by a `visible` prop, so its state survives switching away. A view
 never opened costs nothing. Settings loads only the active sub-page's chunk.
 
-- **The URL is the state.** `hooks/use-view-route.ts` keeps the active view in
-  the query string (`?v=<view>`, plus `&s=<page>` inside Settings), so a reload
-  or a pasted link lands on the same screen and back/forward move between
-  views. An unknown value falls back to the chat view rather than a blank shell.
-- **Chat is home.** Desktop and mobile both open on chat. Beside other views the
-  chat panel stays docked on the right. It collapses from the button in its own
+- **Five places and Admin.** Chat, Inbox, Work, Records and Agents, plus Admin
+  for system screens and settings (**Status**, with Runs, Fleet and Health, for
+  people without an admin role). `components/layout/nav-config.ts` is the only
+  description of them and of their tabs: the sidebar, the phone bar and the ⌘K
+  palette all read it, so they cannot drift.
+- **One frame.** `components/layout/places/place-frame.tsx` draws a place's tabs
+  and mounts a tab the first time it is opened. The shell's header names the
+  place; a `PageHeader` inside a tab keeps its description and actions and reads
+  its title out without drawing it twice.
+- **One contract.** `components/layout/places/mounts.tsx` says which component
+  draws each place. Each takes `{ visible: boolean }` and nothing else, is its
+  own chunk, and stays mounted once opened, so it must stop polling while
+  `visible` is false.
+- **Beside or over.** `places/detail-split.tsx` puts a detail beside its list only
+  when the list keeps 560px, measured on its own container; otherwise the detail
+  covers the list, with Back.
+- **The URL is the state.** `hooks/use-view-route.ts` keeps the place, tab and open
+  record in the query string (`?v=work&tab=tasks`, plus `&s=<page>` inside
+  Settings), so a reload or a pasted link lands on the same screen and
+  back/forward work. Addresses from before the places are rewritten to the
+  place and tab that hold the screen now (`LEGACY_VIEWS`); an unknown value
+  falls back to Chat.
+- **Chat is home, with the canvas beside it.** `layout/canvas-panel.tsx` shows
+  Today (`layout/today-panel.tsx`), built from listings the shell already reads,
+  until the conversation draws something. The generated canvas calls a model when
+  it mounts empty, so it mounts only when there is something to show or somebody
+  asks. The canvas is a size container (`@container/canvas`): what is drawn in it
+  measures the canvas, never the window. Collapsing it is remembered per signed-in
+  person in the browser (`lib/chat/canvas-state.ts`), and the chat then has the
+  page and its landing (`components/chat/chat-landing.tsx`). Below desktop width
+  the chat and the canvas take turns at full width.
+- **The chat docks beside other places.** It collapses from the button in its own
   header or the toggle at the foot of the sidebar, and a collapsed dock leaves a
-  slim tab at the right edge to reopen it; the browser remembers the choice
-  (`lib/chat/dock-state.ts`, `localStorage` key `genus.chatDockOpen`). On the
-  chat view it takes the column and the AI canvas becomes an optional right
-  rail (the "Canvas" button in the header).
-- **The chat home opens on a landing.** Before the first message the chat view
-  (not the docked panel) shows `components/chat/chat-landing.tsx`: a greeting
-  with the owner's first name from the session, the Dashboard view's three
-  figures (services healthy of total, active tasks, agents online), its quick
-  actions and the suggested prompts, above the composer. The figures and quick
-  actions come from `business/use-home-metrics.ts` and
-  `business/quick-actions.ts`, shared with the Dashboard view; no model call.
-  The chat stage is centred at `max-w-5xl` on wide screens.
-- **One nav config.** `components/layout/nav-config.ts` is the only description
-  of the navigation — Chat, Workspace, Observe, Settings. The sidebar, the
-  mobile "More" sheet and the ⌘K palette all read it, so they cannot drift.
-  Entries whose screen is not built yet (Inbox, Memory, Audit, Logs) render as
-  disabled buttons with a "soon" pill instead of a dead link.
+  slim tab at the right edge to reopen it (`lib/chat/dock-state.ts`,
+  `localStorage` key `genus.chatDockOpen`).
 - **Settings is a container view** with its own grouped sub-navigation. Its
   pages are placeholders that say what will live there; Flags is the existing
   controls screen and Appearance carries the theme toggle.
@@ -119,9 +143,8 @@ never opened costs nothing. Settings loads only the active sub-page's chunk.
   while their first read is in flight.
 - **Theme** follows the OS light/dark setting until the operator picks one
   with the toggle; the pick is stored per browser and wins from then on.
-- **Mobile** gets Chat · Inbox · Agents · More; More opens a sheet with
-  everything else, built from the same config.
-- **Role gating is UX only.** The sidebar, the sheet and the palette hide
+- **Mobile** gets the same places in the bottom bar, each one tap away.
+- **Role gating is UX only.** The sidebar, the phone bar and the palette hide
   Settings from anyone who is not `owner`/`admin`, read from the session the
   auth layer already exposes. Authorization itself stays server-side: the
   bridge checks the caller's role on every request regardless of what the nav
@@ -226,12 +249,13 @@ src/
 │   ├── dashboard/generate/ # Triage → fetch → generate HTML
 │   └── dashboard/welcome/ # Welcome dashboard on page load
 ├── components/
-│   ├── canvas/            # LiveCanvas, SrcdocRenderer
+│   ├── canvas/            # LiveCanvas, ViewRenderer and its parts, SrcdocRenderer
 │   └── chat-panel.tsx     # Chat UI with SSE streaming
 ├── hooks/
 │   ├── use-visual-state.ts  # Canvas state management
 │   └── use-dashboard-agent.ts # Background dashboard update agent
 └── lib/
+    ├── views/             # View types, API client, what is on screen
     ├── engine/            # Engine client, types, marker interceptor
     └── dashboard/         # System prompt, triage, code validator, data fetching
 ```

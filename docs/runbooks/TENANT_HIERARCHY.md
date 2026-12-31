@@ -708,7 +708,7 @@ the next watch a first watch again.
 
 ## The command centre
 
-The Helm's **Command centre** (`?v=org`, first in the Workspace group) shows one
+The Helm's **Command centre** (`?v=admin&tab=org`, the first tab of Admin) shows one
 card per company: the parent and each of its descendants, with the same
 figures `org_overview` gives the agent, from the same rollup. Companies that
 need attention come first. A card for a company that could not be read says so

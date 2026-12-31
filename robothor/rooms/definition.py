@@ -61,7 +61,7 @@ __all__ = [
 ]
 
 #: Task rooms come from a CRM task (``dal.get_or_create_task_room``), never here.
-CREATABLE_KINDS = frozenset({"report", "agent"})
+CREATABLE_KINDS = frozenset({"report", "agent", "review"})
 
 
 #: What ``apply_definition_change`` accepts. ``agent_id`` is not one: it is
@@ -75,9 +75,19 @@ CHANGE_KEYS = frozenset(
         "default_grain",
         "paused",
         "notify_default",
+        "review_schema",
+        "default_action_expiry_seconds",
+        "member_decidable_action_kinds",
     }
 )
-_SETTING_CHANGES = ("tz", "default_grain", "notify_default")
+_SETTING_CHANGES = (
+    "tz",
+    "default_grain",
+    "notify_default",
+    "review_schema",
+    "default_action_expiry_seconds",
+    "member_decidable_action_kinds",
+)
 _SCHEDULE_CHANGES = frozenset({"schedule_text", "tz", "paused"})
 #: What the schedule row copies from the room: the schedule, and the
 #: instructions it stores as its prompt.
@@ -202,6 +212,24 @@ def _check_setting_values(changes: Mapping[str, Any]) -> None:
     if "paused" in changes and not isinstance(changes["paused"], bool):
         raise ValueError("paused must be true or false")
     _check_tz(changes.get("tz"))
+    if "review_schema" in changes and changes["review_schema"] is not None:
+        from robothor.rooms import review
+
+        review.validate_review_schema(changes["review_schema"])
+    if (
+        "default_action_expiry_seconds" in changes
+        and changes["default_action_expiry_seconds"] is not None
+    ):
+        from robothor.rooms import review
+
+        review.validate_action_expiry(changes["default_action_expiry_seconds"])
+    if (
+        "member_decidable_action_kinds" in changes
+        and changes["member_decidable_action_kinds"] is not None
+    ):
+        from robothor.rooms import review
+
+        review.validate_member_decidable_action_kinds(changes["member_decidable_action_kinds"])
 
 
 # ─── people ──────────────────────────────────────────────────────────────
@@ -318,6 +346,9 @@ def create_room_with_schedule(
     schedule_text: str | None = None,
     tz: str | None = None,
     default_grain: str | None = None,
+    review_schema: Mapping[str, Any] | None = None,
+    default_action_expiry_seconds: int | None = None,
+    member_decidable_action_kinds: list[str] | None = None,
     share_with: Iterable[str] = (),
     agent_known: Callable[[str], bool] | None = None,
 ) -> Room:
@@ -346,9 +377,41 @@ def create_room_with_schedule(
     if text:
         _parse_schedule(text, tz)
     members = [_require_user(actor.tenant_id, u) for u in share_with or ()]
+    clean_schema = None
+    if review_schema is not None:
+        from robothor.rooms import review
+
+        clean_schema = review.validate_review_schema(review_schema)
+    clean_expiry = None
+    if default_action_expiry_seconds is not None:
+        from robothor.rooms import review
+
+        clean_expiry = review.validate_action_expiry(default_action_expiry_seconds)
+    elif kind == "review":
+        from robothor.rooms import review
+
+        clean_expiry = review.DEFAULT_ACTION_EXPIRY_SECONDS
+    clean_member_kinds = None
+    if member_decidable_action_kinds is not None:
+        if actor.role not in {"owner", "admin"}:
+            raise RoomForbidden(
+                "only a tenant admin or owner may configure member_decidable_action_kinds"
+            )
+        from robothor.rooms import review
+
+        clean_member_kinds = review.validate_member_decidable_action_kinds(
+            member_decidable_action_kinds
+        )
     settings = {
         key: value
-        for key, value in (("tz", tz), ("default_grain", default_grain), ("schedule_text", text))
+        for key, value in (
+            ("tz", tz),
+            ("default_grain", default_grain),
+            ("schedule_text", text),
+            ("review_schema", clean_schema),
+            ("default_action_expiry_seconds", clean_expiry),
+            ("member_decidable_action_kinds", clean_member_kinds),
+        )
         if value is not None
     }
     room = dal.create_room(
@@ -400,6 +463,10 @@ def apply_definition_change(
     if isinstance(expected_rev, bool) or not isinstance(expected_rev, int):
         raise ValueError("expected_rev must be the revision number you read")
     room = access.require(actor, room_id, "edit_definition")
+    if "member_decidable_action_kinds" in changes and actor.role not in {"owner", "admin"}:
+        raise RoomForbidden(
+            "only a tenant admin or owner may configure member_decidable_action_kinds"
+        )
     _check_setting_values(changes)
     if "title" in changes:
         title = changes["title"]
@@ -441,6 +508,10 @@ def restore_room_revision(
         raise RevisionNotFound(f"the workspace has no revision {rev}")
     settings = dict(old.definition.get("settings") or {})
     _scan(old.definition.get("title"), old.definition.get("instructions"))
+    if actor.role not in _ADMIN_ROLES and settings.get(
+        "member_decidable_action_kinds"
+    ) != room.settings.get("member_decidable_action_kinds"):
+        raise RoomForbidden("only a tenant admin or owner may change member_decidable_action_kinds")
     if settings.get("schedule_text"):
         _parse_schedule(str(settings["schedule_text"]), settings.get("tz"))
     saved = dal.restore_revision(
@@ -456,7 +527,10 @@ def duplicate_room(actor: Actor, room_id: str) -> Room:
     runs only once its new owner resumes it."""
     room = access.require(actor, room_id, "duplicate")
     _check_creator(actor)
-    copy = dal.duplicate_room(actor.tenant_id, room.id, actor.user_id)
+    strip_keys = () if actor.role in _ADMIN_ROLES else ("member_decidable_action_kinds",)
+    copy = dal.duplicate_room(
+        actor.tenant_id, room.id, actor.user_id, strip_setting_keys=strip_keys
+    )
     if copy.settings.get("schedule_text"):
         copy = dal.set_paused(actor.tenant_id, copy.id, True)
     return copy

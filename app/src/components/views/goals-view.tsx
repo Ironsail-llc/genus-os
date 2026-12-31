@@ -4,6 +4,9 @@ import { useCallback, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ListSkeleton } from "@/components/business/list-skeleton";
+import { Button } from "@/components/ui/button";
+import { WorkSplit } from "@/components/work/work-split";
+import { FilterSelect, WorkToolbar } from "@/components/work/work-toolbar";
 
 type GoalStatus = "queued" | "running" | "waiting" | "blocked" | "paused" | "review" | "complete" | "canceled";
 interface Evidence { criterion: number; summary: string; reference: string; satisfied: boolean }
@@ -42,6 +45,11 @@ async function api(path = "", init?: RequestInit) {
  */
 const POLL_MS = 30_000;
 const GOALS_KEY = ["bridge", "goals"] as const;
+const STATUSES: GoalStatus[] = ["queued", "running", "waiting", "blocked", "paused", "review", "complete", "canceled"];
+const STATUS_OPTIONS = [
+  { value: "", label: "Any status" },
+  ...STATUSES.map((value) => ({ value, label: value[0].toUpperCase() + value.slice(1) })),
+];
 type GoalList = { goals: Goal[]; enabled: boolean };
 type Snapshot = { list: GoalList; detail: Goal | null };
 async function readSnapshot(goalId: string | null, signal?: AbortSignal): Promise<Snapshot> {
@@ -50,7 +58,14 @@ async function readSnapshot(goalId: string | null, signal?: AbortSignal): Promis
   return { list, detail };
 }
 
-export function GoalsView({ visible }: { visible: boolean }) {
+export function GoalsView({
+  visible,
+  embedded = false,
+}: {
+  visible: boolean;
+  /** Inside a place with its own header: a toolbar in place of the title, and the form only when asked for. */
+  embedded?: boolean;
+}) {
   const client = useAppQueryClient();
   const [chosen, setSelected] = useState<Goal | null>(null);
   const [actionError, setError] = useState("");
@@ -69,6 +84,9 @@ export function GoalsView({ visible }: { visible: boolean }) {
   const [resumeDays, setResumeDays] = useState("");
   const [cadence, setCadence] = useState("24");
   const [steer, setSteer] = useState("");
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [showForm, setShowForm] = useState(false);
 
   // The list and the open goal are one read on one beat, as they always were:
   // list first, then the open goal's detail.
@@ -151,16 +169,18 @@ export function GoalsView({ visible }: { visible: boolean }) {
     });
   }
 
-  return (
-    <div hidden={!visible} className="h-full overflow-y-auto p-4 space-y-5" data-testid="goals-view">
-      <div className="flex items-center justify-between gap-3">
-        <div><h1 className="text-xl font-semibold">Goals</h1><p className="text-sm text-muted-foreground">Work to finish now, and objectives to pursue over time.</p></div>
-        <button disabled={busy || !loaded} className="border rounded px-3 py-2" onClick={() => void perform(async () => {
-          await api("/settings", { method: "PATCH", body: JSON.stringify({ enabled: !enabled }) });
-        })}>{enabled ? "Disable goal execution" : "Enable goal execution"}</button>
-      </div>
+  const words = search.trim().toLowerCase();
+  const shownGoals = goals.filter(
+    (goal) => (!status || goal.status === status) && (!words || goal.objective.toLowerCase().includes(words)),
+  );
+
+  const notices = (
+    <>
       {!enabled && loaded && <p role="status">Goal execution is disabled. Goals and history remain available.</p>}
       {error && <p role="alert" className="text-destructive">{error} <button className="underline" onClick={() => void perform(refresh)}>Refresh</button></p>}
+    </>
+  );
+  const form = (
       <form className="border rounded p-4 space-y-3" onSubmit={(e) => {
         e.preventDefault();
         void perform(async () => {
@@ -173,7 +193,7 @@ export function GoalsView({ visible }: { visible: boolean }) {
             max_attempts: maxAttempts ? Number(maxAttempts) : null,
             deadline_seconds: deadlineDays ? Math.round(Number(deadlineDays) * 86400) : null,
           }) });
-          open(data.goal); setObjective(""); setCriteria("");
+          open(data.goal); setObjective(""); setCriteria(""); setShowForm(false);
         });
       }}>
         <label className="block">Objective<input required value={objective} onChange={e => setObjective(e.target.value)} className="block w-full border rounded p-2 bg-background" /></label>
@@ -188,11 +208,13 @@ export function GoalsView({ visible }: { visible: boolean }) {
           <button disabled={busy} type="submit" className="border rounded px-3 py-2">Set goal</button>
         </div>
       </form>
-      <div className="grid lg:grid-cols-2 gap-4">
+  );
+  const list = (
         <div className="space-y-2">
           {!loaded && !error && <ListSkeleton testId="goals-loading" label="Loading goals" />}
-          {loaded && goals.length === 0 && <p>No goals yet.</p>}
-          {goals.map(goal => <button key={goal.id} onClick={() => void select(goal.id)} className="block w-full border rounded p-3 text-left" disabled={busy}>
+          {loaded && goals.length === 0 && <p>No goals yet.{embedded && " Set the first one with New goal."}</p>}
+          {goals.length > 0 && shownGoals.length === 0 && <p>Nothing matches these filters.</p>}
+          {shownGoals.map(goal => <button key={goal.id} onClick={() => void select(goal.id)} className="block w-full border rounded p-3 text-left" disabled={busy}>
             <span className="font-medium">{goal.objective}</span>
             {goal.recovery_required && <span className="ml-2 inline-block rounded border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed{goal.action_evidence && goal.action_evidence.pending > 0 ? ` (${goal.action_evidence.pending} pending)` : ""}</span>}
             <span className="block text-sm text-muted-foreground">{goal.kind === "short" ? "Short-term" : "Long-term"} · {goal.mode} · {goal.status}</span>
@@ -201,7 +223,9 @@ export function GoalsView({ visible }: { visible: boolean }) {
             {goal.assessment && <span className="block text-sm">Latest assessment: {goal.assessment.status}</span>}
           </button>)}
         </div>
-        {selected && <section className="border rounded p-4 space-y-3" aria-label="Goal details">
+  );
+  const details = selected && (
+        <section className="border rounded p-4 space-y-3" aria-label="Goal details">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-semibold">{selected.objective}</h2>
             {selected.recovery_required && <span className="inline-block rounded border border-amber-500/60 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">Recovery needed</span>}
@@ -244,7 +268,55 @@ export function GoalsView({ visible }: { visible: boolean }) {
           {selected.runs?.map(run => <p key={run.id} className="text-sm break-all">{run.run_id ?? run.id} · {run.status} · {run.tokens.toLocaleString()} tokens{run.cost_usd != null ? ` · $${run.cost_usd.toFixed(4)}` : ""}</p>)}
           <h3 className="font-medium">History</h3>
           {selected.history?.map((entry, i) => <details key={i}><summary>{entry.action} · {new Date(entry.created_at).toLocaleString()}</summary><pre className="whitespace-pre-wrap text-xs">{JSON.stringify(entry.detail, null, 2)}</pre></details>)}
-        </section>}
+        </section>
+  );
+  const toggleExecution = () =>
+    void perform(async () => {
+      await api("/settings", { method: "PATCH", body: JSON.stringify({ enabled: !enabled }) });
+    });
+  const executionLabel = enabled ? "Disable goal execution" : "Enable goal execution";
+
+  if (embedded) {
+    return (
+      <div hidden={!visible} className="h-full min-h-0" data-testid="goals-view">
+        <WorkSplit label="Goal" backLabel="Back to goals" onClose={() => setSelected(null)} detail={details && <div className="text-sm [&>section]:border-0">{details}</div>}>
+          <WorkToolbar
+            search={search}
+            onSearch={setSearch}
+            searchLabel="Search goals"
+            actions={
+              <>
+                <Button type="button" size="sm" variant="outline" disabled={busy || !loaded} onClick={toggleExecution}>
+                  {executionLabel}
+                </Button>
+                <Button type="button" size="sm" aria-expanded={showForm} onClick={() => setShowForm((shown) => !shown)}>
+                  New goal
+                </Button>
+              </>
+            }
+          >
+            <FilterSelect label="Status" value={status} onChange={setStatus} options={STATUS_OPTIONS} />
+          </WorkToolbar>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6">
+            {notices}
+            {showForm && form}
+            {list}
+          </div>
+        </WorkSplit>
+      </div>
+    );
+  }
+  return (
+    <div hidden={!visible} className="h-full overflow-y-auto p-4 space-y-5" data-testid="goals-view">
+      <div className="flex items-center justify-between gap-3">
+        <div><h1 className="text-xl font-semibold">Goals</h1><p className="text-sm text-muted-foreground">Work to finish now, and objectives to pursue over time.</p></div>
+        <button disabled={busy || !loaded} className="border rounded px-3 py-2" onClick={toggleExecution}>{executionLabel}</button>
+      </div>
+      {notices}
+      {form}
+      <div className="grid lg:grid-cols-2 gap-4">
+        {list}
+        {details}
       </div>
     </div>
   );

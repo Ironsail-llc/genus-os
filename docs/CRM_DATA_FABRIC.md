@@ -369,6 +369,13 @@ from robothor.crm.dal import (
 All at `http://localhost:9100`:
 
 ```
+GET /api/people/page?search=&role=&companyId=&unaffiliated=&activeWithinDays=&doNotContact=&sort=&direction=&limit=50&offset=0
+GET /api/companies/page?search=&withoutPeople=&sort=&direction=&limit=50&offset=0
+GET /api/affiliations/roles                 # the roles in use, with how many people hold each
+POST /api/companies                         {name, domainName?, address?, employees?}
+PATCH /api/people/{id}, PATCH /api/companies/{id}   {...fields, expectedUpdatedAt?}
+GET /api/people/{id}/duplicates, GET /api/companies/{id}/duplicates
+GET /api/companies/{id}/timeline, GET /api/companies/{id}/tasks
 GET /api/people/{id}
 GET /api/people/{id}/timeline?limit=&channels=email&channels=sms
 GET /api/people/{id}/summary
@@ -401,6 +408,30 @@ is pinned to the request's tenant like the rest of `/api/people` and
 `{affiliations, total, offset, limit, hasMore}` (`limit` at most 500), so a
 caller can tell a list was cut; the company view's `affiliations` stops at
 500 and carries `affiliationsTotal`.
+
+The two `/page` routes are what the Records screen reads. They search, filter
+and sort in the database and answer `{people | companies, total, offset, limit,
+hasMore}` (`limit` at most 200). People sort by `name`, `company`,
+`lastActivity`, `updated` or `created`; companies by `name`, `people`,
+`updated` or `created`. A person counts as linked to a company by an active
+affiliation or by the company on their own row; `unaffiliated=true` keeps those
+with neither. A meeting still to come does not count as recent activity. Each row says when it is a `possibleDuplicate`: the same email or
+the same full name for people, the same name for companies. The `/duplicates`
+routes name the look-alikes and why.
+
+A `PATCH` with `expectedUpdatedAt` (the `updatedAt` the edit was made on)
+saves only if the record is still that version. Otherwise it answers 409 with
+`{error, current}` and changes nothing. A field that does not pass answers 422
+with `{error, fields}`, one reason per field. `""` clears a field.
+
+**What each role reads.** Every signed-in role reads people and companies in
+its own tenant; viewers and auditors cannot change them. Agent runs, remembered
+facts and private assistant chats are operator records on their own screens, so
+a person's `/runs` and `/memory` answer 403 below admin, and the timeline,
+summary, messages and contact-360 leave those entries out. What they may show is
+named (email, text messages, calls, meetings, notes, tasks and older CRM
+conversations), so a chat on a new channel starts out hidden. A trimmed timeline
+carries `limited: true`. Service tokens read everything, as before.
 
 ## Agent tools
 

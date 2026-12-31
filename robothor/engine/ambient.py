@@ -526,6 +526,7 @@ def composing_config(agent: AgentConfig) -> AgentConfig:
         OPERATOR_ACCESS_TOOLS,
         READONLY_TOOLS,
         ROOM_TOOLS,
+        VIEW_TOOLS,
     )
     from robothor.goals.tools import TOOL_NAMES as PURSUIT_GOAL_TOOLS
 
@@ -535,7 +536,11 @@ def composing_config(agent: AgentConfig) -> AgentConfig:
     # pursuit-goal, workspace and operator-access tools for main); deny the
     # ones that write.
     appended = (
-        set(GOAL_TOOLS) | set(PURSUIT_GOAL_TOOLS) | set(ROOM_TOOLS) | set(OPERATOR_ACCESS_TOOLS)
+        set(GOAL_TOOLS)
+        | set(PURSUIT_GOAL_TOOLS)
+        | set(ROOM_TOOLS)
+        | set(VIEW_TOOLS)
+        | set(OPERATOR_ACCESS_TOOLS)
     ) - READONLY_TOOLS
     return dataclasses.replace(
         agent,

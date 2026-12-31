@@ -208,6 +208,18 @@ TOOL_HINTS: dict[str, ToolHint] = {
         keywords=("workspace", "task", "approve", "approval", "propose"),
         rank_bias=-20.0,
     ),
+    "room_review_list_items": ToolHint(
+        keywords=("workspace", "review", "list", "queue", "candidates", "filter", "sort"),
+    ),
+    "room_review_get_item": ToolHint(
+        keywords=("workspace", "review", "item", "detail", "evidence", "history"),
+    ),
+    "room_review_upsert_item": ToolHint(
+        keywords=("workspace", "review", "upsert", "add", "update", "queue"),
+    ),
+    "room_review_set_view": ToolHint(
+        keywords=("workspace", "review", "filter", "sort", "show", "view", "select"),
+    ),
     "gws_gmail_send": ToolHint(
         keywords=(
             *_MAIL,

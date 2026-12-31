@@ -48,6 +48,8 @@ Action = Literal[
     "run",
     "request_period",
     "accept_task",
+    "decide_review",
+    "manage_views",
     "edit_definition",
     "share",
     "archive",
@@ -58,7 +60,15 @@ Action = Literal[
 ]
 
 _VIEWER: frozenset[str] = frozenset({"read"})
-_SHARED = _VIEWER | {"post", "run", "request_period", "accept_task", "duplicate"}
+_SHARED = _VIEWER | {
+    "post",
+    "run",
+    "request_period",
+    "accept_task",
+    "decide_review",
+    "manage_views",
+    "duplicate",
+}
 _ASSIGNED = _SHARED | {"edit_definition", "share", "archive", "restore_revision"}
 _ADMIN = _ASSIGNED | {"reassign", "list_all"}
 

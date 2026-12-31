@@ -74,26 +74,18 @@ vi.mock("@/hooks/use-visual-state", () => ({
 // The landing has its own tests; here only where ChatPanel shows it matters.
 vi.mock("@/components/chat/chat-landing", () => ({
   ChatLanding: ({
-    ownerName,
     suggestedPrompts,
     onPrompt,
-    onViewOpened,
+    children,
   }: {
-    ownerName?: string;
     suggestedPrompts: string[];
     onPrompt: (prompt: string) => void;
-    onViewOpened?: () => void;
+    children?: React.ReactNode;
   }) => (
-    <div
-      data-testid="chat-landing"
-      data-owner={ownerName ?? ""}
-      data-prompts={JSON.stringify(suggestedPrompts)}
-    >
+    <div data-testid="chat-landing" data-prompts={JSON.stringify(suggestedPrompts)}>
+      {children}
       <button data-testid="landing-prompt" onClick={() => onPrompt(suggestedPrompts[0])}>
         {suggestedPrompts[0]}
-      </button>
-      <button data-testid="landing-view-opened" onClick={() => onViewOpened?.()}>
-        opened
       </button>
     </div>
   ),

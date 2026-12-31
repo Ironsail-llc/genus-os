@@ -66,7 +66,7 @@ def company_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "name": row.get("name") or "",
         "domainName": row.get("domain_name") or "",
         "employees": row.get("employees"),
-        "address": row.get("address") or "",
+        "address": row.get("address") or row.get("address_street1") or "",
         "linkedinUrl": row.get("linkedin_url") or "",
         "idealCustomerProfile": row.get("ideal_customer_profile", False),
         "parentCompanyId": (

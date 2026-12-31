@@ -74,26 +74,18 @@ vi.mock("@/hooks/use-visual-state", () => ({
 // The landing has its own tests; here only where ChatPanel shows it matters.
 vi.mock("@/components/chat/chat-landing", () => ({
   ChatLanding: ({
-    ownerName,
     suggestedPrompts,
     onPrompt,
-    onViewOpened,
+    children,
   }: {
-    ownerName?: string;
     suggestedPrompts: string[];
     onPrompt: (prompt: string) => void;
-    onViewOpened?: () => void;
+    children?: React.ReactNode;
   }) => (
-    <div
-      data-testid="chat-landing"
-      data-owner={ownerName ?? ""}
-      data-prompts={JSON.stringify(suggestedPrompts)}
-    >
+    <div data-testid="chat-landing" data-prompts={JSON.stringify(suggestedPrompts)}>
+      {children}
       <button data-testid="landing-prompt" onClick={() => onPrompt(suggestedPrompts[0])}>
         {suggestedPrompts[0]}
-      </button>
-      <button data-testid="landing-view-opened" onClick={() => onViewOpened?.()}>
-        opened
       </button>
     </div>
   ),
@@ -175,9 +167,9 @@ describe("ChatPanel", () => {
 
   describe("home landing", () => {
     it("shows the landing, not the compact empty state, when the panel is the page", async () => {
-      render(<ChatPanel variant="page" ownerName="Alice" />);
+      render(<ChatPanel variant="page" landing={<p>What needs you today</p>} />);
       expect(await screen.findByTestId("chat-landing")).toBeInTheDocument();
-      expect(screen.getByTestId("chat-landing")).toHaveAttribute("data-owner", "Alice");
+      expect(screen.getByTestId("chat-landing")).toHaveTextContent("What needs you today");
       expect(screen.queryByTestId("empty-state")).not.toBeInTheDocument();
     });
 
@@ -201,7 +193,7 @@ describe("ChatPanel", () => {
     });
 
     it("keeps the compact empty state in the dock", () => {
-      render(<ChatPanel variant="dock" ownerName="Alice" />);
+      render(<ChatPanel variant="dock" landing={<p>What needs you today</p>} />);
       expect(screen.getByTestId("empty-state")).toBeInTheDocument();
       expect(screen.queryByTestId("chat-landing")).not.toBeInTheDocument();
     });
@@ -239,13 +231,6 @@ describe("ChatPanel", () => {
       );
       render(<ChatPanel variant="page" />);
       expect(await screen.findByTestId("chat-landing")).toBeInTheDocument();
-    });
-
-    it("passes on that a landing quick action opened a view", async () => {
-      const onViewOpened = vi.fn();
-      render(<ChatPanel variant="page" onViewOpened={onViewOpened} />);
-      fireEvent.click(await screen.findByTestId("landing-view-opened"));
-      expect(onViewOpened).toHaveBeenCalledTimes(1);
     });
 
     it("gives way to the conversation once a message arrives", async () => {

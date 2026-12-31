@@ -8,8 +8,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const stream = vi.hoisted(() => ({ events: [] as Array<{ id: string; type: string }> }));
 vi.mock("@/lib/event-bus/use-event-stream", () => ({
-  useEventStream: () => ({ events: [], connected: false, synced: false }),
+  useEventStream: () => ({ events: stream.events, connected: false, synced: false }),
 }));
 
 import { useTasks } from "../use-tasks";
@@ -31,7 +32,9 @@ function withClient(children: ReactNode) {
 
 const signals: AbortSignal[] = [];
 
+/** A server with one task in review, which it moves to done when it is approved. */
 function mockTasks(pending = false) {
+  let status = "REVIEW";
   const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
     if (init?.signal) signals.push(init.signal);
     const body = JSON.parse(String(init?.body ?? "{}")) as { tool?: string };
@@ -40,9 +43,10 @@ function mockTasks(pending = false) {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ data: { tasks: [{ id: "1", title: "One", status: "REVIEW" }] } }),
+        json: async () => ({ data: { tasks: [{ id: "1", title: "One", status }] } }),
       } as Response;
     }
+    if (body.tool === "approve_task") status = "DONE";
     return { ok: true, status: 200, json: async () => ({}) } as Response;
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -78,6 +82,61 @@ describe("useTasks — shared data layer", () => {
     // The cache notifies its readers on the next tick, all in one batch.
     await waitFor(() => expect(screen.getByTestId("shell").textContent).toBe("1:DONE"));
     expect(screen.getByTestId("home").textContent).toBe("1:DONE");
+  });
+
+  it("asks for open tasks and a higher limit only when told to", async () => {
+    const fetchMock = mockTasks();
+    function Wide() {
+      useTasks({ openOnly: true, limit: 500 });
+      return null;
+    }
+    render(withClient(<><Reader id="plain" /><Wide /></>));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).params);
+    expect(sent).toEqual([{ limit: "100" }, { excludeResolved: "true", limit: "500" }]);
+  });
+
+  it("names the task to resolve the way the action route reads it", async () => {
+    const fetchMock = mockTasks();
+    function Resolver() {
+      const { resolveTask } = useTasks();
+      return <button onClick={() => void resolveTask("1", "Paid")}>Resolve</button>;
+    }
+    render(withClient(<Resolver />));
+    fireEvent.click(screen.getByText("Resolve"));
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(sent).toContainEqual({ tool: "resolve_task", params: { task_id: "1", resolution: "Paid" } });
+  });
+
+  it("reads every task list again after a write, whichever one made it", async () => {
+    const fetchMock = mockTasks();
+    function Wide() {
+      useTasks({ openOnly: true, limit: 500 });
+      return null;
+    }
+    render(withClient(<><Reader id="plain" /><Wide /></>));
+    const lists = () =>
+      fetchMock.mock.calls
+        .map(([, init]) => JSON.parse(String(init?.body)))
+        .filter((body) => body.tool === "list_tasks")
+        .map((body) => body.params.limit);
+    await waitFor(() => expect(lists()).toEqual(["100", "500"]));
+    await waitFor(() => expect(screen.getByTestId("plain")).toHaveTextContent("1:REVIEW"));
+    fireEvent.click(screen.getByTestId("plain-approve"));
+    await waitFor(() => expect(lists().slice(2).sort()).toEqual(["100", "500"]));
+  });
+
+  it.each(["task.approved", "task.rejected"])("reads the list again on %s", async (type) => {
+    const fetchMock = mockTasks();
+    const client = new QueryClient();
+    const ui = () => <QueryClientProvider client={client}><Reader id="live" live /></QueryClientProvider>;
+    const { rerender } = render(ui());
+    await waitFor(() => expect(screen.getByTestId("live")).toHaveTextContent("1:REVIEW"));
+    const before = fetchMock.mock.calls.length;
+    stream.events = [{ id: "e1", type }];
+    rerender(ui());
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(before));
+    stream.events = [];
   });
 
   it("aborts the request in flight when the last reader unmounts", async () => {

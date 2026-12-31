@@ -48,6 +48,17 @@ describe("/api/chat/send with attachments", () => {
     expect(engine.chatSend).toHaveBeenCalledWith("read", "", REQUEST, false, files);
   });
 
+  it("passes on what is on screen, with or without files, and never refuses a message for it", async () => {
+    const ui = { place: "chat", viewId: "v1", selection: [{ type: "task", id: "t1" }] };
+    const files = [file("a.txt", "text/plain")];
+    await send({ message: "these", request_id: REQUEST, attachments: files, ui_context: ui });
+    expect(engine.chatSend).toHaveBeenLastCalledWith("these", "", REQUEST, false, files, undefined, undefined, ui);
+    for (const odd of ["text", [1], { selection: "x".repeat(20_000) }]) {
+      expect((await send({ message: "hi", request_id: REQUEST, ui_context: odd })).status).toBe(200);
+      expect(engine.chatSend).toHaveBeenLastCalledWith("hi", "", REQUEST);
+    }
+  });
+
   it("allows files with no message", async () => {
     const files = [file("a.txt", "text/plain")];
     const res = await send({ message: "", request_id: REQUEST, attachments: files });

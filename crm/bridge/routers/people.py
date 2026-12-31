@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
+from datetime import datetime
+from typing import Any, Literal
 
 from deps import get_tenant_id
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 # FastAPI resolves request-body models at route registration time. Keeping
@@ -15,6 +18,7 @@ from fastapi.responses import JSONResponse
 # parameter.
 from models import (  # noqa: TC002
     CloseAffiliationRequest,
+    CreateCompanyRequest,
     CreatePersonRequest,
     MergeRequest,
     SetAffiliationRequest,
@@ -24,6 +28,7 @@ from models import (  # noqa: TC002
 
 from robothor.crm.dal import (
     close_affiliation,
+    create_company,
     create_person,
     delete_company,
     delete_person,
@@ -52,7 +57,18 @@ from robothor.crm.dal import (
     update_company,
     update_person,
 )
+from robothor.crm.records import (
+    MAX_PAGE,
+    find_possible_duplicates,
+    get_company_tasks,
+    get_company_timeline,
+    list_affiliation_roles,
+    list_companies_page,
+    list_people_page,
+)
+from robothor.crm.validation import validate_company_input, validate_person_input
 from robothor.sanitize import sanitize_log
+from routers._operator import OPERATOR_ROLES
 
 router = APIRouter(prefix="/api", tags=["people", "companies"])
 
@@ -84,6 +100,64 @@ def _refused(action: str, exc: ValueError) -> JSONResponse:
     )
 
 
+# ─── What a role may read ────────────────────────────────────────────────
+#
+# Agent runs, remembered facts and a person's private chats with the assistant
+# are operator reads on their own routes (``/api/runs``, ``/api/memory/facts``).
+# The CRM mirrors all three onto a person, so a human who is not an owner or
+# admin gets the CRM without them (``contact_only`` in the DAL, which names what
+# may be shown, so a new channel starts out hidden). Agents keep what their
+# tools already read.
+
+
+def _limited(request: Request) -> bool:
+    auth = getattr(request.state, "auth", None)
+    return auth is not None and not auth.is_service and auth.role not in OPERATOR_ROLES
+
+
+def _history(request: Request, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The rows, and ``limited`` when this role is not shown all there is."""
+    return {"activities": rows, **({"limited": True} if _limited(request) else {})}
+
+
+def _operator_only() -> JSONResponse:
+    return JSONResponse({"error": "only an owner or admin can read this"}, status_code=403)
+
+
+# ─── Edits ───────────────────────────────────────────────────────────────
+
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _invalid(fields: dict[str, str]) -> JSONResponse:
+    """A 422 that names each field, so a form can put the reason beside it."""
+    return JSONResponse({"error": " ".join(fields.values()), "fields": fields}, status_code=422)
+
+
+def _email_problem(email: str | None) -> dict[str, str]:
+    if email and not _EMAIL.fullmatch(email.strip()):
+        return {"email": "Enter a full email address, like name@example.com."}
+    return {}
+
+
+def _not_updated(current: dict[str, Any] | None, body: Any, what: str) -> JSONResponse:
+    """Why an update wrote nothing: gone, changed by someone else, or refused."""
+    if current is None:
+        return JSONResponse({"error": f"{what} not found"}, status_code=404)
+    stamp = current.get("updatedAt")
+    if body.expectedUpdatedAt is not None and (
+        stamp is None or datetime.fromisoformat(stamp) != body.expectedUpdatedAt
+    ):
+        return JSONResponse(
+            {
+                "error": f"This {what} was changed by someone else while you were editing.",
+                "current": current,
+            },
+            status_code=409,
+        )
+    return JSONResponse({"error": f"failed to update {what}"}, status_code=500)
+
+
 # ─── People ──────────────────────────────────────────────────────────────
 
 
@@ -97,6 +171,52 @@ def api_list_people(
     return {"people": result}
 
 
+@router.get("/people/page")
+def api_people_page(
+    request: Request,
+    search: str | None = Query(None, max_length=200),
+    role: str | None = Query(None, max_length=200),
+    companyId: str | None = Query(None),  # noqa: N803 - camelCase like the rest of the API
+    unaffiliated: bool = Query(False),
+    activeWithinDays: int | None = Query(None, ge=1, le=3650),  # noqa: N803
+    doNotContact: bool | None = Query(None),  # noqa: N803
+    sort: Literal["name", "company", "lastActivity", "updated", "created"] = Query("updated"),
+    direction: Literal["asc", "desc"] | None = Query(None),
+    limit: int = Query(50, ge=1, le=MAX_PAGE),
+    offset: int = Query(0, ge=0),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """One page of people with ``total`` and ``hasMore``; every filter is applied
+    by the database. Declared before ``/people/{person_id}``, like the other
+    literal paths. ``GET /people`` stays as agents know it."""
+    company_id = None
+    if companyId:
+        ids = _canonical_ids((companyId, "company"))
+        if isinstance(ids, JSONResponse):
+            return ids
+        (company_id,) = ids
+    return list_people_page(
+        search,
+        role=role,
+        company_id=company_id,
+        unaffiliated=unaffiliated,
+        active_within_days=activeWithinDays,
+        do_not_contact=doNotContact,
+        sort=sort,
+        direction=direction,
+        limit=limit,
+        offset=offset,
+        contact_only=_limited(request),
+        tenant_id=tenant_id,
+    )
+
+
+@router.get("/affiliations/roles")
+def api_affiliation_roles(tenant_id: str = Depends(get_tenant_id)):
+    """The roles people hold today, with how many hold each."""
+    return {"roles": list_affiliation_roles(tenant_id=tenant_id)}
+
+
 @router.post("/people")
 def api_create_person(
     body: CreatePersonRequest,
@@ -104,6 +224,13 @@ def api_create_person(
 ):
     if not body.firstName:
         return JSONResponse({"error": "firstName required"}, status_code=400)
+    problems = _email_problem(body.email)
+    if not problems:
+        valid, _ = validate_person_input(body.firstName, body.lastName, body.email)
+        if not valid:
+            problems = {"firstName": "This name cannot be used. Enter the person's real name."}
+    if problems:
+        return _invalid(problems)
 
     person_id = create_person(
         body.firstName, body.lastName, body.email, body.phone, tenant_id=tenant_id
@@ -132,6 +259,10 @@ def api_get_person(
     person_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
+    ids = _canonical_ids((person_id, "person"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (person_id,) = ids
     result = get_person(person_id, tenant_id=tenant_id)
     if not result:
         return JSONResponse({"error": "person not found"}, status_code=404)
@@ -144,7 +275,23 @@ def api_update_person(
     body: UpdatePersonRequest,
     tenant_id: str = Depends(get_tenant_id),
 ):
-    fields = {}
+    """Change the fields that are sent; ``""`` clears one. With
+    ``expectedUpdatedAt`` a record someone else changed meanwhile is a 409
+    carrying the ``current`` record, and nothing is written."""
+    ids = _canonical_ids((person_id, "person"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (person_id,) = ids
+    problems = _email_problem(body.email)
+    if body.firstName is not None and not body.firstName.strip():
+        problems["firstName"] = "Enter a first name."
+    if body.companyId:
+        company = _canonical_ids((body.companyId, "company"))
+        if isinstance(company, JSONResponse) or not get_company(company[0], tenant_id=tenant_id):
+            problems["companyId"] = "Choose a company from the list."
+    if problems:
+        return _invalid(problems)
+    fields: dict[str, Any] = {}
     if body.jobTitle is not None:
         fields["job_title"] = body.jobTitle
     if body.companyId is not None:
@@ -166,10 +313,27 @@ def api_update_person(
     if body.doNotContact is not None:
         fields["do_not_contact"] = body.doNotContact
 
-    result = update_person(person_id, tenant_id=tenant_id, **fields)
-    if result:
+    if body.expectedUpdatedAt is not None:
+        fields["expected_updated_at"] = body.expectedUpdatedAt
+
+    if update_person(person_id, tenant_id=tenant_id, **fields):
         return {"success": True, "id": person_id}
-    return JSONResponse({"error": "failed to update person"}, status_code=500)
+    return _not_updated(get_person(person_id, tenant_id=tenant_id), body, "person")
+
+
+@router.get("/people/{person_id}/duplicates")
+def api_person_duplicates(
+    person_id: str,
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """Records that may be the same person, each with the reasons why."""
+    ids = _canonical_ids((person_id, "person"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (person_id,) = ids
+    if not get_person(person_id, tenant_id=tenant_id):
+        return JSONResponse({"error": "person not found"}, status_code=404)
+    return {"duplicates": find_possible_duplicates("person", person_id, tenant_id=tenant_id)}
 
 
 # ── Contact 360 read endpoints ───────────────────────────────────────────
@@ -179,31 +343,46 @@ def api_update_person(
 
 @router.get("/people/{person_id}/timeline")
 def api_person_timeline(
+    request: Request,
     person_id: str,
     limit: int = Query(50, ge=1, le=500),
     channels: list[str] | None = Query(None),
     tenant_id: str = Depends(get_tenant_id),
 ):
-    rows = get_person_timeline(person_id, limit=limit, channels=channels, tenant_id=tenant_id)
-    return {"activities": rows}
+    rows = get_person_timeline(
+        person_id,
+        limit=limit,
+        channels=channels,
+        contact_only=_limited(request),
+        tenant_id=tenant_id,
+    )
+    return _history(request, rows)
 
 
 @router.get("/people/{person_id}/summary")
 def api_person_summary(
+    request: Request,
     person_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
-    return get_person_summary(person_id, tenant_id=tenant_id)
+    return get_person_summary(person_id, tenant_id=tenant_id, contact_only=_limited(request))
 
 
 @router.get("/people/{person_id}/messages")
 def api_person_messages(
+    request: Request,
     person_id: str,
     channel: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     tenant_id: str = Depends(get_tenant_id),
 ):
-    rows = get_person_messages(person_id, channel=channel, limit=limit, tenant_id=tenant_id)
+    rows = get_person_messages(
+        person_id,
+        channel=channel,
+        contact_only=_limited(request),
+        limit=limit,
+        tenant_id=tenant_id,
+    )
     return {"messages": rows}
 
 
@@ -245,24 +424,31 @@ def api_person_notes(
 
 @router.get("/people/{person_id}/runs")
 def api_person_runs(
+    request: Request,
     person_id: str,
     limit: int = Query(100, ge=1, le=500),
     tenant_id: str = Depends(get_tenant_id),
 ):
+    if _limited(request):
+        return _operator_only()
     return {"runs": get_person_runs(person_id, limit=limit, tenant_id=tenant_id)}
 
 
 @router.get("/people/{person_id}/memory")
 def api_person_memory(
+    request: Request,
     person_id: str,
     limit: int = Query(50, ge=1, le=500),
     tenant_id: str = Depends(get_tenant_id),
 ):
+    if _limited(request):
+        return _operator_only()
     return {"memory": get_person_memory(person_id, limit=limit, tenant_id=tenant_id)}
 
 
 @router.get("/people/{person_id}/contact-360")
 def api_person_contact_360(
+    request: Request,
     person_id: str,
     timeline_limit: int = Query(50, ge=1, le=500),
     tenant_id: str = Depends(get_tenant_id),
@@ -270,6 +456,12 @@ def api_person_contact_360(
     result = get_contact_360(person_id, tenant_id=tenant_id, timeline_limit=timeline_limit)
     if "error" in result:
         return JSONResponse(result, status_code=404)
+    if _limited(request):
+        result = {k: v for k, v in result.items() if k != "memory"}
+        result["timeline"] = get_person_timeline(
+            person_id, limit=timeline_limit, contact_only=True, tenant_id=tenant_id
+        )
+        result["summary"] = get_person_summary(person_id, tenant_id=tenant_id, contact_only=True)
     return result
 
 
@@ -379,6 +571,49 @@ def api_list_companies(
     return {"companies": result}
 
 
+@router.get("/companies/page")
+def api_companies_page(
+    search: str | None = Query(None, max_length=200),
+    withoutPeople: bool = Query(False),  # noqa: N803 - camelCase like the rest of the API
+    sort: Literal["name", "people", "updated", "created"] = Query("updated"),
+    direction: Literal["asc", "desc"] | None = Query(None),
+    limit: int = Query(50, ge=1, le=MAX_PAGE),
+    offset: int = Query(0, ge=0),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """One page of companies with ``total`` and ``hasMore``."""
+    return list_companies_page(
+        search,
+        without_people=withoutPeople,
+        sort=sort,
+        direction=direction,
+        limit=limit,
+        offset=offset,
+        tenant_id=tenant_id,
+    )
+
+
+@router.post("/companies", status_code=201)
+def api_create_company(
+    body: CreateCompanyRequest,
+    tenant_id: str = Depends(get_tenant_id),
+):
+    name = body.name.strip()
+    valid, _ = validate_company_input(name)
+    if not valid:
+        return _invalid({"name": "This name cannot be used. Enter the company's real name."})
+    company_id = create_company(
+        name,
+        domain_name=(body.domainName or "").strip() or None,
+        address=(body.address or "").strip() or None,
+        employees=body.employees,
+        tenant_id=tenant_id,
+    )
+    if company_id:
+        return {"id": company_id, "name": name}
+    return JSONResponse({"error": "failed to create company"}, status_code=500)
+
+
 @router.get("/companies/by-identifier")
 def api_company_by_identifier(
     system: str = Query(..., min_length=1),
@@ -398,6 +633,10 @@ def api_get_company(
     company_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (company_id,) = ids
     result = get_company(company_id, tenant_id=tenant_id)
     if not result:
         return JSONResponse({"error": "company not found"}, status_code=404)
@@ -454,13 +693,71 @@ def api_company_structure(
     return result
 
 
+def _live_company(company_id: str, tenant_id: str) -> str | JSONResponse:
+    """The canonical id of a live company of this tenant, or the refusal."""
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    if not get_company(ids[0], tenant_id=tenant_id):
+        return JSONResponse({"error": "company not found"}, status_code=404)
+    return ids[0]
+
+
+@router.get("/companies/{company_id}/timeline")
+def api_company_timeline(
+    request: Request,
+    company_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """The history of the people linked to the company, newest first."""
+    company = _live_company(company_id, tenant_id)
+    if isinstance(company, JSONResponse):
+        return company
+    rows = get_company_timeline(
+        company, limit=limit, contact_only=_limited(request), tenant_id=tenant_id
+    )
+    return _history(request, rows)
+
+
+@router.get("/companies/{company_id}/tasks")
+def api_company_tasks(
+    company_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    tenant_id: str = Depends(get_tenant_id),
+):
+    company = _live_company(company_id, tenant_id)
+    if isinstance(company, JSONResponse):
+        return company
+    return {"tasks": get_company_tasks(company, limit=limit, tenant_id=tenant_id)}
+
+
+@router.get("/companies/{company_id}/duplicates")
+def api_company_duplicates(
+    company_id: str,
+    tenant_id: str = Depends(get_tenant_id),
+):
+    """Records that may be the same company, each with the reasons why."""
+    company = _live_company(company_id, tenant_id)
+    if isinstance(company, JSONResponse):
+        return company
+    return {"duplicates": find_possible_duplicates("company", company, tenant_id=tenant_id)}
+
+
 @router.patch("/companies/{company_id}")
 def api_update_company(
     company_id: str,
     body: UpdateCompanyRequest,
     tenant_id: str = Depends(get_tenant_id),
 ):
-    fields = {}
+    """Change the fields that are sent, as ``PATCH /people/{person_id}`` does."""
+    ids = _canonical_ids((company_id, "company"))
+    if isinstance(ids, JSONResponse):
+        return ids
+    (company_id,) = ids
+    if body.name is not None and not body.name.strip():
+        return _invalid({"name": "Enter a company name."})
+    fields: dict[str, Any] = {}
     if body.domainName is not None:
         fields["domain_name"] = body.domainName
     if body.employees is not None:
@@ -474,10 +771,12 @@ def api_update_company(
     if body.name is not None:
         fields["name"] = body.name
 
-    result = update_company(company_id, tenant_id=tenant_id, **fields)
-    if result:
+    if body.expectedUpdatedAt is not None:
+        fields["expected_updated_at"] = body.expectedUpdatedAt
+
+    if update_company(company_id, tenant_id=tenant_id, **fields):
         return {"success": True, "id": company_id}
-    return JSONResponse({"error": "failed to update company"}, status_code=500)
+    return _not_updated(get_company(company_id, tenant_id=tenant_id), body, "company")
 
 
 @router.delete("/companies/{company_id}")

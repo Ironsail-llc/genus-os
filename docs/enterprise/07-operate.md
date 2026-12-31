@@ -85,7 +85,9 @@ for an editable instance skill with history and restore.
 
 ## The Observe pages
 
-Four screens over the Bridge, behind the operator gate. The browser's
+Four screens over the Bridge, tabs of the Helm's **Admin** place, behind the
+operator gate. (A member sees that place as **Status**, with Runs, Fleet and
+Health.) The browser's
 navigation is a convenience; the Bridge checks the caller's role on every
 request regardless of what the page shows.
 
@@ -290,7 +292,7 @@ context is reviewed.
 |---|---|
 | Anything at all, first response | `genus doctor` |
 | Nobody can sign in | `genus doctor --category secrets`, then [Identity](02-identity.md) — the classic cause is a sign-in secret present in one place and absent where the process reads |
-| An agent is not running | Its `schedule.enabled`, then the Automations view, then Observe › Runs |
+| An agent is not running | Its `schedule.enabled`, then the Automations view, then Admin › Runs |
 | An agent ran and nothing arrived | The run's `delivery_status`, then `genus channel verify <channel>` |
 | A plugin stopped loading | `genus plugin doctor`, then the lockfile — a damaged one means every disable is off |
 | The schema looks wrong | `genus migrate --status`. Read it; do not force anything |

@@ -129,7 +129,7 @@ function NotifyForm({
       />
       {muted && (
         <p className="-mt-1 pl-6 text-xs text-muted-foreground">
-          You won&apos;t be notified. The unread count still shows on the rail.
+          You won&apos;t be notified. The unread count still shows in Work.
         </p>
       )}
       <Check

@@ -15,7 +15,7 @@
  *   and it must not be a weaker one.
  * * A non-operator gets the list and no write affordances at all.
  */
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentManifests } from "../agent-manifests";
@@ -838,15 +838,14 @@ describe("AgentManifests — row actions", () => {
 });
 
 describe("AgentManifests — role gating", () => {
-  it("gives a member the list and no way to change anything", async () => {
-    await renderPage({}, "member");
-    expect(screen.getByTestId("agent-row-invoice-chaser")).toBeInTheDocument();
-    expect(screen.queryByTestId("agent-new")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("agent-open-invoice-chaser")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("agent-run-invoice-chaser")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("agent-toggle-invoice-chaser")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("agent-retire-invoice-chaser")).not.toBeInTheDocument();
+  it("tells a member the listing is not theirs, and never asks the bridge for it", () => {
+    installFetch();
+    render(<AgentManifests role="member" roleLoading={false} />);
     expect(screen.getByTestId("agent-manifests-readonly")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-new")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("agent-manifests-refresh")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("agent-manifests-loading")).not.toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("gives an admin the same affordances as the owner", async () => {
@@ -857,12 +856,15 @@ describe("AgentManifests — role gating", () => {
 
   it("does not call an unresolved session a refusal", async () => {
     installFetch();
-    render(<AgentManifests role={undefined} roleLoading />);
-    await screen.findByTestId("agent-row-invoice-chaser");
+    const { rerender } = render(<AgentManifests role={undefined} roleLoading />);
+    expect(screen.getByTestId("agent-manifests-loading")).toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalled();
     // Loading is not "denied": the owner must not be shown a read-only screen
     // for the half second before their own session resolves.
     expect(screen.queryByTestId("agent-manifests-readonly")).not.toBeInTheDocument();
     expect(screen.queryByTestId("agent-new")).not.toBeInTheDocument();
+    rerender(<AgentManifests role="owner" roleLoading={false} />);
+    expect(await screen.findByTestId("agent-row-invoice-chaser")).toBeInTheDocument();
   });
 });
 
@@ -1059,7 +1061,7 @@ describe("AgentManifests — I-2, it asks the bridge nothing until it is on scre
     installFetch({
       [LIST]: { status: 502, body: { detail: "the engine did not answer" } },
     });
-    render(<AgentManifests role="member" roleLoading={false} />);
+    render(<AgentManifests role="owner" roleLoading={false} />);
     expect(await screen.findByTestId("agent-manifests-error")).toHaveTextContent(
       "the engine did not answer"
     );
@@ -1203,6 +1205,17 @@ describe("AgentManifests — opened from a link", () => {
     await screen.findByTestId("agent-panel");
     expect(new URLSearchParams(window.location.search).has("agent")).toBe(false);
     expect(new URLSearchParams(window.location.search).get("v")).toBe("agents");
+  });
+
+  it("opens the editor for a link followed while the page is already open", async () => {
+    window.history.replaceState(null, "", "/?v=agents");
+    await renderPage();
+    expect(screen.queryByTestId("agent-panel")).toBeNull();
+    act(() => {
+      window.history.pushState(null, "", "/?v=agents&agent=invoice-chaser");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(await screen.findByTestId("agent-panel")).toBeVisible();
   });
 
   it("opens nothing for an id the fleet does not have", async () => {

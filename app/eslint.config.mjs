@@ -53,7 +53,6 @@ const eslintConfig = defineConfig([
       "src/components/views/agents/agent-manifests.tsx",
       "src/components/views/agents/agent-panel.tsx",
       "src/components/views/audit-view.tsx",
-      "src/components/views/canvas-view.tsx",
       "src/components/views/marketplace-view.tsx",
       "src/components/views/memory-view.tsx",
       "src/components/views/runs-view.tsx",

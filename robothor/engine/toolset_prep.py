@@ -400,6 +400,7 @@ async def prepare_toolset(
     deep_plan: bool,
     tenant_id: str | None = None,
     actor_id: str | None = None,
+    trigger_type: Any = None,
     capability: Any = None,
     accessible_tenant_ids: tuple[str, ...] | None = None,
 ) -> PreparedToolset:
@@ -419,6 +420,9 @@ async def prepare_toolset(
     ``org_tool_read``, ``org_tool_write``) up front; any other run pays
     nothing for them and still finds them through tool search. No lookup:
     the reach was resolved when the run was attributed.
+
+    ``trigger_type`` with ``actor_id``: a signed-in person's dashboard turn is
+    offered the tools that draw beside the chat up front (``_view_eager``).
     """
     await _load_adapters(registry, agent_config, agent_id)
 
@@ -436,7 +440,10 @@ async def prepare_toolset(
             recent = await recent_tools.recent_tool_names(agent_id, tenant_id or DEFAULT_TENANT)
             # Passed only when non-empty, as `tier` is: a registry without the
             # keyword is called exactly as before.
-            eager_kw = _remote_eager(tenant_id, accessible_tenant_ids)
+            eager = _remote_eager(tenant_id, accessible_tenant_ids) | _view_eager(
+                trigger_type, actor_id
+            )
+            eager_kw = {"eager": eager} if eager else {}
             schemas = registry.build_for_agent(
                 agent_config, autonomy=autonomy, recent=recent, **tier_kw, **eager_kw
             )
@@ -488,14 +495,31 @@ async def prepare_toolset(
 
 def _remote_eager(
     tenant_id: str | None, accessible_tenant_ids: tuple[str, ...] | None
-) -> dict[str, frozenset[str]]:
-    """``{"eager": the remote tools}`` for a run that reaches another tenant, else ``{}``."""
+) -> frozenset[str]:
+    """The remote tools for a run that reaches another tenant, else none."""
     from robothor.engine.tools.constants import ORG_REMOTE_TOOL_NAMES
 
     own = tenant_id or DEFAULT_TENANT
     if any(t and t != own for t in accessible_tenant_ids or ()):
-        return {"eager": ORG_REMOTE_TOOL_NAMES}
-    return {}
+        return ORG_REMOTE_TOOL_NAMES
+    return frozenset()
+
+
+def _view_eager(trigger_type: Any, actor_id: str | None) -> frozenset[str]:
+    """The tools that draw beside the chat, for a turn that has a screen to draw on.
+
+    The dashboard's prompt tells the model to show rather than list, so the
+    tools it names must be there to call: behind ``tool_search`` a model spends
+    its turn failing to reach them. ``view_save`` is one of them: without it a
+    model asked to save renames the view and says it is saved. Only a signed-in person's dashboard turn
+    qualifies; a schedule has nobody, and other channels have no canvas.
+    """
+    from robothor.engine.models import TriggerType
+    from robothor.rooms.keys import canonical_uuid
+
+    if trigger_type != TriggerType.WEBCHAT or canonical_uuid(actor_id) is None:
+        return frozenset()
+    return frozenset({"view_show", "view_update", "view_save"})
 
 
 def _defers(registry: Any, agent_config: Any, **tier_kw: str) -> bool:

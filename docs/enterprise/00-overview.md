@@ -51,7 +51,7 @@ then be federated: signed invites, scoped exports, no transitive trust.
 | Engine | Runs agents: the model loop, the tool registry, the scheduler, the channels | 18800 |
 | Orchestrator | Retrieval and memory API | 9099 |
 | Bridge | The API the dashboard talks to: users, agents, channels, audit, doctor | 9100 |
-| The Helm | The Next.js control plane — chat, agents, Observe, Settings | 3004 |
+| The Helm | The Next.js control plane — chat, inbox, work, records, agents, admin | 3004 |
 | PostgreSQL | Everything durable: memory, CRM, runs, audit, flags | 5432 |
 | Redis | Sessions and the event bus | 6379 |
 | Ollama | *Optional.* Local embedding, reranking and generation | 11434 |

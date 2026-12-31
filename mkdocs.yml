@@ -88,6 +88,7 @@ exclude_docs: |
   !/TOOLS.md
   !/A2A.md
   !/WORKSPACES.md
+  !/VIEWS.md
   !/PR_REVIEWER.md
   !/DEVOPS_REPORT.md
   !/AUTONOMOUS_EXECUTION.md
@@ -95,6 +96,7 @@ exclude_docs: |
   !/SALES_INTELLIGENCE.md
   !/PLUGINS.md
   !/OPERATIONS.md
+  !/DECISIONS.md
   !/CACHE_USAGE_TELEMETRY.md
   !/channels/telegram.md
   !/CONNECTORS.md
@@ -159,12 +161,14 @@ nav:
       - Tools: TOOLS.md
       - A2A Protocol: A2A.md
       - Workspaces: WORKSPACES.md
+      - Views: VIEWS.md
       - PR reviewer: PR_REVIEWER.md
       - Dev team report: DEVOPS_REPORT.md
       - Personal autonomy: AUTONOMOUS_EXECUTION.md
       - Ambient follow-ups: AMBIENT.md
       - Sales intelligence: SALES_INTELLIGENCE.md
       - Plugins: PLUGINS.md
+      - Decisions in the Inbox: DECISIONS.md
       - Operations ledger: OPERATIONS.md
       - Cache usage telemetry: CACHE_USAGE_TELEMETRY.md
       - Telegram channel: channels/telegram.md

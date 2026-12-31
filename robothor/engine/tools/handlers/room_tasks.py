@@ -166,6 +166,9 @@ async def _room_propose_email(args: dict[str, Any], ctx: ToolContext) -> dict[st
         return {"error": "room_id is required"}
     if not await _own_run(ctx):
         return dict(_SUB_AGENT)
+    extra_kw: dict[str, Any] = {}
+    if args.get("expires_seconds") is not None:
+        extra_kw["expires_seconds"] = args.get("expires_seconds")
     try:
         proposed = await asyncio.to_thread(
             outbound.propose_email,
@@ -177,6 +180,7 @@ async def _room_propose_email(args: dict[str, Any], ctx: ToolContext) -> dict[st
             subject=args.get("subject"),
             body=args.get("body"),
             attachments=args.get("attachments"),
+            **extra_kw,
         )
     except outbound.EmailRefused as exc:
         return {"error": str(exc), "proposed": False}

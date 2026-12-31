@@ -21,6 +21,7 @@ import os
 import uuid
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 import psycopg2.errors
@@ -266,9 +267,9 @@ def get_person(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             f"""
-            SELECT p.*, c.name AS company_name
+            SELECT p.*, c.id AS company_id, c.name AS company_name
             FROM crm_people p
-            LEFT JOIN crm_companies c ON c.id = p.company_id
+            LEFT JOIN crm_companies c ON c.id = p.company_id AND c.tenant_id = p.tenant_id
             WHERE p.id = %s AND p.deleted_at IS NULL AND p.tenant_id = %s{own_row_clause}
         """,
             params,
@@ -277,8 +278,40 @@ def get_person(
         return person_to_dict(row) if row else None
 
 
-def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a person's fields. Only sets non-None fields."""
+#: Columns an edit clears by sending "": stored as NULL, never as an empty string.
+_CLEARED_TO_NULL = frozenset(
+    {"email", "phone", "linkedin_url", "company_id", "domain_name", "employees"}
+)
+
+
+def _column_value(column: str, value: Any) -> Any:
+    return None if value == "" and column in _CLEARED_TO_NULL else value
+
+
+def _unchanged_since(expected_rev: int | None) -> tuple[str, list[Any]]:
+    """A WHERE clause that lets an update through only while the row is still the
+    one the caller read: ``expected_rev`` is its ``updated_at`` in microseconds
+    (``robothor.views.sources.micros``). Nothing to add when it is None."""
+    if expected_rev is None:
+        return "", []
+    return " AND (extract(epoch FROM updated_at) * 1000000)::bigint = %s", [expected_rev]
+
+
+def update_person(
+    person_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_updated_at: datetime | None = None,
+    expected_rev: int | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a person's fields. Only sets non-None fields; ``""`` clears one.
+
+    With ``expected_updated_at`` (the ``updatedAt`` the editor was looking at)
+    the write happens only if the row has not changed since; the check and the
+    write are one statement, so two editors cannot both win. ``expected_rev``
+    is the same check on the record's revision, as a view reads it.
+    """
     for key in ("job_title", "city", "first_name", "last_name"):
         if key in fields and fields[key] is not None:
             fields[key] = scrub_null_string(fields[key])
@@ -303,7 +336,7 @@ def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any
     for key, col in col_map.items():
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
-            vals.append(fields[key])
+            vals.append(_column_value(col, fields[key]))
 
     for jsonb_field in ("additional_emails", "additional_phones"):
         if jsonb_field in fields and fields[jsonb_field] is not None:
@@ -315,12 +348,18 @@ def update_person(person_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any
 
     sets.append("updated_at = NOW()")
     vals.extend([person_id, tenant_id])
+    unchanged, rev = _unchanged_since(expected_rev)
+    vals.extend(rev)
+    if expected_updated_at is not None:
+        unchanged += " AND updated_at = %s"
+        vals.append(expected_updated_at)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                f"UPDATE crm_people SET {', '.join(sets)} WHERE id = %s "
+                f"AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
                 vals,
             )
             ok: bool = cur.rowcount > 0
@@ -931,8 +970,16 @@ def get_company(company_id: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, A
         return company_to_dict(row) if row else None
 
 
-def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: Any) -> bool:
-    """Update a company's fields. Only sets non-None fields."""
+def update_company(
+    company_id: str,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    expected_updated_at: datetime | None = None,
+    expected_rev: int | None = None,
+    **fields: Any,
+) -> bool:
+    """Update a company's fields; see :func:`update_person` for ``""`` and
+    ``expected_updated_at`` and ``expected_rev``."""
     col_map = {
         "domain_name": "domain_name",
         "employees": "employees",
@@ -952,19 +999,25 @@ def update_company(company_id: str, tenant_id: str = DEFAULT_TENANT, **fields: A
     for key, col in col_map.items():
         if key in fields and fields[key] is not None:
             sets.append(f"{col} = %s")
-            vals.append(fields[key])
+            vals.append(_column_value(col, fields[key]))
 
     if not sets:
         return False
 
     sets.append("updated_at = NOW()")
     vals.extend([company_id, tenant_id])
+    unchanged, rev = _unchanged_since(expected_rev)
+    vals.extend(rev)
+    if expected_updated_at is not None:
+        unchanged += " AND updated_at = %s"
+        vals.append(expected_updated_at)
 
     with get_connection() as conn:
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                f"UPDATE crm_companies SET {', '.join(sets)} WHERE id = %s "
+                f"AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
                 vals,
             )
             ok: bool = cur.rowcount > 0
@@ -2808,9 +2861,10 @@ def update_task(
     add_tags: list[str] | None = None,
     remove_tags: list[str] | None = None,
     allow_dropping_engine_tags: bool = False,
+    expected_rev: int | None = None,
     **fields: Any,
 ) -> bool | dict[str, Any]:
-    """Update a task.
+    """Update a task. With ``expected_rev``, False when it changed since.
 
     Accepted: title, body, status, due_at, person_id, company_id,
               created_by_agent, assigned_to_agent, priority, tags,
@@ -2946,9 +3000,10 @@ def update_task(
                 if new_status in ("REVIEW", "DONE"):
                     subtask_warning = _check_subtask_completion(cur, task_id)
 
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
-                vals,
+                f"UPDATE crm_tasks SET {', '.join(sets)} WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s{unchanged}",
+                [*vals, *rev],
             )
             ok_bool: bool = cur.rowcount > 0
             # Record transition history
@@ -3897,22 +3952,45 @@ def list_agent_tasks(
         return [task_to_dict(r) for r in cur.fetchall()]
 
 
+def announce_resolved(
+    task_id: str, resolution: str, resolved_by: str | None, tenant_id: str
+) -> None:
+    """Tell the ``crm`` stream a task was finished. Never fails the caller."""
+    try:
+        from robothor.events.bus import publish as publish_event
+
+        publish_event(
+            stream="crm",
+            event_type="task.resolved",
+            payload={"task_id": task_id, "resolution": resolution, "resolved_by": resolved_by},
+            source="crm_dal",
+            actor=resolved_by or "system",
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        logger.warning("Failed to publish task.resolved event", exc_info=True)
+
+
 def resolve_task(
     task_id: str,
     resolution: str,
     agent_id: str | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    by_operator: bool = False,
 ) -> bool | dict[str, Any]:
     """Mark a task as DONE with a resolution summary.
 
     Returns dict with error if the task has requires_human=True and the caller
-    is not the instance owner, ``"helm-user"``, or ``"main"``.
+    is not the instance owner, ``"helm-user"``, or ``"main"``. ``by_operator``
+    says the caller has verified a signed-in owner or admin of the tenant, who
+    may resolve it too.
     """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, requires_human FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, requires_human FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -3928,7 +4006,7 @@ def resolve_task(
             # Guard: requires_human tasks can only be resolved by the owner.
             # Accepts owner's first_name (legacy), "helm-user", "main", or the
             # operator's canonical first/full name from owner.yaml.
-            if row and row.get("requires_human"):
+            if row and row.get("requires_human") and not by_operator:
                 allowed: set[str] = {"helm-user", "main"}
                 from robothor.owner_config import load_owner_config
 
@@ -3981,23 +4059,7 @@ def resolve_task(
                         "agent_id": agent_id,
                     },
                 )
-                try:
-                    from robothor.events.bus import publish as publish_event
-
-                    publish_event(
-                        stream="crm",
-                        event_type="task.resolved",
-                        payload={
-                            "task_id": task_id,
-                            "resolution": resolution,
-                            "resolved_by": agent_id,
-                        },
-                        source="crm_dal",
-                        actor=agent_id or "system",
-                        tenant_id=tenant_id,
-                    )
-                except Exception:
-                    logger.warning("Failed to publish task.resolved event", exc_info=True)
+                announce_resolved(task_id, resolution, agent_id, tenant_id)
                 _publish_room_task(tenant_id, task_id)
             return ok
         except Exception as e:
@@ -4011,13 +4073,15 @@ def approve_task(
     resolution: str,
     reviewer: str,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Approve a task in REVIEW status. Reviewer must differ from assignee."""
+    """Approve a task in REVIEW status. Reviewer must differ from assignee.
+    With ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -4034,13 +4098,17 @@ def approve_task(
             # An operator approval is an answer to whatever the planner asked, so we
             # reset to 0 — future escalations on this thread should count from zero,
             # not inflate the lifetime tally.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'DONE', resolved_at = NOW(), resolution = %s,
                        escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (resolution, task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (resolution, task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,
@@ -4077,13 +4145,15 @@ def reject_task(
     reviewer: str,
     change_requests: list[str] | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    expected_rev: int | None = None,
 ) -> bool | dict[str, Any]:
-    """Reject a task in REVIEW status. Reverts to IN_PROGRESS."""
+    """Reject a task in REVIEW status. Reverts to IN_PROGRESS. With
+    ``expected_rev``, False when it changed since."""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s",
+                "SELECT status, assigned_to_agent FROM crm_tasks WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
@@ -4097,12 +4167,16 @@ def reject_task(
             # Rejection with change_requests is the operator answering — reset the
             # stall-depth counter for the same reason as approve_task. The
             # change_requests subtasks start their own escalation tallies from zero.
+            unchanged, rev = _unchanged_since(expected_rev)
             cur.execute(
-                """UPDATE crm_tasks
+                f"""UPDATE crm_tasks
                    SET status = 'IN_PROGRESS', escalation_count = 0, updated_at = NOW()
-                   WHERE id = %s AND tenant_id = %s""",
-                (task_id, tenant_id),
+                   WHERE id = %s AND tenant_id = %s{unchanged}""",
+                (task_id, tenant_id, *rev),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False
             _record_transition(
                 cur,
                 task_id,
@@ -4163,6 +4237,8 @@ def answer_question(
     advance_to: str | None = None,
     channel: str = "helm",
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    only_if_waiting: bool = False,
 ) -> bool | dict[str, Any]:
     """The operator answered a planner-set question.
 
@@ -4181,6 +4257,9 @@ def answer_question(
         the current status (→ 422, matching reject_task / update_task): the
         task exists, so 404 is reserved for a genuinely missing task.
 
+    ``only_if_waiting`` refuses (the error dict) a task that no longer waits on
+    a person, so the second of two people answering at once changes nothing.
+
     Sends a ``question_answered`` notification to the assigned agent so the
     next heartbeat picks it up.
     """
@@ -4188,14 +4267,16 @@ def answer_question(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
             cur.execute(
-                """SELECT status, assigned_to_agent, escalation_count
+                """SELECT status, assigned_to_agent, escalation_count, requires_human
                    FROM crm_tasks
-                   WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s""",
+                   WHERE id = %s AND deleted_at IS NULL AND tenant_id = %s FOR UPDATE""",
                 (task_id, tenant_id),
             )
             row = cur.fetchone()
             if not row:
                 return False
+            if only_if_waiting and not row.get("requires_human"):
+                return {"error": "Already answered: this task no longer waits on a person"}
             current_status = row["status"]
             prev_escalation = row.get("escalation_count") or 0
 
@@ -4843,29 +4924,37 @@ def send_notification(
     metadata: dict[str, Any] | None = None,
     task_id: str | None = None,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    cur: Any = None,
 ) -> str | None:
-    """Send an agent-to-agent notification. Returns notification UUID."""
+    """Send an agent-to-agent notification. Returns notification UUID.
+
+    With ``cur`` it is written in the caller's transaction, which commits it
+    (or not) with the caller's own rows; a failure is then raised, not logged.
+    """
     notif_id = str(uuid.uuid4())
+    insert = """INSERT INTO crm_agent_notifications
+                   (id, tenant_id, from_agent, to_agent, notification_type,
+                    subject, body, metadata, task_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+    values = (
+        notif_id,
+        tenant_id,
+        from_agent,
+        to_agent,
+        notification_type,
+        subject,
+        body,
+        json.dumps(metadata) if metadata else None,
+        task_id,
+    )
+    if cur is not None:
+        cur.execute(insert, values)
+        return notif_id
     with get_connection() as conn:
         cur = conn.cursor()
         try:
-            cur.execute(
-                """INSERT INTO crm_agent_notifications
-                   (id, tenant_id, from_agent, to_agent, notification_type,
-                    subject, body, metadata, task_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    notif_id,
-                    tenant_id,
-                    from_agent,
-                    to_agent,
-                    notification_type,
-                    subject,
-                    body,
-                    json.dumps(metadata) if metadata else None,
-                    task_id,
-                ),
-            )
+            cur.execute(insert, values)
             conn.commit()
             _safe_audit(
                 "create",
@@ -5375,6 +5464,40 @@ def get_object_metadata(object_name: str) -> dict[str, Any] | None:
         return {"name": object_name, "columns": [dict(c) for c in cols]}
 
 
+#: What ``search_records`` may be asked to search, by the names people use.
+_SEARCHED = {
+    "people": "crm_people",
+    "companies": "crm_companies",
+    "notes": "crm_notes",
+    "tasks": "crm_tasks",
+}
+_SEARCHED_ALSO = {
+    "person": "people",
+    "contact": "people",
+    "contacts": "people",
+    "company": "companies",
+    "note": "notes",
+    "task": "tasks",
+}
+
+
+#: What is compared with the query, for each kind, in words.
+_SEARCHED_IN = {
+    "people": "name, email, phone, job title or company name",
+    "companies": "name or website",
+    "notes": "title or text",
+    "tasks": "title or text",
+}
+
+
+def _searched_table(object_name: str) -> str:
+    name = object_name.strip().lower().removeprefix("crm_")
+    table = _SEARCHED.get(_SEARCHED_ALSO.get(name, name))
+    if table is None:
+        raise ValueError(f"objectName {object_name!r} is not one of {', '.join(_SEARCHED)}")
+    return table
+
+
 def search_records(
     query: str,
     object_name: str | None = None,
@@ -5384,6 +5507,10 @@ def search_records(
     scope: DataScope | None = None,
 ) -> list[dict[str, Any]]:
     """Cross-table keyword search on CRM entities.
+
+    ``object_name``: one kind to search (``people``, ``companies``, ``notes``,
+    ``tasks``, or the table's own name). Any other raises ``ValueError``: a kind
+    that was ignored would answer with records nobody asked for.
 
     ``scope``: applied per sub-table since each has a different ownership
     shape —
@@ -5400,18 +5527,21 @@ def search_records(
         at all, so every in-tenant caller may search them regardless of
         scope — there is nothing to restrict.
     """
-    results: list[dict[str, Any]] = []
+    from robothor.crm.records import ACTIVE_LINK, PEOPLE_SEARCH, PEOPLE_TABLES
+
+    found: list[list[dict[str, Any]]] = []
     pattern = f"%{query}%"
 
-    tables = {
-        "crm_people": ("first_name", "last_name", "email"),
+    tables: dict[str, tuple[str, ...]] = {
+        "crm_people": (),  # as the Records screen searches them, below
         "crm_companies": ("name", "domain_name"),
         "crm_notes": ("title", "body"),
         "crm_tasks": ("title", "body"),
     }
 
-    if object_name and object_name in tables:
-        tables = {object_name: tables[object_name]}
+    if object_name:
+        table = _searched_table(object_name)
+        tables = {table: tables[table]}
 
     restricted = scope is not None and scope.restricted
 
@@ -5420,6 +5550,17 @@ def search_records(
         for table, cols in tables.items():
             conditions = " OR ".join(f"{c} ILIKE %s" for c in cols)
             params: list[Any] = [pattern] * len(cols)
+            also = ""
+            if table == "crm_people":
+                conditions = (
+                    f"id IN (SELECT p.id FROM {PEOPLE_TABLES} "
+                    f"WHERE p.tenant_id = %s AND {PEOPLE_SEARCH.format(word='%s')})"
+                )
+                params = [tenant_id, *[pattern] * PEOPLE_SEARCH.count("{word}")]
+                also = (
+                    f", (SELECT coalesce(c.name, (SELECT min(ac.name) {ACTIVE_LINK})) "
+                    f"FROM {PEOPLE_TABLES} WHERE p.id = crm_people.id) AS company_name"
+                )
             scope_clause = ""
             if restricted:
                 if table == "crm_people":
@@ -5430,14 +5571,35 @@ def search_records(
                     params.append(scope.person_id)  # type: ignore[union-attr]
                 # crm_companies: unscoped by design — see docstring.
             cur.execute(
-                f"SELECT *, '{table}' as _table FROM {table} "
+                f"SELECT *, '{table}' as _table{also} FROM {table} "
                 f"WHERE deleted_at IS NULL AND tenant_id = %s AND ({conditions}){scope_clause} "
                 f"ORDER BY updated_at DESC LIMIT %s",
                 [tenant_id, *params, limit],
             )
-            results.extend(dict(r) for r in cur.fetchall())
+            found.append([dict(r) for r in cur.fetchall()])
 
-    return results[:limit]
+    # In turn, so the people at a company do not crowd the company itself out.
+    return [row for rows in zip_longest(*found) for row in rows if row is not None][:limit]
+
+
+def search_answer(
+    results: list[dict[str, Any]], query: str, object_name: str | None, limit: int
+) -> dict[str, Any]:
+    """What a tool says of a search. An empty or cut-off list says so: read as
+    "there are none", it is told to a person as a fact."""
+    out: dict[str, Any] = {"results": results, "count": len(results)}
+    if not results:
+        kinds = [
+            k for k, t in _SEARCHED.items() if not object_name or _searched_table(object_name) == t
+        ]
+        where = "; ".join(f"{kind} by {_SEARCHED_IN[kind]}" for kind in kinds)
+        out["note"] = (
+            f"Nothing holds the words {query!r}. This looked for {where}, among the records this "
+            "person may see, and nowhere else. Say the search found nothing, not that none exist."
+        )
+    elif len(results) >= limit:
+        out["note"] = f"The first {limit} only; there may be more."
+    return out
 
 
 def check_health() -> dict[str, Any]:
@@ -6115,15 +6277,29 @@ def get_review_summary(
 # ═════════════════════════════════════════════════════════════════════════════
 
 
+# What of a person's record is contact with them, for a reader who may see the CRM
+# but not the assistant's own records. Named one by one, so a new channel or a new
+# kind of activity starts out hidden: the channel bus files every assistant chat it
+# has no name for as ``conversation_message``, the type old CRM conversations use too.
+_CONTACT_CHANNELS = ("email", "sms")
+CONTACT_ACTIVITY = """(activity_type IN ('email', 'sms', 'voice_call', 'calendar_event',
+                          'note', 'task', 'task_status_change')
+       OR (activity_type = 'conversation_message' AND source_table = 'crm_messages'))"""
+
+
 def get_person_timeline(
     person_id: str,
     *,
     limit: int = 50,
     before: Any = None,
     channels: list[str] | None = None,
+    contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
 ) -> list[dict[str, Any]]:
-    """Merged chronological feed for a contact (one indexed scan)."""
+    """Merged chronological feed for a contact (one indexed scan).
+
+    ``contact_only`` leaves out agent runs, remembered facts and assistant chats.
+    """
     where = ["tenant_id = %s", "person_id = %s"]
     params: list[Any] = [tenant_id, person_id]
     if before is not None:
@@ -6132,6 +6308,8 @@ def get_person_timeline(
     if channels:
         where.append("channel = ANY(%s)")
         params.append(list(channels))
+    if contact_only:
+        where.append(CONTACT_ACTIVITY)
     params.append(limit)
     sql = f"""
         SELECT id, occurred_at, activity_type, source_table, source_id,
@@ -6150,28 +6328,32 @@ def get_person_timeline(
 def get_person_summary(
     person_id: str,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    contact_only: bool = False,
 ) -> dict[str, Any]:
-    """Count per activity_type + last touch across all channels."""
+    """Count per activity_type + last touch; ``contact_only`` as in the timeline."""
+    params = (tenant_id, person_id)
+    kept = f"AND {CONTACT_ACTIVITY}" if contact_only else ""
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            """
+            f"""
             SELECT activity_type, COUNT(*) AS n
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
+             WHERE tenant_id = %s AND person_id = %s {kept}
              GROUP BY activity_type
-            """,
-            (tenant_id, person_id),
+            """,  # noqa: S608 - constants only
+            params,
         )
         counts = {r["activity_type"]: r["n"] for r in cur.fetchall()}
 
         cur.execute(
-            """
+            f"""
             SELECT MAX(occurred_at) AS last_touched_at
               FROM timeline_activity
-             WHERE tenant_id = %s AND person_id = %s
-            """,
-            (tenant_id, person_id),
+             WHERE tenant_id = %s AND person_id = %s {kept}
+            """,  # noqa: S608 - constants only
+            params,
         )
         row = cur.fetchone()
         last_touched_at = row["last_touched_at"] if row else None
@@ -6183,11 +6365,14 @@ def get_person_messages(
     person_id: str,
     *,
     channel: str | None = None,
+    contact_only: bool = False,
     limit: int = 100,
     tenant_id: str = DEFAULT_TENANT,
     scope: DataScope | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    """Full message bodies joined via message_participant.
+    """The newest full message bodies, newest first, joined via message_participant.
+
+    ``contact_only`` keeps email and text messages, and no assistant chat.
 
     ``scope``: a caller-supplied ``person_id`` with no ownership check is an
     IDOR — a restricted caller could read anyone's message bodies by
@@ -6204,16 +6389,22 @@ def get_person_messages(
     if channel:
         where.append("m.channel = %s")
         params.append(channel)
+    if contact_only:
+        where.append("m.channel = ANY(%s)")
+        params.append(list(_CONTACT_CHANNELS))
     params.append(limit)
     sql = f"""
-        SELECT DISTINCT ON (m.id)
-               m.id, m.thread_id, m.channel, m.direction,
-               m.external_message_id, m.subject, m.body_text, m.snippet,
-               m.occurred_at, m.created_at, mp.role
-          FROM message m
-          JOIN message_participant mp ON mp.message_id = m.id
-         WHERE {" AND ".join(where)}
-         ORDER BY m.id, m.occurred_at DESC
+        SELECT * FROM (
+            SELECT DISTINCT ON (m.id)
+                   m.id, m.thread_id, m.channel, m.direction,
+                   m.external_message_id, m.subject, m.body_text, m.snippet,
+                   m.occurred_at, m.created_at, mp.role
+              FROM message m
+              JOIN message_participant mp ON mp.message_id = m.id
+             WHERE {" AND ".join(where)}
+             ORDER BY m.id
+        ) found
+         ORDER BY occurred_at DESC, id
          LIMIT %s
     """
     with get_connection() as conn:
