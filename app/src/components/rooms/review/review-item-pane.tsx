@@ -22,6 +22,8 @@ export interface ReviewItemPaneProps {
   item: ReviewItem | null;
   decisions: ReviewDecision[];
   linkedAction?: LinkedOperationAction | null;
+  linkedActionLoading?: boolean;
+  linkedActionError?: boolean;
   canDecide: boolean;
   onDecide: (payload: DecidePayload) => Promise<{ ok: boolean; error?: string; conflict?: boolean }>;
   onReload?: () => void;
@@ -159,21 +161,56 @@ function SectionBlock({ section }: { section: ReviewSection }) {
   );
 }
 
+function normalizeAddresses(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map(String).filter((s) => s.trim().length > 0);
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    return [value.trim()];
+  }
+  return [];
+}
+
 function LinkedActionCard({ action }: { action: LinkedOperationAction }) {
   const payload = action.payload ?? {};
-  const recipients = Array.isArray(payload.recipient)
-    ? payload.recipient
-    : Array.isArray(payload.to)
-      ? payload.to
-      : typeof payload.to === "string"
-        ? [payload.to]
-        : [];
-  const cc = Array.isArray(payload.cc) ? payload.cc : [];
-  const sender = typeof payload.sender === "string" ? payload.sender : typeof payload.from === "string" ? payload.from : "";
-  const replyTo = typeof payload.reply_to === "string" ? payload.reply_to : "";
-  const subject = typeof payload.subject === "string" ? payload.subject : "";
+  const recipientsFromRecipient = normalizeAddresses(payload.recipient);
+  const recipientsFromTo = normalizeAddresses(payload.to);
+  const recipients =
+    recipientsFromRecipient.length > 0 ? recipientsFromRecipient : recipientsFromTo;
+  const cc = normalizeAddresses(payload.cc);
+  const sender =
+    typeof payload.sender === "string" && payload.sender.trim()
+      ? payload.sender.trim()
+      : typeof payload.from === "string" && payload.from.trim()
+        ? payload.from.trim()
+        : "";
+  const replyTo = typeof payload.reply_to === "string" ? payload.reply_to.trim() : "";
+  const subject = typeof payload.subject === "string" ? payload.subject.trim() : "";
   const body = typeof payload.body === "string" ? payload.body : "";
   const isEmailLike = recipients.length > 0 || Boolean(subject) || Boolean(body);
+
+  const displayedKeys = new Set<string>();
+  if (isEmailLike) {
+    if (sender) {
+      if (typeof payload.sender === "string" && payload.sender.trim()) displayedKeys.add("sender");
+      else if (typeof payload.from === "string" && payload.from.trim()) displayedKeys.add("from");
+    }
+    if (replyTo) displayedKeys.add("reply_to");
+    if (recipientsFromRecipient.length > 0) displayedKeys.add("recipient");
+    else if (recipientsFromTo.length > 0) displayedKeys.add("to");
+    if (cc.length > 0) displayedKeys.add("cc");
+    if (subject) displayedKeys.add("subject");
+    if (typeof payload.body === "string") displayedKeys.add("body");
+  }
+  const extraPayload: Record<string, unknown> = {};
+  if (isEmailLike) {
+    for (const [k, v] of Object.entries(payload)) {
+      if (!displayedKeys.has(k) && v !== undefined) {
+        extraPayload[k] = v;
+      }
+    }
+  }
+  const hasExtraPayload = Object.keys(extraPayload).length > 0;
 
   return (
     <section
@@ -208,13 +245,13 @@ function LinkedActionCard({ action }: { action: LinkedOperationAction }) {
             {recipients.length > 0 && (
               <>
                 <dt className="text-muted-foreground">To</dt>
-                <dd className="text-foreground">{recipients.map(String).join(", ")}</dd>
+                <dd className="text-foreground">{recipients.join(", ")}</dd>
               </>
             )}
             {cc.length > 0 && (
               <>
                 <dt className="text-muted-foreground">CC</dt>
-                <dd className="text-foreground">{cc.map(String).join(", ")}</dd>
+                <dd className="text-foreground">{cc.join(", ")}</dd>
               </>
             )}
             {subject && (
@@ -224,9 +261,21 @@ function LinkedActionCard({ action }: { action: LinkedOperationAction }) {
               </>
             )}
           </dl>
-          <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2.5 font-sans text-xs text-foreground">
-            {body}
-          </pre>
+          {body && (
+            <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2.5 font-sans text-xs text-foreground">
+              {body}
+            </pre>
+          )}
+          {hasExtraPayload && (
+            <div className="mt-2" data-testid="review-linked-action-extra">
+              <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+                Additional payload fields
+              </div>
+              <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground">
+                {JSON.stringify(extraPayload, null, 2)}
+              </pre>
+            </div>
+          )}
         </>
       ) : (
         <pre className="whitespace-pre-wrap rounded-md border border-border bg-background p-2.5 font-mono text-xs text-foreground">
@@ -235,6 +284,36 @@ function LinkedActionCard({ action }: { action: LinkedOperationAction }) {
       )}
     </section>
   );
+}
+
+function buildInitialFields(
+  item: ReviewItem | null,
+  editableFields: ReviewEditableField[],
+): Record<string, unknown> {
+  const initial: Record<string, unknown> = {};
+  if (item) {
+    for (const ef of editableFields) {
+      if (item.fields[ef.key] !== undefined) {
+        initial[ef.key] = item.fields[ef.key];
+      }
+    }
+  }
+  return initial;
+}
+
+function buildInitialRawNumbers(
+  item: ReviewItem | null,
+  editableFields: ReviewEditableField[],
+): Record<string, string> {
+  const initialRaw: Record<string, string> = {};
+  if (item) {
+    for (const ef of editableFields) {
+      if (ef.type === "number" && item.fields[ef.key] !== undefined && item.fields[ef.key] !== null) {
+        initialRaw[ef.key] = String(item.fields[ef.key]);
+      }
+    }
+  }
+  return initialRaw;
 }
 
 /**
@@ -246,37 +325,31 @@ export function ReviewItemPane({
   item,
   decisions,
   linkedAction,
+  linkedActionLoading = false,
+  linkedActionError = false,
   canDecide,
   onDecide,
   onReload,
 }: ReviewItemPaneProps) {
-  const [draftFields, setDraftFields] = useState<Record<string, unknown>>({});
-  const [rawNumbers, setRawNumbers] = useState<Record<string, string>>({});
+  const editableFields = schema.editable_fields ?? [];
+  const itemKey = item ? `${item.id}:${item.rev}` : "";
+
+  const [draftFields, setDraftFields] = useState<Record<string, unknown>>(() =>
+    buildInitialFields(item, editableFields),
+  );
+  const [rawNumbers, setRawNumbers] = useState<Record<string, string>>(() =>
+    buildInitialRawNumbers(item, editableFields),
+  );
   const [reason, setReason] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
-
-  const editableFields = schema.editable_fields ?? [];
-  const itemKey = item ? `${item.id}:${item.rev}` : "";
   const [trackedItemKey, setTrackedItemKey] = useState(itemKey);
 
   if (itemKey !== trackedItemKey) {
     setTrackedItemKey(itemKey);
-    const initial: Record<string, unknown> = {};
-    const initialRaw: Record<string, string> = {};
-    if (item) {
-      for (const ef of editableFields) {
-        if (item.fields[ef.key] !== undefined) {
-          initial[ef.key] = item.fields[ef.key];
-          if (ef.type === "number" && item.fields[ef.key] !== null) {
-            initialRaw[ef.key] = String(item.fields[ef.key]);
-          }
-        }
-      }
-    }
-    setDraftFields(initial);
-    setRawNumbers(initialRaw);
+    setDraftFields(buildInitialFields(item, editableFields));
+    setRawNumbers(buildInitialRawNumbers(item, editableFields));
     setReason("");
     setError(null);
     setConflict(false);
@@ -297,8 +370,14 @@ export function ReviewItemPane({
     });
   }
 
+  const linkedActionMissing = Boolean(item.operationActionId) && !linkedAction;
+
   async function handleAction(action: ReviewAction) {
     if (!item || !canDecide || busyAction) return;
+    if (action.approves_action && linkedActionMissing) {
+      setError("Linked draft could not be loaded. Reload before approving.");
+      return;
+    }
     // Validate any in-progress numeric strings before submission.
     for (const ef of editableFields) {
       if (ef.type === "number") {
@@ -518,7 +597,27 @@ export function ReviewItemPane({
             <SectionBlock key={idx} section={section} />
           ))}
 
-          {linkedAction && <LinkedActionCard action={linkedAction} />}
+          {linkedAction ? (
+            <LinkedActionCard action={linkedAction} />
+          ) : linkedActionMissing ? (
+            <section
+              className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-foreground"
+              data-testid="review-linked-action-unavailable"
+            >
+              <span>
+                {linkedActionLoading
+                  ? "Loading exact linked action to be authorized…"
+                  : linkedActionError
+                    ? "Linked draft could not be loaded. Reload before approving."
+                    : "Linked draft is unavailable or expired. Reload before approving."}
+              </span>
+              {!linkedActionLoading && onReload && (
+                <Button size="xs" variant="outline" onClick={onReload}>
+                  Reload item
+                </Button>
+              )}
+            </section>
+          ) : null}
 
           {decisions.length > 0 && (
             <section className="rounded-lg border border-border bg-card p-3" data-testid="review-decision-history">
@@ -564,14 +663,23 @@ export function ReviewItemPane({
           <div className="flex flex-wrap items-center justify-end gap-2">
             {schema.actions.map((action) => {
               const missing = missingRequiredFields(action);
-              const disabled = !canDecide || busyAction !== null || missing.length > 0;
+              const blockedByDraft = Boolean(action.approves_action) && linkedActionMissing;
+              const disabled =
+                !canDecide || busyAction !== null || missing.length > 0 || blockedByDraft;
+              const title = blockedByDraft
+                ? linkedActionLoading
+                  ? "Waiting for linked draft to load"
+                  : "Linked draft could not be loaded — reload before approving"
+                : missing.length > 0
+                  ? `Confirm ${missing.join(", ")} first`
+                  : undefined;
               return (
                 <Button
                   key={action.id}
                   size="sm"
                   variant={buttonVariant(action.style)}
                   disabled={disabled}
-                  title={missing.length > 0 ? `Confirm ${missing.join(", ")} first` : undefined}
+                  title={title}
                   data-testid={`review-action-${action.id}`}
                   onClick={() => void handleAction(action)}
                 >

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
 import { LayoutGrid, List, Search, X } from "lucide-react";
@@ -82,6 +82,7 @@ export function ReviewWorkspace({
   const [aiLabel, setAiLabel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const lastSuggestedAtRef = useRef<string | null>(null);
   const [boardDetailOpen, setBoardDetailOpen] = useState(false);
   // Maps checked itemId -> the rev observed when the reviewer ticked it so
   // background updates cannot silently bypass the optimistic concurrency lock.
@@ -168,12 +169,17 @@ export function ReviewWorkspace({
     } else if (event.type === "room.review_view") {
       const p = (event.payload ?? {}) as Record<string, unknown>;
       const targetUserId = typeof p.user_id === "string" ? p.user_id : "";
-      if (!targetUserId || !viewerUserId || targetUserId !== viewerUserId) {
+      if (viewerUserId && targetUserId && targetUserId !== viewerUserId) {
         return;
       }
       void fetchSuggestedReviewView(room.id)
         .then((suggested) => {
           if (!suggested) return;
+          const nextUpdatedAt = suggested.updatedAt ?? null;
+          if (nextUpdatedAt && nextUpdatedAt === lastSuggestedAtRef.current) {
+            return;
+          }
+          lastSuggestedAtRef.current = nextUpdatedAt;
           setAiFilters(Array.isArray(suggested.filters) ? suggested.filters : []);
           setAiSort(Array.isArray(suggested.sort) ? suggested.sort : []);
           setSearch(typeof suggested.search === "string" ? suggested.search : "");
@@ -259,29 +265,43 @@ export function ReviewWorkspace({
         const allDecided: Array<{ itemId: string }> = [];
         const allConflicts: Array<{ itemId: string; currentRev: number }> = [];
         const allErrors: Array<{ itemId: string; error: string }> = [];
+        let unsentCount = 0;
+        let batchFailureMessage: string | null = null;
 
         for (let offset = 0; offset < payloadItems.length; offset += MAX_BULK_BATCH) {
           const chunk = payloadItems.slice(offset, offset + MAX_BULK_BATCH);
-          const result = await bulkDecideReviewItems(room.id, {
-            items: chunk,
-            actionId,
-            reason,
-          });
-          allDecided.push(...result.decided);
-          allConflicts.push(...result.conflicts);
-          allErrors.push(...result.errors);
+          try {
+            const result = await bulkDecideReviewItems(room.id, {
+              items: chunk,
+              actionId,
+              reason,
+            });
+            allDecided.push(...result.decided);
+            allConflicts.push(...result.conflicts);
+            allErrors.push(...result.errors);
+          } catch (err) {
+            unsentCount = payloadItems.length - offset;
+            batchFailureMessage =
+              err instanceof RoomRequestError
+                ? err.serverMessage || err.message
+                : "request failed";
+            break;
+          }
         }
 
-        // Untick decided items AND conflicted items so stale items require a fresh look before retrying.
+        // Untick decided items AND conflicted items from any completed chunks so
+        // earlier committed decisions are never hidden if a later batch fails.
         const untickSet = new Set([
           ...allDecided.map((d) => d.itemId),
           ...allConflicts.map((c) => c.itemId),
         ]);
-        setCheckedRevs((prev) => {
-          const next = { ...prev };
-          for (const id of untickSet) delete next[id];
-          return next;
-        });
+        if (untickSet.size > 0) {
+          setCheckedRevs((prev) => {
+            const next = { ...prev };
+            for (const id of untickSet) delete next[id];
+            return next;
+          });
+        }
 
         const titleById = new Map(checkedItems.map((i) => [i.id, i.title]));
         const parts: string[] = [];
@@ -299,14 +319,19 @@ export function ReviewWorkspace({
         if (allErrors.length > 0) {
           parts.push(`${allErrors.length} ${allErrors.length === 1 ? "error" : "errors"}`);
         }
-        setBulkResultBanner(parts.join(" · ") || "No items updated");
-        void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
-        if (effectiveSelectedId) void client.invalidateQueries({ queryKey: detailKey });
-      } catch (err) {
-        if (err instanceof RoomRequestError) {
-          setBulkResultBanner(err.serverMessage || err.message);
+        if (unsentCount > 0) {
+          parts.push(
+            `${unsentCount} not sent${batchFailureMessage ? ` (${batchFailureMessage})` : ""}`,
+          );
+        }
+        if (parts.length > 0) {
+          setBulkResultBanner(parts.join(" · "));
         } else {
-          setBulkResultBanner("Bulk decision could not be recorded.");
+          setBulkResultBanner(batchFailureMessage ?? "No items updated");
+        }
+        if (allDecided.length > 0 || allConflicts.length > 0 || unsentCount === 0) {
+          void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+          if (effectiveSelectedId) void client.invalidateQueries({ queryKey: detailKey });
         }
       } finally {
         setBulkBusy(false);
@@ -539,6 +564,8 @@ export function ReviewWorkspace({
                 item={activeItem}
                 decisions={detailQuery.data?.decisions ?? []}
                 linkedAction={activeLinkedAction}
+                linkedActionLoading={detailQuery.isPending}
+                linkedActionError={detailQuery.isError}
                 canDecide={canDecide}
                 onDecide={handleDecide}
                 onReload={() => {
@@ -591,6 +618,8 @@ export function ReviewWorkspace({
                         item={activeItem}
                         decisions={detailQuery.data?.decisions ?? []}
                         linkedAction={activeLinkedAction}
+                        linkedActionLoading={detailQuery.isPending}
+                        linkedActionError={detailQuery.isError}
                         canDecide={canDecide}
                         onDecide={handleDecide}
                         onReload={() => {

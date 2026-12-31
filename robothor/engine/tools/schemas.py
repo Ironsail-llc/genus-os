@@ -2591,7 +2591,11 @@ _ROOM_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "review_schema": {
                 "type": "object",
-                "description": "Required for kind='review': columns, statuses, editable_fields, and actions",
+                "description": (
+                    "Required for kind='review': item_kind, columns, statuses "
+                    "([{id, label, needs_decision}] with at least one needs_decision: true), "
+                    "editable_fields, and actions"
+                ),
             },
             "default_action_expiry_seconds": {
                 "type": "integer",

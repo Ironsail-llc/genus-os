@@ -68,6 +68,7 @@ __all__ = [
     "upsert_item",
     "validate_action_expiry",
     "validate_filters",
+    "validate_member_decidable_action_kinds",
     "validate_review_schema",
     "validate_sections",
     "validate_sort",
@@ -269,6 +270,10 @@ def validate_review_schema(schema: Any) -> dict[str, Any]:
         statuses.append(
             {"id": sid, "label": label, "needs_decision": bool(st.get("needs_decision", False))}
         )
+    if not any(st["needs_decision"] for st in statuses):
+        raise ValueError(
+            "review_schema.statuses must include at least one status with needs_decision=true"
+        )
 
     raw_editable = schema.get("editable_fields") or []
     if not isinstance(raw_editable, list):
@@ -347,6 +352,23 @@ def _is_safe_url(value: Any) -> bool:
         return False
     u = value.strip()
     return u.startswith(("https://", "http://", "/"))
+
+
+def validate_member_decidable_action_kinds(raw: Any) -> list[str]:
+    """Validate an operator-configured list of ``operation_actions.kind`` names
+    that shared non-operator members of a review room may decide."""
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise ValueError("member_decidable_action_kinds must be a list of at most 16 action kinds")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not _KIND_RE.fullmatch(item.strip()):
+            raise ValueError(f"invalid action kind {item!r}")
+        k = item.strip()
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
 
 
 def validate_sections(sections: Any) -> list[dict[str, Any]]:
@@ -958,10 +980,12 @@ def _decide_linked_action(
         member_uid = actor_str.partition(":")[2]
 
         def _check_review_member(lock_cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
+            from robothor.rooms.approvals import MEMBER_DECIDABLE_KINDS
+
             if str(row.get("room_id") or "") != room_id:
                 return None
             lock_cur.execute(
-                "SELECT 1 FROM room_review_items i "
+                "SELECT r.settings FROM room_review_items i "
                 "JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id "
                 "JOIN room_members m ON m.tenant_id = r.tenant_id AND m.room_id = r.id "
                 "WHERE i.tenant_id = %s AND i.id = %s AND i.room_id = %s "
@@ -970,7 +994,17 @@ def _decide_linked_action(
                 "AND m.user_id = %s",
                 (tenant_id, item_id, room_id, row["id"], member_uid),
             )
-            if lock_cur.fetchone() is None:
+            r_row = lock_cur.fetchone()
+            if r_row is None:
+                return None
+            settings = r_row.get("settings") or {}
+            room_allowed_kinds = settings.get("member_decidable_action_kinds") or ()
+            kind = str(row.get("kind") or "")
+            is_default_member_kind = (
+                kind in MEMBER_DECIDABLE_KINDS and row.get("proposed_by") is None
+            )
+            is_operator_allowed_kind = kind in room_allowed_kinds
+            if not (is_default_member_kind or is_operator_allowed_kind):
                 return None
             return {"review_workspace": True, "room_id": room_id, "item_id": item_id}
 
@@ -1002,7 +1036,7 @@ def _cancel_linked_action(
     ops = Operations(tenant_id)
     if cur is not None:
         cur.execute(
-            "SELECT status, proposed_by, room_id FROM operation_actions "
+            "SELECT status, proposed_by, room_id, expires_at FROM operation_actions "
             "WHERE tenant_id = %s AND id = %s FOR UPDATE",
             (tenant_id, action_id),
         )
@@ -1011,15 +1045,25 @@ def _cancel_linked_action(
         row = ops.get_action(action_id)
     if row is None or row.get("status") not in {"review", "approved"}:
         return
+    if not for_decision and row.get("status") != "review":
+        # Automated refreshes may never cancel a draft a human has already approved.
+        return
     if room_id is not None and str(row.get("room_id") or "") != room_id:
         if for_decision:
             raise NotPermitted(
                 "Linked action is not bound to this review workspace and cannot be cancelled here"
             )
         return
-    # For a review decision rejecting a still-pending draft, settle via Operations.decide(approved=False)
-    # so member authorization, room binding, and audit match the Approve path symmetrically.
-    if for_decision and row.get("status") == "review" and room_id and item_id:
+    expires_at = row.get("expires_at")
+    is_expired = False
+    if isinstance(expires_at, datetime):
+        exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
+        is_expired = exp <= datetime.now(UTC)
+    # For a review decision rejecting a still-pending, unexpired draft, settle via
+    # Operations.decide(approved=False) so member authorization, room binding, and audit match
+    # Approve symmetrically. Already-expired drafts fall through to cancel_action (no expiry check)
+    # so reviewers can always close items whose drafts timed out.
+    if for_decision and row.get("status") == "review" and room_id and item_id and not is_expired:
         _decide_linked_action(tenant_id, room_id, item_id, action_id, False, actor_str, cur=cur)
         return
     proposed_by = row.get("proposed_by")
@@ -1141,9 +1185,22 @@ def upsert_item(
         existing = _fetch_item_by_key(tenant_id, room.id, external_key.strip())
 
         if existing is not None and existing.decided_at is not None:
-            # Preserve the human reviewer's recorded decision across agent refreshes.
-            effective_status = existing.status
-            needs_decision = existing.needs_decision
+            # Preserve the human reviewer's recorded decision across automated refreshes,
+            # except when a trusted adapter (`allow_terminal_status=True`) projects a terminal
+            # upstream outcome (needs_decision=False) over a non-terminal Hold so settled
+            # records clear from "Needs decision" and the Inbox rollup.
+            incoming_status = str(status).strip() if status is not None and str(status).strip() else None
+            if (
+                allow_terminal_status
+                and existing.needs_decision
+                and incoming_status is not None
+                and not _status_needs_decision(schema, incoming_status)
+            ):
+                effective_status = incoming_status
+                needs_decision = False
+            else:
+                effective_status = existing.status
+                needs_decision = existing.needs_decision
         else:
             if status is None or not str(status).strip():
                 effective_status = existing.status if existing is not None else initial_status
@@ -1170,11 +1227,15 @@ def upsert_item(
                 ):
                     merged_fields[key] = existing.fields[key]
 
-        effective_action_id = (
-            requested_action_id
-            if explicit_action
-            else (existing.operation_action_id if existing else None)
-        )
+        if existing is not None and existing.decided_at is not None:
+            # Never detach or supersede the linked action on an already-decided item.
+            effective_action_id = existing.operation_action_id
+        else:
+            effective_action_id = (
+                requested_action_id
+                if explicit_action
+                else (existing.operation_action_id if existing else None)
+            )
 
         item = ReviewItem(
             tenant_id=tenant_id,
@@ -1215,6 +1276,7 @@ def upsert_item(
         if (
             explicit_action
             and existing is not None
+            and existing.decided_at is None
             and existing.operation_action_id
             and effective_action_id != existing.operation_action_id
         ):
@@ -1223,7 +1285,7 @@ def upsert_item(
                     tenant_id,
                     existing.operation_action_id,
                     "superseded by updated review item",
-                    "operator:system",
+                    "system:review_refresh",
                     room_id=room.id,
                 )
             except Conflict:
@@ -1816,11 +1878,11 @@ def inbox_summaries(actor: Actor) -> list[dict[str, Any]]:
 
 
 def review_room_ids(tenant_id: str) -> set[str]:
-    """Ids of all ``kind = 'review'`` workspaces in ``tenant_id`` (for Inbox dedupe)."""
+    """Ids of all non-archived ``kind = 'review'`` workspaces in ``tenant_id``."""
     with get_connection(read_only=True) as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            "SELECT id FROM rooms WHERE tenant_id = %s AND kind = 'review'",
+            "SELECT id FROM rooms WHERE tenant_id = %s AND kind = 'review' AND archived_at IS NULL",
             (tenant_id,),
         )
         return {str(r["id"]) for r in cur.fetchall()}
@@ -1942,7 +2004,7 @@ def clear_suggested_view(actor: Actor, room_id: str) -> None:
 
 
 def review_linked_action_ids(tenant_id: str) -> set[str]:
-    """Ids of pending ``operation_actions`` linked to any active review item."""
+    """Ids of pending ``operation_actions`` linked to an active review item that needs a decision."""
     with get_connection(read_only=True) as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1952,6 +2014,7 @@ def review_linked_action_ids(tenant_id: str) -> set[str]:
                WHERE i.tenant_id = %s
                  AND r.kind = 'review'
                  AND r.archived_at IS NULL
+                 AND i.needs_decision = TRUE
                  AND i.operation_action_id IS NOT NULL""",
             (tenant_id,),
         )

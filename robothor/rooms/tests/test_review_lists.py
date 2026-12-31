@@ -185,6 +185,17 @@ def test_validate_review_schema_accepts_valid_and_rejects_bad() -> None:
     with pytest.raises(ValueError, match="status"):
         review.validate_review_schema(bad_status)
 
+    # At least one status must have needs_decision=True
+    no_pending_status = _valid_schema(
+        statuses=[
+            {"id": "new", "label": "New", "needs_decision": False},
+            {"id": "approved", "label": "Approved", "needs_decision": False},
+        ],
+        actions=[{"id": "approve", "label": "Approve", "style": "primary", "next_status": "approved"}],
+    )
+    with pytest.raises(ValueError, match="needs_decision"):
+        review.validate_review_schema(no_pending_status)
+
     # Expiry bounds (5 min to 7 days)
     assert review.validate_action_expiry(604800) == 604800
     with pytest.raises(ValueError):

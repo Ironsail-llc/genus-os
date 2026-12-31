@@ -384,7 +384,6 @@ def test_approvals_rolls_up_review_lists_into_single_line_for_member_and_operato
 
     monkeypatch.setattr(approvals, "list_member_actions", lambda me: [])
     monkeypatch.setattr(review, "inbox_summaries", lambda actor: [summary])
-    monkeypatch.setattr(review, "review_room_ids", lambda tid: {ROOM_ID})
     monkeypatch.setattr(review, "review_linked_action_ids", lambda tid: {ACTION_ID})
     monkeypatch.setattr(approvals, "list_pending_approvals", lambda **kw: [])
     monkeypatch.setattr(approvals, "list_pending_questions", lambda **kw: [])
