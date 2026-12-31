@@ -21,9 +21,9 @@ export function MetricCard({
 }: MetricCardProps) {
   const trendColor =
     trend === "up"
-      ? "text-emerald-400"
+      ? "text-success"
       : trend === "down"
-        ? "text-red-400"
+        ? "text-destructive"
         : "text-muted-foreground";
 
   return (
@@ -42,10 +42,10 @@ export function MetricCard({
           {value}
         </div>
         {(description || trendValue) && (
-          <p className={`text-xs mt-1 ${trendColor}`}>
+          <p className="text-xs mt-1 text-muted-foreground">
             {trendValue && (
               <span>
-                {trend === "up" ? "\u2191" : trend === "down" ? "\u2193" : "\u2192"}{" "}
+                <span className={trendColor}>{trend === "up" ? "\u2191" : trend === "down" ? "\u2193" : "\u2192"}</span>{" "}
                 {trendValue}{" "}
               </span>
             )}
