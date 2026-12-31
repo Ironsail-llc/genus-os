@@ -1532,6 +1532,8 @@ class WorkflowEngine:
                     run.context.pop("_resume", None)
                     if run.user_id == f"service:workflow:{run.workflow_id}":
                         run.context["_resume"] = {"service_role": run.user_role}
+                    else:
+                        run.context["_resume"] = {"resumable": False}
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
                 await self._commit_approval_wait(run, result, approval)
@@ -2197,14 +2199,18 @@ class WorkflowEngine:
 
         uncertain_wait = None
         try:
-            if _scheduled_for_resume(run) and not run.user_role:
+            if started_with:
+                data = await asyncio.to_thread(yaml.safe_load, started_with)
+                wf = replace(parse_workflow(data), source=started_with)
+            if (
+                _scheduled_for_resume(run)
+                and not run.user_role
+                and not _legacy_local_resume(run, wf, resume_step_id)
+            ):
                 raise ValueError(
                     "Scheduled service role could not be verified. Check completed actions "
                     "before starting a replacement."
                 )
-            if started_with:
-                data = await asyncio.to_thread(yaml.safe_load, started_with)
-                wf = replace(parse_workflow(data), source=started_with)
             run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
@@ -3216,3 +3222,20 @@ def _saved_service_role(run: WorkflowRun) -> str:
     ):
         return ""
     return role
+
+
+def _legacy_local_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
+    """An unmarked old wait may finish only sequential local work, without a role."""
+    if "_resume" in run.context:
+        return False
+    for index, step in enumerate(wf.steps):
+        if step.id != step_id:
+            continue
+        if step.type != WorkflowStepType.APPROVAL or step.on_reject or step.next:
+            return False
+        return all(
+            remaining.type in (WorkflowStepType.TRANSFORM, WorkflowStepType.NOOP)
+            and not remaining.next
+            for remaining in wf.steps[index + 1 :]
+        )
+    return False
