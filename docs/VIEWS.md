@@ -10,6 +10,10 @@ company.
 
 - **Sort, search, filter, choose columns.** The server does it over every
   record, not only the page on screen.
+- **Trust the numbers.** The count on a board's column, a number and a chart are
+  of every matching record, not of the cards or rows loaded so far. A board says
+  how many cards it has loaded and loads more; a chart or timeline that leaves
+  something out says so.
 - **Open a record** beside the list, or over it when there is not enough room.
   Back returns you to the same place in the list.
 - **Edit in place and act.** Which cells you can edit and which actions you see

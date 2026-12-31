@@ -108,6 +108,11 @@ def _live(actor: Actor, component: str, block: Mapping[str, Any]) -> dict[str, A
         faults.add(
             f"{component} needs params.group, such as {{field: {source.default_columns[1]}}}"
         )
+    if component == "render_metric_card" and params.get("group", {}).get("field"):
+        faults.add(
+            f"{component} shows one number, so its group takes no field; "
+            "for one number per value use render_metric_grid"
+        )
     if component in _ROWS and grouped:
         faults.add(f"{component} lists records, so it takes no group")
     if component == "render_task_board" and not any(f.options for f in source.fields.values()):

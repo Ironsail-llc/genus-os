@@ -4,32 +4,43 @@ import { useState } from "react";
 import { ListX } from "lucide-react";
 import { EmptyState } from "@/components/business/empty-state";
 import { ListSkeleton } from "@/components/business/list-skeleton";
+import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { formatCell } from "@/lib/views/format";
 import { refKey } from "@/lib/views/record";
-import type { ViewColumn } from "@/lib/views/types";
+import type { QueryResult, ViewBlock, ViewColumn } from "@/lib/views/types";
 import { cn } from "@/lib/utils";
 import { BlockError, BlockHeading } from "./block-state";
 import { editInput, isRecord, nameFrom, offered, useCellSave, type LiveBlockProps } from "./live-table";
 import { ViewToolbar } from "./toolbar";
-import { useViewQuery } from "./use-view-data";
+import { useViewPages, useViewQuery } from "./use-view-data";
+
+const splitOf = (block: ViewBlock, data: QueryResult) =>
+  data.columns.find((c) => c.key === block.props?.split) ??
+  data.columns.find((c) => c.key === "status" && c.options) ??
+  data.columns.find((c) => c.options);
 
 /** Records in lanes, one for each value of a field. */
 export function LiveBoard({ block, onChange, onOpen, openKey }: LiveBlockProps) {
   const source = block.source!;
   const params = source.params ?? {};
-  const query = useViewQuery(source.name, params);
+  const query = useViewPages(source.name, params);
   const saveCell = useCellSave();
   const [error, setError] = useState<string | null>(null);
 
   const data = query.data?.source === source.name ? query.data : undefined;
-  if (query.isError) return <BlockError error={query.error} onRetry={() => void query.refetch()} />;
+  const split = data && splitOf(block, data);
+  const complete = !data || data.rows.length >= data.total;
+  // The lanes of a part of the list say nothing about how many there are, so
+  // the database counts them, with the same filters and search.
+  const counted = useViewQuery(
+    source.name,
+    { filters: params.filters, search: params.search, group: { field: split?.key ?? "", measure: "count" } },
+    !complete && split !== undefined,
+  );
+  if (query.isError && !query.isFetchNextPageError) return <BlockError error={query.error} onRetry={() => void query.refetch()} />;
   if (!data) return <div aria-busy="true"><ListSkeleton testId="view-skeleton" label="Loading the list" rows={5} /></div>;
 
-  const split =
-    data.columns.find((c) => c.key === block.props?.split) ??
-    data.columns.find((c) => c.key === "status" && c.options) ??
-    data.columns.find((c) => c.options);
   if (!split) return <EmptyState title="This cannot be shown as a board" description="Ask for a table instead." />;
   const nameOf = nameFrom(data);
   const actions = offered(block, data.actions);
@@ -37,9 +48,16 @@ export function LiveBoard({ block, onChange, onOpen, openKey }: LiveBlockProps) 
     .map((key) => data.columns.find((c) => c.key === key))
     .filter((c): c is ViewColumn => !!c && c.key !== data.titleField && c.key !== split.key);
   const known = new Set(split.options!.map((o) => o.value));
+  const laneOf = (value: unknown) => (known.has(String(value ?? "")) ? String(value) : "");
+  const cardsIn = (lane: string) => data.rows.filter((r) => laneOf(r.cells[split.key]) === lane);
+  const totals = !complete && counted.data && !counted.isPlaceholderData ? counted.data.rows : undefined;
+  const totalIn = (lane: string): number | undefined =>
+    complete
+      ? cardsIn(lane).length
+      : totals?.filter((r) => laneOf(r.cells[split.key]) === lane).reduce((n, r) => n + Number(r.cells.value ?? 0), 0);
   const lanes = [
     ...split.options!,
-    ...(data.rows.some((r) => !known.has(String(r.cells[split.key] ?? ""))) ? [{ value: "", label: "Not set" }] : []),
+    ...(cardsIn("").length > 0 || totalIn("") ? [{ value: "", label: "Not set" }] : []),
   ];
 
   return (
@@ -52,14 +70,12 @@ export function LiveBoard({ block, onChange, onOpen, openKey }: LiveBlockProps) 
       ) : (
         <div className="flex gap-3 overflow-x-auto pb-2">
           {lanes.map((lane) => {
-            const cards = data.rows.filter((r) => {
-              const value = String(r.cells[split.key] ?? "");
-              return lane.value === "" ? !known.has(value) : value === lane.value;
-            });
+            const cards = cardsIn(lane.value);
+            const total = totalIn(lane.value);
             return (
               <section key={lane.value} aria-label={lane.label} className="flex w-60 shrink-0 flex-col gap-2">
                 <h4 className="text-xs font-medium text-muted-foreground">
-                  {lane.label} <span className="tabular-nums">{cards.length}</span>
+                  {lane.label} <span className="tabular-nums">{total === undefined ? `${cards.length} loaded` : total.toLocaleString()}</span>
                 </h4>
                 {cards.map((row, i) => {
                   const input = editInput(split, actions, row);
@@ -100,10 +116,15 @@ export function LiveBoard({ block, onChange, onOpen, openKey }: LiveBlockProps) 
           })}
         </div>
       )}
-      {data.total > data.rows.length && (
-        <p className="text-xs text-muted-foreground">
-          Showing {data.rows.length} of {data.total.toLocaleString()}. Search or filter to see the rest.
-        </p>
+      {!complete && (
+        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span role="status" className="tabular-nums">{data.rows.length.toLocaleString()} of {data.total.toLocaleString()} loaded</span>
+          {query.hasNextPage && (
+            <Button size="xs" variant="outline" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
+              {query.isFetchingNextPage ? "Loading" : query.isFetchNextPageError ? "Try again" : "Load more"}
+            </Button>
+          )}
+        </div>
       )}
     </section>
   );

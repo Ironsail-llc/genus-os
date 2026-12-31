@@ -256,6 +256,8 @@ def validate_params(source_name: Any, params: Any) -> dict[str, Any]:
         out["search"] = _text(given.get("search") or "", "search", MAX_SEARCH_CHARS)
     with faults.noted():
         default = GROUP_LIMIT if group else DEFAULT_LIMIT
+        if group and "bucket" in group:
+            default = MAX_LIMIT  # in date order: a short page would hold the oldest
         out["limit"] = _whole(given.get("limit", default), "limit", 1, MAX_LIMIT)
     with faults.noted():
         out["offset"] = _whole(given.get("offset", 0), "offset", 0, MAX_OFFSET)
