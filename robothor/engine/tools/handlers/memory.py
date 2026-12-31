@@ -496,10 +496,21 @@ def _format_results(rows: list[dict[str, Any]], query_class: str) -> dict[str, A
     long turn split in pieces) and ``started_at``/``ended_at`` (ISO 8601).
     Facts keep exactly their shape.
     """
-    return {
+    out: dict[str, Any] = {
         "query_class": query_class,
         "results": [{**_graph_labels(r), **_format_row(r), **_segment_fields(r)} for r in rows],
     }
+    if not rows:
+        if query_class == "team_knowledge":
+            out["note"] = (
+                "No matching shared team guidance found. Avoid repeating equivalent searches."
+            )
+        else:
+            out["note"] = (
+                "No matching saved memory found. If looking for shared staff procedures, "
+                "try source='team_knowledge' once; otherwise avoid repeating equivalent searches."
+            )
+    return out
 
 
 def _format_row(r: dict[str, Any]) -> dict[str, Any]:

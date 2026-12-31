@@ -393,8 +393,8 @@ def test_invalid_dispute_metadata_cannot_authorize_a_promotion(metadata):
 
 
 @pytest.mark.asyncio
-async def test_an_already_leading_correction_keeps_both_original_receipts():
-    """Do not rewrite either citation when search already returned the correction first."""
+async def test_an_already_leading_correction_labels_both_dispute_sources():
+    """Even when search already returned the correction first, label both sources."""
     from robothor.memory.facts import _place_missing_corrections
     from robothor.memory.recall import pack_rows, row_chars
 
@@ -402,7 +402,7 @@ async def test_an_already_leading_correction_keeps_both_original_receipts():
     passive = _cur(31, "Use linen.", conflict_open=True, conflict_with=40)
     unrelated = _cur(8, "Bring a label.")
     rows = [current, unrelated, passive]
-    before = [(r["id"], row_text(r), r["relevance"]) for r in rows]
+    before_scores = [(r["id"], r["relevance"]) for r in rows]
     live = {
         40: dict(
             current,
@@ -419,8 +419,14 @@ async def test_an_already_leading_correction_keeps_both_original_receipts():
         ),
     }
     result = await _place_missing_corrections(rows, live, [], "packing", "local", 3, set())
-    assert [(r["id"], row_text(r), r["relevance"]) for r in result] == before
-    assert sum(map(row_chars, result)) == sum(len(text) for _, text, _ in before)
+    assert [(r["id"], r["relevance"]) for r in result] == before_scores
+    assert (
+        row_text(result[0])
+        == "Conflicting value, unresolved: Staff confirmed — Pack in the blue crate."
+    )
+    assert row_text(result[1]) == "Bring a label."
+    assert row_text(result[2]) == "Conflicting value, unresolved: Chat extraction — Use linen."
+    assert sum(map(row_chars, result)) == sum(len(row_text(r)) for r in result)
     # The temporal path can invert the pair later. It must still prefer the edit.
     repacked = pack_rows([passive, unrelated, current], None)
     assert [r["id"] for r in repacked] == [40, 8, 31]
