@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from robothor.auth.deps import AuthContext
+    from robothor.engine.models import PlanState
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,13 @@ def with_sender(
         **({"sender_user_id": str(user_id)} if user_id else {}),
         **({"sender_is_service": True} if is_service else {}),
     }
+
+
+def plan_request_sender(plan: PlanState) -> dict[str, Any] | None:
+    """Attribute the original words to their writer, regardless of who approved."""
+    if plan.request_service_id is None:
+        return None
+    return with_sender(None, user_id=plan.request_service_id, is_service=True)
 
 
 def service_sender(

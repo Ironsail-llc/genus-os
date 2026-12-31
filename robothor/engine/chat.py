@@ -35,7 +35,7 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +75,7 @@ from robothor.engine.chat_store import (
 from robothor.engine.chat_store import (
     clear_session_async,
     load_session,
+    plan_request_sender,
     save_exchange_async,
     save_message_async,
     save_plan_state_async,
@@ -90,6 +91,7 @@ from robothor.engine.early_done import EarlyRelease, chat_done_event
 from robothor.engine.feature_flags import per_user_sessions_mode
 from robothor.engine.live_inbox import LiveInbox, history_text
 from robothor.engine.models import DeepRunState, PlanState, RunStatus, TriggerType
+from robothor.engine.plan_integrity import plan_hash
 from robothor.engine.runtime.chat_control import start, stop
 from robothor.engine.sanitize import sanitize_log
 from robothor.rooms.keys import parse_room_key
@@ -788,8 +790,6 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 )
 
             if plan_text:
-                import hashlib
-
                 plan = PlanState(
                     plan_id=str(uuid.uuid4()),
                     plan_text=plan_text,
@@ -798,15 +798,15 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                     created_at=datetime.now(UTC).isoformat(),
                     exploration_run_id=run.id,
                     deep_plan=deep_plan,
-                    plan_hash=hashlib.sha256(plan_text.encode()).hexdigest()[:16],
+                    plan_hash=plan_hash(plan_text),
+                    request_service_id=auth.user_id if auth.is_service else None,
                 )
                 # Publish only after the draft can survive a connection loss.
                 await save_plan_state_async(
-                    session_key, _plan_to_dict(plan), tenant_id=auth.tenant_id, strict=True
+                    session_key, asdict(plan), tenant_id=auth.tenant_id, strict=True
                 )
                 session.active_plan = plan
 
-                # Send plan event
                 await queue.put(
                     {
                         "event": "plan",
@@ -901,7 +901,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                     channel="webchat",
                     model_override=session.model_override,
                     tenant_id=auth.tenant_id,
-                    user_extras=service_sender(auth),
+                    user_extras=plan_request_sender(approved),
                 )
             )
         await finish_plan(session, approved, auth.tenant_id, session_key)

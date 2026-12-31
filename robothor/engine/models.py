@@ -881,6 +881,10 @@ class PlanState:
     # the plan's author owns it end to end.
     creator_sender_info: dict[str, Any] | None = None
 
+    # Webchat saves the request again alongside the execution result.
+    # This is storage-only provenance, never the authority to approve.
+    request_service_id: str | None = None
+
 
 # ─── Deep Mode ─────────────────────────────────────────────────────────
 

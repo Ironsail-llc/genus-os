@@ -76,6 +76,7 @@ def apply_restored_sessions(sessions: dict[str, Any]) -> None:
                     plan_hash=plan_data.get("plan_hash", ""),
                     task_context=plan_data.get("task_context", {}),
                     creator_sender_info=plan_data.get("creator_sender_info"),
+                    request_service_id=plan_data.get("request_service_id"),
                     deep_plan=plan_data.get("deep_plan", False),
                     revision_count=plan_data.get("revision_count", 0),
                     revision_history=plan_data.get("revision_history", []),
