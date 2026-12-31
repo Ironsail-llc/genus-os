@@ -532,7 +532,9 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     with get_connection() as conn:
         cur = conn.cursor()
         fact = _load(cur, identifier, tenant_id)
-        summaries, episodes, insights = recall_impact(cur, tenant_id=tenant_id, fact_id=identifier)
+        linked, episodes, insights = recall_impact(
+            cur, tenant_id=tenant_id, fact_id=identifier, previous_text=fact["fact_text"]
+        )
         needle = (fact["fact_text"] or "").strip()
         blocks_scanned = len(needle) >= MIN_BLOCK_SCAN_CHARS
         blocks: list[str] = []
@@ -553,14 +555,14 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
             0
             if already_inactive
             else archived_sibling_impact(
-                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=summaries
+                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=linked
             )
         )
 
     return {
         "fact": fact,
-        # The named row and only active, proven consolidation descendants.
-        "would_deactivate": [] if already_inactive else [fact["id"], *summaries],
+        # The named row and active copies or summaries with matching evidence.
+        "would_deactivate": [] if already_inactive else [fact["id"], *linked],
         "replaced": replaced,
         "references": {
             "entities": fact["entities"],

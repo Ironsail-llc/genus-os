@@ -101,10 +101,43 @@ def _archived_sources(
     return [int(row[0]) for row in cur.fetchall()]
 
 
-def recall_impact(cur: Any, *, tenant_id: str, fact_id: int) -> tuple[list[int], int, int]:
-    """Preview active linked summaries, episodes and insights."""
-    linked = linked_summaries(cur, tenant_id=tenant_id, fact_id=fact_id, lock=False)
-    evidence = [*_archived_sources(cur, tenant_id, fact_id), *linked]
+def _linked_evidence(
+    cur: Any, tenant_id: str, fact_id: int, siblings: list[int], *, lock: bool
+) -> tuple[list[int], list[int]]:
+    """Use the same evidence graph for the preview and the committed withdrawal."""
+    summaries = sorted(
+        {
+            descendant
+            for source_id in [fact_id, *siblings]
+            for descendant in linked_summaries(
+                cur, tenant_id=tenant_id, fact_id=source_id, lock=lock
+            )
+        }
+    )
+
+    evidence = sorted(
+        {
+            source_id
+            for linked_id in [fact_id, *siblings]
+            for source_id in _archived_sources(cur, tenant_id, linked_id)
+        }
+        | set(siblings)
+        | set(summaries)
+    )
+    return summaries, evidence
+
+
+def recall_impact(
+    cur: Any, *, tenant_id: str, fact_id: int, previous_text: str | None = None
+) -> tuple[list[int], int, int]:
+    """Preview active copies, linked summaries, episodes and insights without locks."""
+    siblings: list[int] = []
+    if previous_text is not None:
+        siblings, _ = _same_turn_dependents(
+            cur, tenant_id=tenant_id, fact_id=fact_id, previous_text=previous_text, lock=False
+        )
+    summaries, evidence = _linked_evidence(cur, tenant_id, fact_id, siblings, lock=False)
+    linked = [*siblings, *summaries]
     cur.execute(
         "SELECT id FROM memory_facts WHERE tenant_id = %s "
         "AND id = ANY(%s) AND is_active ORDER BY id",
@@ -160,10 +193,10 @@ def archived_sibling_impact(
 
 
 def _same_turn_dependents(
-    cur: Any, *, tenant_id: str, fact_id: int, previous_text: str
+    cur: Any, *, tenant_id: str, fact_id: int, previous_text: str, lock: bool = True
 ) -> tuple[list[int], Any]:
     """Find only automatic facts supported by the same exact cited turn."""
-    turns = fact_source_turns(cur, tenant_id=tenant_id, fact_id=fact_id, lock=True)
+    turns = fact_source_turns(cur, tenant_id=tenant_id, fact_id=fact_id, lock=lock)
     if turns is None:
         return [], None
     cur.execute(
@@ -180,7 +213,7 @@ def _same_turn_dependents(
         "AND metadata#>>'{source,ref}' = %s "
         "AND metadata#>'{source,turn_refs}' <@ to_jsonb(%s::bigint[]) "
         f"AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL} "
-        "ORDER BY id FOR UPDATE",
+        "ORDER BY id" + (" FOR UPDATE" if lock else ""),
         (tenant_id, scope[0], scope[1], fact_id, turns.ref, turns.ids),
     )
     related = []
@@ -227,14 +260,7 @@ def invalidate_fact_evidence(
             "WHERE tenant_id = %s AND id = ANY(%s::int[]) AND is_active",
             (fact_id, tenant_id, siblings),
         )
-    summaries = sorted(
-        {
-            descendant
-            for source_id in [fact_id, *siblings]
-            for descendant in linked_summaries(cur, tenant_id=tenant_id, fact_id=source_id)
-        }
-    )
-
+    summaries, evidence = _linked_evidence(cur, tenant_id, fact_id, siblings, lock=True)
     retired: list[int] = []
     if summaries:
         cur.execute(
@@ -246,15 +272,6 @@ def invalidate_fact_evidence(
             (fact_id, tenant_id, summaries),
         )
         retired = sorted(int(row[0]) for row in cur.fetchall())
-    evidence = sorted(
-        {
-            source_id
-            for linked_id in [fact_id, *siblings]
-            for source_id in _archived_sources(cur, tenant_id, linked_id)
-        }
-        | set(siblings)
-        | set(summaries)
-    )
     cur.execute(
         "UPDATE memory_episodes SET is_active = false "
         "WHERE tenant_id = %s AND is_active AND fact_ids && %s::int[]",

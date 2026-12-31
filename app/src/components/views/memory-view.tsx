@@ -901,7 +901,8 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                       : "This marks the fact inactive and gives it an end date."} Nothing is deleted.
                     Linked generated summaries and episodes may also become inactive. Insights can be
                     withdrawn if the model saw this fact, even if they did not cite it.
-                    Separately active facts stay available. Earlier inputs folded into a
+                    Automatic copies from the same message can also become inactive.
+                    Independent facts stay available. Earlier inputs folded into a
                     withdrawn summary may stop appearing in current recall. The change would affect{" "}
                     {preview.wouldDeactivate.length === 1
                       ? "one fact row"
