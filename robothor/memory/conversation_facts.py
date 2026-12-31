@@ -698,15 +698,17 @@ What to keep:
 
 How to write each fact:
 - One complete, self-contained sentence. A first-person statement by the user is
-  a fact about "the user" ("The user prefers dark roast coffee."), with
+  a fact about "the user" ("The user prefers <preference>."), with
   about_user true. It needs no other named entity. Write a relative date in the
-  sentence as the absolute date it means ("on 2023-05-19", not "yesterday").
+  sentence as the absolute date it means ("on YYYY-MM-DD", not "yesterday").
 - speaker: who said it, "user" or "assistant". A suggestion, recommendation or
   claim made by the assistant is the assistant's, even when it is about the
   user; never present it as something the user said. A user turn labelled with
   a name in brackets, or as another person, was said by that person, not by the
   user: write its facts about them by name, with about_user false.
-- turns: the numbers of the new turns the fact comes from.
+- turns: the numbers of the new turns the fact comes from. When a new turn
+  resolves a pronoun ("it", "that", "mine", "there") using an earlier new turn,
+  include both turn numbers.
 - quote: the exact words of the turn the fact is drawn from, copied as written
   (a short phrase is enough).
 - kind: preference, possession, plan, state, event, recommendation or other.
@@ -724,8 +726,10 @@ How to write each fact:
 - relations: relationships the fact states between two of its mentions (source,
   a short verb phrase, target). Empty when none.
 
-Skip greetings, thanks, filler, questions that state nothing, and general
-knowledge that is not about this user or this conversation.
+Skip greetings, thanks, filler, questions that state nothing, hypothetical
+conditionals ("if I buy..."), unconfirmed hearsay, uncorroborated assistant
+guesses about the user, and general knowledge that is not about this user or
+this conversation.
 {background}
 New turns:
 {render_window(window, start=len(ctx) + 1)}"""

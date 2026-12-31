@@ -751,6 +751,26 @@ async def _local_leg(
     return result
 
 
+def _is_strict_schema(schema: Any) -> bool:
+    """Return True when every object node satisfies OpenAI strict JSON schema rules."""
+    if not isinstance(schema, dict):
+        return False
+    if schema.get("type") == "object":
+        if schema.get("additionalProperties") is not False:
+            return False
+        props = schema.get("properties")
+        req = schema.get("required")
+        if not isinstance(props, dict) or not isinstance(req, list):
+            return False
+        if set(props.keys()) != set(req):
+            return False
+        return all(_is_strict_schema(sub) for sub in props.values())
+    if schema.get("type") == "array":
+        items = schema.get("items")
+        return items is None or _is_strict_schema(items)
+    return True
+
+
 def _build_response_format(
     format: Any | None,  # noqa: A002 — parity with ollama.chat
     *,
@@ -829,8 +849,11 @@ async def _openai_compat_chat(
         payload["reasoning_effort"] = effort
     elif not think:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    strict_schema = (
+        isinstance(format, dict) and format.get("type") == "object" and _is_strict_schema(format)
+    )
     response_format, wrapped_array = _build_response_format(
-        format, wrap_non_object=True, strict=False
+        format, wrap_non_object=True, strict=strict_schema
     )
     if response_format is not None:
         payload["response_format"] = response_format
