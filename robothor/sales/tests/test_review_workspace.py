@@ -83,11 +83,11 @@ def _sample_contacts() -> list[dict[str, Any]]:
         {
             "id": str(uuid.uuid4()),
             "person_id": PERSON_ID,
-            "email": "alice@acme.example.com",
+            "email": "alice@example.com",
             "data": {
                 "name": "Alice Smith",
                 "role": "VP Operations",
-                "email": "alice@acme.example.com",
+                "email": "alice@example.com",
                 "source_url": "https://acme.example.com/team",
                 "verification": "valid",
             },
@@ -95,7 +95,7 @@ def _sample_contacts() -> list[dict[str, Any]]:
         {
             "name": "Bob Lee",
             "role": "Director of Supply Chain",
-            "email": "bob@acme.example.com",
+            "email": "bob@example.com",
             "source_url": "https://acme.example.com/team",
             "verification": "unknown",
         },
