@@ -357,13 +357,24 @@ class TestWiredLlmCallersAcceptFencedAndThinkOutput:
         from robothor.memory.preferences import extract_preferences_from_facts
 
         fenced = '```json\n{"preference": "Prefers concise updates", "applies": true}\n```'
-        rows = [{"id": 1, "fact_text": "User prefers concise updates"}]
+        candidate = {"id": 1, "fact_text": "User prefers concise updates"}
+        # The generator reads dict rows. Publication rechecks a tuple under
+        # lock and writes the evidence and the preference together.
+        cur = MagicMock()
+        cur.fetchall.side_effect = [[candidate], [(1, candidate["fact_text"], *([None] * 8))]]
+        cur.fetchone.return_value = None
         with (
-            patch("robothor.memory.preferences.get_connection", new=_fake_db_ctx(rows)),
-            patch("robothor.memory.preferences._load_preferences", return_value=[]),
-            patch("robothor.memory.preferences._save_preferences") as mock_save,
+            patch("robothor.memory.preferences.get_connection") as connection,
             patch("robothor.memory.generation.generate", new=AsyncMock(return_value=fenced)),
         ):
+            connection.return_value.__enter__.return_value.cursor.return_value = cur
             stats = await extract_preferences_from_facts(tenant_id="test-tenant")
         assert stats["new"] == 1
-        mock_save.assert_called_once()
+        [saved] = [
+            params
+            for (sql, params), _kwargs in cur.execute.call_args_list
+            if "INSERT INTO agent_memory_blocks" in sql
+        ]
+        [preference] = json.loads(saved[2])["preferences"]
+        assert preference["preference"] == "Prefers concise updates"
+        assert preference["evidence_fact_ids"] == [1]

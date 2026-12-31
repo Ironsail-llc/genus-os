@@ -101,10 +101,12 @@ async def test_a_blocked_workflow_actually_pages():
     class _Req:
         prompt = "Approve deploy?"
         detail = "step 3 of 7"
+        expires_at = None
 
     class _Run:
         id = "r-1"
         workflow_id = "wf-1"
+        tenant_id = "test-office"
         run_id = "r-1"
 
     spawned: list[object] = []
@@ -116,14 +118,14 @@ async def test_a_blocked_workflow_actually_pages():
     engine = wf.WorkflowEngine.__new__(wf.WorkflowEngine)
 
     class _Step:
-        name = "deploy"
+        id = "deploy"
 
     with (
         patch("robothor.engine.alerts.alert", fake_alert),
         patch("robothor.engine.task_registry.get_task_registry", lambda: _Registry()),
         patch("robothor.crm.dal.send_notification", lambda **kw: None),
     ):
-        engine._notify_approval_request(_Run(), _Step(), _Req())
+        await engine._notify_approval_request(_Run(), _Step(), _Req())
 
     for coro in spawned:
         await coro

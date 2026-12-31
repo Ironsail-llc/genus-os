@@ -107,17 +107,20 @@ class TestSaveLoadRoundTrip:
         """Save, then load, through a real in-memory block store."""
         store: dict[str, str] = {}
 
-        def _write(name, content, tenant_id=None):
-            store[name] = content
+        class Store:
+            rowcount = 1
+
+            def execute(self, sql, params):
+                assert "INSERT INTO agent_memory_blocks" in sql
+                tenant, name, content = params
+                assert tenant == "t"
+                store[name] = content
 
         def _read(name, tenant_id=None):
             return {"content": store.get(name, "")}
 
-        with (
-            patch("robothor.memory.preferences.write_block", _write),
-            patch("robothor.memory.preferences.read_block", _read),
-        ):
-            preferences._save_preferences(prefs, tenant_id="t")
+        with patch("robothor.memory.preferences.read_block", _read):
+            assert preferences._save_preferences(Store(), "t", {"preferences": prefs}, None)
             return preferences._load_preferences(tenant_id="t"), store
 
     def test_what_is_saved_can_be_loaded(self):

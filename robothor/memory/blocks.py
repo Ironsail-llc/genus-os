@@ -47,8 +47,11 @@ DEFAULT_BLOCK_SEEDS = [
 ]
 
 
-def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
-    """Read a named memory block and increment its read count.
+def _read_block_raw(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    """Read the stored document and increment its read count.
+
+    The opt-in portable export uses this private path so it preserves the
+    document instead of exporting an agent's filtered view of it.
 
     Returns:
         dict with block_name, content, last_written_at, or error if not found.
@@ -70,17 +73,44 @@ def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, An
             row = cur.fetchone()
             if not row:
                 return {"error": f"Block '{block_name}' not found"}
-            return {
+            result: dict[str, Any] = {
                 "block_name": block_name,
                 "content": row[0] or "",
                 "last_written_at": row[1].isoformat() if row[1] else None,
             }
+    return result
+
+
+def read_block(block_name: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    """Read an agent-visible block, filtering cited preferences."""
+    result = _read_block_raw(block_name, tenant_id)
+    if "error" in result:
+        return result
+    if block_name == "preferences":
+        from robothor.memory.preferences import current_preference_content
+
+        try:
+            visible = current_preference_content(result["content"], tenant_id)
+        except Exception as exc:
+            logger.warning("Preference evidence unavailable (%s)", type(exc).__name__)
+            return {"error": "Preference evidence unavailable", "block_name": block_name}
+        if visible != result["content"]:
+            result["content"] = visible
+            result["filtered"] = True
+            result["note"] = (
+                "This filtered view is read-only. Do not write it back as the whole block. "
+                "Make edits to the complete stored document."
+            )
+    return result
 
 
 def read_blocks(
     block_names: list[str], tenant_id: str = DEFAULT_TENANT
 ) -> dict[str, dict[str, Any]]:
-    """Read several named blocks in one SELECT, without touching their read count.
+    """Read named blocks in one batch without touching their read count.
+
+    A cited preference block needs an evidence query. A warning about its
+    own supporting summary also requires a check of that summary's inputs.
 
     ``read_block`` is an ``UPDATE ... RETURNING`` per block, so loading four
     blocks costs four write transactions. This is the read alone; call
@@ -103,7 +133,7 @@ def read_blocks(
                 (tenant_id, names),
             )
             rows = cur.fetchall()
-    return {
+    result = {
         row[0]: {
             "block_name": row[0],
             "content": row[1] or "",
@@ -111,6 +141,19 @@ def read_blocks(
         }
         for row in rows
     }
+    if "preferences" in result:
+        from robothor.memory.preferences import current_preference_content
+
+        try:
+            result["preferences"]["content"] = current_preference_content(
+                result["preferences"]["content"], tenant_id
+            )
+        except Exception as exc:
+            # Only this block needs the evidence query. Keep unrelated
+            # guidance available and never fall back to the unchecked text.
+            logger.warning("Preference evidence unavailable (%s)", type(exc).__name__)
+            del result["preferences"]
+    return result
 
 
 def touch_blocks(block_names: list[str], tenant_id: str = DEFAULT_TENANT) -> None:

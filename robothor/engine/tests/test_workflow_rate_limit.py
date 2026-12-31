@@ -251,8 +251,14 @@ class TestWaitInPlace:
             status=RunStatus.AWAITING_APPROVAL,
             context={"steps": {}, "event": {"id": "evt"}},
         )
-        with patch.object(engine, "_load_suspended_run", return_value=(suspended, "claim")):
+        with (
+            patch.object(engine, "_load_suspended_run", return_value=(suspended, "claim")),
+            patch.object(engine, "_claim_decided_run", return_value="claimed") as claim,
+            patch("robothor.engine.approvals.begin_continuation", return_value=True) as begin,
+        ):
             run = await engine.resume_run(suspended.id)
+        claim.assert_called_once_with(suspended, "claim")
+        begin.assert_called_once_with(suspended, "claim")
         assert run is not None
         assert run.status == RunStatus.COMPLETED
         assert not run.rate_limited

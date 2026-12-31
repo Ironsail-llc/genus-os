@@ -2779,7 +2779,58 @@ if not is_already_ingested("email", "msg-123", h):
 
 Named text blocks for structured agent working memory. Predefined blocks: `persona`, `user_profile`, `working_context`, `operational_findings`, `contacts_summary`. Each has a `max_chars` limit and usage tracking. Accessed via MCP tools (`memory_block_read`, `memory_block_write`) or direct SQL.
 
-A correction or forget affecting shared evidence rebuilds an existing
+**Learned preferences.** An agent that names `preferences` in
+`warmup_memory_blocks` can read this block at startup. Its generated
+entries cite shared facts. Personal chat facts stay outside this scan.
+Warmup can also show reminders to check older preferences. Similarity
+to a newer fact is a reason to ask. It does not prove a contradiction.
+
+A correction or forget removes the affected citations in the same
+transaction. A preference remains if it has other current support.
+Withdrawing the last source of a reminder clears that warning.
+Changing only the indexing tags preserves the original statement.
+Automatic consolidation also keeps the original citation when its
+recorded links lead to a current shared summary. The summary cannot
+independently reinforce that preference. If it repeats only the cited
+sources, it cannot flag the preference as stale either. A summary with
+an additional source can still prompt a check. An ordinary replacement
+or an expired link does not carry support forward.
+
+A later extraction can propose a corrected preference only while the
+source qualifies. The scan uses the original creation date, so editing
+an older fact does not reopen its scan window. Staff can write an
+explicit note if guidance needs to take effect immediately.
+
+The scan considers up to 80 recent candidates. It checks for current
+sources and gives uncited facts priority. A fact already credited as
+support is skipped before generation and cannot confirm itself again.
+A generated label such as “Prefers” with no object cannot serve as a
+preference. Its source remains eligible for another attempt. Repeated
+attempts can still use inference capacity.
+
+A fresh block read checks cited facts against their current validity
+windows, including preferences written in the older summary and JSON
+format. This takes one additional query for a block with citations.
+If a saved warning points at its own supporting summary, Genus also
+checks the inputs behind that summary. If an evidence query fails
+during a batch read, Genus omits
+preferences and keeps the other blocks. A single read returns an error
+without the unchecked preference text. A prompt already sent to a model
+does not change.
+
+Read-time filtering leaves the stored document untouched. The block
+tool marks a changed view with `filtered: true`. Treat this as read-only.
+Replacing the block with that view would discard hidden entries.
+A portable export that includes memory uses the full stored document,
+including entries outside their current validity windows.
+
+Genus leaves unlinked entries and handwritten notes alone. It recognizes
+the original generated summary by matching it to the stored entries.
+Review older mismatched prose, uncited entries and references to facts
+edited before upgrade manually. A citation identifies a source but
+cannot verify the model's interpretation of it.
+
+**Working context.** A correction or forget affecting shared evidence rebuilds an existing
 generated `working_context` in the same transaction. A fresh engine read sees
 the new snapshot. This can delay the edit while another refresh finishes.
 The renderer reads current tasks, facts and intents without calling a model.
