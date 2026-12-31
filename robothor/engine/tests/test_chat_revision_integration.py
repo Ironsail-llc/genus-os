@@ -135,3 +135,30 @@ def test_stale_reply_is_recorded_but_ineligible_and_recreate_cannot_replay(migra
             assert cur.fetchone()[0] == 0
     finally:
         chat_history._history_read.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_unsaved_attempt_uses_the_allocated_session_and_stays_out_of_storage(migrated_chat):
+    db, tenant, other, prior_id, _old_id = migrated_chat
+    key = other + ":retry"
+    history = chat_history.ChatHistory()
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+    history.extend(
+        [
+            {"role": "user", "content": "Check the count"},
+            {"role": "assistant", "content": "Count unavailable"},
+        ]
+    )
+    await chat_history.retain_local(history, 2, key, tenant, first_channel="telegram")
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == list(history)
+    read = chat_history.history_read(tenant, key)
+    assert read is not None and read.session_id != prior_id
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM chat_messages WHERE session_id = %s", (read.session_id,))
+        assert cur.fetchone()[0] == 0
+        cur.execute("DELETE FROM chat_sessions WHERE id = %s", (read.session_id,))
+    db.commit()
+    new_id = chat_store.upsert_session(key, tenant_id=tenant)
+    assert new_id != read.session_id
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []

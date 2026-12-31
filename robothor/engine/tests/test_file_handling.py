@@ -127,9 +127,15 @@ class TestContextPersistenceOnFailure:
         assert "Connection reset" in session.history[1]["content"]
 
     @pytest.mark.asyncio
-    async def test_error_context_carries_to_next_run(self, bot, current_chat_cache):
+    async def test_error_context_carries_to_next_run(self, bot, current_chat_cache, monkeypatch):
         """After a failed run, the next run receives the error context in its
         conversation history, so the agent knows what was previously attempted."""
+        # The in-memory reader returns session 1. Its first insert must agree
+        # even when another test has already advanced a real database sequence.
+        create = MagicMock(return_value=1)
+        monkeypatch.setattr("robothor.engine.chat_store.upsert_session", create)
+        monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+
         # First run: failure
         bot.runner.execute = AsyncMock(
             return_value=_make_run(
@@ -144,7 +150,9 @@ class TestContextPersistenceOnFailure:
 
         with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
             await bot._run_interactive("12345", session_key, session, "Check the inventory count")
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
+
+        create.assert_called_once()
 
         # Second run: success — should see the first attempt in history
         bot.runner.execute = AsyncMock(
@@ -153,7 +161,7 @@ class TestContextPersistenceOnFailure:
 
         with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
             await bot._run_interactive("12345", session_key, session, "Try the count again")
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
 
         # The runner should have received conversation_history with the failed attempt
         call_args = bot.runner.execute.call_args
