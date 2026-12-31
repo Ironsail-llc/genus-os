@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -656,3 +656,70 @@ def _force_expiry(run_id: str, step_id: str) -> None:
 def _unused_status_import_guard() -> None:  # pragma: no cover
     """Keeps WorkflowStepStatus imported for readers of this module."""
     assert WorkflowStepStatus.WAITING == "waiting"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "corrected", "forgotten", "lost source"])
+async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, change):
+    """The operator approved the old plan, not using its evidence after withdrawal."""
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.db.connection import get_connection
+    from robothor.engine.tools.handlers.memory import _format_results
+
+    data = _wf()
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": "search_memory",
+        "tool_args": {"query": "preferred delivery shelf"},
+    }
+    engine = _engine(data)
+    with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "INSERT INTO memory_facts (tenant_id, fact_text, category, source_type) "
+            "VALUES (%s, 'Use the cedar shelf.', 'preference', 'manual') "
+            "RETURNING id, fact_text, category, confidence, origin, metadata",
+            (TENANT,),
+        )
+        fact = dict(cur.fetchone())
+    output = _format_results([fact], "default")
+    if change == "lost source":
+        del output["results"][0]["id"]
+    engine.runner.registry.execute = AsyncMock(return_value=output)
+    run = None
+    try:
+        run = await _run(engine, data["id"])
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        engine.runner.registry.execute.assert_awaited_once()
+        with get_connection() as conn, conn.cursor() as cur:
+            if change == "corrected":
+                cur.execute(
+                    "UPDATE memory_facts SET fact_text='Use the oak shelf.' WHERE id=%s",
+                    (fact["id"],),
+                )
+            if change == "forgotten":
+                cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (fact["id"],))
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        later = _engine(data)
+        resumed = await later.resume_run(run.id)
+        assert resumed is not None
+        if change == "same":
+            assert resumed.status == RunStatus.COMPLETED
+            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+        else:
+            assert resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            assert "evidence" in resumed.error_message.lower()
+            assert "shelf" not in resumed.error_message
+        later.runner.registry.execute.assert_not_called()
+        assert await _engine(data).resume_run(run.id) is None
+    finally:
+        if run:
+            _cleanup(run.id)
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_facts WHERE id=%s AND tenant_id=%s", (fact["id"], TENANT)
+            )
