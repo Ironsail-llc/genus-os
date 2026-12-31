@@ -984,3 +984,74 @@ async def test_ordinary_page_and_issue_fields_survive_a_gate(no_alerts, trigger)
         assert resumed.context["steps"]["send"]["output_text"] == "DOC-29 in DOC"
     finally:
         _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_a_removed_read_declaration_does_not_make_a_saved_reply_current(no_alerts, wrapped):
+    from unittest.mock import AsyncMock
+
+    data = _wf()
+    name = "example_weather_read"
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": "tool_call" if wrapped else name,
+        "tool_args": {"name": name, "arguments": "{}"} if wrapped else {},
+    }
+    before = _engine(data)
+    before.runner.registry.execute = AsyncMock(return_value={"result": "clear"})
+    with patch("robothor.engine.tools.read_only.declared_read_only_tools", return_value={name}):
+        run = await _run(before, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        before.runner.registry.execute.assert_awaited_once()
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        after = _engine(data)
+        with patch(
+            "robothor.engine.tools.read_only.declared_read_only_tools", return_value=frozenset()
+        ):
+            resumed = await after.resume_run(run.id)
+        assert resumed.status == RunStatus.FAILED
+        assert "evidence" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        assert resumed.context["_resume"]["read_tools"]["prepare"] == name
+        after.runner.registry.execute.assert_not_called()
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_the_original_gate_is_available_when_validating_a_saved_query(no_alerts):
+    from dataclasses import replace
+
+    import yaml
+
+    data = _wf()
+    original = yaml.safe_dump(data)
+    engine = _engine(data)
+    definition = replace(engine._workflows[data["id"]], source=original)
+    with patch.object(engine, "_as_it_starts", return_value=definition):
+        run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        observed = []
+
+        def current(saved, wf, config):
+            observed.append(
+                (saved.context.get("_resume_step"), saved.context.get("_definition"), wf.source)
+            )
+            return True
+
+        with patch("robothor.engine.workflow_resume.saved_memory_current", side_effect=current):
+            resumed = await _engine(data).resume_run(run.id)
+        assert resumed.status == RunStatus.COMPLETED
+        assert observed == [("gate", original, original)]
+        assert "_resume_step" not in resumed.context and "_definition" not in resumed.context
+    finally:
+        _cleanup(run.id)

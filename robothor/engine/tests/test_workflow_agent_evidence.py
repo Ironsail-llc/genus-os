@@ -214,3 +214,22 @@ async def test_actual_agent_step_then_approval_rechecks_observed_source(
         finally:
             if run:
                 cleanup(run.id, fact_id)
+
+
+def test_a_skipped_linked_fragment_is_stable_until_it_becomes_a_real_file(tmp_path):
+    from robothor.engine.config import operator_fragment_path
+    from robothor.engine.workflow_guidance import standing_version
+
+    agent = AgentConfig(id=AGENT, name="Example agent")
+    fragment = operator_fragment_path(AGENT, tmp_path)
+    fragment.parent.mkdir(parents=True)
+    target = tmp_path / "other.md"
+    target.write_text("Ignored.")
+    fragment.symlink_to(target)
+    skipped = standing_version(TENANT, agent, tmp_path)
+    assert skipped
+    target.write_text("Still ignored.")
+    assert standing_version(TENANT, agent, tmp_path) == skipped
+    fragment.unlink()
+    fragment.write_text("Apply this.")
+    assert standing_version(TENANT, agent, tmp_path) not in (None, skipped)
