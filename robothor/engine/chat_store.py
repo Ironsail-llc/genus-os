@@ -16,7 +16,8 @@ import contextlib
 import contextvars
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from psycopg2.extras import RealDictCursor
 
@@ -26,7 +27,7 @@ from robothor.engine.sanitize import sanitize_log
 from robothor.memory.vector_tuning import apply_hnsw_session
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -726,6 +727,56 @@ def cleanup_stale_sessions(ttl_days: int = 7) -> int:
 
 # ── Async wrappers (fire-and-forget from event loops) ──
 
+_WriteResult = TypeVar("_WriteResult")
+
+
+@dataclass(slots=True)
+class _PendingWrites:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    count: int = 0
+
+
+_ordered_writes: dict[tuple[asyncio.AbstractEventLoop, str, str], _PendingWrites] = {}
+
+
+async def _run_ordered_write(
+    session_key: str, tenant_id: str, write: Callable[[], _WriteResult]
+) -> _WriteResult:
+    """Serialize writes in the order they reach the store on this event loop.
+
+    Cancellation can remove a queued write. Once admitted, only the executor
+    completion releases its place, even if the waiting task is cancelled.
+    """
+    loop = asyncio.get_running_loop()
+    key = (loop, tenant_id, session_key)
+    queue = _ordered_writes.setdefault(key, _PendingWrites())
+    queue.count += 1
+
+    def leave() -> None:
+        queue.count -= 1
+        if not queue.count:
+            del _ordered_writes[key]
+
+    try:
+        await queue.lock.acquire()
+    except BaseException:
+        leave()
+        raise
+
+    def settled(done: asyncio.Future[_WriteResult] | None) -> None:
+        queue.lock.release()
+        leave()
+        if done is not None and not done.cancelled():
+            done.exception()  # The caller may have stopped waiting at shutdown.
+
+    try:
+        future = loop.run_in_executor(None, write)
+    except BaseException:
+        settled(None)
+        raise
+    future.add_done_callback(settled)
+    return await asyncio.shield(future)
+
 
 async def save_exchange_async(
     session_key: str,
@@ -748,11 +799,11 @@ async def save_exchange_async(
     Also schedules background embedding of the inserted turns for verbatim
     retrieval via search_chat_turns().
     """
-    loop = asyncio.get_running_loop()
     caller = contextvars.copy_context()
     try:
-        inserted_ids = await loop.run_in_executor(
-            None,
+        inserted_ids = await _run_ordered_write(
+            session_key,
+            tenant_id,
             # The caller's context: a room turn's carrier reaches the save.
             lambda: caller.run(
                 save_exchange,
@@ -1054,11 +1105,11 @@ async def save_message_async(
     tenant_id: str = DEFAULT_TENANT,
 ) -> None:
     """Non-blocking wrapper around save_message."""
-    loop = asyncio.get_running_loop()
     caller = contextvars.copy_context()
     try:
-        await loop.run_in_executor(
-            None,
+        await _run_ordered_write(
+            session_key,
+            tenant_id,
             # The caller's context: a room turn's carrier reaches the save.
             lambda: caller.run(
                 save_message,
@@ -1084,10 +1135,10 @@ async def save_channel_surface_async(
 ) -> int | None:
     """Non-blocking wrapper around save_channel_surface. Returns chat_messages.id
     so the caller can populate channel_message_map."""
-    loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(
-            None,
+        return await _run_ordered_write(
+            session_key,
+            tenant_id,
             lambda: save_channel_surface(
                 session_key,
                 content,
@@ -1113,10 +1164,10 @@ async def clear_session_async(
     tenant_id: str = DEFAULT_TENANT,
 ) -> None:
     """Non-blocking wrapper around clear_session."""
-    loop = asyncio.get_running_loop()
     try:
-        await loop.run_in_executor(
-            None,
+        await _run_ordered_write(
+            session_key,
+            tenant_id,
             lambda: clear_session(session_key, tenant_id=tenant_id),
         )
     except Exception as e:

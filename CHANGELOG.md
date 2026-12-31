@@ -1,3 +1,16 @@
+## [1.163.4](https://github.com/Ironsail-llc/genus-os/compare/v1.163.3...v1.163.4) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** keep approval waits and claim each once (GEN-1250) ([dfe1ba6](https://github.com/Ironsail-llc/genus-os/commit/dfe1ba640b5e5aee784e2930949a8c140fa9ee2a))
+* **memory:** keep cited preferences current (GEN-1472) ([66dead7](https://github.com/Ironsail-llc/genus-os/commit/66dead71d73f49c255a2cc3b147f35bdfde70bed))
+
+## [1.163.3](https://github.com/Ironsail-llc/genus-os/compare/v1.163.2...v1.163.3) (2026-12-30)
+
+### Bug Fixes
+
+* **memory:** read chat turns after ordered saves (GEN-1501) ([44ed0cb](https://github.com/Ironsail-llc/genus-os/commit/44ed0cbac010a14a2f83c2813cc1d2be72c0d166))
+
 ## [1.163.2](https://github.com/Ironsail-llc/genus-os/compare/v1.163.1...v1.163.2) (2026-12-30)
 
 ### Bug Fixes

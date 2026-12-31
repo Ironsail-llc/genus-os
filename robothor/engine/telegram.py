@@ -600,8 +600,9 @@ class TelegramBot(
                 # linked to the real chat_message ids (so downstream audits and
                 # reply-to lookups resolve against real rows). One background
                 # task keeps the response path snappy but the writes ordered.
+                saving = None
                 if answer:
-                    get_task_registry().spawn(
+                    saving = get_task_registry().spawn(
                         persist_and_map(
                             save_exchange_async,
                             session_key=session_key,
@@ -621,7 +622,7 @@ class TelegramBot(
                 remember_exchange(  # conversation memory, under the tenant saved to
                     session_key=session_key, history=session.history,
                     agent_id=self.config.default_chat_agent, channel="telegram",
-                    run_id=run.id, tenant_id=_tenant, name=f"conv-ingest:{chat_id}",
+                    run_id=run.id, tenant_id=_tenant, name=f"conv-ingest:{chat_id}", after=saving,
                 )  # fmt: skip
 
             except asyncio.CancelledError:

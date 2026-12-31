@@ -142,12 +142,11 @@ class EarlyRelease(Generic[T]):
             return self.result  # type: ignore[return-value]
         return await self._deliver(run)
 
-    def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> None:
-        """Fire-and-forget follow-up work; tracked by the registry after an early release."""
+    def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        """Start follow-up work and return its task for dependent readers."""
         if self.released:
-            get_task_registry().spawn(coro, name=name)
-        else:
-            asyncio.create_task(coro, name=name)
+            return get_task_registry().spawn(coro, name=name)
+        return asyncio.create_task(coro, name=name)
 
 
 def chat_done_event(run: AgentRun, delivered: dict[str, Any]) -> dict[str, Any]:
