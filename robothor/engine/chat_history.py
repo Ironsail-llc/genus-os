@@ -226,11 +226,20 @@ async def model_history(
     _history_read.set(None)
     if not history:
         return []
+    from psycopg2 import Error as DatabaseError
+
     from robothor.engine.chat_store import load_model_history_if_withdrawn
 
-    safe = await asyncio.to_thread(
-        load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
-    )
+    async def checked() -> tuple[HistoryRead, list[dict[str, Any]] | None] | None:
+        try:
+            return await asyncio.to_thread(
+                load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
+            )
+        except (ConnectionError, DatabaseError) as exc:
+            # Both interactive channels display the exception message.
+            raise RuntimeError("Cannot verify chat history. Please try again.") from exc
+
+    safe = await checked()
     # The very first exchange also creates the session. A concurrent read
     # can see no row until that write commits.
     pending = (
@@ -248,9 +257,7 @@ async def model_history(
                 logger.warning("chat history save was cancelled before refresh")
             except Exception as exc:
                 logger.warning("chat history save failed before refresh: %s", type(exc).__name__)
-        safe = await asyncio.to_thread(
-            load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
-        )
+        safe = await checked()
         if isinstance(history, ChatHistory):
             history._pending_saves = [job for job in history._pending_saves if job not in pending]
     if safe is None:
