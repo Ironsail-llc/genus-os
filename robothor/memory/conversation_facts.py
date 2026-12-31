@@ -2204,6 +2204,20 @@ def parse_conversation_response(
             "turn_refs": sorted(t.ref for t in cited),
             "mentioned_at": last.at.isoformat() if last.at is not None else None,
         }
+        # A lower trust label can describe a paraphrase or a short reply.
+        # Keep that distinction internal to the writer. Only a real cited
+        # statement qualifies, never the model's label on a question alone.
+        if (
+            speaker_role == "assistant"
+            and item.get("speaker") == "user"
+            and cites.all_user
+            and any(
+                not clause.question
+                for pos in cites.positions
+                for clause in _clauses(read.own_text[offset + pos])
+            )
+        ):
+            fact["unconfirmed_statement"] = True
         if passes_quality_filter(fact, require_entities=False):
             out.append(fact)
     return out

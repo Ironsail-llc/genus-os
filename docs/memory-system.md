@@ -1897,12 +1897,21 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
 owner turn relays someone else's words, or another person's words carry it at
-least as well as the assistant's. Otherwise the parser assigns
-`agent_generated` as a fallback. Before saving a fact with that label, the
-writer checks that at least one cited turn came from the assistant. A
-question alone cannot establish an answer. The writer skips a claim with
-no such citation and continues with the other facts in that window.
-This check establishes who spoke. It cannot verify every word of a claim.
+least as well as the assistant's. Otherwise the parser uses the lower
+`agent_generated` label. This label covers two cases.
+
+- A claim attributed to the assistant needs a cited assistant turn.
+- A claim attributed to the user can fall short of `user_stated` even
+  when the owner made a statement. For example, the owner may confirm a
+  question from the preceding window or the model may translate the
+  answer. When every citation points to a user turn in the new window and
+  the owner's cited text contains a statement, the writer keeps the claim
+  at the lower trust level without attaching the owner as its subject.
+
+If neither condition holds, the writer skips the claim and continues with
+the others. A question alone cannot establish its answer. This relies on
+the existing clause parser, which recognizes questions by punctuation,
+and does not verify that a paraphrase is accurate.
 
 | What the owner wrote | Fact | Origin |
 |---|---|---|

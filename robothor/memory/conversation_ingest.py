@@ -456,7 +456,14 @@ def _clipped(turn: ConversationTurn) -> ConversationTurn:
     return dataclasses.replace(turn, text=text)
 
 
-_MODE_KEYS = ("speaker_role", "about_user", "kind", "turn_refs", "mentioned_at")
+_MODE_KEYS = (
+    "speaker_role",
+    "about_user",
+    "kind",
+    "turn_refs",
+    "mentioned_at",
+    "unconfirmed_statement",
+)
 
 
 #: The label of the speaker of a conversation nobody is known to own.
@@ -578,7 +585,11 @@ async def _write_window(
                 continue
             # "assistant" is also the parser's fallback for an uncertain
             # speaker. A user's question alone cannot establish an answer.
-            if speaker == "assistant" and assistant_refs.isdisjoint(fact["turn_refs"]):
+            if (
+                speaker == "assistant"
+                and assistant_refs.isdisjoint(fact["turn_refs"])
+                and not fact.get("unconfirmed_statement")
+            ):
                 result["facts_without_speaker"] = result.get("facts_without_speaker", 0) + 1
                 continue
             group.append(_prepared(fact, session_key, owner))
