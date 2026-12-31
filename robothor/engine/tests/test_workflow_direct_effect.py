@@ -589,9 +589,16 @@ async def test_scheduled_step_uses_a_new_result_on_a_deliberate_visit(
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
 
 
-@pytest.mark.parametrize("tool", ["pr_review_work", "pr_review_intake"])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("pr_review_work", {}),
+        ("pr_review_intake", {"poll": True}),
+        ("sales_process_queue", {"stage": "scout"}),
+    ],
+)
 async def test_interrupted_queue_worker_leaves_its_next_tick_to_the_queue(
-    effect_db, engine_config, tool
+    effect_db, engine_config, tool, args
 ):
     tenant = str(uuid4())
     calls = []
@@ -606,7 +613,7 @@ async def test_interrupted_queue_worker_leaves_its_next_tick_to_the_queue(
         id="review",
         type=WorkflowStepType.TOOL,
         tool_name=tool,
-        tool_args={"poll": True} if tool == "pr_review_intake" else {},
+        tool_args=args,
     )
 
     async def tick():
