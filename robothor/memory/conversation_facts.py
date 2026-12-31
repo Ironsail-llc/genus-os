@@ -1611,8 +1611,8 @@ _MODEL_DATES = re.compile(
 
 def _has_statement(fact_text: str, cited: list[str]) -> bool:
     """A standalone reply can confirm earlier context. When a question
-    shares words with the proposed answer, check names and numbers against
-    statements across the citations, excluding the questions themselves.
+    shares words with the proposed answer, it cannot supply the whole claim
+    or license a concrete value that no cited turn contains.
     """
     clauses = [clause for text in cited for clause in _clauses(text)]
     questions = " ".join(c.text for c in clauses if c.question)
@@ -1621,8 +1621,15 @@ def _has_statement(fact_text: str, cited: list[str]) -> bool:
     statements = " ".join(c.text for c in clauses if not c.question)
     if not (_content(statements) - {"hi", "hello", "hey"}):
         return False
-    if _content(fact_text).isdisjoint(_content(questions)):
+    fact_words = _content(fact_text)
+    question_words = _content(questions)
+    if fact_words.isdisjoint(question_words):
         return True  # An unrelated question need not invalidate a translation.
+    if not fact_words - question_words:
+        return False  # The supposed statement adds nothing the question did not ask.
+    specifics, _ = _specifics(fact_text)
+    if specifics - _keys(" ".join(cited)):
+        return False  # A concrete value may not be invented by the model.
     return not _unsaid_specific(fact_text, statements, "")
 
 
