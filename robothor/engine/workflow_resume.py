@@ -25,16 +25,18 @@ logger = logging.getLogger(__name__)
 
 _EVIDENCE_FIELDS = (
     "fact",
-    "origin",
     "category",
-    "confidence",
     "via",
     "superseded",
 )
 
 
-def _evidence_digest(row: dict[str, Any]) -> str:
+def _evidence_digest(row: dict[str, Any], *, origin_observed: bool | None = None) -> str:
+    if origin_observed is None:
+        origin_observed = "origin" in row
     values = [row.get(field) for field in _EVIDENCE_FIELDS]
+    if origin_observed:
+        values.append(row.get("origin"))
     return hashlib.sha256(json.dumps(values, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -46,9 +48,11 @@ def observed_agent_memory(agent_run: Any) -> list[dict[str, Any]] | None:
     saved: list[dict[str, Any]] = []
     try:
         for step in steps:
-            if step.step_type == StepType.DEEP_REASON:
+            if step.step_type in (StepType.DEEP_REASON, StepType.SPAWN_AGENT):
                 return None  # Its internal reads have no per-tool output receipt here.
             name, _ = inner_call(step.tool_name or "", step.tool_input)
+            if name == "spawn_agent":
+                return None  # The child agent's reads are not in this step's receipt.
             if name != "search_memory":
                 continue
             output = step.tool_output
@@ -64,6 +68,8 @@ def observed_agent_memory(agent_run: Any) -> list[dict[str, Any]] | None:
                         "id": row.get("id"),
                         "knowledge_id": row.get("knowledge_id"),
                         "version": row.get("version"),
+                        "digest_version": 2,
+                        "origin_observed": "origin" in row,
                         "digest": _evidence_digest(row),
                     }
                 )
@@ -187,9 +193,12 @@ def _rows_current(cur: Any, tenant_id: str, kind: str, saved: list[dict[str, Any
             "results"
         ]
     }
-    fields = ("fact", "origin", "category", "confidence", "via", "superseded")
+    fields = ("fact", "category", "via", "superseded")
     return all(
-        row["id"] in current and all(row.get(key) == current[row["id"]].get(key) for key in fields)
+        row.get("source") == kind
+        and row["id"] in current
+        and all(row.get(key) == current[row["id"]].get(key) for key in fields)
+        and ("origin" not in row or row["origin"] == current[row["id"]].get("origin"))
         for row in saved
     )
 
@@ -203,13 +212,18 @@ def _agent_rows_current(cur: Any, tenant_id: str, saved: list[dict[str, Any]]) -
     articles: list[dict[str, Any]] = []
     for row in saved:
         source = row.get("source")
-        if not isinstance(row.get("digest"), str) or len(row["digest"]) != 64:
+        if (
+            row.get("digest_version") != 2
+            or type(row.get("origin_observed")) is not bool
+            or not isinstance(row.get("digest"), str)
+            or len(row["digest"]) != 64
+        ):
             return False
         if source == "team_knowledge":
             if not isinstance(row.get("knowledge_id"), str) or type(row.get("version")) is not int:
                 return False
             articles.append(row)
-        elif source in ("fact", "entity_expansion", "graph", "insight", "episode"):
+        elif source in ("fact", "insight", "episode"):
             if type(row.get("id")) is not int:
                 return False
             kind = source if source in ("insight", "episode") else "fact"
@@ -219,12 +233,17 @@ def _agent_rows_current(cur: Any, tenant_id: str, saved: list[dict[str, Any]]) -
     for kind, rows in grouped.items():
         ids = sorted({row["id"] for row in rows})
         current = {
-            row["id"]: _evidence_digest(row)
+            row["id"]: row
             for row in _format_results(_current_evidence(cur, tenant_id, kind, ids), "default")[
                 "results"
             ]
         }
-        if any(current.get(row["id"]) != row["digest"] for row in rows):
+        if any(
+            row["id"] not in current
+            or _evidence_digest(current[row["id"]], origin_observed=row["origin_observed"])
+            != row["digest"]
+            for row in rows
+        ):
             return False
     if not articles:
         return True
@@ -253,19 +272,26 @@ def _agent_rows_current(cur: Any, tenant_id: str, saved: list[dict[str, Any]]) -
         article = current_articles.get(saved_row["knowledge_id"])
         if not article or article["repeated"] or article["version"] != saved_row["version"]:
             return False
-        current_row = _format_results(
-            [
-                {
-                    "source": "team_knowledge",
-                    "knowledge_id": saved_row["knowledge_id"],
-                    "version": article["version"],
-                    "fact_text": team.format_search_result(article, related=False),
-                    "confidence": 0,
-                }
-            ],
-            "default",
-        )["results"][0]
-        if _evidence_digest(current_row) != saved_row["digest"]:
+        current_rows = [
+            _format_results(
+                [
+                    {
+                        "source": "team_knowledge",
+                        "knowledge_id": saved_row["knowledge_id"],
+                        "version": article["version"],
+                        "fact_text": team.format_search_result(article, related=related),
+                        "confidence": 0,
+                    }
+                ],
+                "default",
+            )["results"][0]
+            for related in (False, True)
+        ]
+        if all(
+            _evidence_digest(row, origin_observed=saved_row["origin_observed"])
+            != saved_row["digest"]
+            for row in current_rows
+        ):
             return False
     return True
 
