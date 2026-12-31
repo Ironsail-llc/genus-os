@@ -282,7 +282,9 @@ async def _search_memory(
             articles = await asyncio.to_thread(_with_team_guidance, ctx.tenant_id, args, [])
         except KnowledgeUnavailableError as exc:
             return exc.response()
-        return _format_results(articles, "team_knowledge")
+        return _attach_empty_recall_note(
+            _format_results(articles, "team_knowledge"), "team_knowledge"
+        )
 
     from robothor.engine.feature_flags import data_scoping_mode, is_rip_enabled
     from robothor.identity.scope import (
@@ -387,7 +389,7 @@ async def _search_memory(
         )
         if remaining_chars is not None:
             remaining_chars -= len(extra)
-    return formatted
+    return _attach_empty_recall_note(formatted, query_class)
 
 
 async def _reader_room_ids(ctx: ToolContext) -> list[str]:
@@ -500,6 +502,22 @@ def _format_results(rows: list[dict[str, Any]], query_class: str) -> dict[str, A
         "query_class": query_class,
         "results": [{**_graph_labels(r), **_format_row(r), **_segment_fields(r)} for r in rows],
     }
+
+
+def _attach_empty_recall_note(formatted: dict[str, Any], query_class: str) -> dict[str, Any]:
+    """Attach a concise follow-up hint only when the final result list is empty."""
+    if formatted.get("results"):
+        return formatted
+    if query_class == "team_knowledge":
+        formatted["note"] = (
+            "No matching shared team guidance found. Avoid repeating equivalent searches."
+        )
+    else:
+        formatted["note"] = (
+            "No matching saved memory found. If looking for shared staff procedures, "
+            "try source='team_knowledge' once; otherwise avoid repeating equivalent searches."
+        )
+    return formatted
 
 
 def _format_row(r: dict[str, Any]) -> dict[str, Any]:
