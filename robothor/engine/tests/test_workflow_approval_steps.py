@@ -723,3 +723,69 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
             cur.execute(
                 "DELETE FROM memory_facts WHERE id=%s AND tenant_id=%s", (fact["id"], TENANT)
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["skill_view", "invoke_skill"])
+@pytest.mark.parametrize("case", ["current", "prerequisite", "edited", "unrelated"])
+async def test_approval_uses_only_the_skill_version_the_workflow_read(
+    tmp_path, no_alerts, monkeypatch, reader, case
+):
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.handlers.skills import _invoke_skill, _skill_view
+
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+
+    def teach(name, line):
+        path = tmp_path / "brain" / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        needs = "depends_on: [labels]\n" if name == "packing" else ""
+        path.write_text(f"---\nname: {name}\ndescription: Packing test\n{needs}---\n{line}\n")
+
+    async def read(name, args, **kwargs):
+        assert name == reader
+        ctx = ToolContext(
+            agent_id=kwargs["agent_id"], tenant_id=kwargs["tenant_id"], workspace=str(tmp_path)
+        )
+        handler = _invoke_skill if name == "invoke_skill" else _skill_view
+        return await handler(args, ctx)
+
+    teach("packing", "Use the cedar shelf.")
+    teach("labels", "Use round labels.")
+    data = _wf()
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": reader,
+        "tool_args": {"name": "packing"},
+    }
+    engine = _engine(data)
+    engine.runner.registry.execute = AsyncMock(side_effect=read)
+    run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert "cedar" in run.context["steps"]["prepare"]["tool_output"]["content"]
+        assert "cedar" not in str(run.context["_resume"])
+        engine.runner.registry.execute.assert_awaited_once()
+        if case == "edited":
+            teach("packing", "Use the oak shelf.")
+        elif case == "prerequisite":
+            teach("labels", "Use square labels.")
+        elif case == "unrelated":
+            teach("ordering", "Use the back room.")
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        later = _engine(data)
+        resumed = await later.resume_run(run.id)
+        assert resumed is not None
+        if case == "edited" or (case == "prerequisite" and reader == "invoke_skill"):
+            assert resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            assert "cedar" not in resumed.error_message
+        else:
+            assert resumed.status == RunStatus.COMPLETED
+            assert "send" in resumed.context["steps"]
+        later.runner.registry.execute.assert_not_called()
+    finally:
+        _cleanup(run.id)
