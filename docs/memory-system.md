@@ -975,8 +975,9 @@ owns, visited, uses, speaks, plays): never closes.
   keep their places. Historical searches retain their usual order.
 - After a rewrite, recall stops using the old pair for labels and ordering.
   Both links remain available to the nightly sweep, which checks the revised
-  wording under the same rules. An unresolved rewrite cannot redirect a
-  search. Changing tags alone preserves the original behavior.
+  wording under the same rules. Rewriting the correction leaves the
+  unchanged chat extraction marked as previously disputed and unverified.
+  It cannot redirect a search. Tag changes alone keep the original behavior.
 - **One transaction.** The insert and every close run in the insert's
   transaction (`store_fact(after_insert=...)`), under per-slot advisory
   locks (always the subject's name or owner, and its resolved entity too when

@@ -176,6 +176,8 @@ _DISPUTE_LABELS = {
 
 
 def _dispute_prefix(row: Mapping[str, Any]) -> str:
+    if row.get("previously_disputed") and not row.get("superseded"):
+        return "Previously disputed chat extraction, current value unverified: "
     if not row.get("conflict_open") or row.get("superseded"):
         return ""
     label = (
@@ -500,10 +502,8 @@ def row_text(row: Mapping[str, Any]) -> str:
     """
     text = str(row.get("fact_text") or row.get("insight_text") or row.get("text") or "")
     text = said_label(row) + text
-    if row.get("conflict_open") and not row.get("superseded"):
-        # Another current value of the same slot disagrees and nothing has
-        # decided between them (conflicts._mark_conflicts): said so.
-        return _dispute_prefix(row) + text
+    if prefix := _dispute_prefix(row):
+        return prefix + text
     if row.get("superseded"):
         # A value since replaced (bitemporal.place_superseded): said so, with
         # when, so it is never read as the current one.

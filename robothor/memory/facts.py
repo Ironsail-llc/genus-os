@@ -2270,7 +2270,6 @@ def _paired_correction(
         or not _current_dispute_row(new)
         or _dispute_source(new) not in {"staff", "personal"}
         or _open_dispute_ids(new) != [old["id"]]
-        or not _unchanged_link(old, new)
         or (old.get("scope_kind"), old.get("scope_id"))
         != (new.get("scope_kind"), new.get("scope_id"))
     ):
@@ -2290,13 +2289,22 @@ async def _place_missing_corrections(
     """Use the extraction's place for its correction. Never displace another match."""
     present_rows = {row["id"]: row for row in result if row.get("kind", "fact") == "fact"}
     pool_rows = {row["id"]: row for row in pool if row.get("kind", "fact") == "fact"}
-    matches = {
-        old_id: new
-        for old_id, row in present_rows.items()
-        if (new := _paired_correction(row, live)) is not None
-        and ("fact", new["id"]) not in excluded
-        and not graph_only(present_rows.get(new["id"], pool_rows.get(new["id"], {})))
-    }
+    matches = {}
+    for old_id, row in present_rows.items():
+        new = _paired_correction(row, live)
+        if new is None or ("fact", new["id"]) in excluded:
+            continue
+        if graph_only(present_rows.get(new["id"], pool_rows.get(new["id"], {}))):
+            continue
+        old = live[old_id]
+        if _unchanged_link(old, new):
+            matches[old_id] = new
+        elif old["metadata"].get("conflict_edited", []) == [] and new["metadata"].get(
+            "conflict_edited"
+        ) == [old_id]:
+            # The revised text may no longer describe this subject. Never
+            # redirect to it, or present the old extraction as settled.
+            row["previously_disputed"] = True
     if not matches:
         return result
     missing = [dict(row, kind="fact") for row in matches.values() if row["id"] not in present_rows]
