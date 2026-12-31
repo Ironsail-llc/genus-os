@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from robothor.crm.dal import send_notification
 from robothor.decisions import rules
 from robothor.operations.practice import ENVELOPE_SQL, PRACTICE_SQL
-from robothor.operations.store import Conflict, Operations
+from robothor.operations.store import EXPIRED_DAYS, Conflict, Operations
 from robothor.rooms.approvals import MEMBER_DECIDABLE_KINDS
 
 if TYPE_CHECKING:
@@ -51,9 +51,6 @@ ASSIGNABLE_ROLES = frozenset({"owner", "admin"})
 MAX_PAGE = 200
 #: The most items one group review previews or decides.
 MAX_GROUP = 100
-#: How far back the Expired list goes. Nothing is deleted: a link to an older
-#: item still opens it.
-EXPIRED_DAYS = 90
 
 _KEEP: Any = object()
 

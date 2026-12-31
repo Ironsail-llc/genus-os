@@ -1681,7 +1681,9 @@ def dismiss_suggestion(
         )
         cur.execute(
             "UPDATE crm_tasks SET resolved_at = now(), resolution = 'dismissed', updated_at = now() "
-            "WHERE tenant_id = %s AND id = %s AND resolved_at IS NULL",
+            "WHERE tenant_id = %s AND id = %s AND "
+            # One that was reopened keeps its old resolved_at.
+            "(resolved_at IS NULL OR COALESCE(status, '') NOT IN ('DONE', 'CANCELED'))",
             (tenant_id, task),
         )
         conn.commit()
