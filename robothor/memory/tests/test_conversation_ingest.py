@@ -351,17 +351,34 @@ async def test_each_speakers_facts_get_that_speakers_origin() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("speaker", ["user", "assistant"])
 @pytest.mark.parametrize(
-    "prefix", ["", "Thanks. ", "Thank you.\n", "Hi.\n", "Hello!\n", "Hey.\n", "Hi there.\n"]
+    "prefix",
+    [
+        "",
+        "Thanks. ",
+        "Thank you.\n",
+        "Hi.\n",
+        "Hello!\n",
+        "Hey.\n",
+        "Hi there.\n",
+        "Bonjour.\n",
+        "Buenas tardes. ",
+        "I moved to Oregon. ",
+        pytest.param(("I moved to Oregon.",), id="earlier-turn"),
+    ],
 )
 async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, prefix) -> None:
-    turns = [_turn(31, "user", prefix + "Which day do I prefer for my weekly review?")]
+    question = "Which day do I prefer for my weekly review?"
+    if isinstance(prefix, tuple):
+        turns = [_turn(30, "user", prefix[0]), _turn(31, "user", question)]
+    else:
+        turns = [_turn(31, "user", prefix + question)]
     store = Store(turns, scope=("user", f"person:{ALICE}"))
     output = json.dumps(
         {
             "facts": [
                 {
                     "fact_text": "The user will attend a weekly review on Monday.",
-                    "turns": [1],
+                    "turns": list(range(1, len(turns) + 1)),
                     "speaker": speaker,
                     "kind": "event",
                     "category": "event",
@@ -390,6 +407,13 @@ async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, pr
         (None, "Ich bevorzuge ruhige Arbeitsräume.", "The user prefers quiet workspaces."),
         (None, "I bought a road bike.", "The user purchased a bicycle."),
         (None, "I bought a road bike. Any tips?", "The user purchased a bicycle."),
+        (None, "I bought a road bike. Which bicycle lock fits?", "The user purchased a bicycle."),
+        (
+            None,
+            "Ich bevorzuge ruhige Arbeitsräume. Any tips?",
+            "The user prefers quiet workspaces.",
+        ),
+        (None, "Vivo en Londres. Any tips?", "The user lives in London."),
     ],
 )
 async def test_unconfirmed_statement_keeps_its_lower_origin(previous, answer, text) -> None:
