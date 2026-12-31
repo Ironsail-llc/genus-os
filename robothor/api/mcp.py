@@ -862,20 +862,13 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "search_records",
-            "description": "Search people (also by company name), companies, notes and tasks by keyword. Returns the first matches, so never count from it.",
+            "description": "Search people (also by company name), companies, notes, tasks. First matches only, so never count them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search keyword"},
-                    "objectName": {
-                        "type": "string",
-                        "description": "One kind only: people, companies, notes or tasks",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max results (default 20)",
-                        "default": 20,
-                    },
+                    "query": {"type": "string"},
+                    "objectName": {"type": "string", "description": "One kind only"},
+                    "limit": {"type": "integer", "default": 20},
                 },
                 "required": ["query"],
             },
