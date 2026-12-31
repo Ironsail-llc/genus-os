@@ -988,6 +988,90 @@ def redact_tool_result(result: Any, _depth: int = 0) -> Any:
     return result
 
 
+_SAFE_CREDENTIAL_STATUSES = frozenset(
+    {
+        "active",
+        "inactive",
+        "pending",
+        "pending_review",
+        "pending_verification",
+        "expired",
+        "revoked",
+    }
+)
+
+
+def _safe_credential_status(key: str, value: Any) -> bool:
+    return (
+        key.lower() == "credential_status"
+        and isinstance(value, str)
+        and value in _SAFE_CREDENTIAL_STATUSES
+    )
+
+
+def _checkpoint_named_values(value: Any, depth: int, found: set[str]) -> None:
+    """Collect credential values only from this payload, never a process-wide registry."""
+    if depth > _MAX_RESULT_DEPTH:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if (
+                isinstance(item, str)
+                and item
+                and item != PLACEHOLDER
+                and _argument_reads_as_a_credential(str(key))
+                and not _safe_credential_status(str(key), item)
+            ):
+                found.add(item)
+            _checkpoint_named_values(item, depth + 1, found)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _checkpoint_named_values(item, depth + 1, found)
+
+
+def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> Any:
+    if depth > _MAX_RESULT_DEPTH:
+        return PLACEHOLDER
+    if isinstance(value, dict):
+        name = value.get("name")
+        if isinstance(name, str) and "arguments" in value:
+            value = redact_tool_arguments("", value)
+        if isinstance(value.get("tool_name"), str) and "tool_input" in value:
+            value = {
+                **value,
+                "tool_input": redact_tool_arguments(value["tool_name"], value["tool_input"]),
+            }
+        return {
+            key: PLACEHOLDER
+            if _argument_reads_as_a_credential(str(key))
+            and not _safe_credential_status(str(key), item)
+            else _redact_checkpoint_data(item, depth + 1, echoes)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_checkpoint_data(item, depth + 1, echoes) for item in value]
+    if isinstance(value, str):
+        # Do not compile credential values into the process-wide regex cache.
+        for item in echoes:
+            if item in value:
+                value = redact_known_value(value, item, PLACEHOLDER)
+        return redact_result_text(value)
+    return value
+
+
+def redact_checkpoint_data(value: Any, *, related: Any = None) -> Any:
+    """Redact named credentials and their echoes within one saved result.
+
+    The result-text rules preserve typed redaction markers in tool output.
+    An embedded tool invocation still needs the effective tool's argument rules.
+    """
+    named: set[str] = set()
+    _checkpoint_named_values(value, 0, named)
+    if related is not None:
+        _checkpoint_named_values(related, 0, named)
+    return _redact_checkpoint_data(value, 0, tuple(sorted(named, key=len, reverse=True)))
+
+
 #: An opaque run: 32 or more of the characters keys are made of (hex,
 #: base64url, ``+``), with a letter and a digit in it. A bare 32-hex weather
 #: key has no shape the shape pass can see. Not for logs or tool results,
