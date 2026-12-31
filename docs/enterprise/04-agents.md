@@ -292,11 +292,23 @@ versions. It does not repeat a completed search or agent step.
 
 A changed fact, a withdrawn article or a missing skill can stop the run.
 An edit followed by a restore can also change the recorded version.
-If Genus cannot verify a read, for example an empty search, a result
-from an external provider or a step saved before version tracking, the
-run can fail after the decision. A decision does not guarantee completion.
-If sensitive data had to be removed from a saved checkpoint, Genus stops
-instead of passing the missing values to the next step.
+A change in a fact's confidence alone does not count as a correction.
+Some saved results lack enough evidence to check. An empty search,
+a child agent's answer, a read from an external provider or an older
+step without a source version can all stop a continuation.
+
+**Rejection and expiry.** A rejection or expiry that ends the workflow
+can finish even if the evidence changed. A branch that sends a message
+or reads a previous step still needs valid evidence. An expiry configured
+to approve follows the same rules as an explicit approval.
+
+**Removed checkpoint values.** For any trigger, a step that could use a
+secret removed from the checkpoint cannot safely continue. This applies
+even when the missing value looks unrelated to the action. A sequence
+of fixed acknowledgements or no-ops can finish after rejection. It
+can also finish on manual, API and fleet runs when it needs no saved
+values. Local hook and cron approvals keep the stricter check even for
+a fixed reply.
 
 Check **Runs** for the failure and review the latest sources. Confirm
 which actions already reached their destinations before starting a
