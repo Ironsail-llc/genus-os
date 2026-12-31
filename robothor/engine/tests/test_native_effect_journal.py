@@ -13,6 +13,7 @@ from litellm import ModelResponse
 
 from robothor.engine.models import TriggerType
 from robothor.engine.output_validation import output_validation_scope
+from robothor.engine.planner import PLANNING_PROMPT
 from robothor.engine.runner import AgentRunner
 from robothor.engine.runtime import CurrentRuntime, ExecutionContext, RunRequest, effects
 from robothor.engine.task_registry import get_task_registry
@@ -75,6 +76,7 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
         tenant, "service:main", str(uuid4()), deadline=datetime.now(UTC) + timedelta(seconds=30)
     )
     writes, reads, provider_calls = [], [], []
+    plans = []
     effect_id = []
     phase = ["original"]
     recovery_calls = []
@@ -103,8 +105,16 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
     )
 
     async def provider(**kwargs):
-        assert not reads, "No model calls after verified recovery"
+        if not kwargs.get("tools"):
+            # A plan must not consume the scripted duplicate attempt or its readback.
+            plans.append((phase[0], len(provider_calls), len(writes), len(reads), kwargs))
+            return ModelResponse(
+                model=kwargs["model"],
+                choices=[{"message": {"role": "assistant", "content": '{"plan": []}'}}],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
         provider_calls.append(kwargs)
+        assert not reads, "No model calls after verified recovery"
         if phase[0] == "original":
             if writes:
                 raise ValueError("Synthetic model connection unavailable after the uncertain write")
@@ -175,6 +185,14 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
         and len(provider_calls) == 4
         and len(recovery_calls) == 2
     )
+    # The planner catches provider errors. Check its requests outside the mock.
+    expected = [("original", 0, 0, 0), ("recovery", 2, 1, 0)] if not difficulty_class else []
+    assert [request[:4] for request in plans] == expected
+    for *_, plan in plans:
+        assert plan["response_format"] == {"type": "json_object"}
+        (prompt,) = plan["messages"]
+        assert prompt["role"] == "user"
+        assert prompt["content"].startswith(PLANNING_PROMPT.splitlines()[0] + "\n")
     denied = next(step for step in recovered.run.steps if step.tool_name == "create_note")
     assert denied.tool_output["effect_id"] == effect_id[0]
     assert denied.tool_output["outcome_unknown"]
