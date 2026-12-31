@@ -731,7 +731,7 @@ actions (what may be done, by which role). The bridge serves them at
 `/api/views` (`crm/bridge/routers/views.py`) for signed-in people only. An
 agent can draw, change and save a view, and cannot run an action: the actions
 have no agent tool, and the route refuses a service token. Saved views live in
-`saved_views` (migration 209) under forced row-level security.
+`saved_views` (migration 210) under forced row-level security.
 
 ### Agent Goals — unified persistent objective per agent
 
