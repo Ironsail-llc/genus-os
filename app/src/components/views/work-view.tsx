@@ -3,7 +3,7 @@
 import { useContext, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import { useSession } from "next-auth/react";
-import { isOperatorRole, visiblePlaces, type PlaceTab } from "@/components/layout/nav-config";
+import { isOperatorRole, offersTab, visiblePlaces, type PlaceTab } from "@/components/layout/nav-config";
 import { ViewBoundary, ViewLoading } from "@/components/layout/places/lazy-view";
 import { NoAccess } from "@/components/layout/places/no-access";
 import { PlaceTabs } from "@/components/layout/places/place-tabs";
@@ -60,9 +60,10 @@ export function WorkView({ visible }: { visible: boolean }) {
   const route = useWorkRoute(visible);
   const { data: session, status } = useSession();
   const operator = isOperatorRole(session?.role);
-  const rooms = useRooms({ live: visible });
+  const rooms = useRooms({ live: visible, role: status === "loading" ? null : session?.role });
 
   const place = visiblePlaces(session?.role, { workspacesServed: rooms.available }).find((p) => p.id === "work")!;
+  const refused = (tab: WorkTab) => !offersTab("work", tab, session?.role, { workspacesServed: rooms.available });
   const badges = useContext(ShellContext)?.tabBadges;
   // Nothing serves workspaces here: Work opens on the tasks.
   const shown: WorkTab = route.tab === "workspaces" && !route.room && !rooms.available ? "tasks" : route.tab;
@@ -73,6 +74,9 @@ export function WorkView({ visible }: { visible: boolean }) {
 
   const content = (tab: WorkTab): ReactNode => {
     const active = visible && shown === tab;
+    // Goals and sales wait for the role; until then nobody is told no.
+    if (status === "loading" && (tab === "goals" || tab === "sales")) return <ViewLoading />;
+    if (status !== "loading" && refused(tab)) return <NoAccess testId="work-no-access" />;
     if (tab === "workspaces")
       return (
         <WorkspacesTab
@@ -94,11 +98,6 @@ export function WorkView({ visible }: { visible: boolean }) {
       );
     if (tab === "views")
       return <SavedViewsTab active={active} onOpen={(view) => goToWork({ tab, view })} />;
-    if (status === "loading") return <ViewLoading />;
-    if (!operator)
-      return (
-        <NoAccess testId="work-no-access" />
-      );
     return tab === "goals" ? (
       <GoalsView visible={active} embedded />
     ) : (
@@ -109,7 +108,9 @@ export function WorkView({ visible }: { visible: boolean }) {
   const back = (tab: WorkTab) => () => goToWork({ tab });
   // A workspace closes while another place shows: hidden, it would go on
   // marking messages read that nobody has seen. A saved view keeps its filters.
-  const detail = route.room
+  const detail = refused(route.tab)
+    ? null
+    : route.room
     ? visible && (
         <SurfaceBoundary name="Workspace" key={route.room}>
           <RoomView

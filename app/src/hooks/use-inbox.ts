@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import { hasDecisions } from "@/components/layout/nav-config";
 import { DecisionRefused, fetchDecisions, type Decision } from "@/lib/inbox/decisions";
 import { WAITING_QUERY_KEY } from "@/lib/inbox/pending";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -30,8 +31,8 @@ export interface UseInboxApi {
  * and settling anything reads it again (`DECISIONS_QUERY_KEY`).
  */
 export function useInbox({ active = false, role }: { active?: boolean; role?: string | null } = {}): UseInboxApi {
-  // Null while the role is unknown. A viewer or an auditor has no Inbox to read.
-  const enabled = role !== null && role !== "viewer" && role !== "auditor";
+  // Null while the role is unknown.
+  const enabled = role !== null && hasDecisions(role);
   const query = useQuery(
     {
       queryKey: WAITING_QUERY_KEY,

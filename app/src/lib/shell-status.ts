@@ -3,12 +3,13 @@ import type { Task } from "@/hooks/use-tasks";
 
 /**
  * Tasks in review that nothing else counts: the one number on the Work badge,
- * on the Tasks tab and in Today. An operator's Inbox already counts the tasks
- * that need a person, so those are left to it.
+ * on the Tasks tab and in Today. Only an owner or admin can approve one, so
+ * nobody else is told to. Their Inbox already counts the tasks that need a
+ * person, so those are left to it.
  */
 export function tasksToReview(tasks: Task[], role: string | null | undefined): number {
-  const inInbox = isOperatorRole(role);
-  return tasks.filter((task) => task.status === "REVIEW" && !(inInbox && task.requiresHuman)).length;
+  if (!isOperatorRole(role)) return 0;
+  return tasks.filter((task) => task.status === "REVIEW" && !task.requiresHuman).length;
 }
 
 /** "1 service needs a look", in Today and in the header alike. */

@@ -11,8 +11,8 @@ describe("tasksToReview", () => {
     expect(tasksToReview(tasks, "owner")).toBe(2);
     expect(tasksToReview(tasks, "admin")).toBe(2);
   });
-  it("counts every one for a member, whose Inbox has none of them", () => {
-    expect(tasksToReview(tasks, "member")).toBe(3);
+  it.each(["member", "user", "viewer", "auditor", undefined])("counts none for a %s, who cannot approve one", (role) => {
+    expect(tasksToReview(tasks, role)).toBe(0);
   });
 });
 

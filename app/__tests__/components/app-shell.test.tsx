@@ -476,6 +476,7 @@ describe("AppShell", () => {
   });
 
   it("badges Work, and its Tasks tab, with the tasks in review", () => {
+    mockUseSession.mockReturnValue({ data: { role: "owner" }, status: "authenticated", update: vi.fn() });
     render(<AppShell />);
     expect(screen.getByTestId("badge-work").textContent).toBe("1"); // 1 REVIEW task
     fireEvent.click(screen.getByTestId("nav-work"));

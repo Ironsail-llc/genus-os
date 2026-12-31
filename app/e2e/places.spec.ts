@@ -62,6 +62,11 @@ async function signIn(page: Page, role: string) {
         ],
       });
     }
+    if (path.startsWith("/api/decisions") && ["viewer", "auditor"].includes(role))
+      return json(route, { detail: "operator role required" }, 403);
+    if (path === "/api/rooms" && role === "auditor") return json(route, { detail: "forbidden" }, 403);
+    if (path === "/api/auth/me") return json(route, { id: `u-${role}`, role });
+    if (path === "/api/notifications") return json(route, { notifications: [NOTE] });
     if (path === "/api/decisions") {
       return json(route, {
         decisions: [], total: 0, groups: [], scope: "tenant",
@@ -78,6 +83,10 @@ async function signIn(page: Page, role: string) {
   return modelCalls;
 }
 
+const NOTE = {
+  id: "11111111-0000-4000-8000-000000000001", fromAgent: "main", notificationType: "info", subject: "New edition",
+  body: "", metadata: {}, readAt: null, createdAt: "2026-12-30T10:00:00Z",
+};
 const offered = (page: Page) => page.getByTestId("sidebar").locator('[data-testid^="nav-"]').allTextContents();
 const tabs = (page: Page, place: string) =>
   page.getByRole("navigation", { name: place, exact: true }).locator('[data-testid^="tab-"]').allTextContents();
@@ -110,6 +119,7 @@ test.describe("places by role", () => {
       const refused: string[] = [];
       page.on("request", (request) => {
         const { pathname } = new URL(request.url());
+        if (role === "viewer" && pathname.startsWith("/api/bridge/api/decisions")) refused.push(pathname);
         if (/^\/api\/bridge\/api\/(agent-manifests|models|runs|fleet|automations|installed-agents|plugins|health\/system|audit|settings)\b/.test(pathname))
           refused.push(pathname);
       });
@@ -119,6 +129,12 @@ test.describe("places by role", () => {
       expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
       for (const place of ["inbox", "work", "records", "agents"]) await page.getByTestId(`nav-${place}`).click();
       await expect(page.getByTestId("agents-view")).toBeVisible();
+      // Only an owner or admin can approve a task, so nobody else is told to.
+      await expect(page.getByTestId("badge-work")).toHaveCount(0);
+      await page.getByTestId("nav-inbox").click();
+      await expect(page.getByTestId("inbox-notifications")).toContainText("New edition");
+      await expect(page.getByTestId("inbox-search")).toHaveCount(role === "viewer" ? 0 : 1);
+      await expect(page.getByTestId("inbox-restricted")).toHaveCount(0);
       // One tab is no choice, so no bar is drawn.
       expect(await tabs(page, "Agents")).toEqual([]);
       await page.waitForLoadState("networkidle");
@@ -138,6 +154,10 @@ test.describe("places by role", () => {
     await expect(page.getByTestId("tab-audit")).toBeVisible();
     await expect(page.getByTestId("tab-logs")).toBeVisible();
     await expect(page.getByTestId("tab-settings")).toHaveCount(0);
+    // Workspaces refuse an auditor: Work is the tasks, with no choice of tabs.
+    await page.getByTestId("nav-work").click();
+    await expect(page.getByTestId("work-tasks")).toBeVisible();
+    expect(await tabs(page, "Work")).toEqual([]);
   });
 
   test("a member following a link to an owner's screen is told so", async ({ page }) => {

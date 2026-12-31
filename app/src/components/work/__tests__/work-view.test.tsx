@@ -3,7 +3,7 @@
  * exactly what it was: the bridge's own list for each person, the company
  * list for an owner or admin only, and goals and sales for operators only.
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -150,13 +150,24 @@ const go = (route: string) => navigateTo(route);
 const openTab = (id: string) => fireEvent.click(screen.getByTestId(`tab-${id}`));
 
 describe("WorkView: who sees what", () => {
-  it.each(["member", "user", "viewer", "auditor"])("gives a %s no goals, sales or company list", async (role) => {
+  it.each(["member", "user", "viewer"])("gives a %s no goals, sales or company list", async (role) => {
     session.role = role;
     view();
     await screen.findByTestId(`workspace-${REPORT_ID}`);
-    expect(tabs()).toEqual(["Workspaces", "Tasks", ...(role === "auditor" ? [] : ["Saved views"])]);
+    expect(tabs()).toEqual(["Workspaces", "Tasks", "Saved views"]);
     expect(screen.queryByTestId("rooms-admin-entry")).toBeNull();
     expect(asked("/api/bridge/api/rooms?scope=all")).toBe(0);
+  });
+
+  it("opens an auditor's Work on the tasks, and asks for no list that refuses them", async () => {
+    session.role = "auditor";
+    view();
+    expect(await screen.findByTestId("work-tasks")).toBeVisible();
+    for (const [tab, link] of [["workspaces", `&room=${AGENT_ID}`], ["views", "&tab=views"], ["views", "&tab=views&view=v1"]]) {
+      act(() => go(`/?v=work${link}`));
+      expect(await within(await screen.findByTestId(`work-${tab}`)).findByTestId("work-no-access")).toBeVisible();
+    }
+    expect(fetchMock.mock.calls.filter(([u]) => /\/api\/(rooms|views)/.test(String(u)))).toEqual([]);
   });
 
   it.each(["owner", "admin"])("gives an %s goals, sales and the company list", async (role) => {

@@ -2,10 +2,12 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CheckCheck, FilterX, RefreshCw } from "lucide-react";
+import { useSession } from "next-auth/react";
 
 import { EmptyState } from "@/components/business/empty-state";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 import { PageHeader } from "@/components/business/page-header";
+import { hasDecisions } from "@/components/layout/nav-config";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -57,11 +59,14 @@ export function InboxView({ visible }: { visible: boolean }) {
   const view = useRef<HTMLDivElement>(null);
   const beside = useDetailBeside(view);
 
-  const list = useDecisions(filters, visible);
+  const { data: session, status: signIn } = useSession();
+  // Nothing waits on a viewer or an auditor: they have their notifications alone.
+  const decides = signIn === "loading" ? null : hasDecisions(session?.role);
+  const list = useDecisions(filters, visible && decides === true);
   const { decisions, latest, changed } = list;
   const openKey = open ? decisionKey(open) : null;
   const listed = decisions.find((d) => decisionKey(d) === openKey);
-  const item = useDecision(visible ? open : null, listed);
+  const item = useDecision(visible && decides ? open : null, listed);
   const refused = list.error instanceof DecisionRefused ? list.error : null;
   const operator = latest?.scope === "tenant";
 
@@ -144,7 +149,7 @@ export function InboxView({ visible }: { visible: boolean }) {
   const answerable = (d: Decision) => decisionKey(d) !== openKey && !d.actions.includes("open");
   const next = decisions.slice(at + 1).find(answerable) ?? decisions.find(answerable);
 
-  const covering = open !== null && !beside;
+  const covering = open !== null && decides !== false && !beside;
   const total = latest?.total ?? 0;
   const counts = latest?.counts;
 
@@ -162,13 +167,15 @@ export function InboxView({ visible }: { visible: boolean }) {
         className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto p-4"
       >
         <PageHeader title="Inbox">
-          <Button variant="outline" size="sm" data-testid="inbox-refresh" onClick={() => void changed()}>
-            <RefreshCw aria-hidden className={list.isFetching ? "animate-spin" : undefined} />
-            Refresh
-          </Button>
+          {decides !== false && (
+            <Button variant="outline" size="sm" data-testid="inbox-refresh" onClick={() => void changed()}>
+              <RefreshCw aria-hidden className={list.isFetching ? "animate-spin" : undefined} />
+              Refresh
+            </Button>
+          )}
         </PageHeader>
 
-        {refused?.status === 403 ? (
+        {decides === false ? null : refused?.status === 403 ? (
           <p className="text-sm text-muted-foreground" data-testid="inbox-restricted">
             Your account cannot see what is waiting here. Ask an owner or administrator for access.
           </p>
@@ -305,10 +312,10 @@ export function InboxView({ visible }: { visible: boolean }) {
           </>
         )}
 
-        <InboxNotifications visible={visible} />
+        <InboxNotifications visible={visible} summary={decides === true} />
       </div>
 
-      {open && (
+      {open && decides !== false && (
         <div
           className={cn(
             "bg-background",

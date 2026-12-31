@@ -63,6 +63,9 @@ describe("places", () => {
   it("shows an auditor Audit and Logs only, and opens on the first", () => {
     expect(tabs("admin", "auditor", { rootAtHome: true })).toEqual(["audit", "logs"]);
     expect(defaultTab("admin", "auditor")).toBe("audit");
+    // Workspaces and saved views refuse an auditor, so Work opens on the tasks.
+    expect(tabs("work", "auditor")).toEqual(["tasks"]);
+    expect(defaultTab("work", "auditor")).toBe("tasks");
   });
 
   it("offers the command centre only to an operator whose account has child tenants", () => {

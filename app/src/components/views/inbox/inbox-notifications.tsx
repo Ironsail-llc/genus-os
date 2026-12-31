@@ -13,9 +13,10 @@ import { roomLink } from "@/lib/rooms/room-id";
 /**
  * The signed-in person's own notifications, below what is waiting on them.
  * A workspace note links to its workspace, opened in place. Marking one read
- * is this user's row only.
+ * is this user's row only. The daily summary is of decisions, so it is offered
+ * only to someone who has them.
  */
-export function InboxNotifications({ visible }: { visible: boolean }) {
+export function InboxNotifications({ visible, summary = true }: { visible: boolean; summary?: boolean }) {
   const { notifications, isLoading, error, markRead } = useMyNotifications({ active: visible });
 
   return (
@@ -27,7 +28,7 @@ export function InboxNotifications({ visible }: { visible: boolean }) {
         <Bell className="size-3.5" aria-hidden />
         Notifications
       </h2>
-      <DailySummary visible={visible} />
+      {summary && <DailySummary visible={visible} />}
       {error ? (
         <p className="text-xs text-muted-foreground" data-testid="inbox-notifications-error">
           Your notifications could not be read ({error.status || "no answer"}).

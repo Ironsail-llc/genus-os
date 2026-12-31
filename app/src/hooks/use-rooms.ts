@@ -22,6 +22,8 @@ function notServed(error: unknown): boolean {
 interface UseRoomsOptions {
   /** Subscribe to the agent stream and read the list again on `room.*` events. */
   live?: boolean;
+  /** Null while it is unknown: nothing is asked for yet. An auditor has no workspaces. */
+  role?: string | null;
 }
 
 /**
@@ -34,12 +36,15 @@ interface UseRoomsOptions {
  * exactly like that; nothing else of it is shown.
  */
 export function useRooms(options: UseRoomsOptions = {}) {
-  const { live = false } = options;
+  const { live = false, role } = options;
+  const allowed = role !== "auditor";
+  const enabled = role !== null && allowed;
   const client = useAppQueryClient();
   const query = useQuery(
     {
       queryKey: ROOMS_QUERY_KEY,
       queryFn: ({ signal }) => fetchRooms(signal),
+      enabled,
       staleTime: STALE_MS,
       // Not served is an answer, not a blip: it is not asked again until reload.
       refetchOnWindowFocus: (q) => !notServed(q.state.error),
@@ -50,7 +55,7 @@ export function useRooms(options: UseRoomsOptions = {}) {
   const rooms = useMemo(() => query.data ?? [], [query.data]);
   // When the list answers 404 the feature is hidden: no Workspaces tab, no live
   // subscription, no re-reads. Any other refusal is shown as one.
-  const available = !notServed(query.error);
+  const available = allowed && !notServed(query.error);
   const error = available ? refusalOf(query.error) : null;
 
   const { refetch } = query;
@@ -58,7 +63,7 @@ export function useRooms(options: UseRoomsOptions = {}) {
     await refetch();
   }, [refetch]);
 
-  useNewRoomEvents(live && available, () => {
+  useNewRoomEvents(live && enabled && available, () => {
     void client.invalidateQueries({ queryKey: ROOMS_QUERY_KEY });
   });
 
@@ -80,10 +85,10 @@ export function useRooms(options: UseRoomsOptions = {}) {
 
   return {
     rooms,
-    /** False when nothing serves the rooms list (404): Work shows no Workspaces tab. */
+    /** False when nothing serves the rooms list (404), or not to this role: Work shows no Workspaces tab. */
     available,
     totalUnread,
-    isLoading: query.isPending,
+    isLoading: allowed && query.isPending,
     error: error ? { endpoint: ROOMS_ENDPOINT, status: error.status } : null,
     refresh,
     markRead,

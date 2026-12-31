@@ -15,7 +15,8 @@ test("F1. Carol starts a workspace with an agent from the dashboard; an unknown 
   const { page } = await signedIn(browser, "carol");
   await page.goto("/?v=chat");
   // Signed in as Carol, and the page has settled, before looking for the control.
-  await expect(page.getByTestId("today-greeting")).toContainText("Carol", { timeout: 30000 });
+  // The server draws the greeting too, without her name, until the page takes over.
+  await expect(page.getByTestId("today-greeting").filter({ hasText: "Carol" })).toBeVisible({ timeout: 30000 });
   await page.getByTestId("nav-work").click();
   await page.getByTestId("work-workspaces").getByTestId("new-workspace-button").click({ timeout: 15000 });
   const dialog = page.getByTestId("new-workspace-dialog");

@@ -216,13 +216,14 @@ function AppShellBody() {
   // One reader of each listing, for the badges and every place that shows it.
   const tasks = useTasks({ live: true });
   const agents = useAgents();
-  const rooms = useRooms({ live: true });
+  const readAs = status === "loading" ? null : role;
+  const rooms = useRooms({ live: true, role: readAs });
   // One poll for the waiting queue, feeding the view AND the Inbox badge.
   // Mounted here rather than in the view because the badge has to be right on
   // every screen — which is also why `active` sets the poll's cadence rather
   // than switching it off: a badge that only moved while its own screen was
   // open would be telling the operator nothing, on every other screen.
-  const inbox = useInbox({ active: place === "inbox", role: status === "loading" ? null : role });
+  const inbox = useInbox({ active: place === "inbox", role: readAs });
 
   const reviewCount = tasksToReview(tasks.tasks, role);
   const unhealthyCount = agents.summary.degraded + agents.summary.failed;

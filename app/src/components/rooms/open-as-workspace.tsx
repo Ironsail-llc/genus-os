@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useContext, useState } from "react";
 import dynamic from "next/dynamic";
 import { Loader2, Plus, SquareArrowOutUpRight } from "lucide-react";
+import { ShellContext } from "@/components/layout/places/shell-context";
 import { Button } from "@/components/ui/button";
 import { ROOMS_QUERY_KEY, useRooms } from "@/hooks/use-rooms";
 import { openTaskRoom, type RoomOpened } from "@/lib/rooms/api";
@@ -22,7 +23,8 @@ const NewWorkspaceDialog = dynamic(() => import("./new-workspace-dialog").then((
  * rule that hides Work's Workspaces tab). Reads the shared rooms cache.
  */
 export function useWorkspacesServed(): boolean {
-  const { available, isLoading } = useRooms();
+  const shell = useContext(ShellContext);
+  const { available, isLoading } = useRooms({ role: shell?.roleLoading ? null : shell?.role });
   return available && !isLoading;
 }
 

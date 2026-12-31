@@ -12,6 +12,11 @@ import { InboxView } from "../inbox-view";
 import { REPORT_ID, reply } from "@/lib/rooms/__tests__/fixtures";
 import { ME_ID, NOTE_ID, note } from "@/lib/rooms/__tests__/hub-fixtures";
 
+const session = vi.hoisted(() => ({ role: "member" as string | undefined, status: "authenticated" }));
+vi.mock("next-auth/react", () => ({
+  useSession: () => ({ data: session.role ? { role: session.role } : null, status: session.status }),
+}));
+
 let notes: unknown[];
 let fetchMock: ReturnType<typeof vi.fn>;
 
@@ -37,7 +42,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  Object.assign(session, { role: "member", status: "authenticated" });
+});
 
 function renderView() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -49,6 +57,21 @@ function renderView() {
 }
 
 describe("Inbox — notifications", () => {
+  it.each(["viewer", "auditor"])("shows a %s their notifications alone, and asks for no decisions", async (role) => {
+    session.role = role;
+    renderView();
+    expect(await screen.findByTestId("inbox-notifications")).toBeVisible();
+    for (const part of ["inbox-restricted", "inbox-search", "inbox-loading", "inbox-error", "inbox-refresh"])
+      expect(screen.queryByTestId(part)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/decisions"))).toEqual([]);
+  });
+
+  it("asks for nothing it may be refused while the role is unknown", () => {
+    Object.assign(session, { role: undefined, status: "loading" });
+    renderView();
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/decisions"))).toEqual([]);
+  });
+
   it("lists the caller's own notifications, read as this user", async () => {
     renderView();
     const list = await screen.findByTestId("inbox-notifications");

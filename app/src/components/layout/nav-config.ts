@@ -282,14 +282,22 @@ export const places: Place[] = [
 ];
 
 function isTabVisible(tab: PlaceTab, role: string | null | undefined, context: NavContext): boolean {
-  if (tab.id === "workspaces") return context.workspacesServed !== false;
-  // An auditor reads the record of what was done; saved views are not for them.
+  // An auditor reads the record of what was done; the bridge refuses them both of these.
+  if (tab.id === "workspaces") return role !== "auditor" && context.workspacesServed !== false;
   if (tab.id === "views") return role !== "auditor";
   if (tab.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
   if (tab.requires === "root") return isOperatorRole(role) && Boolean(context.rootAtHome);
   if (tab.requires === "operator") return isOperatorRole(role);
   if (tab.requires === "audit") return isAuditReaderRole(role);
   return true;
+}
+
+/**
+ * Whether anything can wait on a holder of `role`. A viewer's or an auditor's
+ * Inbox is their own notifications alone: the bridge refuses them the list.
+ */
+export function hasDecisions(role: string | null | undefined): boolean {
+  return role !== "viewer" && role !== "auditor";
 }
 
 /**
