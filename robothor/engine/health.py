@@ -90,7 +90,8 @@ def _workflow_run_detail(run_id: str, tenant_id: str) -> tuple[int, dict[str, An
                 return 404, {"error": "Run not found"}
             cols = [d[0] for d in cur.description]
             run_data: dict[str, Any] = {
-                c: str(v) if v is not None else None for c, v in zip(cols, run_row, strict=False)
+                c: v if c == "context" or v is None else str(v)
+                for c, v in zip(cols, run_row, strict=False)
             }
 
             cur.execute(
@@ -111,7 +112,9 @@ def _workflow_run_detail(run_id: str, tenant_id: str) -> tuple[int, dict[str, An
                 }
                 for row in step_rows
             ]
-            return 200, run_data
+        from robothor.engine.workflow_display import display_run_detail
+
+        return 200, display_run_detail(run_data)
     except Exception:
         logger.exception("Failed to get workflow run")
         return 500, {"error": "Internal server error"}
@@ -1582,7 +1585,7 @@ def create_health_app(
         """Workflow run detail with each step's tool name, input, output and error."""
         from fastapi.responses import JSONResponse
 
-        status, body = _workflow_run_detail(run_id, config.tenant_id)
+        status, body = await asyncio.to_thread(_workflow_run_detail, run_id, config.tenant_id)
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
     # ── v2 Enhancement endpoints ─────────────────────────────────────

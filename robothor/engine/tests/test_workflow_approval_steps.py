@@ -134,6 +134,53 @@ class TestSuspend:
 
 
 class TestResume:
+    @pytest.mark.parametrize("trigger", ["hook", "cron"])
+    @pytest.mark.asyncio
+    async def test_schedule_keeps_the_same_principal_and_role_after_approval(
+        self, no_alerts, trigger
+    ):
+        data = _wf()
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type=trigger,
+            user_role="profile-reader",
+            initial_context={"_resume": {"service_role": "other-role"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            assert (resumed.user_id, resumed.user_role) == (principal, "profile-reader")
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_unrecorded_caller_cannot_take_a_schedule_role_after_approval(self, no_alerts):
+        data = _wf()
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="hook",
+            user_id="other",
+            user_role="profile-reader",
+            initial_context={"_resume": {"service_role": "other-role"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert (
+                "role" in resumed.error_message.lower() and "send" not in resumed.context["steps"]
+            )
+        finally:
+            _cleanup(run.id)
+
     @pytest.mark.asyncio
     async def test_approval_finishes_the_run_in_a_brand_new_engine(self, no_alerts):
         """The durability claim, stated as a test.
@@ -409,6 +456,114 @@ class TestDriver:
             with get_connection() as conn, conn.cursor() as cur:
                 cur.execute("SELECT status FROM workflow_runs WHERE id = %s", (run.id,))
                 assert cur.fetchone()[0] == "completed"
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_legacy_scheduled_wait_with_only_local_steps_can_finish(self, no_alerts):
+        """An old wait has no saved service role, but needs no dispatch to finish."""
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=context - '_resume' WHERE id=%s",
+                    (run.id,),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            assert resumed.user_role == ""
+            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+            assert await _engine(data).resume_run(run.id) is None
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "post",
+        [
+            {"id": "send", "type": "tool", "tool_name": "synthetic_noop"},
+            {"id": "send", "type": "agent", "agent_id": "synthetic"},
+            {"id": "send", "type": "llm", "prompt": "State a value"},
+            {
+                "id": "send",
+                "type": "parallel",
+                "parallel_steps": [{"id": "child", "type": "transform", "expression": "local"}],
+            },
+        ],
+    )
+    async def test_legacy_scheduled_wait_does_not_run_nonlocal_steps(self, no_alerts, post):
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        data["steps"][2] = post
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=context - '_resume' WHERE id=%s",
+                    (run.id,),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            engine = _engine(data)
+            resumed = await engine.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            engine.runner.registry.execute.assert_not_called()
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_present_invalid_saved_marker_does_not_get_legacy_local_exception(
+        self, no_alerts
+    ):
+        from psycopg2.extras import Json
+
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        run = await _run(_engine(data), data["id"])
+        try:
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workflow_runs SET context=jsonb_set(context, '{_resume}', %s::jsonb) "
+                    "WHERE id=%s",
+                    (Json({"resumable": True}), run.id),
+                )
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_new_noncanonical_scheduled_caller_gets_an_explicit_hold_marker(self, no_alerts):
+        data = _wf()
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="cron",
+            user_id="synthetic-caller",
+            initial_context={"_resume": {"service_role": "service"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            assert run.context["_resume"] == {"resumable": False}
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
         finally:
             _cleanup(run.id)
 

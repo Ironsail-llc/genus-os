@@ -422,3 +422,50 @@ def test_run_detail_of_a_workflow_never_serves_its_context(monkeypatch):
     detail = workflows._workflow_run("intel", RUN_ID, "test-tenant")
     assert "context" not in detail
     assert "result" not in detail
+
+
+def test_workflow_drawer_masks_repeats_across_the_event_and_steps(
+    controls_client_as_operator, monkeypatch
+):
+    source = {"password": "fictional input"}
+    steps = [
+        {"step_id": "first", "tool_output": {"password": "another example"}},
+        {
+            "step_id": "next",
+            "tool_input": {"query": "fictional input"},
+            "output_text": "copied another example",
+            "error_message": "failed on fictional input",
+            "tool_output": {"count": 3},
+        },
+    ]
+
+    def rows(sql, params):
+        if "FROM workflow_runs" in sql:
+            return [
+                {
+                    "id": RUN_ID,
+                    "trigger_type": "hook",
+                    "error_message": "call failed on another example",
+                    "context": {"event": source, "result": "private context"},
+                }
+            ]
+        return steps
+
+    monkeypatch.setattr(workflows, "_rows", rows)
+    response = controls_client_as_operator.get(f"/api/workflows/intel/runs/{RUN_ID}")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert "another example" not in response.text and "fictional input" not in response.text
+    assert "context" not in response.json() and "private context" not in response.text
+    assert response.json()["steps"][1]["tool_output"]["count"] == 3
+    assert source == {"password": "fictional input"}
+    assert steps[0]["tool_output"]["password"] == "another example"
+
+
+def test_plugin_job_result_is_checked_before_display(monkeypatch):
+    source = {"password": "private input", "result": {"note": "echo of private input", "count": 2}}
+    run = {"id": RUN_ID, "trigger_type": "plugin_job", "context": source}
+    monkeypatch.setattr(workflows, "_rows", _detail_rows(run))
+    detail = workflows._workflow_run("plugin:nightly_sweep", RUN_ID, "test-tenant")
+    assert "context" not in detail and "private input" not in str(detail["result"])
+    assert detail["result"]["count"] == 2
