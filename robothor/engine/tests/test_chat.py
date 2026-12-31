@@ -911,3 +911,56 @@ async def test_chat_reply_finishes_but_memory_waits_for_the_save(
         )
         assert response.status_code == 200
         assert "event: done" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_a_plan_keeps_the_service_that_wrote_the_request(client, mock_runner, restore):
+    """Approval saves a second copy of the original request, not a new statement."""
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.chat_restore import apply_restored_sessions
+
+    writer = AuthContext(
+        user_id="example-author", tenant_id="test-tenant", role="service", typ="service"
+    )
+    approver = AuthContext(
+        user_id="example-reviewer", tenant_id="test-tenant", role="service", typ="service"
+    )
+    key = "agent:main:user:shared-plan"
+    mock_runner.execute = AsyncMock(
+        side_effect=[
+            AgentRun(status=RunStatus.COMPLETED, output_text="Review the steps [PLAN_READY]"),
+            AgentRun(status=RunStatus.COMPLETED, output_text="Completed"),
+        ]
+    )
+    with (
+        patch("robothor.engine.chat._auth_context", return_value=writer) as source,
+        patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+        patch("robothor.engine.chat.save_plan_state_async", new_callable=AsyncMock) as persist,
+        patch("robothor.engine.chat_plan_claim.claim_plan", return_value=True),
+        patch("robothor.engine.chat_plan_claim.clear_claim"),
+        patch("robothor.engine.chat.remember_exchange"),
+    ):
+        started = await client.post(
+            "/chat/plan/start", json={"session_key": key, "message": "Please review."}
+        )
+        assert started.status_code == 200
+        assert "event: plan" in started.text
+        assert writer.user_id not in started.text
+        plan_id = _sessions[key].active_plan.plan_id
+        initial = save.call_args.kwargs["user_extras"]
+        assert initial == {"sender_user_id": writer.user_id, "sender_is_service": True}
+        if restore:
+            row = persist.await_args.args[1]
+            _sessions.clear()
+            apply_restored_sessions({key: {"plan_state": row}})
+            assert _sessions[key].active_plan.plan_id == plan_id
+        save.reset_mock()
+        source.return_value = approver
+        result = await client.post(
+            "/chat/plan/approve", json={"session_key": key, "plan_id": plan_id}
+        )
+        assert result.status_code == 200
+        save.assert_awaited_once()
+        assert save.call_args.args[1] == "Please review."
+        assert save.call_args.kwargs["user_extras"] == initial
