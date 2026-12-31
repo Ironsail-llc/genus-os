@@ -1062,10 +1062,17 @@ conversation, the engine checks its stored revision. A withdrawal
 advances the revision. The engine rebuilds the relevant history from
 eligible messages, including after a restart. If a previous reply is
 still being saved, the reader waits for that save before reloading a
-changed conversation. A missing session yields no history. A failed
-read stops the turn. Even a conversation with no withdrawals needs a
-database read before the engine can reuse its cache. An edit cannot
-recall an already delivered prompt.
+changed conversation. A missing session yields no history. Reusing a
+session key after a clear cannot revive the old transcript. Even a
+conversation with no withdrawals needs a database read before the
+engine can reuse its cache. An edit cannot recall an already delivered
+prompt.
+
+A failed history read stops an interactive turn. Persistent scheduled
+jobs can continue without prior messages. When they use prior messages,
+the engine checks the session and revision again at save time. A reply
+based on withdrawn messages stays out of subsequent model history.
+A job cannot save a reply into a replacement session.
 
 A failed attempt with no saved reply can give a retry its context.
 Rejection feedback and plan revisions can also inform a follow-up.
