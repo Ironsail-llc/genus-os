@@ -172,3 +172,25 @@ async def test_openai_compat_enables_strict_mode_for_strict_compatible_schemas(
     loose = {"type": "object", "properties": {"summary": {"type": "string"}}}
     await generation.chat([{"role": "user", "content": "hi"}], format=loose, think=False)
     assert posts[1]["json"]["response_format"]["json_schema"]["strict"] is False
+
+
+def test_empty_extraction_is_explicit_and_has_no_sample_claim_to_complete() -> None:
+    """A social turn needs a valid empty response, with no fill-in-the-blank facts."""
+    prompt = build_conversation_prompt([_user("Thanks for the help.")])
+    instructions, turns = prompt.split("New turns:", 1)
+    assert "Thanks for the help." in turns
+    assert '{"facts": []}' in instructions
+    assert "<preference>" not in instructions
+    assert "switched from X to Y" not in instructions
+    assert "if I buy" not in instructions
+
+
+def test_grounding_contract_includes_negation_and_an_explicit_source() -> None:
+    context = [_user("The cabinet belongs to my neighbor.")]
+    prompt = build_conversation_prompt([_user("I do not own it.", ref=2)], context=context)
+    rules, turns = prompt.split("New turns:", 1)
+    assert "belongs to my neighbor" not in turns
+    assert "I do not own it." in turns
+    rules = " ".join(rules.lower().split())
+    assert "negation" in rules and "ownership" in rules
+    assert "quote" in rules and "exact" in rules
