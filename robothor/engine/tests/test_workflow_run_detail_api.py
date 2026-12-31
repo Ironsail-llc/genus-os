@@ -322,3 +322,46 @@ def test_effective_argument_does_not_reappear_in_a_later_step(client, monkeypatc
     assert response.status_code == 200
     assert "sample receipt text" not in response.text
     assert response.json()["steps"][1]["tool_output"]["other"] == "unchanged"
+
+
+def test_detail_processing_does_not_block_the_server_loop(client, monkeypatch):
+    import asyncio
+
+    from robothor.engine import health
+
+    seen = []
+
+    def read(*args):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            seen.append("worker")
+        else:
+            seen.append("loop")
+        return 200, {}
+
+    monkeypatch.setattr(health, "_workflow_run_detail", read)
+    response, _ = _get(client)
+    assert response.status_code == 200 and seen == ["worker"]
+
+
+def test_repeats_in_repr_and_json_are_masked_without_splitting_words(client, monkeypatch):
+    import json
+    import sys
+
+    word = "test\\mark'\"ä"
+    first = dict(_STEPS[0], tool_output={"password": word, "secret": "tip"})
+    last = dict(
+        _STEPS[1],
+        output_text=str({"previous": word}),
+        error_message=json.dumps({"other": word}),
+        tool_output={"comment": "multiple copies", "one": "tip"},
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [first, last])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    payload = response.json()["steps"][1]
+    assert "mark" not in payload["output_text"]
+    assert "mark" not in payload["error_message"]
+    assert payload["tool_output"]["one"] != "tip"
+    assert payload["tool_output"]["comment"] == "multiple copies"
