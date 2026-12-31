@@ -98,7 +98,10 @@ def done_reason(status: str | None) -> str:
 def expired_reason(kind: str) -> str:
     """Why an expired item is not waiting any more, and what that means."""
     if kind == "workflow":
-        return "Nobody answered in time, so the workflow stopped waiting. Run it again if needed."
+        return (
+            "Nobody answered in time. The workflow does what it was set to do without an answer. "
+            "Runs shows what happened."
+        )
     if kind == "question":
         return "The agent stopped waiting for an answer. You can still answer for its next run."
     return "Nobody decided in time. Nothing was done, and it can no longer be approved."

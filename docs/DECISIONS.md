@@ -73,9 +73,11 @@ waits.
 ## Expired items
 
 An item nobody decided in time moves to **Expired**, with the reason, and is
-listed there for 90 days. After that a link still opens it. Nothing
-was done, and it can never be approved: the check is made when the decision is
-recorded, not only in the list.
+listed there for 90 days. After that a link still opens it. It can never be
+approved: the check is made when the decision is recorded, not only in the list.
+Nothing was done, with one exception. A workflow does what its approval step
+sets as `on_timeout`: by default it stops, but it can be set to go on. **Runs**
+shows what happened.
 
 - **Dismiss** puts it away. The record itself is kept.
 - **Propose again** makes a new proposal with the same content, which needs its

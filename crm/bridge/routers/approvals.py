@@ -441,7 +441,7 @@ async def _decide_workflow(
         decision=decision.value,
     )
     if not settled:
-        return {"settled": False, "message": "Already decided — nothing changed."}
+        return {"settled": False, "message": "Already decided or expired — nothing changed."}
     # The run resumes on the engine's next approval-driver tick (≤1 min).
     return {"settled": True, "kind": "workflow", "id": approval_id, "decision": decision.value}
 
