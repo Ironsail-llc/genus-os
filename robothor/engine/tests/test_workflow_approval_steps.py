@@ -134,6 +134,53 @@ class TestSuspend:
 
 
 class TestResume:
+    @pytest.mark.parametrize("trigger", ["hook", "cron"])
+    @pytest.mark.asyncio
+    async def test_schedule_keeps_the_same_principal_and_role_after_approval(
+        self, no_alerts, trigger
+    ):
+        data = _wf()
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type=trigger,
+            user_role="profile-reader",
+            initial_context={"_resume": {"service_role": "other-role"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            assert (resumed.user_id, resumed.user_role) == (principal, "profile-reader")
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    async def test_unrecorded_caller_cannot_take_a_schedule_role_after_approval(self, no_alerts):
+        data = _wf()
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="hook",
+            user_id="other",
+            user_role="profile-reader",
+            initial_context={"_resume": {"service_role": "other-role"}},
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            resumed = await _engine(data).resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert (
+                "role" in resumed.error_message.lower() and "send" not in resumed.context["steps"]
+            )
+        finally:
+            _cleanup(run.id)
+
     @pytest.mark.asyncio
     async def test_approval_finishes_the_run_in_a_brand_new_engine(self, no_alerts):
         """The durability claim, stated as a test.
