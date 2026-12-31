@@ -1,3 +1,9 @@
+## [1.165.1](https://github.com/Ironsail-llc/genus-os/compare/v1.165.0...v1.165.1) (2026-12-31)
+
+### Bug Fixes
+
+* **memory:** keep service and assistant evidence distinct (GEN-1500) ([229e5ff](https://github.com/Ironsail-llc/genus-os/commit/229e5fff91aa28b194a334ffa1f83a4d0113216d))
+
 ## [1.165.0](https://github.com/Ironsail-llc/genus-os/compare/v1.164.1...v1.165.0) (2026-12-31)
 
 ### Features
