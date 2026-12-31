@@ -532,10 +532,12 @@ log.
 #### Asking a human mid-workflow
 
 An `approval` step suspends the run until a person decides. The run stops
-occupying a worker and a deadline; the question becomes a row in
-`workflow_approvals` and the operator is paged once. When they answer, the
-engine resumes at that step — from a different process if the box restarted
-in between, which is the point.
+occupying a worker and a deadline. The question in
+`workflow_approvals`, the waiting step and the saved position commit
+together. Genus attempts to notify the operator after the commit. An
+interruption can prevent the notice, so check pending questions as well.
+Once the operator answers, one worker can claim that gate and continue
+from the saved position. A different process can do this after a restart.
 
 ```yaml
   - id: confirm-send
@@ -567,8 +569,16 @@ robothor engine workflow reject  <run-id> --step confirm-send
 ```
 
 Or in chat: a delivery agent with the `list_pending_approvals` /
-`approve_workflow_step` / `reject_workflow_step` tools relays the operator's
-answer, and the engine picks it up on the next watchdog tick (≤1 min).
+`approve_workflow_step` / `reject_workflow_step` tools records the operator's
+answer. A recorded decision does not confirm that the run continued.
+
+`robothor engine workflow pending` lists held decision IDs separately from
+questions still awaiting an answer. For a held decision, inspect the stored
+run steps and actual effects before intervening. The CLI tries to continue
+a workflow it has loaded. If the definition is missing locally, a saved
+decision still exits successfully. Check a worker with the definition for
+progress. A held decision or an unconfirmed pickup of a loaded workflow
+exits nonzero. See [Checking a workflow after approval](enterprise/04-agents.md#checking-a-workflow-after-approval).
 
 #### Lightweight LLM and classification steps
 
