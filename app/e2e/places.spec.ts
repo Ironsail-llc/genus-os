@@ -21,6 +21,7 @@ async function signIn(page: Page, role: string) {
       role,
       tenantId: "test-tenant",
       homeTenantId: "test-tenant",
+      rootTenantId: "test-tenant",
       expires: "2099-01-01T00:00:00.000Z",
     }),
   );
@@ -61,6 +62,12 @@ async function signIn(page: Page, role: string) {
         ],
       });
     }
+    if (path === "/api/decisions") {
+      return json(route, {
+        decisions: [], total: 0, groups: [], scope: "tenant",
+        counts: { open: 0, mine: 0, unassigned: 0, overdue: 0, expired: 0, practice: 0 },
+      });
+    }
     if (path === "/api/runs") {
       return json(route, [
         { id: "r1", agent_id: "helper", status: "failed", trigger_type: "cron", started_at: new Date().toISOString() },
@@ -99,15 +106,25 @@ test.describe("places by role", () => {
   }
 
   for (const role of ["member", "viewer"]) {
-    test(`a ${role} keeps Runs, Fleet and Health and is offered nothing else of the system`, async ({ page }) => {
+    test(`a ${role} is offered no system screen, and the app asks for nothing they are refused`, async ({ page }) => {
+      const refused: string[] = [];
+      page.on("request", (request) => {
+        const { pathname } = new URL(request.url());
+        if (/^\/api\/bridge\/api\/(agent-manifests|models|runs|fleet|automations|installed-agents|plugins|health\/system|audit|settings)\b/.test(pathname))
+          refused.push(pathname);
+      });
       await signIn(page, role);
       await page.goto("/", { waitUntil: "networkidle" });
-      await expect(page.getByTestId("nav-admin")).toHaveText("Status");
-      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Status"]);
-
-      await page.getByTestId("nav-admin").click();
-      await expect(page.getByTestId("tab-health")).toBeVisible();
-      expect(await tabs(page, "Status")).toEqual(["Runs", "Fleet", "Health"]);
+      await expect(page.getByTestId("nav-records")).toBeVisible();
+      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
+      for (const place of ["inbox", "work", "records", "agents"]) await page.getByTestId(`nav-${place}`).click();
+      await expect(page.getByTestId("agents-view")).toBeVisible();
+      // One tab is no choice, so no bar is drawn.
+      expect(await tabs(page, "Agents")).toEqual([]);
+      await page.waitForLoadState("networkidle");
+      await page.goto("/?v=admin", { waitUntil: "networkidle" });
+      await expect(page.getByTestId("place-no-access")).toContainText("You don't have access to this");
+      expect(refused).toEqual([]);
 
       await page.keyboard.press("ControlOrMeta+k");
       await page.getByTestId("command-input").fill("settings");
@@ -184,6 +201,47 @@ test.describe("addresses", () => {
 });
 
 test.describe("chat and its canvas", () => {
+  for (const width of [390, 820, 1440]) {
+    test(`the page the server sends is the page the browser draws, at ${width}px`, async ({ page }) => {
+      const problems: string[] = [];
+      page.on("pageerror", (error) => problems.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error" && /hydrat|Minified React error/i.test(message.text())) problems.push(message.text());
+      });
+      await page.setViewportSize({ width, height: 844 });
+      await signIn(page, "owner");
+      for (const address of ["/", "/?v=work", "/?v=records"]) await page.goto(address, { waitUntil: "networkidle" });
+      expect(problems).toEqual([]);
+    });
+  }
+
+  test("a phone opens Chat on the same Today as the desktop", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await signIn(page, "owner");
+    await page.goto("/", { waitUntil: "networkidle" });
+    const landing = page.getByTestId("chat-landing");
+    await expect(landing).toContainText("What needs you today");
+    await expect(landing.getByTestId("today-needs-you")).toContainText("1 task to review");
+    await expect(landing.getByTestId("today-workspaces")).toContainText("Weekly sales");
+    await expect(landing.getByTestId("today-agents")).toContainText("Helper");
+    await expect(page.getByTestId("today")).toHaveCount(1);
+    // Read from its top, not from where a conversation would end.
+    await expect(page.getByTestId("today-greeting")).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.screenshot({ path: test.info().outputPath("phone.png") });
+  });
+
+  test("a workspace opened by its link takes no focus; one opened from the list puts it on the way back", async ({ page }) => {
+    await signIn(page, "owner");
+    await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
+    const back = page.getByRole("button", { name: "Back to workspaces" });
+    await expect(back).toBeVisible();
+    await expect(back).not.toBeFocused();
+    await back.click();
+    await page.getByTestId(`workspace-${ROOM}`).press("Enter");
+    await expect(back).toBeFocused();
+  });
+
   test("opens on Today without a model call, and leads to what it lists", async ({ page }) => {
     const modelCalls = await signIn(page, "owner");
     await page.goto("/", { waitUntil: "networkidle" });

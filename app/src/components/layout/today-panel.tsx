@@ -4,13 +4,14 @@ import type { ReactNode } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
 import { computeGreeting, formatToday, useIsClient } from "@/components/business/greeting";
 import { SectionError } from "@/components/business/section-error";
-import { useHomeMetrics } from "@/components/business/use-home-metrics";
+import { useServices } from "@/components/business/use-home-metrics";
 import { useQuickActions } from "@/components/business/quick-actions";
 import { Button } from "@/components/ui/button";
 import type { AgentInfo } from "@/hooks/use-agents";
-import { isOperatorRole } from "@/components/layout/nav-config";
+import { offersTab } from "@/components/layout/nav-config";
 import { relativeTime } from "@/lib/inbox/pending";
 import { navigateTo } from "@/lib/rooms/navigate";
+import { needsALook } from "@/lib/shell-status";
 import { ROOM_KIND_LABELS, ROOM_LABEL } from "@/lib/rooms/labels";
 import type { RoomSummary } from "@/lib/rooms/types";
 import { useShell } from "./places/shell-context";
@@ -33,12 +34,34 @@ export function TodayPanel({
   /** Given while a view drawn earlier can be shown again. */
   onLastView?: () => void;
 }) {
+  return (
+    <div className="h-full overflow-y-auto" data-testid="today-panel">
+      <div className="mx-auto w-full max-w-3xl p-4 @min-[640px]/canvas:p-6">
+        <TodaySections onDraw={onDraw} onLastView={onLastView} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Today itself, without a frame: on the canvas, and above the prompts of an
+ * empty chat that has no canvas beside it (a phone, or a collapsed canvas).
+ */
+export function TodaySections({
+  onDraw,
+  onLastView,
+  onViewOpened,
+}: {
+  onDraw: () => void;
+  onLastView?: () => void;
+  /** Called once one of the ready-made views has opened. */
+  onViewOpened?: () => void;
+}) {
   const { ownerName } = useShell();
   // The hour and the date are the reader's own, so the server draws neither.
   const isClient = useIsClient();
   return (
-    <div className="h-full overflow-y-auto" data-testid="today-panel">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 @min-[640px]/canvas:p-6">
+      <div className="flex flex-col gap-6" data-testid="today">
         <div className="flex flex-wrap items-start gap-2">
           <div className="min-w-0 flex-1">
             <h2 className="text-lg font-semibold tracking-tight" data-testid="today-greeting">
@@ -57,18 +80,14 @@ export function TodayPanel({
         <NeedsYou />
         <RecentWorkspaces />
         <AgentTrouble />
-        <ShowMe onDraw={onDraw} />
+        <ShowMe onDraw={onDraw} onViewOpened={onViewOpened} />
       </div>
-    </div>
   );
 }
 
 function NeedsYou() {
-  const { inbox, tasks, role, navigate } = useShell();
+  const { inbox, tasks, reviewCount, navigate } = useShell();
   const waiting = inbox.items;
-  // An operator's Inbox already lists the tasks that need a person.
-  const inInbox = isOperatorRole(role);
-  const reviewCount = (tasks?.tasks ?? []).filter((t) => t.status === "REVIEW" && !(inInbox && t.requiresHuman)).length;
   const reading = inbox.isLoading && inbox.items.length === 0;
   const tasksError = tasks?.error;
   const nothing = !reading && !inbox.error && !tasksError && inbox.count === 0 && reviewCount === 0;
@@ -138,8 +157,8 @@ function RecentWorkspaces() {
 const inTrouble = (agent: AgentInfo) => agent.status === "failed" || agent.status === "degraded";
 
 function AgentTrouble() {
-  const { agents, navigate } = useShell();
-  const { troubled: services } = useHomeMetrics();
+  const { agents, role, navContext, navigate } = useShell();
+  const { troubled: services } = useServices();
   const troubled = agents.agents
     .filter(inTrouble)
     .sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"));
@@ -165,16 +184,16 @@ function AgentTrouble() {
       )}
       {services.length > 0 && (
         <Row
-          title={`${services.length} ${services.length === 1 ? "service needs" : "services need"} a look`}
+          title={needsALook(services.length, "service")}
           detail={services.map((service) => service.label ?? service.name).join(", ")}
-          onClick={() => navigate("admin", "health")}
+          onClick={offersTab("admin", "health", role, navContext) ? () => navigate("admin", "health") : undefined}
         />
       )}
     </Section>
   );
 }
 
-function ShowMe({ onDraw }: { onDraw: () => void }) {
+function ShowMe({ onDraw, onViewOpened }: { onDraw: () => void; onViewOpened?: () => void }) {
   const { actions, failure, run } = useQuickActions();
   return (
     <section aria-label="Show me">
@@ -182,7 +201,7 @@ function ShowMe({ onDraw }: { onDraw: () => void }) {
       {failure && <SectionError failure={failure} testId="section-error-actions" className="mb-2" />}
       <div className="flex flex-wrap gap-2">
         {actions.map((action) => (
-          <Button key={action.label} variant="outline" size="sm" onClick={() => run(action)} data-testid="quick-action">
+          <Button key={action.label} variant="outline" size="sm" onClick={() => run(action, onViewOpened)} data-testid="quick-action">
             <action.icon aria-hidden className="size-3.5" />
             {action.label}
           </Button>
@@ -214,20 +233,28 @@ function Row({
   title: string;
   detail?: string;
   aside?: string;
-  onClick: () => void;
+  /** Absent when it leads nowhere this person may go: then it only informs. */
+  onClick?: () => void;
 }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex min-h-[44px] w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-muted/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-    >
+  const layout = "flex min-h-[44px] w-full items-center gap-3 px-3 py-2 text-left";
+  const content = (
+    <>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm text-foreground">{title}</span>
         {detail && <span className="block truncate text-xs text-muted-foreground">{detail}</span>}
       </span>
       {aside && <span className="shrink-0 text-xs text-muted-foreground">{aside}</span>}
-      <ChevronRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground/60" />
+      {onClick && <ChevronRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground/60" />}
+    </>
+  );
+  if (!onClick) return <div className={layout}>{content}</div>;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`${layout} transition-colors hover:bg-muted/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring`}
+    >
+      {content}
     </button>
   );
 }

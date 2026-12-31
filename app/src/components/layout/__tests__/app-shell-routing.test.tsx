@@ -139,8 +139,8 @@ describe("AppShell — URL-synced views", () => {
     expect(window.location.search).toBe("?v=admin");
     expect(screen.getByTestId("header-title").textContent).toBe("Admin");
     expect(await screen.findByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
-    fireEvent.click(await screen.findByTestId("tab-health"));
-    expect(window.location.search).toBe("?v=admin&tab=health");
+    fireEvent.click(await screen.findByTestId("tab-fleet"));
+    expect(window.location.search).toBe("?v=admin&tab=fleet");
   });
 
   it("lands on the place and tab an old link names, and corrects the address", async () => {
@@ -160,11 +160,11 @@ describe("AppShell — URL-synced views", () => {
   it("follows real back navigation, across places and tabs", async () => {
     await renderShell();
     fireEvent.click(screen.getByTestId("nav-admin"));
-    fireEvent.click(await screen.findByTestId("tab-health"));
+    fireEvent.click(await screen.findByTestId("tab-fleet"));
     fireEvent.click(screen.getByTestId("nav-inbox"));
     act(() => window.history.back());
     await waitFor(() => expect(screen.getByTestId("header-title").textContent).toBe("Admin"));
-    expect(await screen.findByTestId("tab-health")).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByTestId("tab-fleet")).toHaveAttribute("aria-current", "page");
     act(() => window.history.back());
     await waitFor(() => expect(screen.getByTestId("tab-runs")).toHaveAttribute("aria-current", "page"));
   });
@@ -184,7 +184,8 @@ describe("AppShell — URL-synced views", () => {
     await renderShell();
     // The owner must not be told the screen is not theirs before the role is known.
     expect(screen.queryByTestId("settings-restricted")).toBeNull();
-    expect(await screen.findByTestId("settings-loading", {}, CHUNK_WAIT)).toBeInTheDocument();
+    expect(screen.queryByText("You don't have access to this")).toBeNull();
+    expect(await screen.findByLabelText("Loading")).toBeInTheDocument();
   });
 
   it("round-trips a settings sub-page", async () => {
@@ -232,13 +233,14 @@ describe("AppShell — URL-synced views", () => {
     expect(await screen.findByTestId("live-canvas")).toBeInTheDocument();
   });
 
-  it("offers a non-operator no settings, whatever place they open", async () => {
+  it.each(["/?v=admin", "/?v=runs", "/?v=audit", "/?v=agents&tab=automations"])("tells a viewer who follows %s that it is not theirs, and asks for nothing", async (link) => {
     mockSession.role = "viewer";
-    window.history.replaceState(null, "", "/?v=admin");
+    window.history.replaceState(null, "", link);
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe("Status");
-    expect(screen.queryByTestId("tab-settings")).toBeNull();
-    expect(await screen.findByTestId("tab-health")).toBeInTheDocument();
+    expect(await screen.findByText("You don't have access to this", {}, CHUNK_WAIT)).toBeInTheDocument();
+    expect(screen.queryByTestId("nav-admin")).toBeNull();
+    const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(urls.filter((url) => /\/api\/(runs|automations|agent-manifests|models|health\/system|audit)/.test(url))).toEqual([]);
   });
 
   it("opens a linked view on the canvas beside Chat, and leaves a saved view's link to Work", async () => {
@@ -284,13 +286,6 @@ describe("AppShell — URL-synced views", () => {
     await renderShell();
     expect(screen.getByTestId(`tab-${view}`).textContent).toBe(title);
     expect(await screen.findByTestId(`${view}-view`, {}, CHUNK_WAIT)).toBeInTheDocument();
-  });
-
-  it("tells a member the Observe screens are not theirs, rather than asking the bridge", async () => {
-    mockSession.role = "member";
-    window.history.replaceState(null, "", "/?v=audit");
-    await renderShell();
-    expect(await screen.findByTestId("audit-not-yours", {}, CHUNK_WAIT)).toBeInTheDocument();
   });
 
   describe("command centre", () => {

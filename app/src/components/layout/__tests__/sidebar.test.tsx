@@ -31,9 +31,9 @@ describe("Sidebar", () => {
     expect(entries()).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
   });
 
-  it("offers a member Records and no Admin, and keeps Status", () => {
+  it("offers a member Records and no Admin", () => {
     renderSidebar({ role: "member" });
-    expect(entries()).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Status"]);
+    expect(entries()).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
   });
 
   it("marks the open place with aria-current and the accent", () => {

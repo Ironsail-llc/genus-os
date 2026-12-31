@@ -77,13 +77,14 @@ export interface PlaceTab {
   icon: LucideIcon;
   /**
    * Who is offered this tab; absent, everyone. "parent" is an operator whose
-   * account has child tenants.
+   * account has child tenants; "root" is an operator of the installation's own
+   * tenant, at home, the only one the bridge shows what belongs to all of it.
    *
    * UX only. This authorizes NOTHING: the bridge checks the caller's role on
    * every one of these routes, and a member who types `?v=admin&tab=memory`
    * gets a refusal from the server, not from this file.
    */
-  requires?: "operator" | "audit" | "parent";
+  requires?: "operator" | "audit" | "parent" | "root";
 }
 
 export interface Place {
@@ -106,6 +107,8 @@ export interface NavContext {
   hasChildTenants?: boolean;
   /** False once the workspaces list answered 404: nothing serves workspaces here. */
   workspacesServed?: boolean;
+  /** The installation's own tenant, at home (`isRootAtHome`). */
+  rootAtHome?: boolean;
 }
 
 /** Mirrors crm/bridge/routers/controls.py::OPERATOR_ROLES. */
@@ -255,8 +258,8 @@ export const places: Place[] = [
     icon: Bot,
     tabs: [
       { id: "team", label: "Team", icon: Bot },
-      { id: "automations", label: "Automations", icon: Workflow },
-      { id: "marketplace", label: "Marketplace", icon: Store },
+      { id: "automations", label: "Automations", icon: Workflow, requires: "operator" },
+      { id: "marketplace", label: "Marketplace", icon: Store, requires: "root" },
     ],
   },
   {
@@ -267,12 +270,12 @@ export const places: Place[] = [
     tabs: [
       // Only for a parent tenant's owner or admin, at home: one card per company.
       { id: "org", label: "Command centre", icon: Building2, requires: "parent" },
-      { id: "runs", label: "Runs", icon: Activity },
-      { id: "fleet", label: "Fleet", icon: Users },
+      { id: "runs", label: "Runs", icon: Activity, requires: "operator" },
+      { id: "fleet", label: "Fleet", icon: Users, requires: "operator" },
       { id: "memory", label: "Memory", icon: Brain, requires: "operator" },
       { id: "audit", label: "Audit", icon: ScrollText, requires: "audit" },
       { id: "logs", label: "Logs", icon: FileText, requires: "audit" },
-      { id: "health", label: "Health", icon: HeartPulse },
+      { id: "health", label: "Health", icon: HeartPulse, requires: "root" },
       { id: "settings", label: "Settings", icon: Settings, requires: "operator" },
     ],
   },
@@ -283,6 +286,7 @@ function isTabVisible(tab: PlaceTab, role: string | null | undefined, context: N
   // An auditor reads the record of what was done; saved views are not for them.
   if (tab.id === "views") return role !== "auditor";
   if (tab.requires === "parent") return isOperatorRole(role) && Boolean(context.hasChildTenants);
+  if (tab.requires === "root") return isOperatorRole(role) && Boolean(context.rootAtHome);
   if (tab.requires === "operator") return isOperatorRole(role);
   if (tab.requires === "audit") return isAuditReaderRole(role);
   return true;
@@ -292,19 +296,16 @@ function isTabVisible(tab: PlaceTab, role: string | null | undefined, context: N
  * The places a holder of `role` is offered, with the tabs they are offered in
  * them. A place whose every tab is somebody else's is left out. UX only — see
  * `PlaceTab.requires`.
- *
- * Runs, Fleet and Health are everybody's, so Admin is there for everybody; for
- * a person who administers nothing it holds only those and is called Status.
  */
 export function visiblePlaces(role: string | null | undefined, context: NavContext = {}): Place[] {
   return places
-    .map((place) => {
-      const shown = { ...place, tabs: place.tabs.filter((tab) => isTabVisible(tab, role, context)) };
-      return place.id === "admin" && !isAuditReaderRole(role)
-        ? { ...shown, label: "Status", description: "What ran, and whether everything is up" }
-        : shown;
-    })
+    .map((place) => ({ ...place, tabs: place.tabs.filter((tab) => isTabVisible(tab, role, context)) }))
     .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0);
+}
+
+/** Whether a holder of `role` is offered this tab: a link to one that refuses them helps nobody. */
+export function offersTab(place: PlaceId, tab: TabId, role: string | null | undefined, context: NavContext = {}): boolean {
+  return visiblePlaces(role, context).some((p) => p.id === place && p.tabs.some((t) => t.id === tab));
 }
 
 /**

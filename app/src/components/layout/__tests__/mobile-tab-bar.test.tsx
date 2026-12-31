@@ -31,7 +31,7 @@ describe("MobileTabBar", () => {
 
   it("shows a member only what they may open", () => {
     renderBar({ role: "member" });
-    expect(buttons().map((t) => t.textContent)).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Status"]);
+    expect(buttons().map((t) => t.textContent)).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
   });
 
   it("is a labelled nav landmark that clears a phone's home indicator", () => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from "react";
+import { useContext, useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { useRuntimeConfig } from "@/components/runtime-config";
 import { reloadPage } from "@/lib/reload-page";
 import { Button } from "@/components/ui/button";
@@ -176,14 +176,17 @@ interface ChatPanelProps {
    * first message); "dock" beside another view (a compact empty state).
    */
   variant?: "page" | "dock";
-  /** The owner's first name, for the landing's greeting. */
-  ownerName?: string;
+  /** What an empty chat opens on when it has the page to itself; the shell's Today. */
+  landing?: ReactNode;
+  /**
+   * Whether this role may read the agent listing: only then is it asked for.
+   * Null while the role is not known yet.
+   */
+  mayListAgents?: boolean | null;
   /** When true, the panel is docked beside another view and offers to collapse itself */
   docked?: boolean;
   /** Called by the header's collapse control; only used when `docked` */
   onCollapse?: () => void;
-  /** A landing quick action opened its view (the shell decides where to show it). */
-  onViewOpened?: () => void;
   /**
    * Point the panel at a room instead of the main conversation. Absent, the
    * panel is exactly what it always was. Present, it names the room by id on
@@ -196,10 +199,10 @@ interface ChatPanelProps {
 export function ChatPanel({
   mobile = false,
   variant = "dock",
-  ownerName,
+  landing,
+  mayListAgents = true,
   docked = false,
   onCollapse,
-  onViewOpened,
   room,
 }: ChatPanelProps) {
   const roomId = room?.id;
@@ -498,6 +501,7 @@ export function ChatPanel({
   const { containerRef: scrollRef, onScroll: onPinnedScroll } = usePinnedScroll<HTMLDivElement>(
     [messages, throttledStreamingText, activePlan, isDeepReasoning],
     lastSentId,
+    messages.length > 0 || isStreaming,
   );
   const { visible: visibleMessages, hiddenCount, showEarlier } = useMessageWindow(messages);
   const rememberScroll = usePrependAnchor(scrollRef, visibleMessages[0]?.id, visibleMessages.at(-1)?.id);
@@ -592,7 +596,7 @@ export function ChatPanel({
    * is the right way for this to degrade. */
   useEffect(() => {
     // A room's agent is the room's: no switcher, and no remembered agent adopted.
-    if (roomId) return;
+    if (roomId || !mayListAgents) return;
     let cancelled = false;
     fetch("/api/bridge/api/agent-manifests")
       .then((res) => {
@@ -643,7 +647,7 @@ export function ChatPanel({
     return () => {
       cancelled = true;
     };
-  }, [roomId]);
+  }, [roomId, mayListAgents]);
 
   /** Point the chat at another agent. Its history replaces what is on screen.
    *
@@ -1716,11 +1720,11 @@ export function ChatPanel({
           )}
           {!roomId && messages.length === 0 && !isStreaming && variant === "page" && historySettledFor === agentQuery && (
             <ChatLanding
-              ownerName={ownerName}
               suggestedPrompts={landingPrompts}
               onPrompt={applyPrompt}
-              onViewOpened={onViewOpened}
-            />
+            >
+              {landing}
+            </ChatLanding>
           )}
           {!roomId && messages.length === 0 && !isStreaming && variant === "dock" && (
             <div className="space-y-4" data-testid="empty-state">
@@ -1992,7 +1996,7 @@ export function ChatPanel({
               <Brain className="w-3.5 h-3.5" />
               Deep
             </button>
-            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused} mobile />
+            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused || mayListAgents === false} mobile />
           </div>
         ) : null}
 
@@ -2059,7 +2063,7 @@ export function ChatPanel({
             </TooltipProvider>
           )}
           {!mobile && !roomId && (
-            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused} />
+            <ToolsPopover agentId={agent || defaultAgent || null} listingRefused={listingRefused || mayListAgents === false} />
           )}
           <AttachButton
             onFiles={(files) => void attachments.add(files)}

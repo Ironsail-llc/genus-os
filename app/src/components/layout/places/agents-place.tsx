@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { withSurfaceBoundary } from "@/components/surface-boundary";
 import { DetailSplit } from "./detail-split";
 import { ViewLoading } from "./lazy-view";
+import { isOperatorRole } from "@/components/layout/nav-config";
 import { PlaceFrame } from "./place-frame";
 import { useShell } from "./shell-context";
 
@@ -57,7 +58,8 @@ export function AgentsPlace({ visible }: { visible: boolean }) {
                   isLoading={agents.isLoading}
                   role={role}
                   roleLoading={roleLoading}
-                  onOpenActivity={setActivity}
+                  // An agent's runs answer only an owner or admin.
+                  onOpenActivity={isOperatorRole(role) ? setActivity : undefined}
                 />
               }
             />

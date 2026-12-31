@@ -1,6 +1,6 @@
 /**
  * The workspaces hub in the real browser:
- * - C1: "New in your workspaces" on the chat landing and the rail; the badge
+ * - C1: new activity in Today and in the Workspaces list; the badge
  *   clears once the workspace is opened.
  * - H1: a workspace link in a chat reply opens it client-side (no page load),
  *   and still works after the history is read again on reload.
@@ -249,23 +249,18 @@ async function samePage(page: Page): Promise<boolean> {
 }
 
 test.describe("Workspaces — the hub", () => {
-  test("new in your workspaces, on the landing and in Work; opening clears the badge (C1)", async ({ page }) => {
+  test("new activity shows in Today and in Work; opening clears it (C1)", async ({ page }) => {
     await setupMocks(page);
     await page.goto("/?v=chat", { waitUntil: "networkidle" });
     await markPage(page);
-    // The chat's own landing shows once the canvas is out of its way.
-    await page.locator('[data-testid="canvas-rail-toggle"]').click();
-
-    const landing = page.locator('[data-testid="chat-landing"] [data-testid="new-in-workspaces"]');
-    await expect(landing.locator(`[data-testid="new-in-workspaces-item-${ROOM}"]`)).toContainText("Weekly sales", {
-      timeout: 15000,
-    });
+    const today = page.getByTestId("today-workspaces").getByRole("button", { name: /Weekly sales/ });
+    await expect(today).toContainText("2 new", { timeout: 15000 });
     await page.locator('[data-testid="nav-work"]').click();
     const row = page.getByTestId(`workspace-${ROOM}`);
     await expect(row.getByLabel("2 unread")).toBeVisible();
 
     await page.locator('[data-testid="nav-chat"]').click();
-    await landing.locator(`[data-testid="new-in-workspaces-item-${ROOM}"]`).click();
+    await today.click();
     await expect(page).toHaveURL(new RegExp(`\\?v=work&room=${ROOM}$`));
     await expect(page.locator('[data-testid="room-view"]')).toBeVisible();
     expect(await samePage(page)).toBe(true);
@@ -363,7 +358,7 @@ test.describe("Workspaces — the hub", () => {
     await setupMocks(page);
     await page.goto("/?v=chat", { waitUntil: "networkidle" });
     await expect(
-      page.locator(`[data-testid="chat-landing"] [data-testid="new-in-workspaces-item-${ROOM}"]`),
+      page.getByTestId("chat-landing").getByRole("button", { name: /Weekly sales/ }),
     ).toBeVisible({ timeout: 15000 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     expect(overflow).toBe(false);

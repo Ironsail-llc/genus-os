@@ -1,8 +1,8 @@
 /**
  * Creating a workspace from the dashboard, and using one at phone width,
  * against the real stack: the dialog posts to the real bridge, which checks
- * the agent against the company's engine; at 390 px the rail collapses and
- * the workspace's conversation still works with no sideways scroll.
+ * the agent against the company's engine; at 390 px it covers the list and
+ * its conversation still works with no sideways scroll.
  */
 import { expect, test } from "@playwright/test";
 import { api, requireStack, roomLink, say, signedIn, unique } from "./stack";
@@ -17,7 +17,7 @@ test("F1. Carol starts a workspace with an agent from the dashboard; an unknown 
   // Signed in as Carol, and the page has settled, before looking for the control.
   await expect(page.getByTestId("today-greeting")).toContainText("Carol", { timeout: 30000 });
   await page.getByTestId("nav-work").click();
-  await page.getByTestId("room-rail").getByTestId("new-workspace-button").click({ timeout: 15000 });
+  await page.getByTestId("work-workspaces").getByTestId("new-workspace-button").click({ timeout: 15000 });
   const dialog = page.getByTestId("new-workspace-dialog");
   await expect(dialog.getByTestId("new-workspace-agent")).not.toHaveValue("", { timeout: 15000 });
   const title = unique("Carol's pricing questions");
@@ -41,16 +41,14 @@ test("F1. Carol starts a workspace with an agent from the dashboard; an unknown 
   }
 });
 
-test("C8. at phone width the rail collapses and a workspace's conversation works", async ({ browser }) => {
+test("C8. at phone width a workspace covers the list and its conversation works", async ({ browser }) => {
   const carol = await api("carol");
   const id = (await carol.post("/api/rooms", { kind: "agent", title: unique("On the phone") })).body.id as string;
   try {
     const { page } = await signedIn(browser, "carol", { width: 390, height: 844 });
     const overflows = () => page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     await page.goto(roomLink(id));
-    const rail = page.getByTestId("room-rail");
-    await expect(rail.getByTestId("room-rail-toggle")).toBeVisible({ timeout: 30000 });
-    await expect(rail.getByRole("navigation", { name: "Workspaces" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Back to workspaces" })).toBeVisible({ timeout: 30000 });
     expect(await overflows()).toBe(false);
 
     await expect(page.getByTestId("room-view")).toBeVisible({ timeout: 30000 });

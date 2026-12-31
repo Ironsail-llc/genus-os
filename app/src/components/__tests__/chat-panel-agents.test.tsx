@@ -463,4 +463,11 @@ describe("ChatPanel — a remembered agent is never routed to unconfirmed", () =
     expect(screen.queryByText("SCHEDULER SAYS")).toBeNull();
     expect(screen.getByText("MAIN SAYS")).toBeTruthy();
   });
+
+  it.each([false, null])("does not ask for a listing the role may not read, or while it is unknown (%s)", async (may) => {
+    render(<ChatPanel mayListAgents={may} />);
+    await waitFor(() => expect(urlsFor("/api/chat/history").length).toBeGreaterThan(0));
+    expect(urlsFor("/api/bridge/api/agent-manifests")).toEqual([]);
+    expect(screen.queryByTestId("agent-switcher")).toBeNull();
+  });
 });

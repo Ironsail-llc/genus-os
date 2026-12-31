@@ -21,7 +21,7 @@ function renderPlace(role = "owner") {
     route: { place: "agents", settingsPage: "providers" },
     navigate: vi.fn(),
     role,
-    navContext: {},
+    navContext: { rootAtHome: true },
     tabBadges: {},
     agents: { agents: [], summary: {}, isLoading: false },
   } as unknown as ShellValue;
@@ -47,6 +47,14 @@ describe("AgentsPlace", () => {
     fireEvent.click(await screen.findByText("runs of main"));
     expect(navigate).toHaveBeenCalledWith("admin", "runs", { run: "r1" });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.queryByTestId("detail-panel")).toBeNull();
+  });
+
+  it("gives a member the team alone, without activity the bridge would refuse", async () => {
+    renderPlace("member");
+    // One tab is no choice, so no bar is drawn.
+    expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
+    fireEvent.click(await screen.findByText("activity"));
     expect(screen.queryByTestId("detail-panel")).toBeNull();
   });
 });

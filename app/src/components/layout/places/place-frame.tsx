@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { defaultTab, visiblePlaces, type PlaceId, type TabId } from "@/components/layout/nav-config";
+import { defaultTab, offersTab, places, visiblePlaces, type PlaceId, type TabId } from "@/components/layout/nav-config";
 import { ViewBoundary, ViewLoading } from "./lazy-view";
+import { NoAccess } from "./no-access";
 import { PlaceTabs } from "./place-tabs";
 import { useShell } from "./shell-context";
 
@@ -16,8 +17,9 @@ export type PlaceViews = Partial<Record<TabId, (visible: boolean) => ReactNode>>
  * - A tab mounts the first time it is shown and then stays mounted, hidden by
  *   its own `visible` prop, so its state survives switching away. One never
  *   opened is neither downloaded nor mounted.
- * - A link may name a tab this person's role does not have: the screen itself
- *   says so, since only it knows what it needed.
+ * - A link may name a place or a tab this person's role does not have: that is
+ *   said here, and the screen is never mounted, so it asks for nothing. The
+ *   command centre says it itself: who has it is known only after a request.
  */
 export function PlaceFrame({
   place,
@@ -28,7 +30,7 @@ export function PlaceFrame({
   visible: boolean;
   views: PlaceViews;
 }) {
-  const { route, navigate, role, navContext, tabBadges } = useShell();
+  const { route, navigate, role, roleLoading, navContext, tabBadges } = useShell();
   const shown = visiblePlaces(role, navContext).find((p) => p.id === place);
   const wanted = route.tab ?? defaultTab(place, role, navContext);
 
@@ -38,8 +40,11 @@ export function PlaceFrame({
   const [last, setLast] = useState<TabId | undefined>(undefined);
   const active = visible ? wanted : last;
   if (active !== last) setLast(active);
+  const tab = places.find((p) => p.id === place)?.tabs.find((t) => t.id === active);
+  const offered = Boolean(tab) && (tab?.requires === "parent" || offersTab(place, tab!.id, role, navContext));
+  const refused = !roleLoading && !offered;
   const [visited, setVisited] = useState<ReadonlySet<TabId>>(new Set());
-  if (active && !visited.has(active)) setVisited(new Set(visited).add(active));
+  if (active && offered && !visited.has(active)) setVisited(new Set(visited).add(active));
 
   return (
     <div
@@ -57,12 +62,12 @@ export function PlaceFrame({
         />
       )}
       <div className="relative min-h-0 min-w-0 flex-1">
-        {!active && <ViewLoading />}
-        {[...visited].map((tab) => {
-          const showing = visible && tab === active;
+        {!offered && (refused ? <NoAccess /> : <ViewLoading />)}
+        {[...visited].map((id) => {
+          const showing = visible && offered && id === active;
           return (
-            <ViewBoundary key={tab} visible={showing}>
-              {views[tab]?.(showing)}
+            <ViewBoundary key={id} visible={showing}>
+              {views[id]?.(showing)}
             </ViewBoundary>
           );
         })}

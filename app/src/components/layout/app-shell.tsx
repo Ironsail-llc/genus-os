@@ -7,7 +7,8 @@ import { PanelRight, PanelRightOpen, Zap } from "lucide-react";
 import { Sidebar } from "./sidebar";
 import { MobileTabBar } from "./mobile-tab-bar";
 import { CanvasPanel } from "./canvas-panel";
-import { places, visiblePlaces, type PlaceId } from "./nav-config";
+import { isOperatorRole, places, visiblePlaces, type PlaceId } from "./nav-config";
+import { TodaySections } from "./today-panel";
 import { ViewBoundary } from "./places/lazy-view";
 import { PLACE_MOUNTS } from "./places/mounts";
 import { ShellContext, type ShellValue } from "./places/shell-context";
@@ -22,6 +23,8 @@ import { useHasChildTenants } from "@/hooks/use-accessible-tenants";
 import { isRootAtHome } from "@/lib/tenant-session";
 import { ThemeToggle } from "@/components/business/theme-toggle";
 import { CommandPalette } from "@/components/business/command-palette";
+import { useServices } from "@/components/business/use-home-metrics";
+import { systemStatus, tasksToReview } from "@/lib/shell-status";
 import { useTasks } from "@/hooks/use-tasks";
 import { useAgents } from "@/hooks/use-agents";
 import { useInbox } from "@/hooks/use-inbox";
@@ -140,6 +143,12 @@ function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: bo
   };
 }
 
+const STATUS_TONES = {
+  good: { text: "text-success", dot: "bg-success" },
+  look: { text: "text-warning", dot: "bg-warning" },
+  unknown: { text: "text-muted-foreground", dot: "bg-muted-foreground/50" },
+} as const;
+
 function AppShellBody() {
   const screenSize = useScreenSize();
   const isMobile = screenSize === "mobile";
@@ -213,17 +222,27 @@ function AppShellBody() {
   // every screen — which is also why `active` sets the poll's cadence rather
   // than switching it off: a badge that only moved while its own screen was
   // open would be telling the operator nothing, on every other screen.
-  const inbox = useInbox({ active: place === "inbox" });
+  const inbox = useInbox({ active: place === "inbox", role: status === "loading" ? null : role });
 
-  const reviewCount = tasks.tasks.filter((t) => t.status === "REVIEW").length;
+  const reviewCount = tasksToReview(tasks.tasks, role);
   const unhealthyCount = agents.summary.degraded + agents.summary.failed;
-  const allHealthy = unhealthyCount === 0;
+  const services = useServices();
+  const systems = systemStatus({
+    services: services.troubled.length,
+    agents: unhealthyCount,
+    known: services.health !== null && !(agents.isLoading && agents.agents.length === 0),
+    failed: Boolean(services.healthFailure || agents.error),
+  });
   const badges = { inbox: inbox.count, work: reviewCount, agents: unhealthyCount };
 
   // Whether to offer the command centre: a parent tenant's owner or admin, at home.
   const hasChildTenants = useHasChildTenants();
   const workspacesServed = rooms.available;
-  const navContext = useMemo(() => ({ hasChildTenants, workspacesServed }), [hasChildTenants, workspacesServed]);
+  const rootAtHome = isRootAtHome(session);
+  const navContext = useMemo(
+    () => ({ hasChildTenants, workspacesServed, rootAtHome }),
+    [hasChildTenants, workspacesServed, rootAtHome],
+  );
   const header = visiblePlaces(role, navContext).find((p) => p.id === place) ?? places.find((p) => p.id === place)!;
 
   const canvas = useCanvas({
@@ -238,6 +257,17 @@ function AppShellBody() {
     showView(view);
     canvas.reveal();
   };
+  // An empty chat with no canvas beside it opens on the same Today.
+  const landing = (
+    <TodaySections
+      onDraw={canvas.reveal}
+      onLastView={canvas.panel.hasView ? canvas.reveal : undefined}
+      // Side by side the canvas shows an opened view by itself.
+      onViewOpened={screenSize === "desktop" ? undefined : () => canvas.show("canvas")}
+    />
+  );
+  // Not asked for while the role is unknown, nor for a role that is refused it.
+  const mayListAgents = status === "loading" ? null : isOperatorRole(role);
   // A link to a view, from the assistant or a colleague.
   const openLinkedView = useEffectEvent(() => {
     const view = takeLinkedView();
@@ -260,7 +290,7 @@ function AppShellBody() {
     role,
     roleLoading: status === "loading",
     ownerName,
-    rootAtHome: isRootAtHome(session),
+    rootAtHome,
     navContext,
     tabBadges: { tasks: reviewCount },
     reviewCount,
@@ -351,13 +381,14 @@ function AppShellBody() {
                 </kbd>
               )}
               <span
-                className={`inline-flex items-center gap-1.5 text-xs font-medium ${allHealthy ? "text-success" : "text-warning"}`}
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${STATUS_TONES[systems.tone].text}`}
+                data-testid="system-status"
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${allHealthy ? "bg-success" : "bg-warning"}`}
+                  className={`w-1.5 h-1.5 rounded-full ${STATUS_TONES[systems.tone].dot}`}
                   data-testid="system-status-dot"
                 />
-                {!isMobile && (allHealthy ? "Nominal" : `${unhealthyCount} unhealthy`)}
+                <span className={isMobile ? "sr-only" : undefined}>{systems.text}</span>
               </span>
               <HeaderClock />
               <ThemeToggle />
@@ -417,11 +448,10 @@ function AppShellBody() {
                     <ShowViewContext.Provider value={isChat ? showInCanvas : null}>
                     <ChatPanel
                       variant={isChat && !canvasShown ? "page" : "dock"}
-                      ownerName={ownerName}
+                      landing={landing}
+                      mayListAgents={mayListAgents}
                       docked={!isChat}
                       onCollapse={collapseDockFromPanel}
-                      // Side by side the canvas shows an opened view by itself.
-                      onViewOpened={screenSize === "desktop" ? undefined : () => canvas.show("canvas")}
                     />
                     </ShowViewContext.Provider>
                   </SurfaceBoundary>
@@ -476,7 +506,7 @@ function AppShellBody() {
           <div className="flex-1 min-h-0" hidden={canvas.open}>
             <SurfaceBoundary name="Chat">
               <ShowViewContext.Provider value={showInCanvas}>
-                <ChatPanel mobile variant="page" ownerName={ownerName} onViewOpened={() => canvas.show("canvas")} />
+                <ChatPanel mobile variant="page" landing={landing} mayListAgents={mayListAgents} />
               </ShowViewContext.Provider>
             </SurfaceBoundary>
           </div>

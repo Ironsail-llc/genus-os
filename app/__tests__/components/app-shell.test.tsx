@@ -35,31 +35,26 @@ vi.mock("@/components/canvas/live-canvas", () => ({
 vi.mock("@/components/chat-panel", () => ({
   ChatPanel: ({
     variant,
-    ownerName,
+    landing,
+    mayListAgents,
     docked,
     onCollapse,
-    onViewOpened,
   }: {
     variant?: string;
-    ownerName?: string;
+    landing?: React.ReactNode;
+    mayListAgents?: boolean | null;
     docked?: boolean;
     onCollapse?: () => void;
-    onViewOpened?: () => void;
   }) => (
     <div
       data-testid="chat-panel"
       data-variant={variant ?? ""}
-      data-owner={ownerName ?? ""}
-      data-view-opened-handler={onViewOpened ? "yes" : "no"}
+      data-may-list={String(mayListAgents)}
     >
       ChatPanel
+      {variant === "page" && landing}
       {docked && (
         <button data-testid="chat-dock-close" aria-label="Collapse chat panel" onClick={onCollapse} />
-      )}
-      {onViewOpened && (
-        <button data-testid="panel-view-opened" onClick={onViewOpened}>
-          opened
-        </button>
       )}
     </div>
   ),
@@ -189,6 +184,36 @@ describe("AppShell", () => {
     expect(dot).toBeInTheDocument();
     // 1 failed agent -> warning-token dot
     expect(dot.className).toContain("bg-warning");
+    expect(screen.getByTestId("system-status")).toHaveTextContent("1 agent needs a look");
+  });
+
+  it("says one number of tasks to review on Work and in Today, without those the Inbox counts", () => {
+    mockUseSession.mockReturnValue({ data: { role: "owner" }, status: "authenticated", update: vi.fn() });
+    mockUseTasks.mockReturnValue({
+      tasks: [
+        { id: "1", title: "One", status: "REVIEW" },
+        { id: "2", title: "Two", status: "REVIEW", requiresHuman: true },
+      ],
+      isLoading: false,
+    });
+    render(<AppShell />);
+    expect(screen.getByTestId("badge-work")).toHaveTextContent("1");
+    expect(screen.getByText("1 task to review")).toBeInTheDocument();
+  });
+
+  it.each([["owner", "true"], ["member", "false"], ["viewer", "false"]])("lets the chat ask for the agent listing only for an operator (%s)", (role, may) => {
+    mockUseSession.mockReturnValue({ data: { role }, status: "authenticated", update: vi.fn() });
+    render(<AppShell />);
+    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-may-list", may);
+  });
+
+  it("opens an empty chat on the same Today on a phone", () => {
+    mockScreenSize.mockReturnValue("mobile");
+    render(<AppShell />);
+    const chat = screen.getByTestId("chat-panel");
+    for (const part of ["today-needs-you", "today-workspaces", "today-agents"]) {
+      expect(chat).toContainElement(screen.getByTestId(part));
+    }
   });
 
   it("renders chat panel", () => {
@@ -273,39 +298,34 @@ describe("AppShell", () => {
     expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "dock");
   });
 
-  it("passes the owner's first name from the session to the chat panel", () => {
+  it("greets the owner by the first name in the session", () => {
     mockUseSession.mockReturnValue({
       data: { user: { name: "Alice Example" } },
       status: "authenticated",
       update: vi.fn(),
     });
     render(<AppShell />);
-    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-owner", "Alice");
+    expect(screen.getByTestId("today-greeting")).toHaveTextContent(/, Alice$/);
   });
 
-  it("passes no owner name when the session has none", () => {
+  it("greets without a name when the session has none", () => {
     mockUseSession.mockReturnValue({
       data: { user: { email: "agent@example.com" } },
       status: "authenticated",
       update: vi.fn(),
     });
     render(<AppShell />);
-    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-owner", "");
+    expect(screen.getByTestId("today-greeting")).toHaveTextContent(/^Good (morning|afternoon|evening)$/);
   });
 
-  it.each(["mobile", "tablet"])("on a %s, a quick action that opened a view shows it at full width", (size) => {
+  it.each(["mobile", "tablet"])("on a %s, a view asked for from Today takes the full width", (size) => {
     mockScreenSize.mockReturnValue(size);
     render(<AppShell />);
     expect(screen.queryByTestId("canvas-panel")).toBeNull();
-    fireEvent.click(screen.getByTestId("panel-view-opened"));
+    fireEvent.click(screen.getByTestId("canvas-draw-ai"));
     expect(screen.getByTestId("canvas-panel")).toBeVisible();
     expect(screen.getByTestId("chat-panel")).not.toBeVisible();
     expect(window.location.search).toBe("");
-  });
-
-  it("on desktop, the canvas shows an opened view by itself", () => {
-    render(<AppShell />);
-    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-view-opened-handler", "no");
   });
 
   it("switches between the tabs of a place, keeping each mounted", async () => {

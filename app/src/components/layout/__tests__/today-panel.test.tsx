@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 
 const health = vi.hoisted(() => ({ troubled: [] as { name: string; label?: string; status: string }[] }));
 vi.mock("@/components/business/use-home-metrics", () => ({
-  useHomeMetrics: () => ({ troubled: health.troubled, healthFailure: null }),
+  useServices: () => ({ troubled: health.troubled, healthFailure: null }),
 }));
 const quick = vi.hoisted(() => ({ run: vi.fn(), failure: null as unknown }));
 vi.mock("@/components/business/quick-actions", () => ({
@@ -22,8 +22,6 @@ import { ShellContext, type ShellValue } from "../places/shell-context";
 import { decision, id } from "@/components/views/inbox/__tests__/fixtures";
 import { TodayPanel } from "../today-panel";
 
-const task = (name: string, requiresHuman = false) => ({ id: name, title: name, status: "REVIEW", requiresHuman });
-
 const ROOM = "11111111-1111-4111-8111-111111111111";
 const room = (id: string, title: string, lastActivityAt: string, extra = {}) => ({
   id, title, lastActivityAt, kind: "report", agentId: "main", paused: false, archived: false, unread: 0, ...extra,
@@ -34,7 +32,9 @@ function shell(overrides: Record<string, unknown> = {}): ShellValue {
     navigate: vi.fn(),
     openRoom: vi.fn(),
     role: "owner",
-    navContext: {},
+    rootAtHome: true,
+    navContext: { rootAtHome: true },
+    reviewCount: 0,
     inbox: { items: [], count: 0, isLoading: false, error: null },
     rooms: { rooms: [], available: true, isLoading: false, error: null },
     agents: { agents: [{ name: "Main", status: "healthy" }], summary: {}, isLoading: false, error: null },
@@ -72,7 +72,7 @@ describe("TodayPanel", () => {
     const dueAt = new Date(Date.now() + 2 * 3_600_000 + 60_000).toISOString();
     const items = [1, 2, 3].map((n) => decision(n, { dueAt }));
     const { value } = renderToday(shell({
-      tasks: { error: null, tasks: [task("a"), task("b"), task("c", true), { ...task("d"), status: "TODO" }] },
+      reviewCount: 2,
       inbox: { items, count: 7, isLoading: false, error: null },
     }));
     const section = within(screen.getByTestId("today-needs-you"));
@@ -81,17 +81,12 @@ describe("TodayPanel", () => {
     expect(section.getAllByText("Acme note")).toHaveLength(3);
     fireEvent.click(section.getByText("See all 7 in your inbox"));
     expect(value.navigate).toHaveBeenCalledWith("inbox");
-    // The third task in review needs a person, so the inbox above has it.
+    // The shell's own count, the one on the Work badge.
     fireEvent.click(section.getByText("2 tasks to review"));
     expect(value.navigate).toHaveBeenCalledWith("work", "tasks");
     fireEvent.click(section.getByText("Note 2"));
     expect(window.location.search).toBe(`?v=inbox&item=action:${id(2)}`);
     window.history.replaceState(null, "", "/");
-  });
-
-  it("counts every task in review for a member, whose inbox has none of them", () => {
-    renderToday(shell({ role: "member", tasks: { error: null, tasks: [task("a"), task("c", true)] } }));
-    expect(screen.getByText("2 tasks to review")).toBeInTheDocument();
   });
 
   it("never calls a queue it could not read empty", () => {
@@ -152,6 +147,15 @@ describe("TodayPanel", () => {
     expect(value.navigate).toHaveBeenCalledWith("agents", "team");
     fireEvent.click(rows[2]);
     expect(value.navigate).toHaveBeenCalledWith("admin", "health");
+  });
+
+  it("names a service in trouble to a member, without a link to a screen that refuses them", () => {
+    health.troubled = [{ name: "bridge", label: "Bridge", status: "unhealthy" }];
+    renderToday(shell({ role: "member" }));
+    health.troubled = [];
+    const agents = within(screen.getByTestId("today-agents"));
+    expect(agents.getByText("1 service needs a look")).toBeInTheDocument();
+    expect(agents.queryByRole("button", { name: /service needs/ })).toBeNull();
   });
 
   it("offers ready-made views, and a drawn one only on request", () => {

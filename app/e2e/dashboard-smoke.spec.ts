@@ -274,10 +274,11 @@ test.describe("Navigation", () => {
     await page.locator('[data-testid="canvas-rail-toggle"]').click();
 
     await expect(page.locator('[data-testid="canvas-panel"]')).toHaveCount(0);
-    await expect(page.locator('[data-testid="chat-landing-greeting"]')).toHaveText(
+    await expect(page.locator('[data-testid="chat-landing"] [data-testid="today-greeting"]')).toHaveText(
       /^Good (morning|afternoon|evening)/,
     );
-    await expect(page.locator('[data-testid="chat-landing-metrics"]')).toContainText("2/2");
+    await expect(page.getByTestId("chat-landing")).toContainText("What needs you today");
+    await expect(page.getByTestId("system-status")).not.toContainText("service");
     await expect(
       page.locator('[data-testid="chat-landing"] [data-testid="quick-action"]'),
     ).toHaveCount(4);

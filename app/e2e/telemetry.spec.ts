@@ -425,10 +425,10 @@ test.describe("Observe › Logs › Datadog", () => {
 
   test("a member is not offered the Logs page", async ({ page }) => {
     await setupShell(page, "member");
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/?v=logs", { waitUntil: "networkidle" });
 
-    await page.getByTestId("nav-admin").click();
-    await expect(page.getByTestId("tab-runs")).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId("tab-logs")).toHaveCount(0);
+    await expect(page.getByTestId("place-no-access")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId("nav-admin")).toHaveCount(0);
+    await expect(page.getByTestId("telemetry-table")).toHaveCount(0);
   });
 });

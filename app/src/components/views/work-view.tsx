@@ -3,10 +3,9 @@
 import { useContext, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import { useSession } from "next-auth/react";
-import { Lock } from "lucide-react";
-import { EmptyState } from "@/components/business/empty-state";
 import { isOperatorRole, visiblePlaces, type PlaceTab } from "@/components/layout/nav-config";
 import { ViewBoundary, ViewLoading } from "@/components/layout/places/lazy-view";
+import { NoAccess } from "@/components/layout/places/no-access";
 import { PlaceTabs } from "@/components/layout/places/place-tabs";
 import { ShellContext } from "@/components/layout/places/shell-context";
 import { ROOM_SLOTS_WITH_CONTROLS } from "@/components/rooms/room-controls-lazy";
@@ -98,12 +97,7 @@ export function WorkView({ visible }: { visible: boolean }) {
     if (status === "loading") return <ViewLoading />;
     if (!operator)
       return (
-        <EmptyState
-          testId="work-no-access"
-          icon={Lock}
-          title="You don't have access to this"
-          description="It is for an owner or admin of your company. Ask one of them if you need it."
-        />
+        <NoAccess testId="work-no-access" />
       );
     return tab === "goals" ? (
       <GoalsView visible={active} embedded />

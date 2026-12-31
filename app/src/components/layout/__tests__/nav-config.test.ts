@@ -33,35 +33,36 @@ describe("places", () => {
   });
 
   it("shows an owner and an admin everything", () => {
+    const home = { rootAtHome: true };
     for (const role of ["owner", "admin"]) {
       expect(ids(role)).toEqual(["chat", "inbox", "work", "records", "agents", "admin"]);
       expect(tabs("work", role)).toEqual(["workspaces", "tasks", "goals", "sales", "views"]);
       expect(tabs("records", role)).toEqual(["people", "companies", "knowledge"]);
-      expect(tabs("agents", role)).toEqual(["team", "automations", "marketplace"]);
-      expect(tabs("admin", role)).toEqual(["runs", "fleet", "memory", "audit", "logs", "health", "settings"]);
+      expect(tabs("agents", role, home)).toEqual(["team", "automations", "marketplace"]);
+      expect(tabs("admin", role, home)).toEqual(["runs", "fleet", "memory", "audit", "logs", "health", "settings"]);
     }
+  });
+
+  // `/api/health/system` and `/api/installed-agents` answer only the root tenant's operator, at home.
+  it("keeps the whole installation's health and installs to its own operator", () => {
+    expect(tabs("admin", "owner")).toEqual(["runs", "fleet", "memory", "audit", "logs", "settings"]);
+    expect(tabs("agents", "owner")).toEqual(["team", "automations"]);
+    expect(tabs("agents", "member", { rootAtHome: true })).toEqual(["team"]);
   });
 
   it("gives a member, a viewer and an unknown role the shared screens and no operator one", () => {
     for (const role of ["member", "viewer", undefined]) {
-      expect(ids(role)).toEqual(["chat", "inbox", "work", "records", "agents", "admin"]);
+      // The bridge refuses them every system screen, so the place is not there at all.
+      expect(ids(role, { rootAtHome: true })).toEqual(["chat", "inbox", "work", "records", "agents"]);
       expect(tabs("work", role)).toEqual(["workspaces", "tasks", "views"]);
       expect(tabs("records", role)).toEqual(["people", "companies"]);
-      expect(tabs("agents", role)).toEqual(["team", "automations", "marketplace"]);
-      expect(tabs("admin", role)).toEqual(["runs", "fleet", "health"]);
+      expect(tabs("agents", role)).toEqual(["team"]);
     }
   });
 
-  it("does not call it Admin for somebody who administers nothing", () => {
-    const label = (role: string) => visiblePlaces(role).find((p) => p.id === "admin")!.label;
-    expect(label("member")).toBe("Status");
-    expect(label("viewer")).toBe("Status");
-    expect(label("auditor")).toBe("Admin");
-    expect(label("owner")).toBe("Admin");
-  });
-
-  it("shows an auditor Audit and Logs, and neither Memory nor Settings", () => {
-    expect(tabs("admin", "auditor")).toEqual(["runs", "fleet", "audit", "logs", "health"]);
+  it("shows an auditor Audit and Logs only, and opens on the first", () => {
+    expect(tabs("admin", "auditor", { rootAtHome: true })).toEqual(["audit", "logs"]);
+    expect(defaultTab("admin", "auditor")).toBe("audit");
   });
 
   it("offers the command centre only to an operator whose account has child tenants", () => {
@@ -104,8 +105,7 @@ describe("navCommands", () => {
   it("offers a person only what the places offer them", () => {
     const member = navCommands("member").map((c) => c.id);
     expect(member).toContain("tasks");
-    expect(member).toContain("runs");
-    for (const id of ["goals", "sales", "knowledge", "memory", "audit", "logs", "settings-users"]) {
+    for (const id of ["runs", "fleet", "health", "automations", "marketplace", "goals", "sales", "knowledge", "memory", "audit", "logs", "settings-users"]) {
       expect(member).not.toContain(id);
     }
   });

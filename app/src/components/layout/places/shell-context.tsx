@@ -27,7 +27,7 @@ export interface ShellValue extends Pick<ViewRouteApi, "navigate" | "openRoom" |
   rootAtHome: boolean;
   navContext: NavContext;
   tabBadges: Partial<Record<TabId, number>>;
-  /** Tasks in review. */
+  /** Tasks to review, less those the Inbox counts (`tasksToReview`). */
   reviewCount: number;
   inbox: UseInboxApi;
   tasks: ReturnType<typeof useTasks>;

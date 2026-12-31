@@ -29,7 +29,9 @@ export interface UseInboxApi {
  * Mounted once, by the shell. A hidden tab does not poll (`query-client.ts`),
  * and settling anything reads it again (`DECISIONS_QUERY_KEY`).
  */
-export function useInbox({ active = false }: { active?: boolean } = {}): UseInboxApi {
+export function useInbox({ active = false, role }: { active?: boolean; role?: string | null } = {}): UseInboxApi {
+  // Null while the role is unknown. A viewer or an auditor has no Inbox to read.
+  const enabled = role !== null && role !== "viewer" && role !== "auditor";
   const query = useQuery(
     {
       queryKey: WAITING_QUERY_KEY,
@@ -42,6 +44,7 @@ export function useInbox({ active = false }: { active?: boolean } = {}): UseInbo
           throw err;
         }
       },
+      enabled,
       staleTime: 15_000,
       refetchInterval: active ? ACTIVE_POLL_MS : BACKGROUND_POLL_MS,
     },
@@ -50,7 +53,7 @@ export function useInbox({ active = false }: { active?: boolean } = {}): UseInbo
   return {
     items: query.data?.items ?? [],
     count: query.data?.count ?? 0,
-    isLoading: query.isPending,
+    isLoading: role === null || (enabled && query.isPending),
     error: query.error?.message ?? null,
   };
 }

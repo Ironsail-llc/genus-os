@@ -168,10 +168,11 @@ export function AgentManifests({
   }, []);
 
   useEffect(() => {
-    if (!visible) return;
+    // The bridge refuses both to everybody else, so they are not asked for.
+    if (!visible || !canWrite) return;
     void loadAgents();
     void loadModels();
-  }, [visible, loadAgents, loadModels]);
+  }, [visible, canWrite, loadAgents, loadModels]);
 
   // `?agent=<id>` opens that agent's editor once the fleet has loaded. The
   // chat's Tools dialog links here, because the manifest is where an agent's
@@ -265,7 +266,7 @@ export function AgentManifests({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
+          {canWrite ? <Button
             variant="outline"
             size="sm"
             data-testid="agent-manifests-refresh"
@@ -276,7 +277,7 @@ export function AgentManifests({
           >
             <RefreshCw aria-hidden />
             Refresh
-          </Button>
+          </Button> : null}
           {canWrite ? (
             <Button
               size="sm"
@@ -292,13 +293,11 @@ export function AgentManifests({
 
       {readOnly || refusedAsNonOperator ? (
         <p className="text-xs text-muted-foreground" data-testid="agent-manifests-readonly">
-          {refusedAsNonOperator
-            ? "The fleet listing is operator-only on this appliance, so there is nothing to show here. Ask an owner or admin on this instance."
-            : "You can see the fleet, but building, editing, running and retiring agents are the operator's to do. Ask an owner or admin on this instance."}
+          How each agent is set up is for an owner or admin of your company. Ask one of them if you need it.
         </p>
       ) : null}
 
-      {visible && loading && !agents && !refusedAsNonOperator ? (
+      {visible && loading && !agents && !readOnly && !refusedAsNonOperator ? (
         <div
           className="flex items-center gap-2 rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground"
           data-testid="agent-manifests-loading"

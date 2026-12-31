@@ -116,7 +116,7 @@ test("3b. the provenance drawer shows how the edition was made and what it cost 
   await bobPage.keyboard.press("Escape");
 });
 
-test("4. Bob sees the workspace in his rail with unread activity (C1, C6)", async () => {
+test("4. Bob sees the workspace in Work with unread activity (C1, C6)", async () => {
   // Alice's turn in the workspace is activity Bob has not read (he is elsewhere:
   // an open workspace marks what arrives as read).
   await bobPage.goto("/?v=chat");
@@ -124,8 +124,9 @@ test("4. Bob sees the workspace in his rail with unread activity (C1, C6)", asyn
   await say(alicePage, "Morning, Bob");
   await expect(room(alicePage).getByText("Answering Alice: Morning, Bob")).toBeVisible({ timeout: 30000 });
   await bobPage.goto("/?v=work");
-  const rail = bobPage.getByTestId("room-rail");
-  await expect(rail.getByText("Daily sales").first()).toBeVisible({ timeout: 30000 });
+  const row = bobPage.getByTestId(`workspace-${roomId}`);
+  await expect(row).toContainText("Daily sales", { timeout: 30000 });
+  await expect(row.getByLabel(/unread/)).toBeVisible();
   const mine = (await (await api("bob")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;
   expect(mine.find((r) => r.id === roomId)?.unread).toBeGreaterThan(0);
   const alices = (await (await api("alice")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;

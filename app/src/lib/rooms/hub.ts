@@ -1,5 +1,5 @@
 /**
- * The hub's view of rooms: which ones have something new, and a room's tasks.
+ * A room's tasks, as its tab shows them.
  *
  * `RoomTask` is the shape this lane reads from `GET /api/rooms/{id}/tasks`
  * (and gets back from accept/dismiss). The contract names the routes, not the
@@ -13,8 +13,6 @@
  * took it in the room (null until someone does). Both name a person, never
  * only an id, so the tab can say who.
  */
-import type { RoomSummary } from "./types";
-
 export type RoomTaskStatus = "TODO" | "IN_PROGRESS" | "REVIEW" | "DONE";
 export type RoomTaskOrigin = "subject" | "suggestion" | "linked";
 
@@ -40,21 +38,6 @@ export const TASK_STATUS_LABELS: Record<RoomTaskStatus, string> = {
   REVIEW: "In review",
   DONE: "Done",
 };
-
-function activityTime(room: RoomSummary): number {
-  const t = Date.parse(room.lastActivityAt ?? "");
-  return Number.isFinite(t) ? t : 0;
-}
-
-/**
- * The rooms with unread activity, newest activity first: what "New in your
- * workspaces" lists. Archived rooms and the room that is open are left out.
- */
-export function unreadRooms(rooms: RoomSummary[], activeRoomId: string | null = null): RoomSummary[] {
-  return rooms
-    .filter((room) => !room.archived && room.id !== activeRoomId && (room.unread || 0) > 0)
-    .sort((a, b) => activityTime(b) - activityTime(a));
-}
 
 /**
  * A room's tasks as the tab shows them: open suggestions (nobody has taken

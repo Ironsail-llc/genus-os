@@ -17,7 +17,7 @@ describe("CommandPalette", () => {
   });
 
   it("filters commands as you type", () => {
-    render(<CommandPalette onNavigate={vi.fn()} />);
+    render(<CommandPalette onNavigate={vi.fn()} role="owner" />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.change(screen.getByTestId("command-input"), { target: { value: "flee" } });
     expect(screen.getByTestId("command-item-fleet")).toBeTruthy();
@@ -26,7 +26,7 @@ describe("CommandPalette", () => {
 
   it("navigates and closes when a command is chosen", () => {
     const onNavigate = vi.fn();
-    render(<CommandPalette onNavigate={onNavigate} />);
+    render(<CommandPalette onNavigate={onNavigate} role="owner" navContext={{ rootAtHome: true }} />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(screen.getByTestId("command-item-runs"));
     expect(onNavigate).toHaveBeenCalledWith("admin", "runs", {});
@@ -35,7 +35,7 @@ describe("CommandPalette", () => {
 
   it("runs Enter on the first visible command", () => {
     const onNavigate = vi.fn();
-    render(<CommandPalette onNavigate={onNavigate} />);
+    render(<CommandPalette onNavigate={onNavigate} role="owner" navContext={{ rootAtHome: true }} />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const input = screen.getByTestId("command-input");
     fireEvent.change(input, { target: { value: "health" } });
