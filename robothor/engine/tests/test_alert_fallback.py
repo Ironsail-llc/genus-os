@@ -384,6 +384,13 @@ async def test_the_next_entry_is_tried_when_no_joined_one_delivers(
     assert len(slack.sends) == 1
 
 
+def test_a_plus_with_nothing_before_it_is_a_plain_entry_and_says_so(caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        assert alerts.parse_fallback_groups("+email:a@x.com") == [[("email", "a@x.com")]]
+    assert "nothing comes before" in caplog.text
+    assert "a@x.com" not in caplog.text
+
+
 def test_a_plus_joins_the_entry_before_it() -> None:
     assert alerts.parse_fallback_groups(
         "+email:a@x.com, + email:b@x.com,slack:C1,bad,+pager:t"

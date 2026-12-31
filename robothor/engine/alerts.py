@@ -92,6 +92,12 @@ def parse_fallback_groups(raw: str) -> list[list[tuple[str, str]]]:
         if joins and groups:
             groups[-1].append((name, target))
         else:
+            if joins:
+                logger.warning(
+                    "The first alert fallback entry (%s) starts with +, but nothing comes before "
+                    "it: it is used only when Telegram does not deliver",
+                    name,
+                )
             groups.append([(name, target)])
     return groups
 
