@@ -1611,11 +1611,14 @@ _MODEL_DATES = re.compile(
 
 def _has_statement(text: str) -> bool:
     """A standalone reply can confirm earlier context. Beside a question,
-    an acknowledgement alone adds no claim to support an answer.
+    a greeting or acknowledgement alone adds no claim to support an answer.
     """
     clauses = _clauses(text)
-    mixed = any(clause.question for clause in clauses)
-    return any(not clause.question and (not mixed or _content(clause.text)) for clause in clauses)
+    if not any(clause.question for clause in clauses):
+        return bool(clauses)
+    return any(
+        not clause.question and _content(clause.text) - {"hi", "hello", "hey"} for clause in clauses
+    )
 
 
 def _trust(
