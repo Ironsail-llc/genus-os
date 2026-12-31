@@ -1471,7 +1471,9 @@ def record_workflow_outcome(
                 if status_obj is not None and hasattr(status_obj, "value")
                 else str(status_obj or "")
             )
-            if status_val == "skipped":
+            if status_val in ("skipped", "awaiting_approval") or getattr(
+                run, "approval_checkpoint_unverified", False
+            ):
                 release_breaker_probe(scope)
                 return
             failed = status_val in ("failed", "timeout")

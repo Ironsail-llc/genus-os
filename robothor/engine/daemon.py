@@ -514,12 +514,17 @@ def _cleanup_stale_workflow_runs(tenant_id: str | None = None) -> int:
             cur.execute(
                 "UPDATE workflow_runs SET status='timeout', "
                 "completed_at=NOW(), "
-                "duration_ms=EXTRACT(EPOCH FROM (NOW()-started_at))*1000, "
+                # A single wait beyond the int4 range must not abort the sweep.
+                "duration_ms=CASE WHEN NOW()-started_at <= INTERVAL '2147483647 milliseconds' "
+                "THEN EXTRACT(EPOCH FROM (NOW()-started_at))*1000 END, "
                 "error_message=CASE WHEN started_at IS NULL "
                 "THEN 'Reaped: engine restarted while queued' "
                 "ELSE 'Reaped: engine restarted mid-run' END "
                 "WHERE tenant_id=%s AND ("
-                "(status='running' AND started_at < NOW() - INTERVAL '2 hours') "
+                # Keep the original start for elapsed time. A long wait for
+                # a decision must not age a fresh pickup past the cutoff.
+                "(status='running' AND started_at < NOW() - INTERVAL '2 hours' "
+                "AND (resume_claimed_at IS NULL OR resume_claimed_at < NOW() - INTERVAL '2 hours')) "
                 "OR (status='pending' AND started_at IS NULL "
                 "AND created_at < NOW() - INTERVAL '2 hours'))",
                 (tenant_id,),
@@ -1602,6 +1607,15 @@ async def _recover_interrupted_work(runner: Any, config: Any) -> None:
     except Exception as e:
         logger.warning("Startup resume failed, continuing to reap: %s", _sanitize(e))
 
+    from robothor.engine.approvals import recover_undispatched
+
+    try:
+        pickups = await asyncio.to_thread(recover_undispatched, tenant_id=config.tenant_id)
+        if pickups:
+            logger.info("Startup: returned %d undispatched approval pickups", pickups)
+    except Exception as e:
+        logger.warning("Startup approval recovery unavailable: %s", type(e).__name__)
+
     cleaned = await asyncio.to_thread(_cleanup_stale_runs, config.tenant_id)
     if cleaned:
         logger.info("Startup: cleaned %d stale agent runs", cleaned)
@@ -2232,7 +2246,7 @@ async def _drive_approvals_and_sweep(workflow_engine: WorkflowEngine | None) -> 
     """
     if workflow_engine is not None:
         try:
-            await workflow_engine.drive_approvals()
+            workflow_engine.start_approval_driver()
         except Exception as e:  # noqa: BLE001 — never take the loop down
             logger.warning("Watchdog: approval driver failed: %s", e)
 
