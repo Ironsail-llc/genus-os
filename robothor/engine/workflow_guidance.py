@@ -58,8 +58,11 @@ _reads: ContextVar[_Reads | None] = ContextVar("workflow_skills", default=None)
 def capture_skill(step: WorkflowStepDef, marker: dict[str, Any] | None) -> Iterator[None]:
     """A retry replaces its own receipt. Parallel branches have distinct collectors."""
     agent = step.type == WorkflowStepType.AGENT
-    name, _ = inner_call(step.tool_name, step.tool_args)
-    sources = _Reads() if marker and (agent or name in _READERS) else None
+    reads_skill = agent
+    if marker and step.type == WorkflowStepType.TOOL:
+        name, _ = inner_call(step.tool_name, step.tool_args)
+        reads_skill = name in _READERS
+    sources = _Reads() if marker and reads_skill else None
     token = _reads.set(sources)
     try:
         yield
@@ -175,9 +178,11 @@ def saved_guidance_current(
                     if not _used_skills_current(run.tenant_id, action.agent_id, catalog, used):
                         return False
                 continue
+            if action.type != WorkflowStepType.TOOL:
+                continue
             reader, _ = inner_call(action.tool_name, action.tool_args)
             field = _READERS.get(reader)
-            if action.type != WorkflowStepType.TOOL or not field:
+            if not field:
                 continue
             output = entry.get("tool_output")
             name = output.get(field) if isinstance(output, dict) else None
