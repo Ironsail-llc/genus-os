@@ -819,6 +819,7 @@ class TestIdentityThreading:
             tenant_id=service.tenant_id, principal_id=service.user_id, request_id="example"
         )
         saved = {"text": "Work stopped", "run_id": "example"}
+        session = ChatSession()
         marker = active_context.set(request)
         try:
             with (
@@ -829,7 +830,7 @@ class TestIdentityThreading:
             ):
                 assert await deliver_interruption(
                     asyncio.Queue(),
-                    ChatSession(),
+                    session,
                     service,
                     "agent:main:user:svc-agent",
                     "Review my list",
@@ -840,6 +841,8 @@ class TestIdentityThreading:
                     "sender_is_service": True,
                 }
                 await asyncio.sleep(0)
+                assert "sender_is_service" not in str(session.history)
+                assert "sender_user_id" not in str(session.history)
         finally:
             active_context.reset(marker)
 
@@ -872,6 +875,7 @@ class TestIdentityThreading:
             tenant_id=reviewer.tenant_id, principal_id=reviewer.user_id, request_id="example"
         )
         saved = {"text": "Work stopped", "run_id": "example"}
+        session = ChatSession()
         marker = active_context.set(request)
         try:
             with (
@@ -882,7 +886,7 @@ class TestIdentityThreading:
                 ) as save,
             ):
                 await deliver_plan_interruption(
-                    asyncio.Queue(), ChatSession(), reviewer, key, plan, asyncio.CancelledError()
+                    asyncio.Queue(), session, reviewer, key, plan, asyncio.CancelledError()
                 )
                 await asyncio.sleep(0)
                 save.assert_awaited_once()
@@ -896,6 +900,8 @@ class TestIdentityThreading:
                 assert extra == expected
                 authors = _Authors(reviewer.tenant_id, "person:example", key, "agent:main:primary")
                 assert authors.is_owner(extra or {}) is (author_service is None)
+                assert "sender_is_service" not in str(session.history)
+                assert "sender_user_id" not in str(session.history)
         finally:
             active_context.reset(marker)
 
@@ -1039,3 +1045,8 @@ async def test_a_plan_keeps_the_service_that_wrote_the_request(client, mock_runn
         save.assert_awaited_once()
         assert save.call_args.args[1] == "Please review."
         assert save.call_args.kwargs["user_extras"] == initial
+        exported = await client.get("/chat/export", params={"session_key": key, "format": "json"})
+        assert exported.status_code == 200
+        assert "Please review." in exported.text
+        assert writer.user_id not in exported.text
+        assert "sender_is_service" not in exported.text
