@@ -1001,12 +1001,20 @@ _SAFE_CREDENTIAL_STATUSES = frozenset(
 )
 
 
-def _safe_credential_status(key: str, value: Any) -> bool:
-    return (
-        key.lower() == "credential_status"
-        and isinstance(value, str)
-        and value in _SAFE_CREDENTIAL_STATUSES
-    )
+def _ordinary_checkpoint_field(key: str, value: Any) -> bool:
+    """An absent token has no value to hide. Never exempt arbitrary key strings."""
+    if value is None or value == "":
+        return True
+    if not isinstance(value, str):
+        return False
+    name = key.lower()
+    if name == "credential_status":
+        return value in _SAFE_CREDENTIAL_STATUSES
+    if name == "issue_key":
+        return re.fullmatch(r"[A-Z][A-Z0-9_]{1,19}-[1-9][0-9]{0,12}", value) is not None
+    if name == "project_key":
+        return re.fullmatch(r"[A-Z][A-Z0-9_]{1,19}", value) is not None
+    return False
 
 
 def _checkpoint_named_values(
@@ -1029,7 +1037,7 @@ def _checkpoint_named_values(
                 and item
                 and item != PLACEHOLDER
                 and (key in named or _argument_reads_as_a_credential(str(key)))
-                and not _safe_credential_status(str(key), item)
+                and not _ordinary_checkpoint_field(str(key), item)
             ):
                 found.add(item)
             nested = None
@@ -1077,7 +1085,7 @@ def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> 
         return {
             key: PLACEHOLDER
             if _argument_reads_as_a_credential(str(key))
-            and not _safe_credential_status(str(key), item)
+            and not _ordinary_checkpoint_field(str(key), item)
             else _redact_checkpoint_data(item, depth + 1, echoes)
             for key, item in value.items()
         }

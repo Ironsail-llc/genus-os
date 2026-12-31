@@ -1583,6 +1583,13 @@ class WorkflowEngine:
                 # Sequential
                 current_idx += 1
 
+            # A terminal rejection or expired question has already returned.
+            # Before following a branch, recheck the exact evidence it could use.
+            if start_step_id == step.id and step.type == WorkflowStepType.APPROVAL:
+                start_step_id = ""
+                if current_idx < len(wf.steps):
+                    await self._check_approval_continuation(run, wf, result, current_idx)
+
             # Everything else gets its turn between two steps. Steps that go back to
             # an earlier one and never wait would otherwise keep the engine from
             # looking at the run's time limit, a pause, the health check or a stop.
@@ -2197,6 +2204,41 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Approval release unverified for %s: %s", run.id, type(e).__name__)
 
+    async def _check_approval_continuation(
+        self, run: WorkflowRun, wf: WorkflowDef, gate: WorkflowStepResult, next_index: int
+    ) -> None:
+        """Only a continuation can consume an old result or need a service role."""
+        if (
+            _scheduled_for_resume(run)
+            and not run.user_role
+            and not _legacy_local_resume(run, wf, gate.step_id)
+        ):
+            raise ValueError(
+                "Scheduled service role could not be verified. Check completed actions "
+                "before starting a replacement."
+            )
+        if (gate.tool_output or {}).get("approved") is False and all(
+            step.type in (WorkflowStepType.TRANSFORM, WorkflowStepType.NOOP)
+            and not step.next
+            and "{{" not in step.transform_expr
+            for step in wf.steps[next_index:]
+        ):
+            # A literal negative acknowledgement cannot consume stored context.
+            return
+        if run.context.get("_checkpoint_redacted"):
+            raise ValueError(
+                "Sensitive data was redacted from the checkpoint. "
+                "Review completed actions before starting a replacement."
+            )
+        if _scheduled_for_resume(run):
+            from robothor.engine.workflow_resume import saved_memory_current
+
+            if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
+                raise ValueError(
+                    "Saved workflow evidence changed or could not be verified. "
+                    "Check completed actions and current guidance before restarting."
+                )
+
     async def _continue_approval(
         self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
     ) -> WorkflowRun:
@@ -2212,32 +2254,15 @@ class WorkflowEngine:
 
         uncertain_wait = None
         try:
-            if run.context.get("_checkpoint_redacted"):
-                raise ValueError(
-                    "Sensitive data was redacted from the checkpoint. "
-                    "Review completed actions before starting a replacement."
-                )
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
                 wf = replace(parse_workflow(data), source=started_with)
-            if (
-                _scheduled_for_resume(run)
-                and not run.user_role
-                and not _legacy_local_resume(run, wf, resume_step_id)
+            if wf.id != run.workflow_id or not any(
+                step.id == resume_step_id and step.type == WorkflowStepType.APPROVAL
+                for step in wf.steps
             ):
-                raise ValueError(
-                    "Scheduled service role could not be verified. Check completed actions "
-                    "before starting a replacement."
-                )
+                raise ValueError("The saved approval gate could not be verified.")
             run.definition = wf
-            if _scheduled_for_resume(run):
-                from robothor.engine.workflow_resume import saved_memory_current
-
-                if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
-                    raise ValueError(
-                        "Saved workflow evidence changed or could not be verified. "
-                        "Check completed actions and current guidance before restarting."
-                    )
             run.context.pop("_resume_step", None)
             run.context.pop(STARTED_WITH_KEY, None)
             # A resumed run gets a fresh budget (the approval wait is not work),
