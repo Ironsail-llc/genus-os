@@ -210,6 +210,7 @@ _ON_WEEKDAY = re.compile(r"\bon (monday|tuesday|wednesday|thursday|friday|saturd
 _PLACEMENT_REQUEST = re.compile(
     r"^(?:the )?assistant recommended (?:the )?user to (?=keep |store )"
 )
+_OWNER_WORDS = frozenset({"user", "i", "my", "me", "you", "your"})
 _REPORT_WORDS = frozenset(
     [
         "a",
@@ -223,12 +224,6 @@ _REPORT_WORDS = frozenset(
         "were",
         "it",
         "s",
-        "user",
-        "i",
-        "my",
-        "me",
-        "you",
-        "your",
         "stated",
         "said",
         "reported",
@@ -255,6 +250,28 @@ def _placement_without_day(text: str) -> str:
     return text
 
 
+def _claim_parts(text: str) -> tuple[list[str], list[int]]:
+    # Accept reporting syntax, never an arbitrary subject or object
+    # attached to the same predicate. Keep modifiers such as "daughter".
+    text = _PLACEMENT_REQUEST.sub("", text.strip().casefold())
+    text = _ON_WEEKDAY.sub(r"\1", text.rstrip(" .!?"))
+    text = re.sub(
+        r"^(?:the )?(?:assistant|user|i|you) (?=(?:said|stated|reported|confirmed|recommended)\b)",
+        "",
+        text,
+    )
+    text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text)
+    text = re.sub(r"\bin other words[.!?]*$", "", text.strip())
+    words: list[str] = []
+    owner_positions: list[int] = []
+    for word in re.findall(r"\w+", text):
+        if word in _OWNER_WORDS:
+            owner_positions.append(len(words))
+        elif word not in _REPORT_WORDS:
+            words.append(word)
+    return words, owner_positions
+
+
 def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     from robothor.memory.conflicts import compare_slots, fact_slot
     from robothor.memory.conversation_facts import _RELATIVE_PERIOD, _SAME_DAY, _negated
@@ -272,21 +289,12 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     if old is not None and other is not None:
         return compare_slots(other, old) == "repeat"
 
-    def words(text: str) -> list[str]:
-        # Accept reporting syntax, never an arbitrary subject or object
-        # attached to the same predicate. Keep modifiers such as "daughter".
-        text = _PLACEMENT_REQUEST.sub("", text.strip().casefold())
-        text = _ON_WEEKDAY.sub(r"\1", text.rstrip(" .!?"))
-        text = re.sub(
-            r"^(?:the )?assistant (?=(?:said|stated|reported|confirmed|recommended)\b)",
-            "",
-            text,
-        )
-        text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text)
-        text = re.sub(r"\bin other words[.!?]*$", "", text.strip())
-        return [w for w in re.findall(r"\w+", text) if w not in _REPORT_WORDS]
-
-    a, b = words(original), words(candidate)
+    a, a_owner = _claim_parts(original)
+    b, b_owner = _claim_parts(candidate)
+    # Reporting can omit the owner. When both mention them, moving the
+    # owner across another participant can reverse the relationship.
+    if a_owner and b_owner and a_owner != b_owner:
+        return False
     if min(len(a), len(b)) < 2:
         return False
     if a == b:
@@ -311,7 +319,7 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
         if (
             at
             and (clock in {"noon", "midnight"} or _SAME_DAY.fullmatch(f"at {clock}"))
-            and words(clause) == right
+            and _claim_parts(clause)[0] == right
         ):
             return True
         # An instruction and its passive recommendation can differ by
@@ -329,7 +337,7 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
             and _PLACEMENT_REQUEST.match(second.strip().casefold())
             and len(right) >= 5
         ):
-            return words(_placement_without_day(first))[1:] == right[1:]
+            return _claim_parts(_placement_without_day(first))[0][1:] == right[1:]
     return False
 
 
