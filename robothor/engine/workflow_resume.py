@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from robothor.engine.config import EngineConfig
-    from robothor.engine.models import WorkflowDef
+    from robothor.engine.models import WorkflowDef, WorkflowStepDef
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,18 @@ def _saved_search_rows(run: WorkflowRun, workflow: WorkflowDef) -> Iterator[tupl
             literal = query if isinstance(query, str) and "{{" not in query else None
             for row in results:
                 yield row, literal
+
+
+def note_external_read(
+    marker: dict[str, Any], step: WorkflowStepDef, rendered: dict[str, Any]
+) -> None:
+    """Retain the extension's declaration even if it disappears before approval."""
+    from robothor.engine.tools.dispatch import builtin_handlers
+    from robothor.engine.tools.read_only import declared_read_only_tools
+
+    name, _ = inner_call(step.tool_name, rendered)
+    if name not in builtin_handlers() and name in declared_read_only_tools():
+        marker.setdefault("read_tools", {})[step.id] = name
 
 
 def _unverified_external_reads(run: WorkflowRun, workflow: WorkflowDef) -> bool:

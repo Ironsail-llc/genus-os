@@ -95,18 +95,20 @@ def standing_version(tenant: str, agent: AgentConfig, workspace: Path) -> str | 
         else:
             path = _operator_fragment(agent, workspace)
             if path is None:
-                return None
-            stamp = file_identity(path)
-            if stamp is None:
-                # file_identity also returns None on an unreadable file. Only a
-                # genuinely absent optional fragment can match another absence.
-                try:
-                    path.stat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    return None
-            source = ("local", str(path), stamp)
+                # Both the editor and prompt builder deliberately skip linked paths.
+                source = ("linked",)
+            else:
+                stamp = file_identity(path)
+                if stamp is None:
+                    # file_identity also returns None on an unreadable file. Only a
+                    # genuinely absent optional fragment can match another absence.
+                    try:
+                        path.stat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        return None
+                source = ("local", str(path), stamp)
         return hashlib.sha256(json.dumps([tenant, agent.id, source]).encode()).hexdigest()
     except (TypeError, ValueError, OSError, RuntimeError):
         return None

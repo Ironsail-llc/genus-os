@@ -1589,6 +1589,8 @@ class WorkflowEngine:
                 start_step_id = ""
                 if current_idx < len(wf.steps):
                     await self._check_approval_continuation(run, wf, result, current_idx)
+                run.context.pop("_resume_step", None)
+                run.context.pop(STARTED_WITH_KEY, None)
 
             # Everything else gets its turn between two steps. Steps that go back to
             # an earlier one and never wait would otherwise keep the engine from
@@ -2052,6 +2054,11 @@ class WorkflowEngine:
             else None
         )
         try:
+            marker = _evidence_marker(run)
+            if marker is not None:
+                from robothor.engine.workflow_resume import note_external_read
+
+                note_external_read(marker, step, rendered_args)
             with run_id_scope(run.id):
                 tool_result = await self.runner.registry.execute(
                     step.tool_name,
@@ -2263,8 +2270,6 @@ class WorkflowEngine:
             ):
                 raise ValueError("The saved approval gate could not be verified.")
             run.definition = wf
-            run.context.pop("_resume_step", None)
-            run.context.pop(STARTED_WITH_KEY, None)
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
             with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
@@ -2290,6 +2295,8 @@ class WorkflowEngine:
         if run.status == RunStatus.AWAITING_APPROVAL:
             return run
 
+        run.context.pop("_resume_step", None)
+        run.context.pop(STARTED_WITH_KEY, None)
         run.completed_at = datetime.now(UTC)
         if run.started_at:
             # Wall-clock from the ORIGINAL start, which for an approved run
