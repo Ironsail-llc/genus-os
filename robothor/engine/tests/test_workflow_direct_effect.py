@@ -476,3 +476,171 @@ def test_terminal_recovery_sweeps_stranded_workflow_effect(effect_db, monkeypatc
         assert effects.read(scope, unrelated_request["id"])["state"] == "prepared"
     finally:
         _clean_workflow(effect_db, tenant)
+
+
+def _scheduled_tool(engine_config, tenant, handler):
+    """Keep the handler's real context at the tool dispatch boundary."""
+    from robothor.engine.tools import dispatch
+
+    async def execute(name, args, **kwargs):
+        kwargs.pop("timeout")
+        ctx = ToolContext(**kwargs)
+        assert not ctx.run_id
+
+        async def work():
+            if handler is not None:
+                return await handler(name, args)
+            return await dispatch._dispatch_admitted(name, args, ctx)
+
+        return await effect_dispatch.invoke(name, args, ctx, work)
+
+    engine = WorkflowEngine(
+        engine_config, runner=SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    )
+    run = WorkflowRun(
+        id=str(uuid4()),
+        tenant_id=tenant,
+        workflow_id="synthetic-flow",
+        user_id="service:workflow:synthetic-flow",
+        user_role="service",
+        trigger_type="cron",
+        context={"steps": {}},
+    )
+    return engine, run
+
+
+@pytest.mark.parametrize("kind", ["task", "note"])
+async def test_native_scheduled_write_receives_its_reserved_id(
+    effect_db, monkeypatch, engine_config, kind
+):
+    from robothor.crm import dal
+
+    tenant = str(uuid4())
+    monkeypatch.setattr(dal, "get_connection", effect_db)
+    engine, run = _scheduled_tool(engine_config, tenant, None)
+    table = {"note": "crm_notes", "task": "crm_tasks"}[kind]
+    step = WorkflowStepDef(
+        id="record",
+        type=WorkflowStepType.TOOL,
+        tool_name=f"create_{kind}",
+        tool_args={"title": "Queue inventory", "body": "Count paper"},
+    )
+    result = WorkflowStepResult(step_id="record", step_type=WorkflowStepType.TOOL)
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Example')", (tenant,))
+    try:
+        await engine._run_tool_step(step, run, result)
+        assert not result.error_message, result.tool_output
+        assert result.tool_output["id"]
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT w.id::text,e.run_id,e.state FROM {table} w "
+                "JOIN agent_runtime_effects e ON e.id=w.id AND e.tenant_id=w.tenant_id "
+                "WHERE w.tenant_id=%s",
+                (tenant,),
+            )
+            assert cur.fetchall() == [(str(result.tool_output["id"]), run.id, "confirmed")]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(f"DELETE FROM {table} WHERE tenant_id=%s", (tenant,))
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+            cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("tool", ["exec", "browser"])
+async def test_scheduled_step_uses_a_new_result_on_a_deliberate_visit(
+    effect_db, engine_config, monkeypatch, tool
+):
+    from robothor.engine.models import WorkflowDef
+
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"stdout": str(len(calls)), "exit_code": int(name == "exec" and len(calls) == 1)}
+
+    engine, run = _scheduled_tool(engine_config, tenant, work)
+    monkeypatch.setattr("robothor.engine.workflow._RETRY_BACKOFF_SECONDS", (0, 0))
+    monkeypatch.setattr(engine, "_persist_step_start", lambda *a, **kw: True)
+    monkeypatch.setattr(engine, "_persist_step", lambda *a, **kw: True)
+    step = WorkflowStepDef(
+        id="check",
+        type=WorkflowStepType.TOOL,
+        tool_name=tool,
+        tool_args={"command": "check"},
+        retry_count=1,
+    )
+    wf = WorkflowDef(id=run.workflow_id, name="Local check", steps=[step])
+    try:
+        await engine._execute_steps(run, wf)
+        if tool == "browser":
+            await engine._execute_steps(run, wf)
+        assert calls == [tool, tool]
+        assert run.context["steps"]["check"]["tool_output"]["stdout"] == "2"
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("tool", ["pr_review_work", "pr_review_intake"])
+async def test_interrupted_queue_worker_leaves_its_next_tick_to_the_queue(
+    effect_db, engine_config, tool
+):
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+        return {"handled": 1}
+
+    step = WorkflowStepDef(
+        id="review",
+        type=WorkflowStepType.TOOL,
+        tool_name=tool,
+        tool_args={"poll": True} if tool == "pr_review_intake" else {},
+    )
+
+    async def tick():
+        engine, run = _scheduled_tool(engine_config, tenant, work)
+        result = WorkflowStepResult(step_id="review", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result.tool_output
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await tick()
+        assert await tick() == {"handled": 1}
+        assert calls == [tool, tool]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("tool", ["exec", "browser"])
+async def test_scheduled_polling_tools_still_hold_an_unresolved_dispatch(
+    effect_db, engine_config, tool
+):
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    step = WorkflowStepDef(
+        id="check", type=WorkflowStepType.TOOL, tool_name=tool, tool_args={"command": "check"}
+    )
+    try:
+        for attempt in range(2):
+            engine, run = _scheduled_tool(engine_config, tenant, work)
+            result = WorkflowStepResult(step_id="check", step_type=WorkflowStepType.TOOL)
+            await engine._run_tool_step(step, run, result)
+            if attempt:
+                assert result.tool_output["not_sent"] is True
+        assert calls == [tool]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
