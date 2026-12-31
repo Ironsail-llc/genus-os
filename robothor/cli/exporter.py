@@ -144,15 +144,15 @@ def _export_skills(output_dir: Path) -> int:
 
 
 def _export_memory(tenant_id: str) -> dict[str, str]:
-    """Export memory block contents."""
-    from robothor.memory.blocks import list_blocks, read_block
+    """Export the original stored memory documents."""
+    from robothor.memory.blocks import _read_block_raw, list_blocks
 
     blocks = list_blocks(tenant_id=tenant_id)
     memory: dict[str, str] = {}
 
     for b in blocks.get("blocks", []):
         name = b["name"]
-        data = read_block(name, tenant_id=tenant_id)
+        data = _read_block_raw(name, tenant_id=tenant_id)
         content = data.get("content", "")
         if content:
             memory[name] = content

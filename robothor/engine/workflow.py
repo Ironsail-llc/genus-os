@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from robothor.engine.approvals import ApprovalRequest
     from robothor.engine.config import EngineConfig
     from robothor.engine.runner import AgentRunner
 
@@ -292,6 +293,17 @@ def _overlaps(wf: WorkflowDef) -> bool:
 
 class _AgentBusyError(Exception):
     """A busy-agent wait reached the deadline margin (``_acquire_agent_instance``)."""
+
+
+class _UncertainApprovalCheckpointError(Exception):
+    """The database did not confirm whether a waiting checkpoint committed."""
+
+    def __init__(self, result: WorkflowStepResult, step: WorkflowStepDef, request: ApprovalRequest):
+        self.step = step
+        self.request = request
+        super().__init__("approval checkpoint outcome could not be verified")
+        self.step_id = result.step_id
+        self.started_at = result.started_at
 
 
 def _retry_delay(attempt: int) -> int:
@@ -602,6 +614,7 @@ class WorkflowEngine:
         self.runner: AgentRunner = runner
         #: The definitions in force: what the next run of each workflow uses.
         self._workflows: dict[str, WorkflowDef] = {}
+        self._approval_driver: asyncio.Task[dict[str, int]] | None = None
         #: What an admin set: which workflows are paused, and their schedules.
         self.edits = WorkflowEdits(config.workspace)
         #: What an admin wrote in place of a shipped file.
@@ -872,6 +885,7 @@ class WorkflowEngine:
                 _sanitize(trigger_type),
                 run.id,
             )
+            uncertain_wait = None
             try:
                 # The lane slot before the clock: queue time is not run time. A
                 # concurrent or keyed workflow's runs overlap by design: their own lane.
@@ -883,31 +897,24 @@ class WorkflowEngine:
                             async with asyncio.timeout(wf.timeout_seconds):
                                 await self._execute_steps(run, wf)
             except TimeoutError:
+                if run.status == RunStatus.AWAITING_APPROVAL or run.approval_checkpoint_unverified:
+                    return run
                 run.status = RunStatus.TIMEOUT
                 run.error_message = self._timeout_message(run, wf)
                 self._close_orphan_steps(run, run.error_message)
                 logger.warning("Workflow %s timed out", _sanitize(workflow_id))
             except asyncio.CancelledError:
-                # Engine shutdown/restart cancelled this task mid-run. Without
-                # this finalizer the DB row stays 'running' forever (the 2026-08
-                # diagnosis found 29 immortal orphans, oldest 171 days old).
-                # Persist a terminal status, then re-raise so cancellation
-                # propagates normally.
-                run.status = RunStatus.CANCELLED
-                run.error_message = "Cancelled: engine shutdown mid-run"
-                run.completed_at = datetime.now(UTC)
-                if run.started_at:
-                    run.duration_ms = int(
-                        (run.completed_at - run.started_at).total_seconds() * 1000
-                    )
-                self._close_orphan_steps(run, run.error_message)
-                self._persist_run_end(run)
-                logger.warning(
-                    "Workflow %s cancelled mid-run (engine shutdown), run=%s",
-                    _sanitize(workflow_id),
-                    run.id,
-                )
+                if (
+                    run.status != RunStatus.AWAITING_APPROVAL
+                    and not run.approval_checkpoint_unverified
+                ):
+                    self._cancel_running_workflow(run)
                 raise
+            except _UncertainApprovalCheckpointError as e:
+                uncertain_wait = e
+                run.status = RunStatus.FAILED
+                run.error_message = str(e)
+                logger.warning("Workflow %s has an uncertain approval checkpoint", run.id)
             except Exception as e:
                 run.status = RunStatus.FAILED
                 run.error_message = str(e)
@@ -923,7 +930,6 @@ class WorkflowEngine:
             # every duration/throughput query downstream would read the wait
             # as work.
             if run.status == RunStatus.AWAITING_APPROVAL:
-                self._persist_run_end(run)
                 logger.info(
                     "Workflow suspended: %s run=%s awaiting approval",
                     _sanitize(workflow_id),
@@ -932,7 +938,8 @@ class WorkflowEngine:
                 return run
 
             self._finalize_status(run, wf)
-            self._persist_run_end(run)
+            if not await self._finish_run(run, uncertain_wait):
+                return run
 
             logger.info(
                 "Workflow complete: %s status=%s duration=%dms steps=%d",
@@ -950,6 +957,25 @@ class WorkflowEngine:
             self._rate_slots.pop(run.id, None)
             if dedup_key is not None:
                 await release(dedup_key)
+
+    def _cancel_running_workflow(self, run: WorkflowRun) -> None:
+        # Engine shutdown/restart cancelled this task mid-run. Without
+        # this finalizer the DB row stays 'running' forever (the 2026-08
+        # diagnosis found 29 immortal orphans, oldest 171 days old).
+        # Persist a terminal status, then re-raise so cancellation
+        # propagates normally.
+        run.status = RunStatus.CANCELLED
+        run.error_message = "Cancelled: engine shutdown mid-run"
+        run.completed_at = datetime.now(UTC)
+        if run.started_at:
+            run.duration_ms = int((run.completed_at - run.started_at).total_seconds() * 1000)
+        self._close_orphan_steps(run, run.error_message)
+        self._persist_run_end(run)
+        logger.warning(
+            "Workflow %s cancelled mid-run (engine shutdown), run=%s",
+            _sanitize(run.workflow_id),
+            run.id,
+        )
 
     async def _paused_run(
         self,
@@ -1291,7 +1317,7 @@ class WorkflowEngine:
 
         # Set final status if not already failed/timed out
         if run.status == RunStatus.RUNNING:
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
+            _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
         # A FAILED run that consumed the whole workflow budget was really
@@ -1479,6 +1505,14 @@ class WorkflowEngine:
                 result = await self._execute_step(step, run, wf)
 
             run.step_results.append(result)
+            approval = None
+            if result.status == WorkflowStepStatus.WAITING:
+                approval = (
+                    step,
+                    _render_template(step.prompt, run.context),
+                    self._approval_detail(step, run),
+                    step.approval_timeout_hours,
+                )
 
             # Store result in context for template rendering
             run.context["steps"][step.id] = {
@@ -1490,25 +1524,14 @@ class WorkflowEngine:
                 "mode": result.mode,
             }
 
-            # Persist step result
-            self._persist_step(run, result)
-
-            # Suspend: the run stops occupying a worker and a deadline, and
-            # the resume point goes into the persisted context. Returning
-            # here (rather than sleeping in place) is the whole feature — an
-            # engine restart during an overnight wait must be survivable.
-            if result.status == WorkflowStepStatus.WAITING:
-                run.status = RunStatus.AWAITING_APPROVAL
+            if approval is not None:
                 run.context["_resume_step"] = step.id
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
-                logger.info(
-                    "Workflow %s suspended at step %s awaiting approval (run=%s)",
-                    _sanitize(run.workflow_id),
-                    step.id,
-                    run.id,
-                )
+                await self._commit_approval_wait(run, result, approval)
                 return
+
+            self._persist_step(run, result)
 
             # A rejection is not a failure. The operator was asked, answered
             # no, and the run stopped doing what they declined — that is the
@@ -2056,6 +2079,15 @@ class WorkflowEngine:
     # ── Approval ───────────────────────────────────────────────────────
 
     async def resume_run(self, run_id: str) -> WorkflowRun | None:
+        """Acquire the execution lane before claiming a decided approval."""
+        # A stale sweep or direct request can name a finished run.
+        # Recheck after the lane opens before claiming its current step.
+        if await asyncio.to_thread(self._load_suspended_run, run_id) is None:
+            return None
+        async with run_slot(Lane.BACKGROUND):
+            return await self._resume_run_with_slot(run_id)
+
+    async def _resume_run_with_slot(self, run_id: str) -> WorkflowRun | None:
         """Re-enter a suspended run at the step that asked for approval.
 
         Returns None when the run is not resumable — already terminal, its
@@ -2077,6 +2109,52 @@ class WorkflowEngine:
             )
             return None
 
+        from robothor.engine.approvals import begin_continuation
+
+        pickup = asyncio.create_task(
+            asyncio.to_thread(self._claim_decided_run, run, resume_step_id)
+        )
+        try:
+            try:
+                claim = await asyncio.shield(pickup)
+                if claim == "pending":
+                    return run
+                if claim != "claimed":
+                    return None
+                if not await asyncio.to_thread(begin_continuation, run, resume_step_id):
+                    return None
+            except Exception as e:
+                logger.warning("Could not admit decided workflow %s: %s", run_id, type(e).__name__)
+                await self._return_pickup(run, resume_step_id)
+                return None
+            return await self._continue_approval(run, resume_step_id, wf)
+        except asyncio.CancelledError:
+            # A thread can commit after its awaiter is cancelled. Settle that
+            # claim before trying to return it. A later wait has a different
+            # gate or status and cannot be overwritten by this worker.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(pickup)
+            await self._return_pickup(run, resume_step_id)
+            raise
+
+    @staticmethod
+    async def _return_pickup(run: WorkflowRun, step_id: str) -> None:
+        from robothor.engine.approvals import release_continuation
+
+        if run.approval_claimed_at is None:
+            return
+        try:
+            if await asyncio.to_thread(release_continuation, run, step_id):
+                logger.warning(
+                    "Approval pickup interrupted for %s. Check workflow pending.", run.id
+                )
+        except Exception as e:
+            logger.warning("Approval release unverified for %s: %s", run.id, type(e).__name__)
+
+    async def _continue_approval(
+        self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
+    ) -> WorkflowRun:
+        run_id = run.id
         logger.info(
             "Resuming workflow %s at step %s (run=%s)",
             _sanitize(run.workflow_id),
@@ -2087,6 +2165,7 @@ class WorkflowEngine:
         run.context.pop("_resume_step", None)
         started_with = run.context.pop(STARTED_WITH_KEY, "")
 
+        uncertain_wait = None
         try:
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
@@ -2094,14 +2173,20 @@ class WorkflowEngine:
             run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
-            async with run_slot(Lane.BACKGROUND):
-                with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
-                    async with asyncio.timeout(wf.timeout_seconds):
-                        await self._execute_steps(run, wf, start_step_id=resume_step_id)
+            with workflow_budget.workflow_deadline(run.workflow_id, wf.timeout_seconds):
+                async with asyncio.timeout(wf.timeout_seconds):
+                    await self._execute_steps(run, wf, start_step_id=resume_step_id)
         except TimeoutError:
+            if run.status == RunStatus.AWAITING_APPROVAL or run.approval_checkpoint_unverified:
+                return run
             run.status = RunStatus.TIMEOUT
             run.error_message = f"{self._timeout_message(run, wf)} (resumed)"
             self._close_orphan_steps(run, run.error_message)
+        except _UncertainApprovalCheckpointError as e:
+            uncertain_wait = e
+            run.status = RunStatus.FAILED
+            run.error_message = str(e)
+            logger.warning("Resumed workflow %s has an uncertain approval checkpoint", run.id)
         except Exception as e:
             run.status = RunStatus.FAILED
             run.error_message = str(e)
@@ -2109,7 +2194,6 @@ class WorkflowEngine:
 
         # Suspended again — a workflow may hold more than one gate.
         if run.status == RunStatus.AWAITING_APPROVAL:
-            self._persist_run_end(run)
             return run
 
         run.completed_at = datetime.now(UTC)
@@ -2120,10 +2204,11 @@ class WorkflowEngine:
             # are where actual compute time lives.
             run.duration_ms = int((run.completed_at - run.started_at).total_seconds() * 1000)
         if run.status == RunStatus.RUNNING:
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
+            _, failed, _ = run.step_counts()
             run.status = RunStatus.FAILED if failed > 0 else RunStatus.COMPLETED
 
-        self._persist_run_end(run)
+        if not await self._finish_run(run, uncertain_wait):
+            return run
         logger.info(
             "Resumed workflow complete: %s status=%s",
             _sanitize(run.workflow_id),
@@ -2147,7 +2232,8 @@ class WorkflowEngine:
             cur = conn.cursor()
             cur.execute(
                 """SELECT workflow_id, tenant_id, trigger_type, trigger_detail,
-                          correlation_id, status, context, started_at
+                          correlation_id, status, context, started_at,
+                          steps_completed, steps_failed, steps_skipped
                      FROM workflow_runs WHERE id = %s""",
                 (run_id,),
             )
@@ -2167,7 +2253,7 @@ class WorkflowEngine:
                 return None
 
             cur.execute(
-                """SELECT step_id, step_type, status
+                """SELECT step_id, step_type, status, started_at
                      FROM workflow_run_steps WHERE run_id = %s ORDER BY started_at""",
                 (run_id,),
             )
@@ -2188,18 +2274,71 @@ class WorkflowEngine:
             started_at=row[7],
             context=context,
         )
-        # Prior results are reloaded for their STATUS only — the finalizer
-        # counts them, and a resumed run that forgot its earlier failures
-        # would report itself completed.
+        # Keep the attempt ledger for inspection, including the waiting
+        # row used for reconciliation. Count its logical outcomes just once.
+        if all(value is not None for value in row[8:11]):
+            run.checkpoint_rows = len(prior)
+            run.checkpoint_counts = (row[8], row[9], row[10])
         run.step_results = [
             WorkflowStepResult(
                 step_id=s[0],
                 step_type=WorkflowStepType(s[1]),
                 status=WorkflowStepStatus(s[2]),
+                started_at=s[3],
             )
             for s in prior
         ]
         return run, resume_step_id
+
+    @staticmethod
+    def _claim_decided_run(run: WorkflowRun, step_id: str) -> str:
+        """Atomically claim a decided wait, or report a still-pending question."""
+        from robothor.db.connection import get_connection
+        from robothor.engine.approvals import _UNTOUCHED_DECIDED_GATE_SQL
+
+        expected_context = json.dumps(run.context, default=str)
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"""UPDATE workflow_runs AS r
+                   SET status = 'running', resume_claimed_at = clock_timestamp()
+                   WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s
+                     AND r.status = 'awaiting_approval'
+                     AND r.context = %s::jsonb
+                     AND r.context->>'_resume_step' = %s
+                     AND EXISTS (
+                       SELECT 1 FROM workflow_approvals AS a
+                       WHERE a.run_id = r.id AND a.tenant_id = r.tenant_id
+                         AND a.workflow_id = r.workflow_id AND a.step_id = %s
+                         AND a.status IN ('approved', 'rejected', 'expired')
+                         AND {_UNTOUCHED_DECIDED_GATE_SQL}
+                     )
+                   RETURNING r.resume_claimed_at""",
+                (run.id, run.tenant_id, run.workflow_id, expected_context, step_id, step_id),
+            )
+            token = cur.fetchone()
+            if token:
+                run.approval_claimed_at = token[0]
+                conn.commit()
+                return "claimed"
+            cur.execute(
+                """SELECT r.status, r.context, a.status
+                   FROM workflow_runs AS r
+                   LEFT JOIN workflow_approvals AS a
+                     ON a.run_id = r.id AND a.tenant_id = r.tenant_id
+                    AND a.workflow_id = r.workflow_id AND a.step_id = %s
+                   WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s""",
+                (step_id, run.id, run.tenant_id, run.workflow_id),
+            )
+            row = cur.fetchone()
+        if (
+            row
+            and row[0] == RunStatus.AWAITING_APPROVAL.value
+            and row[1] == run.context
+            and row[2] == "pending"
+        ):
+            return "pending"
+        return "unavailable"
 
     async def _run_approval_step(
         self, step: WorkflowStepDef, run: WorkflowRun, result: WorkflowStepResult
@@ -2212,30 +2351,13 @@ class WorkflowEngine:
         restart mid-wait re-enters here and finds the standing question, not
         a second one.
         """
-        from robothor.engine.approvals import ApprovalDecision, request_approval
+        from robothor.engine.approvals import ApprovalDecision, get_approval
 
         prompt = _render_template(step.prompt, run.context)
-        detail = self._approval_detail(step, run)
-
-        req = await asyncio.to_thread(
-            request_approval,
-            run_id=run.id,
-            workflow_id=run.workflow_id,
-            step_id=step.id,
-            prompt=prompt,
-            detail=detail,
-            timeout_hours=step.approval_timeout_hours,
-            tenant_id=run.tenant_id,
-        )
-
-        if req.is_pending:
+        req = await asyncio.to_thread(get_approval, run.id, step.id, tenant_id=run.tenant_id)
+        if req is None or req.is_pending:
             result.status = WorkflowStepStatus.WAITING
             result.output_text = f"Awaiting approval: {prompt}"
-            if req.newly_created:
-                # Only on the first ask. A resumed run re-enters this method
-                # and must not re-page — that is how a crash loop turns a
-                # useful prompt into noise the operator mutes.
-                self._notify_approval_request(run, step, req)
             return
 
         decision = req.status
@@ -2312,14 +2434,21 @@ class WorkflowEngine:
         )
         return "\n".join(lines)
 
+    def start_approval_driver(self) -> None:
+        """Keep one tracked driver off the watchdog heartbeat path."""
+        from robothor.engine.task_registry import get_task_registry
+
+        if self._approval_driver is None or self._approval_driver.done():
+            self._approval_driver = get_task_registry().spawn(
+                self.drive_approvals(), name="workflow-approval-driver"
+            )
+
     async def drive_approvals(self) -> dict[str, int]:
         """One sweep: expire what ran out of time, resume what was decided.
 
         This is the half that makes the feature real. Without a driver the
         decision lands in a table nobody reads, and the run stays suspended
-        forever — the "built, merged, and not running" failure this platform
-        keeps finding. Cheap enough to run on every watchdog tick: two
-        indexed scans that return nothing on a quiet box.
+        forever. A page of earlier decisions must never hide a current one.
         """
         from robothor.engine.approvals import expire_overdue_approvals, list_decided_approvals
 
@@ -2334,7 +2463,9 @@ class WorkflowEngine:
 
         try:
             decided = await asyncio.to_thread(
-                list_decided_approvals, tenant_id=self.config.tenant_id
+                list_decided_approvals,
+                tenant_id=self.config.tenant_id,
+                loaded_workflows=tuple(self._workflows),
             )
         except Exception as e:
             logger.warning("Approval resume sweep failed: %s", e)
@@ -2342,9 +2473,7 @@ class WorkflowEngine:
 
         for req in decided:
             try:
-                # A settled approval whose run is already terminal is the
-                # normal steady state — resume_run returns None and says so
-                # at debug. Only genuine failures are logged loudly.
+                # Another driver can finish the run after selection.
                 resumed = await self.resume_run(req.run_id)
                 if resumed is not None:
                     counts["resumed"] += 1
@@ -2362,7 +2491,82 @@ class WorkflowEngine:
             )
         return counts
 
-    def _notify_approval_request(self, run: WorkflowRun, step: WorkflowStepDef, req: Any) -> None:
+    async def _commit_approval_wait(
+        self,
+        run: WorkflowRun,
+        result: WorkflowStepResult,
+        approval: tuple[WorkflowStepDef, str, str, int],
+    ) -> None:
+        """Settle the write before a deadline or shutdown can finalize the run."""
+        step = approval[0]
+        write = asyncio.create_task(
+            asyncio.to_thread(self._persist_step, run, result, approval=approval)
+        )
+        try:
+            req = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Cancelling the await does not stop the database transaction.
+            # Even a second cancellation must not close an unverified wait.
+            run.approval_checkpoint_unverified = True
+            try:
+                req = await asyncio.shield(write)
+            except _UncertainApprovalCheckpointError as lost:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(2):
+                        await self._recover_wait(run, lost)
+            except Exception:
+                run.approval_checkpoint_unverified = False
+                logger.warning("Approval write failed during cancellation for %s", run.id)
+            else:
+                run.status = RunStatus.AWAITING_APPROVAL
+                run.approval_checkpoint_unverified = False
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(2):
+                        await self._notify_pending(run, step, req)
+            raise
+
+        run.status = RunStatus.AWAITING_APPROVAL
+        logger.info("Workflow suspended at step %s (run=%s)", _sanitize(step.id), run.id)
+        await self._notify_pending(run, step, req)
+
+    async def _finish_run(
+        self, run: WorkflowRun, uncertain_wait: _UncertainApprovalCheckpointError | None
+    ) -> bool:
+        """Keep normal completion hooks on their owning loop. Reconcile an uncertain wait first."""
+        if uncertain_wait is None:
+            self._persist_run_end(run)
+            return True
+        if await asyncio.to_thread(self._persist_run_end, run, uncertain_wait=uncertain_wait):
+            return True
+        await self._recover_wait(run, uncertain_wait)
+        return False
+
+    async def _recover_wait(
+        self, run: WorkflowRun, lost: _UncertainApprovalCheckpointError
+    ) -> None:
+        if await asyncio.to_thread(self._reconcile_uncertain_wait, run, lost):
+            await self._notify_pending(run, lost.step, lost.request)
+
+    async def _notify_pending(
+        self, run: WorkflowRun, step: WorkflowStepDef, req: ApprovalRequest | None
+    ) -> None:
+        from robothor.engine.approvals import get_approval
+
+        if req is None or not req.newly_created:
+            return
+        try:
+            current = await asyncio.to_thread(
+                get_approval, run.id, step.id, tenant_id=run.tenant_id
+            )
+            if current is not None and current.id == req.id and current.is_pending:
+                await self._notify_approval_request(run, step, current)
+        except Exception as e:
+            # A failed notice cannot change the recorded decision point.
+            logger.warning("Approval notice unavailable for run %s: %s", run.id, type(e).__name__)
+
+    async def _notify_approval_request(
+        self, run: WorkflowRun, step: WorkflowStepDef, req: Any
+    ) -> None:
         """Tell the operator a decision is waiting — two channels, both best-effort.
 
         Same two-channel shape as ``_notify_run_failure``: an immediate page
@@ -2395,7 +2599,9 @@ class WorkflowEngine:
         try:
             from robothor.crm import dal
 
-            dal.send_notification(
+            await asyncio.to_thread(
+                dal.send_notification,
+                tenant_id=run.tenant_id,
                 from_agent="engine",
                 to_agent="main",
                 notification_type="escalation",
@@ -2470,39 +2676,140 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to mark workflow run running: %s", e)
 
-    def _persist_run_end(self, run: WorkflowRun) -> None:
+    def _reconcile_uncertain_wait(
+        self, run: WorkflowRun, lost: _UncertainApprovalCheckpointError
+    ) -> bool:
+        """Report a durable wait if it can now be read; otherwise retain uncertainty.
+
+        A lost acknowledgement can outlast the first verification read. The
+        guarded finalizer refuses to overwrite a matching committed wait, so
+        check that ledger again before returning a failed in-memory run.
+        """
+        from robothor.engine.approvals import get_approval
+
+        try:
+            step_id = lost.step_id
+            state = self._load_suspended_run(run.id)
+            req = get_approval(run.id, step_id, tenant_id=run.tenant_id) if state else None
+            if (
+                state is not None
+                and state[1] == step_id
+                and req is not None
+                and req.id == lost.request.id
+                and state[0].tenant_id == run.tenant_id
+                and state[0].workflow_id == run.workflow_id
+                and any(
+                    result.step_id == step_id
+                    and result.started_at == lost.started_at
+                    and result.status == WorkflowStepStatus.WAITING
+                    for result in state[0].step_results
+                )
+            ):
+                run.status = RunStatus.AWAITING_APPROVAL
+                run.context = state[0].context
+                run.error_message = None
+                run.completed_at = None
+                run.duration_ms = 0
+                run.approval_checkpoint_unverified = False
+                return True
+        except Exception as e:
+            logger.warning("Could not reconcile approval checkpoint for %s: %s", run.id, e)
+        run.approval_checkpoint_unverified = True
+        run.completed_at = None
+        run.duration_ms = 0
+        return False
+
+    def _persist_run_end(
+        self, run: WorkflowRun, *, uncertain_wait: _UncertainApprovalCheckpointError | None = None
+    ) -> bool:
         """Update workflow run with final status."""
         try:
             from robothor.db.connection import get_connection
 
-            completed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.COMPLETED)
-            failed = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.FAILED)
-            skipped = sum(1 for r in run.step_results if r.status == WorkflowStepStatus.SKIPPED)
+            completed, failed, skipped = run.step_counts()
+            desired_context = json.dumps(run.context, default=str)
+            saved_context = json.loads(desired_context) if uncertain_wait is not None else None
+            if uncertain_wait is not None:
+                assert saved_context is not None
+                step_state = saved_context.get("steps", {}).get(uncertain_wait.step_id)
+                if isinstance(step_state, dict):
+                    step_state.update(
+                        status=WorkflowStepStatus.FAILED.value,
+                        output_text="approval checkpoint not persisted",
+                    )
+                saved_context.pop("_resume_step", None)
+                failed += 1
+
+            sql = """UPDATE workflow_runs AS r
+                     SET status = %s, completed_at = %s, duration_ms = %s,
+                         steps_completed = %s, steps_failed = %s, steps_skipped = %s,
+                         error_message = %s, context = %s
+                     WHERE r.id = %s"""
+            params: list[Any] = [
+                run.status.value,
+                run.completed_at,
+                # A long approval wait can exceed the nullable int4 duration.
+                # Keep both exact timestamps and the terminal state in that case.
+                run.duration_ms if -(2**31) <= run.duration_ms < 2**31 else None,
+                completed,
+                failed,
+                skipped,
+                run.error_message,
+                json.dumps(saved_context) if saved_context is not None else desired_context,
+                run.id,
+            ]
+            if uncertain_wait is not None:
+                # A completed wait can already belong to the next worker.
+                # Its exact step attempt survives pickup and a later gate.
+                # Never write through that receipt, even if the run is running again.
+                sql += """ AND r.status = 'running' AND r.tenant_id = %s AND r.workflow_id = %s
+                    AND NOT EXISTS (
+                      SELECT 1 FROM workflow_run_steps s
+                      WHERE s.run_id = r.id AND s.step_id = %s
+                        AND s.started_at = %s AND s.status = 'waiting'
+                    )"""
+                params.extend(
+                    [
+                        run.tenant_id,
+                        run.workflow_id,
+                        uncertain_wait.step_id,
+                        uncertain_wait.started_at,
+                    ]
+                )
 
             with get_connection() as conn:
                 cur = conn.cursor()
-                cur.execute(
-                    """UPDATE workflow_runs
-                       SET status = %s, completed_at = %s, duration_ms = %s,
-                           steps_completed = %s, steps_failed = %s, steps_skipped = %s,
-                           error_message = %s,
-                           context = %s
-                       WHERE id = %s""",
-                    (
-                        run.status.value,
-                        run.completed_at,
-                        run.duration_ms,
-                        completed,
-                        failed,
-                        skipped,
-                        run.error_message,
-                        json.dumps(run.context, default=str),
-                        run.id,
-                    ),
-                )
+                cur.execute(sql, tuple(params))
+                written = bool(cur.rowcount)
+                if written and uncertain_wait is not None:
+                    cur.execute(
+                        """UPDATE workflow_run_steps
+                           SET status = 'failed', completed_at = %s,
+                               error_message = 'approval checkpoint not persisted'
+                           WHERE run_id = %s AND step_id = %s AND started_at = %s
+                             AND status = 'running'""",
+                        (
+                            run.completed_at,
+                            run.id,
+                            uncertain_wait.step_id,
+                            uncertain_wait.started_at,
+                        ),
+                    )
                 conn.commit()
+            if written and uncertain_wait is not None:
+                assert saved_context is not None
+                run.context = saved_context
+                for result in run.step_results:
+                    if (
+                        result.step_id == uncertain_wait.step_id
+                        and result.started_at == uncertain_wait.started_at
+                    ):
+                        result.status = WorkflowStepStatus.FAILED
+                        result.error_message = "approval checkpoint not persisted"
+            return written
         except Exception as e:
             logger.warning("Failed to persist workflow run end: %s", e)
+            return False
 
     def _persist_step_start(
         self, run: WorkflowRun, result: WorkflowStepResult, *, redispatch: bool = False
@@ -2600,7 +2907,13 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Failed to close running workflow steps: %s", e)
 
-    def _persist_step(self, run: WorkflowRun, result: WorkflowStepResult) -> None:
+    def _persist_step(
+        self,
+        run: WorkflowRun,
+        result: WorkflowStepResult,
+        *,
+        approval: tuple[WorkflowStepDef, str, str, int] | None = None,
+    ) -> ApprovalRequest | None:
         """Record a workflow step result in DB.
 
         Updates the ``running`` row ``_persist_step_start`` laid down, and
@@ -2611,6 +2924,8 @@ class WorkflowEngine:
         """
         if result.status == WorkflowStepStatus.FAILED:
             _log_step_failure(run, result)
+        approval_req = None
+        commit_attempted = False
         try:
             from robothor.db.connection import get_connection
             from robothor.engine.guardrails import redact_secrets
@@ -2676,9 +2991,113 @@ class WorkflowEngine:
                             result.completed_at,
                         ),
                     )
+                if result.status == WorkflowStepStatus.WAITING:
+                    if approval is None:
+                        raise RuntimeError("Waiting workflow step has no approval request")
+                    from robothor.engine.approvals import request_approval_in_transaction
+
+                    step, prompt, detail, timeout_hours = approval
+                    approval_req = request_approval_in_transaction(
+                        cur,
+                        run_id=run.id,
+                        workflow_id=run.workflow_id,
+                        step_id=step.id,
+                        prompt=prompt,
+                        detail=detail,
+                        timeout_hours=timeout_hours,
+                        tenant_id=run.tenant_id,
+                    )
+                    cur.execute(
+                        """UPDATE workflow_runs SET status = %s, context = %s, resume_dispatched = FALSE,
+                                  steps_completed = %s, steps_failed = %s, steps_skipped = %s
+                           WHERE id = %s AND status IN ('running', 'awaiting_approval')""",
+                        (
+                            RunStatus.AWAITING_APPROVAL.value,
+                            json.dumps(run.context, default=str),
+                            *run.step_counts(),
+                            run.id,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise RuntimeError("Waiting workflow run has no durable checkpoint")
+                commit_attempted = True
                 conn.commit()
+                return approval_req
         except Exception as e:
             logger.warning("Failed to persist workflow step: %s", e)
+            if result.status == WorkflowStepStatus.WAITING:
+                if approval_req is not None and self._waiting_checkpoint_committed(
+                    run, result, approval_req
+                ):
+                    return approval_req
+                if commit_attempted and approval is not None and approval_req is not None:
+                    raise _UncertainApprovalCheckpointError(
+                        result, approval[0], approval_req
+                    ) from e
+                # The waiting checkpoint rolled back, but step dispatch was
+                # recorded earlier. Do not leave a failed run with a running
+                # gate or a resume point that never became durable.
+                self._close_running_steps(
+                    run,
+                    WorkflowStepStatus.FAILED,
+                    "approval checkpoint not persisted",
+                    step_id=result.step_id,
+                )
+                result.status = WorkflowStepStatus.FAILED
+                result.error_message = "approval checkpoint not persisted"
+                step_state = run.context.get("steps", {}).get(result.step_id)
+                if isinstance(step_state, dict):
+                    step_state.update(status=result.status.value, output_text=result.error_message)
+                run.context.pop("_resume_step", None)
+                raise
+            return None
+
+    @staticmethod
+    def _waiting_checkpoint_committed(
+        run: WorkflowRun, result: WorkflowStepResult, req: ApprovalRequest
+    ) -> bool:
+        """Accept a lost commit acknowledgement only with a matching ledger read."""
+        from robothor.db.connection import get_connection
+
+        try:
+            with get_connection(read_only=True) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """SELECT r.status, r.context, r.steps_completed, r.steps_failed,
+                              r.steps_skipped, s.status, a.id, a.prompt, a.detail,
+                              a.expires_at
+                       FROM workflow_runs r
+                       JOIN workflow_run_steps s ON s.run_id = r.id
+                       JOIN workflow_approvals a ON a.run_id = r.id AND a.step_id = s.step_id
+                       WHERE r.id = %s AND r.tenant_id = %s AND r.workflow_id = %s
+                         AND s.step_id = %s AND s.started_at = %s
+                         AND a.tenant_id = %s AND a.workflow_id = %s""",
+                    (
+                        run.id,
+                        run.tenant_id,
+                        run.workflow_id,
+                        result.step_id,
+                        result.started_at,
+                        run.tenant_id,
+                        run.workflow_id,
+                    ),
+                )
+                row = cur.fetchone()
+            if row is None:
+                return False
+            expected_context = json.loads(json.dumps(run.context, default=str))
+            expected_counts = run.step_counts()
+            return (
+                row[0] == RunStatus.AWAITING_APPROVAL.value
+                and row[1] == expected_context
+                and tuple(row[2:5]) == expected_counts
+                and row[5] == WorkflowStepStatus.WAITING.value
+                and str(row[6]) == req.id
+                and row[7:10] == (req.prompt, req.detail, req.expires_at)
+            )
+        except Exception as e:
+            logger.warning("Could not verify waiting checkpoint: %s", type(e).__name__)
+            return False
 
 
 def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:

@@ -474,11 +474,11 @@ def check_stuck_workflow_runs(
         cur.execute(
             """
             SELECT id, workflow_id, started_at,
-                   EXTRACT(EPOCH FROM (NOW() - started_at))::int AS age_s
+                   EXTRACT(EPOCH FROM (NOW() - GREATEST(started_at, resume_claimed_at)))::int AS age_s
             FROM workflow_runs
             WHERE status = 'running'
-              AND started_at < NOW() - make_interval(secs => %s)
-            ORDER BY started_at ASC
+              AND GREATEST(started_at, resume_claimed_at) < NOW() - make_interval(secs => %s)
+            ORDER BY GREATEST(started_at, resume_claimed_at) ASC
             """,
             (grace_seconds,),
         )

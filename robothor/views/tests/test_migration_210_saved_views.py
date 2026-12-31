@@ -1,4 +1,4 @@
-"""209: the saved views table and its role seed apply twice without change."""
+"""210: the saved views table and its role seed apply twice without change."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[3]
-MIGRATION = "209_saved_views"
+MIGRATION = "210_saved_views"
 SQL = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 
 
