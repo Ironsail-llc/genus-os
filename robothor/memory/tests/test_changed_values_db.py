@@ -85,7 +85,7 @@ class _Verdict:
         self.kind = "update"
         self.calls: list[tuple[str, str]] = []
 
-    async def __call__(self, new: str, old: str) -> dict[str, Any]:
+    async def __call__(self, new: str, old: str, **_context: Any) -> dict[str, Any]:
         self.calls.append((new, old))
         if self.kind == "unavailable":
             return {"classification": "new", "reasoning": "down", "unavailable": True}
@@ -767,3 +767,326 @@ class TestTheSweepMovesOn:
         assert verdict.calls == []
         assert out["asked"] == 0
         assert not (_rows()[new]["metadata"] or {}).get("conflict_open")
+
+
+class TestMissingCorrection:
+    """The query can match the old wording and miss a conflicting human edit."""
+
+    @staticmethod
+    def _add(text: str, source: dict[str, Any]) -> int:
+        from robothor.db.connection import get_connection
+        from robothor.memory.drift import compute_fact_hash
+
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO memory_facts "
+                "(tenant_id, fact_text, category, source_type, metadata, content_hash) "
+                "VALUES (%s, %s, 'preference', %s, %s::jsonb, %s) RETURNING id",
+                (
+                    TENANT,
+                    text,
+                    "conversation" if source.get("extraction") else "manual",
+                    json.dumps(source),
+                    compute_fact_hash(text, tenant_id=TENANT, category="preference"),
+                ),
+            )
+            fact_id = int(cur.fetchone()[0])
+            conn.commit()
+        return fact_id
+
+    @staticmethod
+    async def _lexical(monkeypatch, query="yellow linen", **kwargs):
+        import httpx
+
+        from robothor.memory import facts
+
+        async def offline(_: str) -> list[float]:
+            raise httpx.HTTPError("offline")
+
+        monkeypatch.setattr(facts, "_embed_query", offline)
+        return await facts.search_facts(
+            query,
+            tenant_id=TENANT,
+            include_segments=False,
+            include_graph=False,
+            use_reranker=False,
+            **kwargs,
+        )
+
+    @pytest.mark.parametrize("marker", ["operator_confirmed", "personal_correction"])
+    async def test_the_old_words_find_the_visible_current_correction(
+        self, tenants, monkeypatch, marker
+    ):
+        from robothor.memory.conflicts import _mark_conflicts
+        from robothor.memory.recall import pack_rows, row_text
+
+        previous = self._add(
+            "The sample was previously wrapped in yellow linen.", {"extraction": "conversation"}
+        )
+        current = self._add("The sample is packed in a blue box.", {marker: True})
+        _mark_conflicts(previous, [current], tenant_id=TENANT)
+        before = _rows()
+        single = await self._lexical(monkeypatch, limit=1)
+        wide = await self._lexical(monkeypatch, limit=50)
+        assert [r["id"] for r in single] == [current]
+        assert [r["id"] for r in wide] == [current, previous]
+        assert single[0]["conflict_with"] == previous
+        assert [r["conflict_with"] for r in wide] == [previous, current]
+        assert "unresolved" in row_text(single[0])
+        assert (
+            "Staff confirmed" if marker == "operator_confirmed" else "Personal correction"
+        ) in row_text(single[0])
+        assert "blue box" in row_text(pack_rows(wide, 4000)[0])
+        assert not single[0].get("similarity") and not single[0].get("rerank_score")
+        assert _rows() == before
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "unlinked",
+            "one-way",
+            "ambiguous",
+            "unconfirmed",
+            "inactive",
+            "withdrawn",
+            "ordinary",
+            "excluded",
+            "past",
+            "archive",
+        ],
+    )
+    async def test_the_old_match_alone_is_insufficient(self, tenants, monkeypatch, case):
+        from robothor.db.connection import get_connection
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts
+
+        previous = self._add(
+            "The sample was previously wrapped in yellow linen.",
+            {} if case == "ordinary" else {"extraction": "conversation"},
+        )
+        current = self._add(
+            "The sample is packed in a blue box.",
+            {} if case == "unconfirmed" else {"operator_confirmed": True},
+        )
+        if case != "unlinked":
+            _mark_conflicts(previous, [current], tenant_id=TENANT)
+        if case == "ambiguous":
+            other = self._add("The sample is packed in a green case.", {"operator_confirmed": True})
+            _mark_conflicts(previous, [other], tenant_id=TENANT)
+        if case in {"one-way", "inactive", "withdrawn"}:
+            with get_connection() as conn, conn.cursor() as cur:
+                if case == "one-way":
+                    cur.execute(
+                        "UPDATE memory_facts SET metadata=metadata-'conflict_open' WHERE id=%s",
+                        (current,),
+                    )
+                elif case == "withdrawn":
+                    cur.execute(
+                        """UPDATE memory_facts SET metadata=metadata || '{"forgotten":true}'::jsonb WHERE id=%s""",
+                        (current,),
+                    )
+                else:
+                    cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (current,))
+                conn.commit()
+        if case == "excluded":
+
+            async def excluded(*args):
+                return {("fact", current)}
+
+            monkeypatch.setattr(facts, "_confusable_tail", excluded)
+        query = "previously yellow linen" if case == "past" else "yellow linen"
+        rows = await self._lexical(monkeypatch, query, active_only=case != "archive", limit=1)
+        assert [r["id"] for r in rows] == [previous]
+
+    @pytest.mark.parametrize("bad", [["unknown"], [None], 9])
+    async def test_malformed_dispute_keeps_the_original_search(self, tenants, monkeypatch, bad):
+        previous = self._add(
+            "Yellow linen label", {"extraction": "conversation", "conflict_open": bad}
+        )
+        rows = await self._lexical(monkeypatch, limit=1)
+        assert [r["id"] for r in rows] == [previous]
+        assert not rows[0].get("conflict_open")
+
+    async def test_a_dispute_uses_its_own_place_and_only_spare_room(self, tenants, monkeypatch):
+        from robothor.memory.conflicts import _mark_conflicts
+
+        first = self._add("Wrap each biscuit in yellow linen.", {"extraction": "conversation"})
+        second = self._add(
+            "Yellow linen is the curtain fabric for the hall.", {"extraction": "conversation"}
+        )
+        independent = self._add("Keep spools of yellow linen on the top shelf.", {})
+        a = self._add("Divide the biscuits into jars.", {"operator_confirmed": True})
+        b = self._add("Fit cotton curtains in the hall.", {"personal_correction": True})
+        original = [r["id"] for r in await self._lexical(monkeypatch, limit=3)]
+        assert sorted(original) == sorted([first, second, independent])
+        _mark_conflicts(first, [a], tenant_id=TENANT)
+        _mark_conflicts(second, [b], tenant_id=TENANT)
+        replacements = {first: a, second: b}
+        edited = [replacements.get(key, key) for key in original]
+        old = [key for key in original if key in replacements]
+        for spare in (0, 1, 2):
+            rows = await self._lexical(monkeypatch, limit=3 + spare)
+            ids = [r["id"] for r in rows]
+            assert [key for key in ids if key not in old] == edited
+            assert [key for key in ids if key in old] == old[:spare]
+            for key in old[:spare]:
+                assert ids.index(replacements[key]) + 1 == ids.index(key)
+
+    @pytest.mark.parametrize("limit", [1, 10])
+    async def test_vector_match_does_not_outrank_its_correction(self, tenants, monkeypatch, limit):
+        from robothor.db.connection import get_connection
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts
+
+        previous = self._add("Fold the yellow linen.", {"extraction": "conversation"})
+        current = self._add("Pack the blue box.", {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [previous], tenant_id=TENANT)
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE memory_facts SET embedding = %s::vector WHERE id IN (%s,%s)",
+                (_vec(1), current, previous),
+            )
+            conn.commit()
+
+        async def embed(_: str) -> list[float]:
+            return _vec(1)
+
+        monkeypatch.setattr(facts, "_embed_query", embed)
+        rows = await facts.search_facts(
+            "yellow linen",
+            tenant_id=TENANT,
+            limit=limit,
+            include_segments=False,
+            include_graph=False,
+            use_reranker=False,
+        )
+        assert [r["id"] for r in rows] == [current, previous][:limit]
+        assert rows[0]["leg_scores"] == {"vector": 1.0}
+        assert rows[0]["conflict_with"] == previous
+        assert all(r["conflict_open"] for r in rows)
+
+    @pytest.mark.parametrize(
+        "case", ["private", "same_reader", "future", "ended", "protected", "other_owner"]
+    )
+    async def test_scope_and_current_evidence_required(self, tenants, monkeypatch, case):
+        from robothor.db.connection import get_connection
+        from robothor.memory.conflicts import _mark_conflicts
+
+        source = (
+            {"extraction": "conversation", "operator_confirmed": True}
+            if case == "protected"
+            else {"extraction": "conversation"}
+        )
+        previous = self._add("Fold the yellow linen.", source)
+        current = self._add("Pack the blue box.", {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [previous], tenant_id=TENANT)
+        with get_connection() as conn, conn.cursor() as cur:
+            if case in {"private", "same_reader", "other_owner"}:
+                cur.execute(
+                    "UPDATE memory_facts SET scope_kind='user', scope_id='user:author' WHERE id = ANY(%s)",
+                    ([current, previous] if case == "same_reader" else [current],),
+                )
+            if case == "future":
+                cur.execute(
+                    "UPDATE memory_facts SET valid_from=now()+interval '1 day' WHERE id=%s",
+                    (current,),
+                )
+            if case == "ended":
+                cur.execute("UPDATE memory_facts SET valid_to=now() WHERE id=%s", (current,))
+            conn.commit()
+        reader = "user:author" if case in {"same_reader", "other_owner"} else None
+        rows = await self._lexical(monkeypatch, limit=10, reader_scope_id=reader)
+        assert [r["id"] for r in rows] == (
+            [current, previous] if case == "same_reader" else [previous]
+        )
+        if case == "private":
+            assert not rows[0].get("conflict_with")
+        assert all("scope_id" not in row and "scope_kind" not in row for row in rows)
+
+    @pytest.mark.parametrize("rewrite", [False, True])
+    async def test_edit_of_a_disputed_claim_cannot_redirect_an_old_search(
+        self, tenants, monkeypatch, rewrite
+    ):
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts
+
+        async def embed(_: str) -> list[float]:
+            return _vec(50)
+
+        monkeypatch.setattr(facts.llm_client, "get_embedding_async", embed)
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        text = "Place samples in the blue box."
+        current = self._add(text, {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        receipt = await facts.update_fact(
+            current,
+            fact_text="A chair belongs in the loft." if rewrite else text,
+            tenant_id=TENANT,
+            metadata={"note": "checked"},
+        )
+        assert receipt.get("ok")
+        result = await self._lexical(monkeypatch, limit=1)
+        assert [r["id"] for r in result] == ([old] if rewrite else [current])
+        if rewrite:
+            assert result[0].get("previously_disputed")
+            assert not result[0].get("dispute_source")
+            assert not result[0].get("conflict_open")
+            assert not result[0].get("conflict_with")
+
+    @pytest.mark.parametrize("newer", [False, True])
+    async def test_sweep_still_reads_both_sides_after_a_rewrite(
+        self, tenants, monkeypatch, verdict, newer
+    ):
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts, sweep_open_conflicts
+
+        async def embed(_: str) -> list[float]:
+            return _vec(50)
+
+        monkeypatch.setattr(facts.llm_client, "get_embedding_async", embed)
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        current = self._add("Pack samples in a blue box.", {"operator_confirmed": True})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        replacement = "Wrap samples in yellow linen with a tag." if not newer else "Use a blue bag."
+        receipt = await facts.update_fact(
+            current if newer else old, fact_text=replacement, tenant_id=TENANT
+        )
+        assert receipt.get("ok")
+        rows = await self._lexical(monkeypatch, limit=1)
+        assert [r["id"] for r in rows] == [old]
+        assert not rows[0].get("conflict_with")
+        assert not rows[0].get("dispute_source")
+        from robothor.memory.recall import row_text
+
+        assert ("current value unverified" in row_text(rows[0]).lower()) == newer
+        assert "blue bag" not in row_text(rows[0]).lower()
+        pair = _rows()
+        assert pair[old]["metadata"]["conflict_open"] == [current]
+        assert pair[current]["metadata"]["conflict_open"] == [old]
+        verdict.kind = "update"
+        verdict.calls.clear()
+        assert await sweep_open_conflicts(TENANT) == {"asked": 1, "resolved": 1}
+        assert verdict.calls == [(pair[current]["fact_text"], pair[old]["fact_text"])]
+        after = _rows()
+        assert not after[old]["is_active"] and after[current]["is_active"]
+        for key in ("conflict_open", "conflict_edited"):
+            assert not after[old]["metadata"].get(key)
+            assert not after[current]["metadata"].get(key)
+
+    @pytest.mark.parametrize("limit", [1, 50])
+    async def test_current_value_alone_keeps_the_existing_receipt(
+        self, tenants, monkeypatch, limit
+    ):
+        """An absent rival must not add text to the current match."""
+        from robothor.memory.conflicts import _mark_conflicts
+        from robothor.memory.recall import row_text
+
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        text = "Place samples in the blue box."
+        current = self._add(text, {"operator_confirmed": {"by": "editor"}})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        rows = await self._lexical(monkeypatch, query="blue box", limit=limit)
+        assert [r["id"] for r in rows] == [current]
+        assert rows[0]["conflict_with"] == old
+        assert row_text(rows[0]) == f"Conflicting value, unresolved: {text}"
+        assert "dispute_source" not in rows[0]

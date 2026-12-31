@@ -309,3 +309,119 @@ class TestTheRouter:
         ids = [r["id"] for r in out]
         assert [i for i in ids if i != 1] == [2, 100, 101, 102, 103]
         assert ids.index(1) == ids.index(2) + 1
+
+
+class TestDisputedCorrection:
+    @staticmethod
+    def _pair():
+        return [
+            _cur(
+                2,
+                "Use a blue box.",
+                conflict_open=True,
+                conflict_with=1,
+                dispute_source="staff",
+                created_at=_WHEN,
+            ),
+            _cur(
+                1,
+                "Use yellow linen.",
+                conflict_open=True,
+                conflict_with=2,
+                dispute_source="extraction",
+            ),
+        ]
+
+    def test_packing_charges_for_dispute_labels_and_keeps_the_edit_first(self):
+        from robothor.memory.recall import pack_rows, row_chars
+
+        rows = self._pair()
+        cap = len(row_text(rows[0]))
+        assert [r["id"] for r in pack_rows(rows, cap)] == [2]
+        assert sum(row_chars(r) for r in rows) == sum(len(row_text(r)) for r in rows)
+        for limit in (cap - 2, cap, cap + 4, 1):
+            assert sum(len(row_text(r)) for r in pack_rows(rows, limit)) <= limit
+
+    @pytest.mark.asyncio
+    async def test_a_rewritten_link_never_restores_the_extraction_to_a_settled_answer(self):
+        from robothor.engine.tools.handlers.memory import _format_results
+        from robothor.memory import router
+        from robothor.memory.recall import pack_rows, row_chars
+
+        earlier = _cur(1, "The box is under the bench.", previously_disputed=True)
+        with patch("robothor.memory.facts.search_facts", AsyncMock(return_value=[earlier])):
+            result = await router.recall("Where is the box now?", limit=1)
+        rows = result["results"]
+        receipt = _format_results(rows, result["query_class"])["results"][0]
+        text = receipt["fact"]
+        assert "current value unverified" in text.lower() and "under the bench" in text
+        assert not receipt.get("conflict_with") and not receipt.get("conflict_open")
+        assert len(text) == row_chars(rows[0])
+        for limit in (1, len(text) - 1, len(text)):
+            assert sum(len(row_text(r)) for r in pack_rows(rows, limit)) <= limit
+
+    def test_too_little_room_for_the_correction_cannot_leave_only_the_extraction(self):
+        from robothor.memory.recall import pack_rows
+
+        edited, passive = self._pair()
+        edited["fact_text"] = "The latest packing instruction. " * 20
+        other = _cur(8, "Open the side door.")
+        kept = pack_rows([other, edited, passive], 168)
+        assert [row["id"] for row in kept] == [8]
+
+    @pytest.mark.asyncio
+    async def test_temporal_sort_preserves_the_confirmed_correction_and_labels(self):
+        from robothor.engine.tools.handlers.memory import _format_results
+        from robothor.memory import router
+
+        with patch("robothor.memory.facts.search_facts", AsyncMock(return_value=self._pair())):
+            result = await router.recall("Current packing instructions", limit=2)
+        assert result["query_class"] == "temporal"
+        formatted = _format_results(result["results"], "temporal")["results"]
+        assert [row["id"] for row in formatted] == [2, 1]
+        assert "Staff confirmed" in formatted[0]["fact"]
+        assert "Chat extraction" in formatted[1]["fact"]
+        assert all(row["conflict_open"] and "unresolved" in row["fact"] for row in formatted)
+        assert all("metadata" not in row for row in formatted)
+
+
+@pytest.mark.parametrize("metadata", ["unknown", ["not a mapping"], 1, None])
+def test_invalid_dispute_metadata_cannot_authorize_a_promotion(metadata):
+    from robothor.memory.facts import _current_dispute_row
+
+    assert not _current_dispute_row({"is_active": True, "valid_now": True, "metadata": metadata})
+
+
+@pytest.mark.asyncio
+async def test_an_already_leading_correction_keeps_both_original_receipts():
+    """Do not rewrite either citation when search already returned the correction first."""
+    from robothor.memory.facts import _place_missing_corrections
+    from robothor.memory.recall import pack_rows, row_chars
+
+    current = _cur(40, "Pack in the blue crate.", conflict_open=True, conflict_with=31)
+    passive = _cur(31, "Use linen.", conflict_open=True, conflict_with=40)
+    unrelated = _cur(8, "Bring a label.")
+    rows = [current, unrelated, passive]
+    before = [(r["id"], row_text(r), r["relevance"]) for r in rows]
+    live = {
+        40: dict(
+            current,
+            is_active=True,
+            valid_now=True,
+            metadata={"operator_confirmed": True, "conflict_open": [31]},
+        ),
+        31: dict(
+            passive,
+            source_type="conversation",
+            is_active=True,
+            valid_now=True,
+            metadata={"extraction": "conversation", "conflict_open": [40]},
+        ),
+    }
+    result = await _place_missing_corrections(rows, live, [], "packing", "local", 3, set())
+    assert [(r["id"], row_text(r), r["relevance"]) for r in result] == before
+    assert sum(map(row_chars, result)) == sum(len(text) for _, text, _ in before)
+    # The temporal path can invert the pair later. It must still prefer the edit.
+    repacked = pack_rows([passive, unrelated, current], None)
+    assert [r["id"] for r in repacked] == [40, 8, 31]
+    assert [r["id"] for r in pack_rows([unrelated, passive], None)] == [8]
