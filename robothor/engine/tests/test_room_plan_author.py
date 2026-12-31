@@ -5,8 +5,10 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from robothor.engine import chat_rooms
-from robothor.engine.chat import ChatSession, _sessions
+from robothor.engine.chat import ChatSession, _evicted, _sessions
 from robothor.engine.chat_delivery import deliver_plan_interruption
 from robothor.engine.chat_restore import apply_restored_sessions
 from robothor.engine.models import AgentRun, PlanState, RunStatus
@@ -17,6 +19,7 @@ from robothor.engine.tests.test_chat_rooms import (
     TENANT,
     _as,
     _auth,
+    _service,
     client,  # noqa: F401
     fake,  # noqa: F401
     mock_runner,  # noqa: F401
@@ -137,3 +140,48 @@ async def test_recovered_plan_json_omits_private_writer_marker():
         await attach_plan(outcome, None, "request", _auth(CAROL), room.session_key)
     assert outcome["plan"]["plan_id"] == "plan"
     assert "request_room_author" not in outcome["plan"]
+
+
+@pytest.mark.parametrize("endpoint", ["/chat/plan/start", "/chat/send"])
+async def test_room_keeps_service_sender_private_after_reload(
+    client,  # noqa: F811
+    fake,  # noqa: F811
+    mock_runner,  # noqa: F811
+    endpoint,
+):
+    room = fake.add()
+    fake.share(room, BOB)
+    writer = _service()
+    mock_runner.execute = AsyncMock(
+        return_value=AgentRun(status=RunStatus.COMPLETED, output_text="Check [PLAN_READY]")
+    )
+    with (
+        _as(writer),
+        patch("robothor.engine.chat.save_plan_state_async", new_callable=AsyncMock),
+    ):
+        response = await client.post(
+            endpoint, json={"room_id": room.id, "message": "Review the list"}
+        )
+        assert response.status_code == 200
+        await asyncio.sleep(0)
+
+    stored = fake.store[(TENANT, room.session_key)][0]
+    assert stored["sender_is_service"] is True
+    assert stored["sender_user_id"] == writer.user_id
+    params = {"room_id": room.id, "format": "json"}
+    with _as(_auth(BOB)):
+        immediate = await client.get("/chat/export", params=params)
+        _sessions.clear()
+        _evicted.add(room.session_key)
+        try:
+            with patch("robothor.engine.chat.load_session", side_effect=fake.load_session):
+                reloaded = await client.get("/chat/export", params=params)
+                history = await client.get("/chat/history", params={"room_id": room.id})
+        finally:
+            _evicted.discard(room.session_key)
+    for result in (immediate, reloaded, history):
+        assert result.status_code == 200
+        assert "Review the list" in result.text
+        assert writer.user_id not in result.text
+        assert "sender_is_service" not in result.text
+    assert "author_user_id" not in stored
