@@ -402,3 +402,33 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     assert not _repeats_claim(
         "The user signed the permit in May.", "The user signed the permit in May last year.", None
     )
+
+
+def test_already_withdrawn_citation_still_links_its_echo_without_rewriting_history():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 2,
+            "end_ref": 2,
+            "turn_refs": [2],
+        },
+    }
+    cur = Cursor(
+        [
+            ("conversation", "conversation:session-a#2-3", metadata),
+            (9,),
+            [(2, {"role": "user", "content": "First. Second."}, object())],
+            (3, {"role": "assistant", "content": "Second."}, object()),
+        ]
+    )
+    evidence = source_withdrawal.fact_source_turns(
+        cur, tenant_id="test-tenant", fact_id=5, lock=True
+    )
+    assert evidence is not None and evidence.ids == []
+    assert evidence.linked_ids == [2, 3]
+    assert evidence.separate_statement([2], "First.", "Second.")
+    before = len(cur.calls)
+    assert source_withdrawal.withdraw_turns(cur, "test-tenant", evidence) == 0
+    assert len(cur.calls) == before
