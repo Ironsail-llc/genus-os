@@ -780,7 +780,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 session,
                 user_message=message,
                 assistant_text=output,
-                user_extras=service_sender(auth, room_author),
+                user_extras=room_author,
             )
             if output and _config:
                 asyncio.create_task(
@@ -903,7 +903,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
             session,
             user_message=f"[{label}] {approved.original_message}",
             assistant_text=text,
-            user_extras=plan_request_sender(approved),
+            user_extras=approved.request_room_author,
         )
         if text and _config:
             asyncio.create_task(
