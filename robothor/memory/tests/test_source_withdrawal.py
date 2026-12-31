@@ -470,6 +470,24 @@ def test_explicit_reporting_phrases_still_link_both_directions(first, second):
     assert _repeats_claim(second, first, None)
 
 
+@pytest.mark.parametrize(
+    ("ending", "repeated"),
+    [
+        ("on March 2, 2026", True),
+        ("on 2026-03-02", True),
+        ("on February 30, 2026", False),
+        ("on the bottom shelf", False),
+    ],
+)
+def test_placement_reply_can_omit_a_date_but_not_location_details(ending, repeated):
+    from robothor.memory.withdrawal import _repeats_claim
+
+    claim = f"The user stored the yellow stamp roll in the back drawer {ending}."
+    reply = "The assistant recommended the user to keep the yellow stamp roll in the back drawer."
+    assert _repeats_claim(claim, reply, None) is repeated
+    assert _repeats_claim(reply, claim, None) is repeated
+
+
 def test_already_withdrawn_citation_still_links_its_echo_without_rewriting_history():
     metadata = {
         "extraction": "conversation",
