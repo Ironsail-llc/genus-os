@@ -204,6 +204,9 @@ def archived_sibling_impact(
 # Third-person extraction can add a reporting clause or reverse the order
 # of a value and its label. Neither speaker boilerplate nor a common source
 # alone establishes that another row repeated the withdrawn claim.
+# Prepositions are meaningful evidence ("from" and "to" can reverse a trip).
+_ON_WEEKDAY = re.compile(r"\bon (monday|tuesday|wednesday|thursday|friday|saturday|sunday)$")
+_KEEP_REQUEST = re.compile(r"^(?:the )?assistant recommended (?:the )?user to (?=keep )")
 _REPORT_WORDS = frozenset(
     [
         "a",
@@ -215,15 +218,6 @@ _REPORT_WORDS = frozenset(
         "are",
         "was",
         "were",
-        "of",
-        "in",
-        "on",
-        "to",
-        "for",
-        "at",
-        "by",
-        "with",
-        "from",
         "it",
         "s",
         "user",
@@ -261,10 +255,12 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     def words(text: str) -> list[str]:
         # Accept reporting syntax, never an arbitrary subject or object
         # attached to the same predicate. Keep modifiers such as "daughter".
+        text = _KEEP_REQUEST.sub("", text.strip().casefold())
+        text = _ON_WEEKDAY.sub(r"\1", text.rstrip(" .!?"))
         text = re.sub(
             r"^(?:the )?assistant (?=(?:said|stated|reported|confirmed|recommended)\b)",
             "",
-            text.strip().casefold(),
+            text,
         )
         text = re.sub(r"\b(said|stated|reported|confirmed)\s+that\b", r"\1", text)
         text = re.sub(r"\bin other words[.!?]*$", "", text.strip())
@@ -300,15 +296,13 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
         # repeating the date. Only strip explicit placement verbs.
         if (
             re.match(r"^(?:the )?user (?:put|placed|stored|left) ", first.strip(), re.IGNORECASE)
-            and re.match(
-                r"^(?:the )?assistant recommended (?:the )?user to keep ",
-                second.strip(),
-                re.IGNORECASE,
-            )
+            and _KEEP_REQUEST.match(second.strip().casefold())
             and len(right) >= 5
-            and left[1 : len(right)] == right[1:]
         ):
-            return True
+            # Only omit a trailing weekday, never an arbitrary qualifier.
+            placed = _ON_WEEKDAY.sub("", first.strip().casefold().rstrip(" .!?"))
+            if words(placed)[1:] == right[1:]:
+                return True
     return False
 
 
