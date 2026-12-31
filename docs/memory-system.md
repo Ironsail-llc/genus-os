@@ -973,8 +973,10 @@ owns, visited, uses, speaks, plays): never closes.
   wording. The extraction can follow if there is room. If the correction
   does not fit, the shorter extraction cannot appear alone. Other matches
   keep their places. Historical searches retain their usual order.
-- Rewriting a fact removes its previous dispute link. Changing its tags
-  alone preserves the link. Reading a conflict does not settle it.
+- After a rewrite, recall stops using the old pair for labels and ordering.
+  Both links remain available to the nightly sweep, which checks the revised
+  wording under the same rules. An unresolved rewrite cannot redirect a
+  search. Changing tags alone preserves the original behavior.
 - **One transaction.** The insert and every close run in the insert's
   transaction (`store_fact(after_insert=...)`), under per-slot advisory
   locks (always the subject's name or owner, and its resolved entity too when

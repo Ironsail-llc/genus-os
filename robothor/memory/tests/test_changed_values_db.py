@@ -85,7 +85,7 @@ class _Verdict:
         self.kind = "update"
         self.calls: list[tuple[str, str]] = []
 
-    async def __call__(self, new: str, old: str) -> dict[str, Any]:
+    async def __call__(self, new: str, old: str, **_context: Any) -> dict[str, Any]:
         self.calls.append((new, old))
         if self.kind == "unavailable":
             return {"classification": "new", "reasoning": "down", "unavailable": True}

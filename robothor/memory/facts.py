@@ -2232,6 +2232,15 @@ def _current_dispute_row(row: dict[str, Any]) -> bool:
     )
 
 
+def _unchanged_link(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Both current rows must still describe the same pair as at link time."""
+    for row, other in ((a, b), (b, a)):
+        edited = row["metadata"].get("conflict_edited", [])
+        if not isinstance(edited, list) or other["id"] in edited:
+            return False
+    return True
+
+
 def _dispute_source(row: dict[str, Any]) -> str | None:
     metadata = row.get("metadata")
     if not isinstance(metadata, dict):
@@ -2261,6 +2270,7 @@ def _paired_correction(
         or not _current_dispute_row(new)
         or _dispute_source(new) not in {"staff", "personal"}
         or _open_dispute_ids(new) != [old["id"]]
+        or not _unchanged_link(old, new)
         or (old.get("scope_kind"), old.get("scope_id"))
         != (new.get("scope_kind"), new.get("scope_id"))
     ):
@@ -2410,7 +2420,9 @@ async def _with_earlier_values(
                     others = [
                         o
                         for o in disputed.get(int(r["id"]), [])
-                        if o in live and _current_dispute_row(live[o])
+                        if o in live
+                        and _current_dispute_row(live[o])
+                        and _unchanged_link(marked, live[o])
                     ]
                     if others:
                         r["conflict_open"] = True

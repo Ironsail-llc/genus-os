@@ -20,15 +20,20 @@ STAMP_SQL = f"COALESCE(metadata, '{{}}'::jsonb) || jsonb_build_object('{_MARKER}
 def edit_assignments(*, text_changed: bool) -> str:
     """Keep metadata and priority changes in the same edit statement.
 
-    Bind the keys to remove and the metadata to merge. The score and its
-    marker and any unresolved conflict refer to the old wording. Only an active, marked assessment
-    can be reset. Keep reinforcement and unmarked deliberate priorities.
+    Bind the keys to remove and the metadata to merge. Preserve open pairs
+    for the sweep, but record which links predate the new wording so recall
+    cannot redirect an old search. Reset only an active, marked assessment.
+    Keep reinforcement and unmarked deliberate priorities.
     """
     merged = "(COALESCE(metadata, '{}'::jsonb) - %s::text[]) || %s::jsonb"
     if not text_changed:
         return f"metadata = {merged}"
     return f"""
-        metadata = ({merged}) - 'conflict_open'
+        metadata = (({merged}) || CASE
+            WHEN jsonb_typeof(metadata->'conflict_open') = 'array'
+                 AND metadata->'conflict_open' <> '[]'::jsonb
+            THEN jsonb_build_object('conflict_edited', metadata->'conflict_open')
+            ELSE '{{}}'::jsonb END)
                    - CASE WHEN is_active THEN ARRAY['{_MARKER}'] ELSE ARRAY[]::text[] END,
         importance_score = CASE
             WHEN is_active AND metadata ? '{_MARKER}' THEN {_BASE_SQL}
