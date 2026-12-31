@@ -1,3 +1,9 @@
+## [1.165.2](https://github.com/Ironsail-llc/genus-os/compare/v1.165.1...v1.165.2) (2026-12-31)
+
+### Bug Fixes
+
+* **memory:** retire cited chat evidence with a fact (GEN-1472) ([0e56ad0](https://github.com/Ironsail-llc/genus-os/commit/0e56ad02dd71ef54c285744f501d96f1a5e64844))
+
 ## [1.165.1](https://github.com/Ironsail-llc/genus-os/compare/v1.165.0...v1.165.1) (2026-12-31)
 
 ### Bug Fixes
