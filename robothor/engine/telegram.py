@@ -51,7 +51,6 @@ from robothor.engine.conversation_memory import remember_exchange
 from robothor.engine.delivery import set_telegram_sender
 from robothor.engine.early_done import EarlyRelease
 from robothor.engine.models import TriggerType
-from robothor.engine.task_registry import get_task_registry
 from robothor.engine.telegram_delivery import (
     kept_answer,
     persist_and_map,
@@ -610,7 +609,7 @@ class TelegramBot(
                 # task keeps the response path snappy but the writes ordered.
                 saving = None
                 if answer:
-                    saving = get_task_registry().spawn(
+                    saving = session.history.spawn_save(
                         persist_and_map(
                             save_exchange_async,
                             session_key=session_key,

@@ -215,7 +215,7 @@ class ChatSession:
     # `session.history.append(...)` anywhere in the engine is covered without
     # being edited — including the Telegram ones round 1 missed, and the next
     # channel's. See robothor/engine/chat_history.py.
-    history: list[dict[str, Any]] = field(default_factory=ChatHistory)
+    history: ChatHistory = field(default_factory=ChatHistory)
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Assigning ``history`` wraps it; a plain list cannot be stored here.
@@ -459,6 +459,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 )
                 if target.room is None:
                     saved = early.spawn(saving, name=f"chat-save:{session_key}")
+                    session.history.track_save(saved)
                 else:
                     await chat_rooms.saved(target, saving)
 
@@ -770,7 +771,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 user_extras=room_author,
             )
             if output and _config:
-                asyncio.create_task(
+                session.history.create_save(
                     save_exchange_async(
                         session_key,
                         message,
@@ -779,7 +780,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
                         user_extras=service_sender(auth, room_author),
-                    )
+                    ),
                 )
 
             if plan_text:
@@ -893,7 +894,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
             user_extras=approved.request_room_author,
         )
         if text and _config:
-            asyncio.create_task(
+            session.history.create_save(
                 save_exchange_async(
                     session_key,
                     approved.original_message,
@@ -902,7 +903,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                     model_override=session.model_override,
                     tenant_id=auth.tenant_id,
                     user_extras=plan_request_sender(approved),
-                )
+                ),
             )
         await finish_plan(session, approved, auth.tenant_id, session_key)
 
@@ -1340,7 +1341,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
 
             # Persist to DB
             if run.output_text and _config:
-                asyncio.create_task(
+                session.history.create_save(
                     save_exchange_async(
                         session_key,
                         f"/deep {query}",
@@ -1349,7 +1350,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
                         user_extras=service_sender(auth),
-                    )
+                    ),
                 )
 
             # Signal completion

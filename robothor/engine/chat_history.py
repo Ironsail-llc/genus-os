@@ -63,6 +63,21 @@ class ChatHistory(list):  # type: ignore[type-arg]
 
     def __init__(self, rows: Any = ()) -> None:
         super().__init__(_clean(row) for row in rows)
+        self._pending_saves: list[asyncio.Task[Any]] = []
+
+    def track_save(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Keep an ordered save visible to the next model read."""
+        self._pending_saves = [job for job in self._pending_saves if not job.done()]
+        self._pending_saves.append(task)
+        return task
+
+    def create_save(self, coro: Any) -> asyncio.Task[Any]:
+        return self.track_save(asyncio.create_task(coro))
+
+    def spawn_save(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        from robothor.engine.task_registry import get_task_registry
+
+        return self.track_save(get_task_registry().spawn(coro, name=name))
 
     def append(self, entry: Any) -> None:
         super().append(_clean(entry))
@@ -159,6 +174,29 @@ async def model_history(
     if safe is None:
         return []
     read, rows = safe
+    pending = (
+        list(history._pending_saves)
+        if rows is not None and isinstance(history, ChatHistory)
+        else []
+    )
+    if pending:
+        for job in pending:
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                if not job.cancelled():
+                    raise
+                logger.warning("chat history save was cancelled before refresh")
+            except Exception as exc:
+                logger.warning("chat history save failed before refresh: %s", type(exc).__name__)
+        safe = await asyncio.to_thread(
+            load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
+        )
+        if safe is None:
+            return []
+        read, rows = safe
+        if isinstance(history, ChatHistory):
+            history._pending_saves = [job for job in history._pending_saves if job not in pending]
     _history_read.set(read)
     return list(as_history(rows)) if rows is not None else list(history)
 

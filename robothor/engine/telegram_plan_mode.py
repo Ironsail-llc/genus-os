@@ -351,7 +351,7 @@ class PlanModeMixin:
 
             # Persist exchange to DB
             if run.output_text:
-                get_task_registry().spawn(
+                session.history.spawn_save(
                     save_exchange_async(
                         session_key,
                         f"/deep {query}",
@@ -525,7 +525,7 @@ class PlanModeMixin:
 
             # Persist to DB
             if run.output_text:
-                get_task_registry().spawn(
+                session.history.spawn_save(
                     save_exchange_async(
                         session_key,
                         plan.original_message,
@@ -666,7 +666,7 @@ class PlanModeMixin:
 
             # Persist exchange to DB
             if run.output_text:
-                get_task_registry().spawn(
+                session.history.spawn_save(
                     save_exchange_async(
                         session_key,
                         plan.original_message,
