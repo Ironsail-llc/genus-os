@@ -249,12 +249,14 @@ def test_a_second_change_withdraws_only_remaining_proven_citations():
                 (2, {"role": "user", "content": "old sentence"}, object()),
                 (4, {"role": "assistant", "content": "remaining independent citation"}, None),
             ],
+            (3, {"role": "assistant", "content": "later live reply"}, None),
         ]
     )
     evidence = source_withdrawal.fact_source_turns(
         cur, tenant_id="test-tenant", fact_id=5, lock=True
     )
     assert evidence is not None and evidence.ids == [4]
+    assert evidence.linked_ids == [2, 4]
     assert "memory_withdrawn_at" in cur.calls[-1][0]
 
 

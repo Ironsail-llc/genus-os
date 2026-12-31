@@ -298,6 +298,7 @@ def _same_turn_dependents(
     scope = cur.fetchone()
     if scope is None:
         return [], turns
+    links = turns.linked_ids
     cur.execute(
         "SELECT id, fact_text, source_content, metadata FROM memory_facts "
         "WHERE tenant_id = %s AND scope_kind = %s AND scope_id IS NOT DISTINCT FROM %s "
@@ -306,7 +307,7 @@ def _same_turn_dependents(
         "AND metadata#>'{source,turn_refs}' <@ to_jsonb(%s::bigint[]) "
         f"AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL} "
         "ORDER BY id" + (" FOR UPDATE" if lock else ""),
-        (tenant_id, scope[0], scope[1], fact_id, turns.ref, turns.ids),
+        (tenant_id, scope[0], scope[1], fact_id, turns.ref, links),
     )
     related = []
     for sibling, text, content, metadata in cur.fetchall():
@@ -314,7 +315,7 @@ def _same_turn_dependents(
         if (
             cited
             and cited[0] == turns.ref
-            and set(cited[1]).issubset(turns.ids)
+            and set(cited[1]).issubset(links)
             and not turns.separate_statement(cited[1], previous_text, text)
             and _repeats_claim(previous_text, text, scope[1] if scope[0] == "user" else None)
         ):

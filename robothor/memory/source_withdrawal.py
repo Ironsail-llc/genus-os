@@ -103,6 +103,12 @@ class TurnEvidence:
     session_id: int
     ids: list[int]
     user_words: dict[int, str]
+    previously_withheld: tuple[int, ...] = ()
+
+    @property
+    def linked_ids(self) -> list[int]:
+        """All proven links for matching copies. Only ids need source repair."""
+        return sorted(set(self.ids).union(self.previously_withheld))
 
     def separate_statement(self, refs: list[int], original: str, candidate: str) -> bool:
         """Prove distinct complete user sentences without guessing at paraphrases."""
@@ -149,14 +155,12 @@ def fact_source_turns(cur: Any, *, tenant_id: str, fact_id: int, lock: bool) -> 
     rows = cur.fetchall()
     if {int(item[0]) for item in rows} != set(refs):
         return None
-    live = [(mid, message) for mid, message, withdrawn in rows if withdrawn is None]
-    if not live:
-        return None
-    # A preceding edit may already have withdrawn some citations. Act only on
-    # the remaining proven turns; keep the complete citation check above.
+    # Other statements can survive a first withdrawal on this message.
+    # Keep its provenance for matching copies without withdrawing it twice.
     user_words: dict[int, str] = {}
-    withheld = {int(mid) for mid, _ in live}
-    for turn_id, message in live:
+    prior = {int(mid) for mid, _, withdrawn in rows if withdrawn is not None}
+    withheld = set(refs) - prior
+    for turn_id, message, withdrawn in rows:
         message = json.loads(message) if isinstance(message, str) else message
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
@@ -169,7 +173,8 @@ def fact_source_turns(cur: Any, *, tenant_id: str, fact_id: int, lock: bool) -> 
             (session_id, turn_id),
         )
         next_row = cur.fetchone()
-        if next_row is None or next_row[2] is not None:
+        # Never attach a new live reply to a previously withdrawn message.
+        if next_row is None or (withdrawn is not None and next_row[2] is None):
             continue
         following = next_row[1]
         following = json.loads(following) if isinstance(following, str) else following
@@ -178,8 +183,11 @@ def fact_source_turns(cur: Any, *, tenant_id: str, fact_id: int, lock: bool) -> 
             and following.get("role") == "assistant"
             and following.get("origin") != "channel_bus"
         ):
-            withheld.add(int(next_row[0]))
-    return TurnEvidence(ref, session_id, sorted(withheld), user_words)
+            if next_row[2] is None:
+                withheld.add(int(next_row[0]))
+            else:
+                prior.add(int(next_row[0]))
+    return TurnEvidence(ref, session_id, sorted(withheld), user_words, tuple(sorted(prior)))
 
 
 def withdraw_fact_turns(cur: Any, *, tenant_id: str, fact_id: int) -> int:
@@ -191,6 +199,8 @@ def withdraw_fact_turns(cur: Any, *, tenant_id: str, fact_id: int) -> int:
 def withdraw_turns(cur: Any, tenant_id: str, turns: TurnEvidence) -> int:
     """Consume the locked evidence in the same transaction as the fact change."""
     ref, session_id, ids = turns.ref, turns.session_id, turns.ids
+    if not ids:
+        return 0
     withheld = set(ids)
     cur.execute(
         "SELECT start_ref, end_ref, person_id, scope_kind, scope_id "
