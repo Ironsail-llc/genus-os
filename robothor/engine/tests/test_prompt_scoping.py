@@ -138,6 +138,40 @@ class TestToolScopedSkillCatalog:
         assert "**triage**" in out
         assert "skill_view" not in out
 
+    @pytest.mark.parametrize("lean", ["1", "0"])
+    def test_view_only_prompt_after_invoke_is_removed(self, tmp_path: Path, monkeypatch, lean):
+        from robothor.engine import config as engine_config
+        from robothor.engine import skills as skills_mod
+
+        monkeypatch.setenv("ROBOTHOR_RIP_3_ENABLED", lean)
+        monkeypatch.delenv("ROBOTHOR_DISABLE_ALL_RIPS", raising=False)
+        monkeypatch.setattr(engine_config, "_prompt_cache", {})
+        skills = {
+            "triage": _skill("triage", "Triage incoming alerts"),
+            "other": _skill("other", "Other instructions"),
+        }
+        monkeypatch.setattr(skills_mod, "load_skills", lambda: skills)
+        agent = AgentConfig(
+            id="reader",
+            name="Reader",
+            tools_allowed=["invoke_skill", "skill_view"],
+            skills=("triage",),
+        )
+
+        def prompt() -> str:
+            return engine_config.build_system_prompt(agent, tmp_path).static_body
+
+        assert "invoke_skill" in prompt()
+        agent.tools_allowed = ["skill_view"]
+        current = prompt()
+        assert "triage" in current
+        assert "Other instructions" not in current
+        assert "invoke_skill" not in current
+        assert "skill_view" in current
+        agent.tools_allowed = ["invoke_skill"]
+        assert "invoke_skill" in prompt()
+        assert "skill_view" not in prompt()
+
     def test_prompt_cache_invalidates_on_skill_change(self, tmp_path: Path, monkeypatch):
         from robothor.engine import config as engine_config
         from robothor.engine import skills as skills_mod
