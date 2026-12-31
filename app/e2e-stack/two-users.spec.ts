@@ -129,8 +129,11 @@ test("4. Bob sees the workspace in Work with unread activity (C1, C6)", async ()
   await expect(row.getByLabel(/unread/)).toBeVisible();
   const mine = (await (await api("bob")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;
   expect(mine.find((r) => r.id === roomId)?.unread).toBeGreaterThan(0);
-  const alices = (await (await api("alice")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;
-  expect(alices.find((r) => r.id === roomId)?.unread ?? 0).toBe(0);
+  // Her open workspace marks the answer as read a moment after showing it.
+  await expect.poll(async () => {
+    const alices = (await (await api("alice")).get("/api/rooms")).body.rooms as Array<{ id: string; unread: number }>;
+    return alices.find((r) => r.id === roomId)?.unread ?? 0;
+  }).toBe(0);
 });
 
 test("4b. a new edition leaves a note in Bob's main conversation (H3)", async () => {

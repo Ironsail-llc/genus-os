@@ -24,7 +24,7 @@ describe("getVisualCanvasPrompt and views", () => {
     const bare = getVisualCanvasPrompt();
     expect(bare).toMatch(/view_show/);
     expect(bare).toMatch(/view_update with the same view_id/);
-    expect(bare).toMatch(/view_save only when they ask/);
+    expect(bare).toMatch(/ask to save or keep it, call view_save, and only then/);
   });
 });
 
