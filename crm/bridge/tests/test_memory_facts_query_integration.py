@@ -1299,6 +1299,12 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
     "original,copy_text,other_text,words",
     [
         (
+            "The user helps Morgan.",
+            "The assistant confirmed that the user helps Morgan.",
+            "Morgan helps the user.",
+            "I help Morgan and Morgan helps me. Keep the paper dry.",
+        ),
+        (
             "Use the left shelf.",
             "The left shelf is recommended.",
             "The user works in Boston.",

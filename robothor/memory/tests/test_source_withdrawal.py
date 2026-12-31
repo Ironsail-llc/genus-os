@@ -412,6 +412,8 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
 @pytest.mark.parametrize(
     "first,second",
     [
+        ("The user helps Morgan.", "Morgan helps the user."),
+        ("The user follows Morgan.", "Morgan follows the user."),
         ("The user has a dog.", "The user's daughter has a dog."),
         ("The user has a dog.", "The user has a dog collar."),
         (
