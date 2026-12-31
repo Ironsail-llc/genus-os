@@ -360,13 +360,24 @@ def build_skill_catalog(
     # Only instruct the agent to call `skill_view` when it actually holds `skill_view`
     # (or when granted_tools is unknown for legacy direct callers).
     use_lean = _lean_skill_catalog_enabled() and (granted is None or "skill_view" in granted)
-    if use_lean:
-        lines = ["## Available Skills"]
+    lines = ["## Available Skills"]
+    if not use_lean:
+        lines.append("")
+    if granted is not None and "invoke_skill" not in granted:
+        lines.append(
+            "When a task matches a listed skill, call `skill_view(name=...)` "
+            "to read its current instructions before answering."
+        )
+    elif use_lean:
         lines.append(
             "Call `skill_view(name=...)` to load any skill's full body before "
             "invoking it. Call `invoke_skill(name=..., args=...)` to run."
         )
-        lines.append("")
+    else:
+        lines.append("Use `invoke_skill` with `name` and optional `args` dict.")
+    lines.append("")
+
+    if use_lean:
         for defn in skills.values():
             desc = (defn.description or "").strip()
             if len(desc) > 100:
@@ -375,9 +386,6 @@ def build_skill_catalog(
         return "\n".join(lines)
 
     # Legacy verbose catalog (pre-Rip 3 behaviour).
-    lines = ["## Available Skills", ""]
-    lines.append("Use `invoke_skill` with `name` and optional `args` dict.")
-    lines.append("")
     for defn in skills.values():
         if defn.parameters:
             sig_parts = []
