@@ -284,6 +284,25 @@ that record can finish a simple sequence of local transforms or no-ops.
 If the next step needs a tool, an agent or a routing decision, check the
 run and any earlier actions before starting a replacement.
 
+**When a source changes while you decide.** For a local hook or cron
+workflow, Genus checks the saved results before it continues after an
+approval. It compares the recorded memory rows, team articles, standing
+instructions and skills used in completed steps with their current
+versions. It does not repeat a completed search or agent step.
+
+A changed fact, a withdrawn article or a missing skill can stop the run.
+An edit followed by a restore can also change the recorded version.
+If Genus cannot verify a read, for example an empty search, a result
+from an external provider or a step saved before version tracking, the
+run can fail after the decision. A decision does not guarantee completion.
+If sensitive data had to be removed from a saved checkpoint, Genus stops
+instead of passing the missing values to the next step.
+
+Check **Runs** for the failure and review the latest sources. Confirm
+which actions already reached their destinations before starting a
+replacement. On upgrade or rollback, review pending decisions first.
+An older engine may continue from a saved value without these checks.
+
 ## Changing a workflow
 
 A workflow is a text: what starts it, its steps, and what each step tells an
