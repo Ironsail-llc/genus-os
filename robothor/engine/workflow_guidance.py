@@ -10,6 +10,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.models import WorkflowStepStatus, WorkflowStepType
+from robothor.engine.wrapped_call import inner_call
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -57,7 +58,8 @@ _reads: ContextVar[_Reads | None] = ContextVar("workflow_skills", default=None)
 def capture_skill(step: WorkflowStepDef, marker: dict[str, Any] | None) -> Iterator[None]:
     """A retry replaces its own receipt. Parallel branches have distinct collectors."""
     agent = step.type == WorkflowStepType.AGENT
-    sources = _Reads() if marker and (agent or step.tool_name in _READERS) else None
+    name, _ = inner_call(step.tool_name, step.tool_args)
+    sources = _Reads() if marker and (agent or name in _READERS) else None
     token = _reads.set(sources)
     try:
         yield
@@ -173,7 +175,8 @@ def saved_guidance_current(
                     if not _used_skills_current(run.tenant_id, action.agent_id, catalog, used):
                         return False
                 continue
-            field = _READERS.get(action.tool_name)
+            reader, _ = inner_call(action.tool_name, action.tool_args)
+            field = _READERS.get(reader)
             if action.type != WorkflowStepType.TOOL or not field:
                 continue
             output = entry.get("tool_output")
@@ -187,7 +190,7 @@ def saved_guidance_current(
                 f"workflow:{run.workflow_id}",
                 name,
                 catalog,
-                view=action.tool_name == "skill_view",
+                view=reader == "skill_view",
             )
             if not version or versions.get(action.id) != version:
                 return False

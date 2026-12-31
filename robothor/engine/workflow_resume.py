@@ -13,6 +13,7 @@ from robothor.engine.models import (
     WorkflowStepStatus,
     WorkflowStepType,
 )
+from robothor.engine.wrapped_call import WRAPPER_TOOL, inner_call
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -39,8 +40,6 @@ def _evidence_digest(row: dict[str, Any]) -> str:
 
 def observed_agent_memory(agent_run: Any) -> list[dict[str, Any]] | None:
     """Keep exact observed memory identities and hashes, without another text copy."""
-    from robothor.engine.wrapped_call import inner_call
-
     steps = getattr(agent_run, "steps", None)
     if not isinstance(steps, list):
         return None
@@ -87,19 +86,20 @@ def _saved_search_rows(run: WorkflowRun, workflow: WorkflowDef) -> Iterator[tupl
     saved = run.context.get("steps", {})
     for step in workflow.steps:
         for action in (step, *step.parallel_steps):
-            if action.type != WorkflowStepType.TOOL or action.tool_name != "search_memory":
+            if action.type != WorkflowStepType.TOOL:
+                continue
+            name, arguments = inner_call(action.tool_name, action.tool_args)
+            if name != "search_memory":
                 continue
             entry = saved.get(action.id)
             if not entry or entry.get("status") != WorkflowStepStatus.COMPLETED:
                 continue
             output = entry.get("tool_output")
-            if not isinstance(output, dict):
-                continue
-            results = output.get("results") or ()
-            if not isinstance(results, (list, tuple)):
+            results = output.get("results") if isinstance(output, dict) else None
+            if not isinstance(results, list) or not results:
                 yield None, None
                 continue
-            query = (action.tool_args or {}).get("query") if original else None
+            query = arguments.get("query") if original else None
             literal = query if isinstance(query, str) and "{{" not in query else None
             for row in results:
                 yield row, literal
@@ -119,16 +119,16 @@ def _unverified_external_reads(run: WorkflowRun, workflow: WorkflowDef) -> bool:
     currently_read_only = declared_read_only_tools()
     for step in workflow.steps:
         for action in (step, *step.parallel_steps):
-            if action.type != WorkflowStepType.TOOL or action.tool_name in builtins:
+            if action.type != WorkflowStepType.TOOL:
                 continue
             entry = saved.get(action.id)
-            if (
-                isinstance(entry, dict)
-                and entry.get("status") == WorkflowStepStatus.COMPLETED
-                and (
-                    reads.get(action.id) == action.tool_name
-                    or action.tool_name in currently_read_only
-                )
+            if not isinstance(entry, dict) or entry.get("status") != WorkflowStepStatus.COMPLETED:
+                continue
+            name, _ = inner_call(action.tool_name, action.tool_args)
+            if name == WRAPPER_TOOL or "{{" in name:
+                return True
+            if name not in builtins and (
+                reads.get(action.id) in (name, action.tool_name) or name in currently_read_only
             ):
                 return True
     return False
