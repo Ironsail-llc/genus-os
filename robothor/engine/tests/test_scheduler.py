@@ -1107,7 +1107,7 @@ class TestHeartbeatHistoryFilter:
             patch("robothor.engine.tracking.get_schedule", return_value=None),
             patch("robothor.engine.warmup.build_warmth_preamble", return_value=""),
             patch(
-                "robothor.engine.chat_store.load_session",
+                "robothor.engine.chat_store.load_model_session",
                 return_value={"history": raw_history, "model_override": None},
             ),
             patch("robothor.engine.chat_store.save_exchange"),

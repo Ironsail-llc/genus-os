@@ -61,6 +61,17 @@ def sessions_stand(request, monkeypatch):
     monkeypatch.setattr(session_standing, "stands", lambda user_id, home_tenant_id: True)
 
 
+@pytest.fixture
+def current_chat_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For in-memory conversation doubles with no withdrawals and no database."""
+    from robothor.engine.chat_history import HistoryRead
+
+    def current(session_key: str, *, limit: int, tenant_id: str):
+        return HistoryRead(tenant_id, session_key, 1, 0), None
+
+    monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", current)
+
+
 @pytest.fixture(autouse=True)
 def isolated_model_breaker(monkeypatch: pytest.MonkeyPatch):
     """Swap the global model breaker for a fresh, alert-less one per test.

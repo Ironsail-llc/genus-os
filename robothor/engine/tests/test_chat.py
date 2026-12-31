@@ -792,7 +792,7 @@ class TestIdentityThreading:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["plan", "approved", "deep-approved", "deep"])
     async def test_service_turns_keep_their_origin_outside_normal_chat(
-        self, client, mock_runner, kind
+        self, client, mock_runner, kind, current_chat_cache
     ):
         from robothor.auth.deps import AuthContext
 

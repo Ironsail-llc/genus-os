@@ -166,6 +166,9 @@ class TestEmbedTurns:
             def cursor(self, *a, **kw):
                 return self
 
+            def fetchall(self):
+                return [{"id": 101}, {"id": 102}]
+
         class FakeConn:
             def __enter__(self):
                 return self
@@ -182,10 +185,12 @@ class TestEmbedTurns:
         with patch("robothor.engine.chat_store.get_connection", return_value=FakeConn()):
             await _embed_turns([101, 102], ["user says", "assistant says"])
 
-        # Expect 2 UPDATEs (one per message id)
-        assert len(captured) == 2
-        assert captured[0][1][1] == 101
-        assert captured[1][1][1] == 102
+        # Eligibility is read before embedding; both live IDs still get updates.
+        assert "memory_withdrawn_at IS NULL" in captured[0][0]
+        updates = [(sql, params) for sql, params in captured if "UPDATE chat_messages" in sql]
+        assert len(updates) == 2
+        assert updates[0][1][1] == 101
+        assert updates[1][1][1] == 102
 
 
 class TestSearchChatTurnsDAL:

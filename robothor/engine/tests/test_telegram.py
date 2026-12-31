@@ -2213,6 +2213,7 @@ class TestResolveUserAttachesTelegramUserId:
         assert identity.identifier == "999888"
 
 
+@pytest.mark.usefixtures("current_chat_cache")
 class TestPerSenderIdentityThreading:
     """Task 4 — the group-chat attribution race. Identity is resolved once
     per incoming message (in the handler, where message.from_user.id is

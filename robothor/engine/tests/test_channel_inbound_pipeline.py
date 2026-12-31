@@ -282,7 +282,7 @@ class _Sessions:
 
 
 @pytest.fixture
-def sessions(monkeypatch) -> _Sessions:
+def sessions(monkeypatch, current_chat_cache) -> _Sessions:
     store = _Sessions()
     monkeypatch.setattr(inbound, "get_shared_session", store.get)
     return store
