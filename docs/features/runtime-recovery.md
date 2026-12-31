@@ -75,3 +75,13 @@ that task that completes removes those tags together (`failed`, `timeout`,
 `cancelled`, `agent-failed`, and the completing agent's id), whatever started
 it; every other tag, a `case:` key included, stays. A task with no failure tag
 is not rewritten.
+
+## Reading an older workflow run
+
+The workflow run detail view limits how much saved context it returns.
+It masks recognized credentials and their repeated values across the event,
+errors and step details. Older runs can show shorter results.
+
+These protections apply to the display copy. They leave the stored data
+intact. Treat the view as sensitive and inspect it before sharing. A
+masked value or a missing field does not tell you whether an action ran.
