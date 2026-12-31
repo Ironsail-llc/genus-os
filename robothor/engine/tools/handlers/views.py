@@ -122,20 +122,26 @@ def _update(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
     view = store.get_view(actor, args.get("view_id"))
     if view["rev"] != args.get("expected_rev"):
         raise StaleRevision(view["rev"])
+    blocks, kept = tidy_changes(view["spec"], args.get("blocks"))
     spec = apply_changes(
         actor,
         view["spec"],
         title=args.get("title"),
-        blocks=tidy_changes(view["spec"], args.get("blocks")),
+        blocks=blocks,
         remove=args.get("remove"),
     )
+    notes = []
+    if kept:
+        notes.append(
+            f"The filter on {', '.join(kept)} was kept. To take one away, give "
+            "{field, remove: true} in filters."
+        )
     if view["state"] == "draft":
-        return _shown(store.update_view(actor, view["id"], view["rev"], spec=spec), shown=True)
-    return _shown(
-        store.create_view(actor, spec),
-        shown=True,
-        note="The saved view is unchanged; this is a draft. Offer to save it.",
-    )
+        changed = store.update_view(actor, view["id"], view["rev"], spec=spec)
+    else:
+        changed = store.create_view(actor, spec)
+        notes.append("The saved view is unchanged; this is a draft. Offer to save it.")
+    return _shown(changed, shown=True, **({"note": " ".join(notes)} if notes else {}))
 
 
 @_tool("view_save")

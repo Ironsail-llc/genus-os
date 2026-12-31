@@ -124,6 +124,8 @@ def _filter(source: Source, item: Any) -> list[Any]:
     if not isinstance(item, dict) or "field" not in item:
         return [item]
     out = {**item, "field": _key(source, item["field"])}
+    if out.get("remove") is True:  # a change taking one away
+        return [out]
     if "op" not in out and "operator" in out:
         out["op"] = out.pop("operator")
     if out.get("op") is None and "value" not in out:
@@ -311,17 +313,55 @@ def tidy(blocks: Any) -> Any:
     return [_block(raw, None) for raw in blocks] if isinstance(blocks, list) else blocks
 
 
-def tidy_changes(spec: Mapping[str, Any], blocks: Any) -> Any:
-    """The same for changes: a block is read with the one it changes."""
+def tidy_changes(spec: Mapping[str, Any], blocks: Any) -> tuple[Any, list[str]]:
+    """The same for changes, and the fields whose filters were kept unasked.
+
+    A block is read with the one it changes. Its filters are added to the ones
+    there, field by field: "only the urgent ones", said of the open tasks, is
+    not every urgent task. ``{field, remove: true}`` takes one away, an empty
+    list all of them.
+    """
+    kept: list[str] = []
     if not isinstance(blocks, list):
-        return blocks
+        return blocks, kept
     known = {b["id"]: b for b in spec["blocks"]}
-    return [
-        _block(raw, known.get(raw.get("id")) if isinstance(raw.get("id"), str) else None)
-        if isinstance(raw, dict)
-        else raw
-        for raw in blocks
+    out = []
+    for raw in blocks:
+        old = (
+            known.get(raw["id"])
+            if isinstance(raw, dict) and isinstance(raw.get("id"), str)
+            else None
+        )
+        block = _block(raw, old)
+        if old is not None and "source" in old:
+            kept += _narrow(block, old["source"], block.get("component") != old["component"])
+        out.append(block)
+    return out, list(dict.fromkeys(kept))
+
+
+def _narrow(block: dict[str, Any], old: Mapping[str, Any], redrawn: bool) -> list[str]:
+    source = block.get("source")
+    if not isinstance(source, dict) or source.get("name") not in (None, old["name"]):
+        return []
+    params = source.setdefault("params", {})
+    if not isinstance(params, dict):
+        return []
+    before = old["params"]
+    if redrawn and block.get("component") is not None:  # it takes the block's place whole
+        for key in ("filters", "search"):
+            if key not in params and before.get(key):
+                params[key] = copy.deepcopy(before[key])
+        if params.get("filters") == before.get("filters"):
+            return [f["field"] for f in before["filters"]]
+    given = params.get("filters")
+    if not isinstance(given, list) or not given:
+        return []
+    named = [f.get("field") for f in given if isinstance(f, dict)]
+    stay = [f for f in before.get("filters", ()) if f["field"] not in named]
+    params["filters"] = stay + [
+        f for f in given if not (isinstance(f, dict) and f.get("remove") is True)
     ]
+    return [f["field"] for f in stay]
 
 
 # ─── right examples ──────────────────────────────────────────────────────

@@ -525,6 +525,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
                 row["passed"] = not row["why"]
                 row["seconds"] = round(time.monotonic() - started, 1)
                 row["reply"] = reply
+                # A marker after a view draws over it.
+                row["covered"] = bool(drawn) and "[RENDER:" in reply
                 history += [
                     {"role": "user", "content": text},
                     {"role": "assistant", "content": reply or "(no answer)"},
@@ -542,7 +544,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
         f"{options.model}: {len(good)}/{len(out)} right, "
         f"{sum(r['view_calls'] <= 2 for r in good)} of them in at most 2 view calls; "
         f"{sum(len(r['refused']) for r in out)} refusals, "
-        f"{sum(len(r['other']) for r in out)} other calls"
+        f"{sum(len(r['other']) for r in out)} other calls, "
+        f"{sum(r['covered'] for r in out)} views covered by a marker"
     )
     return out
 

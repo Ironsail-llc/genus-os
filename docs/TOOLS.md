@@ -2198,7 +2198,9 @@ view may contain is [Views](VIEWS.md).
   `job_title`, a sort without a direction, a board grouped by its status
   (`robothor/views/wording.py`). A filter that cannot be read is refused, never
   dropped. A refusal names every fault with what is allowed, and `examples`
-  holds one right block per component. Blocks win over a `view_id` beside them.
+  holds one right block per component. In `view_update`, `filters` are added to
+  the ones there, field by field: `{field, remove: true}` takes one away and an
+  empty list all of them. Blocks win over a `view_id` beside them.
 - **It cannot act.** No view tool, and no other agent tool, runs a record's
   action. A view offers actions; the server decides which ones this person may
   take, and only the person can press them.

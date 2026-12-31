@@ -862,7 +862,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "search_records",
-            "description": "Search people (also by company name), companies, notes and tasks by keyword.",
+            "description": "Search people (also by company name), companies, notes and tasks by keyword. Returns the first matches, so never count from it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -2921,7 +2921,7 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
             "view_show",
             "Show the person a live view beside the chat: a table they can sort, filter and "
             "act in, a board, a record, a number, charts, a timeline. Call it straight away "
-            "when they ask to see, open, list, count, chart or compare people, companies, "
+            "when they ask to see, open, list, count (how many) or compare people, companies, "
             "tasks, workspaces, agents or runs. Their screen fetches the rows, so do not look "
             "records up first: filter by the names they used, no ids needed. You are not told "
             "the rows; use the read tools only when you must speak about them. Pass title and "
@@ -2950,8 +2950,9 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
                     "description": (
                         "Only what changes, as in view_show. With the id of a block on screen "
                         "that block is changed: props and source.params key by key, null "
-                        "removes a key. A list you give (filters, columns, sort) replaces the "
-                        "old one, so repeat what should stay. A new block, such as a chart, is "
+                        "removes a key. filters are added to the ones there, field by field; "
+                        "{field, remove: true} takes one away. columns and sort replace the "
+                        "old list. A new block, such as a chart, is "
                         "whole and added at the end; give it the same filters if it is about "
                         "the same records."
                     ),
