@@ -3159,6 +3159,11 @@ _ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+def _workspace_schemas() -> dict[str, dict[str, Any]]:
+    """Workspaces, their tasks and review lists, and views."""
+    return _ROOM_SCHEMAS | _ROOM_TASK_SCHEMAS | _ROOM_REVIEW_SCHEMAS | _view_schemas()
+
+
 def _contact_360_schemas() -> dict[str, dict[str, Any]]:
     """Contact 360: the agent-facing holistic CRM lookup and a person's messages."""
     out: dict[str, dict[str, Any]] = {}
@@ -6593,14 +6598,7 @@ def get_engine_schemas() -> dict[str, dict[str, Any]]:
     from robothor.goals.tools import schemas as pursuit_schemas
 
     schemas.update(pursuit_schemas())
-    return (
-        schemas
-        | SALES_SCHEMAS
-        | _ROOM_SCHEMAS
-        | _ROOM_TASK_SCHEMAS
-        | _ROOM_REVIEW_SCHEMAS
-        | _view_schemas()
-    )
+    return schemas | SALES_SCHEMAS | _workspace_schemas()
 
 
 _A2A_SCHEMAS: dict[str, dict[str, Any]] = {
