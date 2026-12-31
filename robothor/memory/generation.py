@@ -751,11 +751,22 @@ async def _local_leg(
     return result
 
 
+_STRICT_SCALAR_TYPES = frozenset({"string", "number", "integer", "boolean", "null"})
+_UNSUPPORTED_STRICT_KEYWORDS = frozenset(
+    {"anyOf", "oneOf", "allOf", "$ref", "$defs", "definitions"}
+)
+
+
 def _is_strict_schema(schema: Any) -> bool:
-    """Return True when every object node satisfies OpenAI strict JSON schema rules."""
+    """Return True only when every node is provably OpenAI strict-schema compatible."""
     if not isinstance(schema, dict):
         return False
-    if schema.get("type") == "object":
+    if _UNSUPPORTED_STRICT_KEYWORDS.intersection(schema.keys()):
+        return False
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        return bool(kind) and all(isinstance(t, str) and t in _STRICT_SCALAR_TYPES for t in kind)
+    if kind == "object":
         if schema.get("additionalProperties") is not False:
             return False
         props = schema.get("properties")
@@ -765,10 +776,10 @@ def _is_strict_schema(schema: Any) -> bool:
         if set(props.keys()) != set(req):
             return False
         return all(_is_strict_schema(sub) for sub in props.values())
-    if schema.get("type") == "array":
+    if kind == "array":
         items = schema.get("items")
-        return items is None or _is_strict_schema(items)
-    return True
+        return isinstance(items, dict) and _is_strict_schema(items)
+    return isinstance(kind, str) and kind in _STRICT_SCALAR_TYPES
 
 
 def _build_response_format(

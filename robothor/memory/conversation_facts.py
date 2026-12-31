@@ -727,9 +727,8 @@ How to write each fact:
   a short verb phrase, target). Empty when none.
 
 Skip greetings, thanks, filler, questions that state nothing, hypothetical
-conditionals ("if I buy..."), unconfirmed hearsay, uncorroborated assistant
-guesses about the user, and general knowledge that is not about this user or
-this conversation.
+conditionals ("if I buy..."), uncorroborated assistant guesses about the user,
+and general knowledge that is not about this user or this conversation.
 {background}
 New turns:
 {render_window(window, start=len(ctx) + 1)}"""
@@ -2108,13 +2107,20 @@ def _as_guests(text: str, cited: list[ConversationTurn]) -> str | None:
     return None if _THE_USER.search(out) else out
 
 
-#: The example facts the prompt itself gives, each with a word that must be
-#: in a cited turn for the fact to be the conversation's and not the prompt's.
+#: Legacy example facts and literal prompt placeholders that must never be
+#: stored unless the cited turns actually contain them.
 _PROMPT_EXAMPLES = {"the user prefers dark roast coffee": "roast"}
+_PROMPT_PLACEHOLDERS = ("<preference>", "yyyy-mm-dd")
 
 
 def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
-    norm = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    low = text.lower()
+    if any(
+        token in low and not any(token in t.text.lower() for t in cited)
+        for token in _PROMPT_PLACEHOLDERS
+    ):
+        return True
+    norm = re.sub(r"[^a-z0-9]+", " ", low).strip()
     needed = _PROMPT_EXAMPLES.get(norm)
     return needed is not None and not any(needed in t.text.lower() for t in cited)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,6 +14,7 @@ from robothor.memory.conversation_facts import (
     CONVERSATION_EXTRACTION_SCHEMA,
     ConversationTurn,
     build_conversation_prompt,
+    parse_conversation_response,
 )
 
 AT = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
@@ -34,20 +36,86 @@ def test_prompt_avoids_parrotable_examples_and_guides_pronoun_citations() -> Non
     assert "uncorroborated assistant guesses" in low
 
 
-def test_is_strict_schema_distinguishes_strict_and_loose_schemas() -> None:
+def test_literal_prompt_placeholders_are_dropped_by_echo_guard() -> None:
+    """A model echoing '<preference>' or 'YYYY-MM-DD' from the prompt template is dropped."""
+    window = [_user("I play the cello in a community orchestra.", ref=1)]
+    raw = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": "The user prefers <preference>.",
+                    "category": "personal",
+                    "kind": "preference",
+                    "confidence": 0.9,
+                    "event_time": None,
+                    "date_phrase": None,
+                    "quote": None,
+                    "about_user": True,
+                    "speaker": "user",
+                    "turns": [1],
+                    "mentions": [],
+                    "relations": [],
+                },
+                {
+                    "fact_text": "The user joined the orchestra on YYYY-MM-DD.",
+                    "category": "personal",
+                    "kind": "event",
+                    "confidence": 0.9,
+                    "event_time": None,
+                    "date_phrase": None,
+                    "quote": None,
+                    "about_user": True,
+                    "speaker": "user",
+                    "turns": [1],
+                    "mentions": [],
+                    "relations": [],
+                },
+            ]
+        }
+    )
+    assert parse_conversation_response(raw, window) == []
+
+
+def test_is_strict_schema_fails_closed_on_loose_or_unsupported_nodes() -> None:
     assert generation._is_strict_schema(CONVERSATION_EXTRACTION_SCHEMA) is True
-    loose = {
-        "type": "object",
-        "properties": {"summary": {"type": "string"}},
-    }
-    assert generation._is_strict_schema(loose) is False
-    missing_req = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-        "required": ["a"],
-    }
-    assert generation._is_strict_schema(missing_req) is False
+    assert (
+        generation._is_strict_schema({"type": "object", "properties": {"a": {"type": "string"}}})
+        is False
+    )
+    assert (
+        generation._is_strict_schema(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "required": ["a"],
+            }
+        )
+        is False
+    )
+    assert (
+        generation._is_strict_schema(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"x": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
+                "required": ["x"],
+            }
+        )
+        is False
+    )
+    assert (
+        generation._is_strict_schema(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"x": {"type": ["object", "null"], "properties": {}}},
+                "required": ["x"],
+            }
+        )
+        is False
+    )
+    assert generation._is_strict_schema({"$ref": "#/$defs/foo"}) is False
 
 
 @pytest.mark.asyncio
@@ -57,7 +125,7 @@ async def test_openai_compat_enables_strict_mode_for_strict_compatible_schemas(
     """CONVERSATION_EXTRACTION_SCHEMA gets strict=True on openai_compat endpoints."""
     monkeypatch.setenv(generation.PROVIDER_ENV, "openai_compat")
     monkeypatch.setenv("ROBOTHOR_MEMORY_GENERATION_BASE_URL", "http://127.0.0.1:8000/v1")
-    monkeypatch.setenv(generation.REMOTE_MODEL_ENV, "impetus-intelligence")
+    monkeypatch.setenv(generation.REMOTE_MODEL_ENV, "local-gateway-model")
     monkeypatch.setenv(generation.MIN_INTERVAL_ENV, "0")
 
     posts: list[dict[str, Any]] = []
