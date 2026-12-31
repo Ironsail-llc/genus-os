@@ -350,7 +350,9 @@ async def test_each_speakers_facts_get_that_speakers_origin() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("speaker", ["user", "assistant"])
-@pytest.mark.parametrize("prefix", ["", "Thanks. ", "Thank you.\n"])
+@pytest.mark.parametrize(
+    "prefix", ["", "Thanks. ", "Thank you.\n", "Hi.\n", "Hello!\n", "Hey.\n", "Hi there.\n"]
+)
 async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, prefix) -> None:
     turns = [_turn(31, "user", prefix + "Which day do I prefer for my weekly review?")]
     store = Store(turns, scope=("user", f"person:{ALICE}"))
