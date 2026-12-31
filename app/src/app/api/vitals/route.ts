@@ -59,10 +59,9 @@ export async function POST(req: Request) {
   if (vital.view && !VITAL_VIEW_IDS.has(vital.view)) delete vital.view;
 
   serverLog({ event: "web_vital", ...vital });
-  try {
-    await writeVital(vital);
-  } catch {
-    // The log line above is the record of last resort.
-  }
+  // Not awaited: a beacon that waits for a Redis that is down holds one of the
+  // browser's few connections, and the page's next screen waits behind it. The
+  // log line above is the record of last resort.
+  void writeVital(vital).catch(() => {});
   return NO_CONTENT();
 }
