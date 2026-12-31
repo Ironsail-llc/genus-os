@@ -102,6 +102,23 @@ def test_filters_sort_search_and_paging(ours):
     assert names(blank) == ["Bob North"]
 
 
+def test_words_are_compared_without_regard_to_case(ours):
+    """A person at "north clinic" works at North Clinic: search and order do
+    not mind the case either, and an empty list would look like an answer."""
+    who = ours.actor("member")
+    people = lambda op, value: names(  # noqa: E731
+        run_query(who, "people", {"filters": [{"field": "company", "op": op, "value": value}]})
+    )
+    assert people("eq", "north clinic") == people("in", ["NORTH CLINIC"]) == ["Alice North"]
+    assert people("neq", "north clinic") == ["Bob North"]
+    city = {"filters": [{"field": "city", "op": "eq", "value": "oslo"}]}
+    assert run_query(who, "companies", city)["total"] == 1
+    city = {"filters": [{"field": "city", "op": "neq", "value": "oslo"}]}
+    assert run_query(who, "companies", city)["total"] == 0
+    named = {"filters": [{"field": "title", "op": "in", "value": ["north todo", "x"]}]}
+    assert run_query(who, "tasks", named)["total"] == 1
+
+
 def test_injection_through_a_value_changes_nothing(ours, db_conn):
     who = ours.actor("member")
     for hostile in ("' OR '1'='1", "x'; DELETE FROM crm_people; --", "%s", "%(x)s", "{}"):
@@ -483,6 +500,39 @@ def test_the_screen_note_holds_only_what_the_person_may_see(ours, firms):
     assert "Alice North" in note and draft["id"] in note
     for hidden in ("South", firms.theirs.alice, ours.run, ours.rooms["Private"], "Ignore"):
         assert hidden not in note
+
+
+def test_the_screen_note_says_what_the_view_holds(ours):
+    """Its blocks, so a change needs no reading first; fixed text and figures
+    are named and not repeated, and defaults go unsaid."""
+    who = ours.actor("member")
+    spec = view(filters=[{"field": "status", "op": "eq", "value": "TODO"}])
+    spec["blocks"].append(
+        {"id": "note", "component": "render_markdown", "props": {"content": "Long text"}}
+    )
+    note = context.turn_note(who, {"viewId": store.create_view(who, spec)["id"]})
+    inside = json.loads(note[note.index("{") : note.rindex(")")])
+    assert inside["view"]["rev"] == 1
+    assert inside["view"]["blocks"] == [
+        {
+            "id": "b1",
+            "component": "render_data_table",
+            "source": {
+                "name": "tasks",
+                "params": {
+                    "filters": [{"field": "status", "op": "eq", "value": "TODO"}], "limit": 50,
+                },
+            },
+        },
+        {"id": "note", "component": "render_markdown"},
+    ]  # fmt: skip
+
+
+def test_a_large_view_is_noted_without_its_blocks(ours):
+    who = ours.actor("member")
+    many = {"field": "title", "op": "in", "value": ["x" * 400] * 20}
+    note = context.turn_note(who, {"viewId": store.create_view(who, view(filters=[many]))["id"]})
+    assert '"rev": 1' in note and "blocks" not in note
 
 
 def test_a_record_name_cannot_close_the_note(ours, db_conn):
