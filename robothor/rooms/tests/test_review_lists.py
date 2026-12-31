@@ -191,7 +191,9 @@ def test_validate_review_schema_accepts_valid_and_rejects_bad() -> None:
             {"id": "new", "label": "New", "needs_decision": False},
             {"id": "approved", "label": "Approved", "needs_decision": False},
         ],
-        actions=[{"id": "approve", "label": "Approve", "style": "primary", "next_status": "approved"}],
+        actions=[
+            {"id": "approve", "label": "Approve", "style": "primary", "next_status": "approved"}
+        ],
     )
     with pytest.raises(ValueError, match="needs_decision"):
         review.validate_review_schema(no_pending_status)

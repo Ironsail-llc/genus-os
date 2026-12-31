@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { BarChart3, Bot, ChevronDown, ClipboardCheck, ListChecks, MessageSquare } from "lucide-react";
+import { BarChart3, Bot, ChevronDown, ListChecks, MessageSquare } from "lucide-react";
 import { useRooms } from "@/hooks/use-rooms";
 import { unreadRooms } from "@/lib/rooms/hub";
 import { formatPeriod } from "@/lib/rooms/format";
@@ -11,7 +11,7 @@ import { roomLink } from "@/lib/rooms/room-id";
 import type { RoomSummary } from "@/lib/rooms/types";
 import { NewWorkspaceButton } from "./open-as-workspace";
 
-const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ClipboardCheck } as const;
+const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ListChecks } as const;
 const HEADING = `New in your ${ROOM_LABEL.plural.toLowerCase()}`;
 
 export interface NewInWorkspacesProps {

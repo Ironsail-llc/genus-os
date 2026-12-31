@@ -66,9 +66,6 @@ export interface PendingItem {
    * as the bridge sends it. Read where the card is drawn (`readEmail`).
    */
   email?: unknown;
-  /** Only on a `review_summary` row: pending items count and direct workspace link. */
-  pending_count?: number;
-  link?: string;
 }
 
 /** The body of `POST /api/approvals/{kind}/{id}` — see `AnswerRequest`. */
@@ -86,14 +83,12 @@ export interface AnswerOutcome {
 
 /** How the operator reads each kind. "workflow" is plumbing; "Approval" is the act. */
 export function kindLabel(kind: PendingKind): string {
-  if (kind === "review_summary") return "Review list";
   if (kind === "action") return "Proposal";
   return kind === "workflow" ? "Approval" : "Question";
 }
 
 /** Token classes per kind. Colour carries the kind; the label still says it. */
 export function kindClass(kind: PendingKind): string {
-  if (kind === "review_summary") return "border-primary/30 bg-primary/10 text-primary";
   if (kind === "action") return "border-success/30 bg-success/10 text-success";
   return kind === "workflow"
     ? "border-warning/30 bg-warning/10 text-warning"
@@ -207,9 +202,7 @@ export function normalizePending(body: unknown): PendingItem[] {
       created_at: optionalText(row.created_at),
       ...(optionalText(row.room_id) ? { room_id: text(row.room_id) } : {}),
       ...(optionalText(row.task_id) ? { task_id: text(row.task_id) } : {}),
-      ...(typeof row.pending_count === "number" ? { pending_count: row.pending_count } : {}),
-      ...(optionalText(row.link) ? { link: text(row.link) } : {}),
-      ...(own || row.mine === true ? { mine: true } : {}),
+      ...(own || row.mine ? { mine: true } : {}),
     });
   }
   return out;

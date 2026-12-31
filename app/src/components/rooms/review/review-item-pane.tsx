@@ -365,7 +365,7 @@ export function ReviewItemPane({
 
   function missingRequiredFields(action: ReviewAction): string[] {
     return (action.requires_fields ?? []).filter((key) => {
-      const val = draftFields[key];
+      const val = draftFields[key] !== undefined ? draftFields[key] : item?.fields?.[key];
       return val === undefined || val === null || val === "";
     });
   }

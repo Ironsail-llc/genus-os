@@ -806,9 +806,24 @@ class Operations:
         if not row:
             raise Conflict("Action is missing")
         if row["proposed_by"] is not None:
-            if proposed_by != row["proposed_by"]:
+            is_review_human_cancel = (
+                proposed_by is None
+                and room_id is not None
+                and str(row.get("room_id") or "") == room_id
+                and (
+                    (actor or "").startswith("operator:")
+                    or (
+                        (actor or "").startswith("member:")
+                        and bool((actor or "").partition(":")[2])
+                    )
+                )
+            )
+            if is_review_human_cancel:
+                audited = str(actor)
+            elif proposed_by == row["proposed_by"]:
+                audited = f"plugin:{proposed_by}"
+            else:
                 raise Conflict("Only the proposer may cancel an action")
-            audited = f"plugin:{proposed_by}"
         else:
             is_room_member = (
                 room_id is not None

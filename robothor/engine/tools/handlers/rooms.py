@@ -247,6 +247,13 @@ async def _room_update(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     room_id, changes, rev = _room_id(args), args.get("changes"), args.get("expected_rev")
     if not isinstance(changes, dict):
         return {"error": "changes must be an object of the fields to change"}
+    if "member_decidable_action_kinds" in changes or "memberDecidableActionKinds" in changes:
+        return {
+            "error": (
+                "member_decidable_action_kinds can only be configured by a tenant admin "
+                "through the workspace API"
+            )
+        }
     if isinstance(rev, bool) or not isinstance(rev, int):
         return {"error": "expected_rev must be the revision number room_read returned"}
     try:

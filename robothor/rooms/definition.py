@@ -511,9 +511,7 @@ def restore_room_revision(
     if actor.role not in _ADMIN_ROLES and settings.get(
         "member_decidable_action_kinds"
     ) != room.settings.get("member_decidable_action_kinds"):
-        raise RoomForbidden(
-            "only a tenant admin or owner may change member_decidable_action_kinds"
-        )
+        raise RoomForbidden("only a tenant admin or owner may change member_decidable_action_kinds")
     if settings.get("schedule_text"):
         _parse_schedule(str(settings["schedule_text"]), settings.get("tz"))
     saved = dal.restore_revision(

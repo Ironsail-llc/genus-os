@@ -9,7 +9,6 @@ import type { AnswerBody, AnswerOutcome, PendingItem, PendingKind } from "@/lib/
 
 import { InboxCard } from "./inbox/inbox-card";
 import { InboxNotifications } from "./inbox/inbox-notifications";
-import { ReviewSummaryCard } from "@/components/rooms/review/review-summary-card";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 
 /**
@@ -158,7 +157,21 @@ export function InboxView({
           <div className="flex flex-col gap-2">
             {items.map((item) =>
               item.kind === "review_summary" ? (
-                <ReviewSummaryCard key={`${item.kind}-${item.id}`} item={item} />
+                <article
+                  key={`rs-${item.id}`}
+                  data-testid={`inbox-card-${item.id}`}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                      Review list
+                    </span>
+                    <p className="truncate text-sm font-medium text-foreground">{item.question}</p>
+                  </div>
+                  <Button asChild size="xs" variant="outline" data-testid={`inbox-review-open-${item.id}`}>
+                    <a href={item.detail || "/?v=chat"}>Open workspace</a>
+                  </Button>
+                </article>
               ) : (
                 <InboxCard
                   key={`${item.kind}-${item.id}`}

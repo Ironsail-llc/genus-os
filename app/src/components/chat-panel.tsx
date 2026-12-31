@@ -198,6 +198,7 @@ export function ChatPanel({
   room,
 }: ChatPanelProps) {
   const roomId = room?.id;
+  const uiContext = room?.uiContext;
   const roomReadOnly = Boolean(room?.readOnly);
   const roomRefreshKey = room?.refreshKey ?? 0;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -1073,7 +1074,7 @@ export function ChatPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text, request_id: requestIdRef.current, ...target, ...(files.length ? { attachments: files } : {}),
-          ...(room?.uiContext ? { ui_context: room.uiContext } : {}),
+          ui_context: uiContext,
           // A room message names its outbox entry, so its stored copy can be matched to its bubble.
           ...(roomId && flushing?.length === 1 ? { client_id: flushing[0].id } : {}),
         }),
@@ -1295,7 +1296,7 @@ export function ChatPanel({
       if (!streamSettled) noteMessages(joinedFollowups.current.map((f) => f.id), DROPPED_NOTE);
       joinedFollowups.current = [];
     }
-  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, agent, roomId, room?.uiContext, target, recoveryFor, outbox, roomKit]);
+  }, [input, attachments, isStreaming, planMode, deepMode, sendPlanMessage, sendFollowup, noteMessages, queueFollowups, notifyConversationUpdate, setRender, handleSharedStreamEvent, agent, roomId, uiContext, target, recoveryFor, outbox, roomKit]);
 
   // Another agent is another conversation: what waited for this one is not sent there.
   useEffect(() => {

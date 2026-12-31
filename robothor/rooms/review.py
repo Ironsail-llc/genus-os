@@ -1064,7 +1064,9 @@ def _cancel_linked_action(
         _decide_linked_action(tenant_id, room_id, item_id, action_id, False, actor_str, cur=cur)
         return
     proposed_by = row.get("proposed_by")
-    if proposed_by:
+    if for_decision and room_id:
+        ops.cancel_action(action_id, reason, actor=actor_str, cur=cur, room_id=room_id)
+    elif proposed_by:
         ops.cancel_action(action_id, reason, proposed_by=proposed_by, cur=cur, room_id=room_id)
     else:
         ops.cancel_action(action_id, reason, actor=actor_str, cur=cur, room_id=room_id)
@@ -1209,8 +1211,11 @@ def upsert_item(
                 ):
                     merged_fields[key] = existing.fields[key]
 
-        if existing is not None and existing.decided_at is not None:
-            # Never detach or supersede the linked action on an already-decided item.
+        item_closed = (
+            existing is not None and existing.decided_at is not None and not existing.needs_decision
+        )
+        if item_closed and existing is not None:
+            # Never detach or supersede the linked action on a closed (non-pending) decided item.
             effective_action_id = existing.operation_action_id
         else:
             effective_action_id = (
@@ -1258,7 +1263,7 @@ def upsert_item(
         if (
             explicit_action
             and existing is not None
-            and existing.decided_at is None
+            and not item_closed
             and existing.operation_action_id
             and effective_action_id != existing.operation_action_id
         ):
