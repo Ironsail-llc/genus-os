@@ -210,7 +210,7 @@ def _rows_current(cur: Any, tenant_id: str, kind: str, saved: list[dict[str, Any
     }
     fields = ("fact", "category", "via", "superseded")
     return all(
-        row.get("source") == kind
+        (row.get("source") == kind or (kind == "fact" and row.get("source") == "entity_expansion"))
         and row["id"] in current
         and all(row.get(key) == current[row["id"]].get(key) for key in fields)
         and ("origin" not in row or row["origin"] == current[row["id"]].get("origin"))
@@ -238,7 +238,7 @@ def _agent_rows_current(cur: Any, tenant_id: str, saved: list[dict[str, Any]]) -
             if not isinstance(row.get("knowledge_id"), str) or type(row.get("version")) is not int:
                 return False
             articles.append(row)
-        elif source in ("fact", "insight", "episode"):
+        elif source in ("fact", "entity_expansion", "insight", "episode"):
             if type(row.get("id")) is not int:
                 return False
             kind = source if source in ("insight", "episode") else "fact"

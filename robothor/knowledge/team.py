@@ -445,6 +445,14 @@ def current_articles_match(
     questions: dict[str, set[str | None]] | None = None,
 ) -> bool:
     """Compare saved wording and recheck a literal choice when titles collide."""
+
+    def same_article(row: dict[str, Any], saved: tuple[int, str]) -> bool:
+        version, text = saved
+        return version == row["version"] and text in (
+            format_search_result(row, related=False),
+            format_search_result(row, related=True),
+        )
+
     cur.execute(
         """
         SELECT k.id::text AS id, k.title, k.body, k.version,
@@ -461,9 +469,9 @@ def current_articles_match(
         (tenant_id, sorted(articles)),
     )
     rows = cur.fetchall()
-    if articles != {
-        row["id"]: (row["version"], format_search_result(row, related=False)) for row in rows
-    }:
+    if set(articles) != {row["id"] for row in rows} or any(
+        not same_article(row, articles[row["id"]]) for row in rows
+    ):
         return False
     if not any(row.get("repeated") for row in rows):
         return True
@@ -485,9 +493,7 @@ def current_articles_match(
             matches = direct_match(cur, tenant_id, query)
             if len(matches) != 1 or matches[0]["id"] != article_id:
                 return False
-            if (matches[0]["version"], format_search_result(matches[0], related=False)) != articles[
-                article_id
-            ]:
+            if not same_article(matches[0], articles[article_id]):
                 return False
     return True
 
