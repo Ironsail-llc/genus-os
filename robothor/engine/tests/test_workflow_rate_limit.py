@@ -247,6 +247,9 @@ class TestWaitInPlace:
         await _run(engine)
         suspended = WorkflowRun(
             workflow_id="order-flow",
+            tenant_id=engine_config.tenant_id,
+            user_id="service:workflow:order-flow",
+            user_role="service",
             trigger_type="hook",
             status=RunStatus.AWAITING_APPROVAL,
             context={"steps": {}, "event": {"id": "evt"}},
@@ -262,6 +265,9 @@ class TestWaitInPlace:
         assert run is not None
         assert run.status == RunStatus.COMPLETED
         assert not run.rate_limited
+        assert run.tenant_id == engine_config.tenant_id
+        assert run.user_id == "service:workflow:order-flow"
+        assert engine.runner.registry.execute.await_count == 2
 
     @pytest.mark.asyncio
     async def test_a_blocked_parallel_branch_waits(self, engine_config, clock, no_dedup, waits):

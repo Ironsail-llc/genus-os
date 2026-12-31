@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,13 @@ if TYPE_CHECKING:
     from robothor.engine.tools.dispatch import ToolContext
 
 logger = logging.getLogger(__name__)
+
+# Only WorkflowEngine sets this around a scheduled direct tool invocation.
+# A ToolContext still carries no AgentRun id into the handler; admission may
+# use the workflow request id after verifying this exact host-origin scope.
+scheduled_workflow_call: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
+    "scheduled_workflow_call", default=None
+)
 
 
 def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
@@ -177,11 +185,23 @@ async def invoke(
     context = active_context.get()
     if context is None or _bypass(name, args, ctx):
         return await dispatch()
-    if context.tenant_id != ctx.tenant_id or not ctx.run_id or not ctx.agent_id:
+    if context.tenant_id != ctx.tenant_id or not ctx.agent_id:
         return {
             "error": "Trusted runtime identity is required for effect admission",
             "retryable": False,
         }
+    if not ctx.run_id:
+        scope = scheduled_workflow_call.get()
+        if (
+            scope != (context.tenant_id, context.principal_id, context.request_id, ctx.agent_id)
+            or ctx.user_id != context.principal_id
+            or ctx.trigger_type != "workflow"
+        ):
+            return {
+                "error": "Trusted runtime identity is required for effect admission",
+                "retryable": False,
+            }
+        ctx = replace(ctx, run_id=context.request_id)
     # Native admission resolves delegated/restored identity after the outer runtime
     # context is constructed. Use the executor's authenticated business principal.
     context = replace(context, principal_id=ctx.user_id or context.principal_id)
