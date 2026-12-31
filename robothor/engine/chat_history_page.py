@@ -24,7 +24,7 @@ from robothor.engine import chat_store
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +34,16 @@ logger = logging.getLogger(__name__)
 _PRIVATE_FIELDS = frozenset({"sender_user_id", "sender_telegram_id", "sender_is_service"})
 
 
-def _shown(page: dict[str, Any]) -> dict[str, Any]:
-    messages = [
+def shown_messages(messages: Sequence[Any]) -> list[Any]:
+    """Remove attribution fields from browser-visible chat messages."""
+    return [
         {k: v for k, v in m.items() if k not in _PRIVATE_FIELDS} if isinstance(m, dict) else m
-        for m in page.get("messages", [])
+        for m in messages
     ]
-    return {**page, "messages": messages}
+
+
+def _shown(page: dict[str, Any]) -> dict[str, Any]:
+    return {**page, "messages": shown_messages(page.get("messages", []))}
 
 
 def _whole(value: str | None) -> int | None:

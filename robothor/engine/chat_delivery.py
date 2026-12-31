@@ -150,7 +150,7 @@ async def deliver_interruption(
     awaited, so the room's activity mark moves and its ``room.message`` goes
     out before the turn's lock is freed, as for a finished turn."""
     from robothor.engine.chat_history import append_turn
-    from robothor.engine.chat_store import save_exchange_async, service_sender
+    from robothor.engine.chat_store import plan_request_sender, save_exchange_async, service_sender
     from robothor.engine.runtime.current import active_context
 
     context = active_context.get()
@@ -178,7 +178,7 @@ async def deliver_interruption(
         channel="webchat",
         model_override=session.model_override,
         tenant_id=auth.tenant_id,
-        user_extras=service_sender(auth, extras),
+        user_extras=plan_request_sender(plan) if plan is not None else service_sender(auth, extras),
     )
     if target is None:
         asyncio.create_task(saving)

@@ -50,6 +50,7 @@ from robothor.engine.chat_delivery import deliver_interruption, deliver_plan_int
 from robothor.engine.chat_delivery import final_result as delivery_result
 from robothor.engine.chat_history import MAX_HISTORY as _MAX_HISTORY
 from robothor.engine.chat_history import ChatHistory, append_turn, as_history
+from robothor.engine.chat_history_page import history_response, shown_messages
 from robothor.engine.chat_live import (
     drop_live_inbox,
     join_running_turn,
@@ -537,7 +538,6 @@ async def chat_history(request: Request, limit: int = 50) -> JSONResponse:
         return target
     session_key = target.key
     session = _get_session(session_key)
-    from robothor.engine.chat_history_page import history_response
 
     body = await history_response(session.history, session_key, limit, request.query_params, auth)
     return JSONResponse(
@@ -677,7 +677,7 @@ async def chat_export(request: Request) -> JSONResponse:
             {
                 "session_key": session_key,
                 "message_count": len(session.history),
-                "history": session.history,
+                "history": shown_messages(session.history),
                 "model_override": session.model_override,
             }
         )
