@@ -1063,7 +1063,16 @@ advances the revision. The engine rebuilds the relevant history from
 eligible messages, including after a restart. If a previous reply is
 still being saved, the reader waits for that save before reloading a
 changed conversation. A missing session yields no history. A failed
-read stops the turn. An edit cannot recall an already delivered prompt.
+read stops the turn. Even a conversation with no withdrawals needs a
+database read before the engine can reuse its cache. An edit cannot
+recall an already delivered prompt.
+
+A failed attempt with no saved reply can give a retry its context.
+Rejection feedback and plan revisions can also inform a follow-up.
+These unsaved messages stay in the current process. After a withdrawal,
+the reader can append that local context only if it still ends the
+conversation and belongs to the same session and revision. Clearing the
+conversation or restarting the process discards this local context.
 
 Apply migration 213 before starting these readers. It marks conversations
 that already contain withdrawals. Keep the revision and trigger on
