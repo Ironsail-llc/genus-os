@@ -650,3 +650,64 @@ async def test_scheduled_polling_tools_still_hold_an_unresolved_dispatch(
     finally:
         with effect_db() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_overlapping_intervals_wait_for_live_write_and_recheck(
+    effect_db, engine_config, monkeypatch, unknown
+):
+    """A different interval can run once the first finishes with a known answer."""
+    tenant = str(uuid4())
+    entered, settle, conflict = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+    original = effect_dispatch._reserve
+
+    async def reserve(*a, **kw):
+        try:
+            return await original(*a, **kw)
+        except effects.EffectPendingError:
+            conflict.set()
+            raise
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) == 1:
+            entered.set()
+            await settle.wait()
+            if unknown:
+                return {"error": "lost reply", "outcome_unknown": True}
+        return {"id": str(len(calls))}
+
+    monkeypatch.setattr(effect_dispatch, "_reserve", reserve)
+    step = WorkflowStepDef(
+        id="repeat", type=WorkflowStepType.TOOL, tool_name="exec", tool_args={"command": "check"}
+    )
+
+    async def tick():
+        engine, run = _scheduled_tool(engine_config, tenant, work)
+        result = WorkflowStepResult(step_id="repeat", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result.tool_output
+
+    first = asyncio.create_task(tick())
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        second = asyncio.create_task(tick())
+        await asyncio.wait_for(conflict.wait(), 5)
+        assert calls == ["exec"]
+        assert not second.done()
+        settle.set()
+        await asyncio.wait_for(first, 5)
+        answer = await asyncio.wait_for(second, 5)
+        if unknown:
+            assert answer["not_sent"] and answer["outcome_unknown"]
+            assert calls == ["exec"]
+        else:
+            assert answer == {"id": "2"}
+            assert calls == ["exec", "exec"]
+    finally:
+        settle.set()
+        await asyncio.gather(*(t for t in (first, second) if t), return_exceptions=True)
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
