@@ -413,6 +413,8 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     "first,second",
     [
         ("The user helps Morgan.", "Morgan helps the user."),
+        ("The user is Morgan's backup.", "Morgan is the user's backup."),
+        ("You are Morgan's contact.", "Morgan is your contact."),
         ("The user follows Morgan.", "Morgan follows the user."),
         ("The user has a dog.", "The user's daughter has a dog."),
         ("The user has a dog.", "The user has a dog collar."),
@@ -459,6 +461,7 @@ def test_another_subject_can_share_a_predicate_in_either_direction(owner, first,
             "The assistant confirmed the train leaves on Tuesday.",
         ),
         ("The user has a dog.", "The assistant confirmed that the user has a dog."),
+        ("The user is Morgan's backup.", "The assistant confirmed that you are Morgan's backup."),
         (
             "The user placed the yellow stamp roll in the back drawer on Tuesday.",
             "The assistant recommended the user to keep the yellow stamp roll in the back drawer.",
