@@ -1,0 +1,301 @@
+"""Source withdrawal uses only proven conversation turns and keeps chat rows."""
+
+from datetime import UTC, datetime
+
+from robothor.memory import source_withdrawal
+
+
+def test_trusted_refs_require_authoritative_matching_ingest_provenance():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 12,
+            "turn_refs": [10, 12],
+        },
+    }
+    assert source_withdrawal.trusted_source_refs(
+        "conversation", "conversation:session-a#10-12", metadata
+    ) == ("session-a", [10, 12])
+    assert (
+        source_withdrawal.trusted_source_refs(
+            "conversation", "conversation:session-b#10-12", metadata
+        )
+        is None
+    )
+    assert (
+        source_withdrawal.trusted_source_refs(
+            "conversation",
+            "conversation:session-a#10-12",
+            {
+                **metadata,
+                "source": {**metadata["source"], "turn_refs": [10, True]},
+            },
+        )
+        is None
+    )
+
+
+class Cursor:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.calls = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        self.rowcount = 0
+
+    def fetchone(self):
+        return self.rows.pop(0)
+
+    def fetchall(self):
+        return self.rows.pop(0)
+
+
+def test_source_write_rejects_withdrawn_exact_turn_under_message_lock():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 12,
+            "turn_refs": [10, 12],
+        },
+    }
+    cur = Cursor([(9,), [(10, None), (12, object())]])
+    assert not source_withdrawal.source_write_allowed(
+        cur,
+        tenant_id="test-tenant",
+        source_type="conversation",
+        source_content="conversation:session-a#10-12",
+        metadata=metadata,
+    )
+    assert "FOR SHARE" in cur.calls[-1][0]
+    assert cur.calls[-1][1] == (9, [10, 12])
+
+
+def test_source_write_requires_recall_free_cited_turns():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 10,
+            "turn_refs": [10],
+        },
+    }
+    cur = Cursor([(9,), []])
+    assert not source_withdrawal.source_write_allowed(
+        cur,
+        tenant_id="test-tenant",
+        source_type="conversation",
+        source_content="conversation:session-a#10-10",
+        metadata=metadata,
+    )
+    assert "memory_withdrawn_at" in cur.calls[-1][0]
+
+
+def test_segment_writer_rechecks_recall_free_source_turns():
+    cur = Cursor([(1,)])
+    assert source_withdrawal.source_turns_available(cur, 9, [10])
+    assert "memory_withdrawn_at" in cur.calls[-1][0]
+
+
+def test_source_write_allows_other_sources_without_database_reads():
+    cur = Cursor([])
+    assert source_withdrawal.source_write_allowed(
+        cur,
+        tenant_id="test-tenant",
+        source_type="document",
+        source_content="document:one",
+        metadata={},
+    )
+    assert not cur.calls
+
+
+def test_source_write_rejects_missing_turn_and_malformed_ingest_provenance():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 12,
+            "turn_refs": [10, 12],
+        },
+    }
+    cur = Cursor([(9,), [(10, None)]])
+    assert not source_withdrawal.source_write_allowed(
+        cur,
+        tenant_id="test-tenant",
+        source_type="conversation",
+        source_content="conversation:session-a#10-12",
+        metadata=metadata,
+    )
+    malformed = {**metadata, "source": {**metadata["source"], "turn_refs": [True]}}
+    assert not source_withdrawal.source_write_allowed(
+        Cursor([]),
+        tenant_id="test-tenant",
+        source_type="conversation",
+        source_content="conversation:session-a#10-12",
+        metadata=malformed,
+    )
+    assert not source_withdrawal.source_write_allowed(
+        Cursor([]),
+        tenant_id="test-tenant",
+        source_type="conversation",
+        source_content="conversation:session-a#10-12",
+        metadata={},
+    )
+
+
+def test_withdrawal_requires_real_cited_rows_and_does_not_mark_partial_match():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 12,
+            "turn_refs": [10, 12],
+        },
+    }
+    cur = Cursor(
+        [
+            ("conversation", "conversation:session-a#10-12", metadata),
+            (9,),
+            [(10, {"role": "user"})],
+        ]
+    )
+    assert source_withdrawal.withdraw_fact_turns(cur, tenant_id="test-tenant", fact_id=5) == 0
+    assert not any("UPDATE chat_messages" in sql for sql, _ in cur.calls)
+
+
+def test_withdrawal_repairs_retained_turns_without_withdrawn_echo(monkeypatch):
+    def record_batch(cur, sql, values, *, fetch=False):
+        cur.calls.extend((sql, params) for params in values)
+        if fetch:
+            return [(row[3], row[5], n + 10) for n, row in enumerate(values)]
+        return None
+
+    monkeypatch.setattr("psycopg2.extras.execute_values", record_batch)
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 2,
+            "end_ref": 2,
+            "turn_refs": [2],
+        },
+    }
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    cur = Cursor(
+        [
+            ("conversation", "conversation:session-a#1-4", metadata),
+            (9,),
+            [(2, {"role": "user", "content": "wrong claim"}, None)],
+            (3, {"role": "assistant", "content": "wrong claim echoed"}, None),
+            [(1, 4, None, "user", "user:alice")],
+            (0,),
+            [
+                (1, 1, {"role": "user", "content": "independent first"}, now, None),
+                (1, 4, {"role": "user", "content": "independent later"}, now, None),
+            ],
+        ]
+    )
+    assert source_withdrawal.withdraw_fact_turns(cur, tenant_id="test-tenant", fact_id=5) == 2
+    update = next(params for sql, params in cur.calls if sql.startswith("UPDATE chat_messages"))
+    assert update == (9, [2, 3])
+    rebuilt = [params for sql, params in cur.calls if sql.startswith("INSERT INTO memory_segments")]
+    assert len(rebuilt) == 2
+    assert {params[3] for params in rebuilt} == {1, 4}
+    assert all("wrong claim" not in params[9] for params in rebuilt)
+    windows = [
+        params for sql, params in cur.calls if sql.startswith("INSERT INTO memory_segment_windows")
+    ]
+    assert [params[:3] for params in windows] == [(10, 0, 1), (11, 1, 4)]
+    assert all("wrong claim" not in params[-1] for params in windows)
+    repair_read = next(
+        sql
+        for sql, _ in cur.calls
+        if "FROM chat_messages WHERE session_id" in sql and "BETWEEN" in sql
+    )
+    assert "memory_withdrawn_at IS NULL" in repair_read
+
+
+def test_a_second_change_withdraws_only_remaining_proven_citations():
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 2,
+            "end_ref": 4,
+            "turn_refs": [2, 4],
+        },
+    }
+    cur = Cursor(
+        [
+            ("conversation", "conversation:session-a#2-4", metadata),
+            (9,),
+            [
+                (2, {"role": "user", "content": "old sentence"}, object()),
+                (4, {"role": "assistant", "content": "remaining independent citation"}, None),
+            ],
+        ]
+    )
+    evidence = source_withdrawal.fact_source_turns(
+        cur, tenant_id="test-tenant", fact_id=5, lock=True
+    )
+    assert evidence is not None and evidence.ids == [4]
+    assert "memory_withdrawn_at" in cur.calls[-1][0]
+
+
+def test_same_turn_duplicates_are_linked_but_distinct_statements_survive(monkeypatch):
+    from robothor.memory import withdrawal
+
+    cited = source_withdrawal.TurnEvidence(
+        "session-a", 9, [10, 11], {10: "Old statement. Independent statement."}
+    )
+    monkeypatch.setattr(withdrawal, "fact_source_turns", lambda *_a, **_kw: cited)
+    metadata = {
+        "extraction": "conversation",
+        "source": {
+            "kind": "conversation",
+            "ref": "session-a",
+            "start_ref": 10,
+            "end_ref": 10,
+            "turn_refs": [10],
+        },
+    }
+    cur = Cursor(
+        [
+            ("shared", None),
+            [
+                (21, "Old statement in other words.", "conversation:session-a#10-11", metadata),
+                (22, "Independent statement.", "conversation:session-a#10-11", metadata),
+            ],
+        ]
+    )
+    siblings, turns = withdrawal._same_turn_dependents(
+        cur, tenant_id="test-tenant", fact_id=20, previous_text="Old statement."
+    )
+    assert siblings == [21]
+    assert turns is cited
+    assert "scope_id IS NOT DISTINCT FROM" in cur.calls[-1][0]
+    assert "personal_correction" in cur.calls[-1][0]
+
+
+def test_fact_changes_take_a_transaction_lock_before_row_locks():
+    from robothor.memory import withdrawal
+
+    cur = Cursor([])
+    withdrawal.lock_fact_changes(cur, "test-tenant")
+    assert "pg_advisory_xact_lock" in cur.calls[0][0]
+    assert cur.calls[0][1] == ("test-tenant",)
