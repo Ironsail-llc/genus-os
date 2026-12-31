@@ -171,12 +171,11 @@ async def model_history(
     safe = await asyncio.to_thread(
         load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
     )
-    if safe is None:
-        return []
-    read, rows = safe
+    # The very first exchange also creates the session. A concurrent read
+    # can see no row until that write commits.
     pending = (
         list(history._pending_saves)
-        if rows is not None and isinstance(history, ChatHistory)
+        if isinstance(history, ChatHistory) and (safe is None or safe[1] is not None)
         else []
     )
     if pending:
@@ -192,11 +191,11 @@ async def model_history(
         safe = await asyncio.to_thread(
             load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
         )
-        if safe is None:
-            return []
-        read, rows = safe
         if isinstance(history, ChatHistory):
             history._pending_saves = [job for job in history._pending_saves if job not in pending]
+    if safe is None:
+        return []
+    read, rows = safe
     _history_read.set(read)
     return list(as_history(rows)) if rows is not None else list(history)
 
