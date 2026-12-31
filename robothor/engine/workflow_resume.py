@@ -42,6 +42,8 @@ def _evidence_digest(row: dict[str, Any], *, origin_observed: bool | None = None
 
 def observed_agent_memory(agent_run: Any) -> list[dict[str, Any]] | None:
     """Keep exact observed memory identities and hashes, without another text copy."""
+    from robothor.engine.tools.constants import SPAWN_TOOLS
+
     steps = getattr(agent_run, "steps", None)
     if not isinstance(steps, list):
         return None
@@ -51,7 +53,7 @@ def observed_agent_memory(agent_run: Any) -> list[dict[str, Any]] | None:
             if step.step_type in (StepType.DEEP_REASON, StepType.SPAWN_AGENT):
                 return None  # Its internal reads have no per-tool output receipt here.
             name, _ = inner_call(step.tool_name or "", step.tool_input)
-            if name == "spawn_agent":
+            if name in SPAWN_TOOLS:
                 return None  # The child agent's reads are not in this step's receipt.
             if name != "search_memory":
                 continue
@@ -125,6 +127,7 @@ def note_external_read(
 
 def _unverified_external_reads(run: WorkflowRun, workflow: WorkflowDef) -> bool:
     """A completed external read needs a source-specific freshness contract."""
+    from robothor.engine.tools.constants import SPAWN_TOOLS
     from robothor.engine.tools.dispatch import builtin_handlers
     from robothor.engine.tools.read_only import declared_read_only_tools
 
@@ -143,7 +146,7 @@ def _unverified_external_reads(run: WorkflowRun, workflow: WorkflowDef) -> bool:
             if not isinstance(entry, dict) or entry.get("status") != WorkflowStepStatus.COMPLETED:
                 continue
             name, _ = inner_call(action.tool_name, action.tool_args)
-            if name == WRAPPER_TOOL or "{{" in name:
+            if name in SPAWN_TOOLS or name == WRAPPER_TOOL or "{{" in name:
                 return True
             if name not in builtins and (
                 reads.get(action.id) in (name, action.tool_name) or name in currently_read_only
