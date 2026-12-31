@@ -374,3 +374,54 @@ class TestWebchatContextPersistence:
         # Error entries are the most recent, so they survive
         assert session.history[-1]["content"] == "[Run failed: LLM error]"
         assert session.history[-2]["content"] == "failed request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "raises"), [(True, True), (False, True), (False, False)])
+async def test_telegram_retry_never_brings_back_withdrawn_context(bot, monkeypatch, first, raises):
+    from robothor.engine import chat_store
+    from robothor.engine.chat_history import HistoryRead
+
+    exists = not first
+    revision = 0 if first else 1
+
+    def current(key, *, limit, tenant_id):
+        if not exists:
+            return None
+        return HistoryRead(tenant_id, key, 41, revision), None if not revision else []
+
+    def upsert(key, *, tenant_id, channel):
+        nonlocal exists
+        assert channel == "telegram"
+        exists = True
+        return 41
+
+    monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", current)
+    monkeypatch.setattr(chat_store, "upsert_session", upsert)
+    monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+    monkeypatch.setattr("robothor.engine.telegram.save_exchange_async", AsyncMock(return_value=[]))
+    bot.send_message = AsyncMock(return_value=[MagicMock(message_id=1)])
+    key = bot._session_key("12345")
+    session = get_shared_session(key)
+    if not first:
+        session.history.append({"role": "user", "content": "Withdrawn request"})
+    failure = (
+        RuntimeError("Connection reset")
+        if raises
+        else _make_run(error_message="Not available", status=RunStatus.FAILED)
+    )
+    bot.runner.execute = AsyncMock(
+        side_effect=[failure, _make_run(output_text="OK"), _make_run(output_text="Next")]
+    )
+
+    async def ask(message):
+        await bot._run_interactive("12345", key, session, message)
+        await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
+        return bot.runner.execute.await_args.kwargs["conversation_history"] or []
+
+    await ask("Check the shelves")
+    history = await ask("Try again")
+    assert [row["role"] for row in history] == ["user", "assistant"]
+    assert history[0]["content"] == "Check the shelves"
+    revision += 1
+    assert await ask("New question") == []
