@@ -136,7 +136,7 @@ def _capped_json(value: Any, limit: int = STEP_IO_MAX_BYTES) -> str | None:
         preview = preview[: max(0, len(preview) - excess)]
 
 
-def _stored_tool_input(result: WorkflowStepResult) -> str | None:
+def _stored_tool_input(result: WorkflowStepResult, *, context: Any = None) -> str | None:
     """A step's tool input as it is persisted: redacted, then capped.
 
     The same rule as ``agent_run_steps.tool_input``
@@ -149,7 +149,8 @@ def _stored_tool_input(result: WorkflowStepResult) -> str | None:
 
     if result.tool_input is None:
         return None
-    return _capped_json(redact_tool_arguments(result.tool_name or "", result.tool_input))
+    args = _safe_workflow_data(result.tool_input, related=context)
+    return _capped_json(redact_tool_arguments(result.tool_name or "", args))
 
 
 # Safe expression evaluator for workflow templates/conditions. Replaces raw
@@ -2215,6 +2216,11 @@ class WorkflowEngine:
 
         uncertain_wait = None
         try:
+            if run.context.get("_checkpoint_redacted"):
+                raise ValueError(
+                    "Sensitive data was redacted from the checkpoint. "
+                    "Review completed actions before starting a replacement."
+                )
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
                 wf = replace(parse_workflow(data), source=started_with)
@@ -2714,7 +2720,7 @@ class WorkflowEngine:
                         run.tenant_id,
                         run.workflow_id,
                         run.trigger_type,
-                        run.trigger_detail,
+                        _safe_workflow_data(run.trigger_detail, related=run.context),
                         run.correlation_id,
                         run.status.value,
                         len(wf.steps),
@@ -2800,7 +2806,7 @@ class WorkflowEngine:
             from robothor.db.connection import get_connection
 
             completed, failed, skipped = run.step_counts()
-            desired_context = json.dumps(run.context, default=str)
+            desired_context = _run_context_json(run)
             saved_context = json.loads(desired_context) if uncertain_wait is not None else None
             if uncertain_wait is not None:
                 assert saved_context is not None
@@ -2827,7 +2833,7 @@ class WorkflowEngine:
                 completed,
                 failed,
                 skipped,
-                run.error_message,
+                _safe_workflow_data(run.error_message, related=run.context),
                 json.dumps(saved_context) if saved_context is not None else desired_context,
                 run.id,
             ]
@@ -2959,7 +2965,7 @@ class WorkflowEngine:
                         WorkflowStepStatus.RUNNING.value,
                         result.started_at,
                         result.tool_name,
-                        _stored_tool_input(result),
+                        _stored_tool_input(result, context=run.context),
                     ),
                 )
                 conn.commit()
@@ -2991,7 +2997,7 @@ class WorkflowEngine:
             params: list[Any] = [
                 status.value,
                 datetime.now(UTC),
-                error_message,
+                _safe_workflow_data(error_message, related=run.context),
                 run.id,
                 WorkflowStepStatus.RUNNING.value,
             ]
@@ -3030,18 +3036,20 @@ class WorkflowEngine:
         commit_attempted = False
         try:
             from robothor.db.connection import get_connection
-            from robothor.engine.guardrails import redact_secrets
 
-            # Redacted as the agent path redacts a tool result before recording
-            # it: the run-detail routes serve both columns.
-            output = (
-                _capped_json(redact_secrets(result.tool_output)) if result.tool_output else None
+            saved = _safe_step_data(
+                {
+                    "tool_output": result.tool_output,
+                    "output_text": result.output_text,
+                    "error_message": result.error_message,
+                },
+                related=(
+                    run.context,
+                    {"tool_name": result.tool_name, "tool_input": result.tool_input},
+                ),
             )
-            text = (
-                redact_secrets(result.output_text)[:2000].replace("\x00", "")
-                if result.output_text
-                else None
-            )
+            output = _capped_json(saved["tool_output"]) if result.tool_output else None
+            text = saved["output_text"][:2000] if result.output_text else None
 
             with get_connection() as conn:
                 cur = conn.cursor()
@@ -3057,7 +3065,7 @@ class WorkflowEngine:
                         output,
                         result.condition_branch,
                         text,
-                        result.error_message,
+                        saved["error_message"],
                         result.duration_ms,
                         result.completed_at,
                         run.id,
@@ -3083,11 +3091,11 @@ class WorkflowEngine:
                             None,
                             result.agent_run_id,
                             result.tool_name,
-                            _stored_tool_input(result),
+                            _stored_tool_input(result, context=run.context),
                             output,
                             result.condition_branch,
                             text,
-                            result.error_message,
+                            saved["error_message"],
                             result.duration_ms,
                             result.started_at,
                             result.completed_at,
@@ -3115,7 +3123,7 @@ class WorkflowEngine:
                            WHERE id = %s AND status IN ('running', 'awaiting_approval')""",
                         (
                             RunStatus.AWAITING_APPROVAL.value,
-                            json.dumps(run.context, default=str),
+                            _run_context_json(run),
                             *run.step_counts(),
                             run.id,
                         ),
@@ -3187,7 +3195,7 @@ class WorkflowEngine:
                 row = cur.fetchone()
             if row is None:
                 return False
-            expected_context = json.loads(json.dumps(run.context, default=str))
+            expected_context = json.loads(_run_context_json(run))
             expected_counts = run.step_counts()
             return (
                 row[0] == RunStatus.AWAITING_APPROVAL.value
@@ -3224,6 +3232,76 @@ def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
                 **scope_fields(run.tenant_id),
             ),
         )
+
+
+def _safe_workflow_data(value: Any, *, related: Any = None) -> Any:
+    """Use both credential names and value patterns on stored and displayed data."""
+    from robothor.engine.guardrails import redact_secrets
+    from robothor.secrets.redaction import redact_checkpoint_data
+
+    data = _jsonb_safe(value)
+    return redact_checkpoint_data(redact_secrets(data), related=(related, data))
+
+
+def _safe_step_data(step: dict[str, Any], *, related: Any = None) -> dict[str, Any]:
+    """Keep the text rendering from duplicating a credential in a result."""
+    return _finish_step_data(step, _safe_workflow_data(step, related=related))
+
+
+def _finish_step_data(step: dict[str, Any], clean: dict[str, Any]) -> dict[str, Any]:
+    from robothor.secrets.redaction import redact_tool_arguments
+
+    if clean.get("tool_input") is not None:
+        clean["tool_input"] = redact_tool_arguments(
+            step.get("tool_name") or "", clean["tool_input"]
+        )
+    if clean.get("tool_output") != step.get("tool_output") and step.get("output_text"):
+        clean["output_text"] = str(clean["tool_output"])
+    return clean
+
+
+def _safe_checkpoint(context: dict[str, Any], *, related: Any = None) -> dict[str, Any]:
+    """Scrub event and step echoes together, keeping restart bookkeeping independent."""
+    data = _jsonb_safe(context)
+    # A short word in a password field can also occur by chance in an opaque
+    # owner token, definition hash, step id or enum. Redact the control fields
+    # separately so the next engine can still claim and close the held run.
+    controls = {
+        key: data.pop(key)
+        for key in (
+            "_resume",
+            "_resume_cursor",
+            "_resume_results",
+            "_resume_parallel",
+            IN_FLIGHT_STEP_KEY,
+            DISPATCHED_STEPS_KEY,
+            "_resume_step",
+        )
+        if key in data
+    }
+    clean: dict[str, Any] = _safe_workflow_data(data, related=related)
+    if isinstance(data.get("steps"), dict) and isinstance(clean.get("steps"), dict):
+        for key, original in data["steps"].items():
+            saved = clean["steps"].get(key)
+            if isinstance(original, dict) and isinstance(saved, dict):
+                _finish_step_data(original, saved)
+    safe_controls = _safe_workflow_data(controls)
+    if clean != data or safe_controls != controls:
+        clean["_checkpoint_redacted"] = True
+    clean.update(safe_controls)
+    return clean
+
+
+def _run_context_json(run: WorkflowRun) -> str:
+    """Never truncate persisted state that a resumed workflow depends on."""
+    inputs = [
+        {"tool_name": step.tool_name, "tool_input": step.tool_input}
+        for step in run.step_results
+        if step.tool_input
+    ]
+    return json.dumps(
+        _safe_checkpoint(run.context, related=inputs), default=_jsonb_default, allow_nan=False
+    )
 
 
 def _scheduled_for_resume(run: WorkflowRun) -> bool:
