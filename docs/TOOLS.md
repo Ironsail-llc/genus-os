@@ -2179,18 +2179,26 @@ view may contain is [Views](VIEWS.md).
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| `view_show` | `title` and `blocks`, or `view_id` to open an existing one | Makes a draft only this person can see |
+| `view_show` | `title` and `blocks`, or `view_id` alone to open an existing one | Makes a draft only this person can see |
 | `view_update` | `view_id`, `expected_rev`, any of `title`, `blocks`, `remove` | Changes blocks by id, in place. A saved view is left alone: the change is a new draft |
 | `view_save` | `view_id`, optional `title`, `visibility` (`private` or `shared`), `replaces` | Only when the person asks. Not for a `viewer` |
 | `view_list` | none | The person's saved views and the shared ones |
 | `view_read` | `view_id` | The definition and its `rev`, never the records |
 
-- **Which to use.** `view_show` when the person wants to see, compare or work
-  through records. It does not tell you what they are: use `search_records`,
-  `list_my_tasks` and the other read tools when you need the content to answer.
+- **Which to use.** `view_show`, straight away, when the person wants to see,
+  count, compare or work through records. Their screen fetches the rows, so
+  looking them up first is wasted: filter by the names they used. It does not
+  tell you what the rows are: use `search_records`, `list_my_tasks` and the
+  other read tools when you need the content to answer.
   In a scheduled workspace run nobody is looking, so publish with
   `room_publish_edition`. For a one-off drawing with no records in it, the
   free-form canvas stays.
+- **What they accept.** The [contract](VIEWS.md#the-shape-of-a-view), and close
+  spellings of it with one meaning: `columns` among the params, `jobTitle` for
+  `job_title`, a sort without a direction, a board grouped by its status
+  (`robothor/views/wording.py`). A filter that cannot be read is refused, never
+  dropped. A refusal names every fault with what is allowed, and `examples`
+  holds one right block per component. Blocks win over a `view_id` beside them.
 - **It cannot act.** No view tool, and no other agent tool, runs a record's
   action. A view offers actions; the server decides which ones this person may
   take, and only the person can press them.

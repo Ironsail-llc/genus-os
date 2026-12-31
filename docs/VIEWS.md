@@ -58,7 +58,8 @@ either; your browser reads them, as you. See
 
 With each message the app sends the ids of what you have open and selected.
 The server reads those records again as you, leaves out anything you may not
-see, and tells the assistant their names for that one turn.
+see, and tells the assistant their names for that one turn. For a view of your
+own it adds its blocks, so the assistant can change it without reading it first.
 
 ## The shape of a view
 
@@ -85,7 +86,8 @@ blocks are read again as the person who opens them. Text is shown as written.
 
 Filters are `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `contains` and
 `is_null`. A date may be relative (`today`, `today-7d`, `now`), so a saved view
-keeps its meaning. `group` (`{field, measure, of, bucket}`) counts or sums over
+keeps its meaning. Words are compared in any case. A field with a fixed set of
+values, such as a task's `status`, refuses any other. `group` (`{field, measure, of, bucket}`) counts or sums over
 every matching record, for charts and numbers.
 
 `people` and `companies` are matched and searched as in Records, so both show
@@ -121,6 +123,11 @@ does not allow it, 404 when the record is not there for this person, 409 with
 on the server's lists.
 
 ## Adding a source or an action
+
+When a tool description or field changes, measure whether a model still draws the
+right rows: `scripts/dev/measure_view_tools.py` asks 20 everyday requests of any
+OpenAI-compatible server and checks the drawn views against made-up records in a
+test database.
 
 A source is one entry in `robothor/views/sources.py`: a fixed `FROM`, a scope
 that names the caller's company, and a list of fields. Where a screen already
