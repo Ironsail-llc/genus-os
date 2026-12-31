@@ -542,6 +542,12 @@ async def test_native_scheduled_write_receives_its_reserved_id(
             assert cur.fetchall() == [(str(result.tool_output["id"]), run.id, "confirmed")]
     finally:
         with effect_db() as conn, conn.cursor() as cur:
+            if kind == "task":
+                cur.execute(
+                    "DELETE FROM crm_task_history WHERE task_id IN "
+                    "(SELECT id FROM crm_tasks WHERE tenant_id=%s)",
+                    (tenant,),
+                )
             cur.execute(f"DELETE FROM {table} WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
             cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
