@@ -1294,8 +1294,9 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
     assert [event["event_type"] for event in audit_rows] == ["memory.edit", "memory.edit"]
 
 
+@pytest.mark.parametrize("operation", ["forget", "edit"])
 def test_preview_includes_same_turn_copies_and_their_dependents(
-    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn, operation
 ):
     from psycopg2.extras import Json
 
@@ -1306,6 +1307,7 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
     target = make_fact(original, tenant=platform)
     copied = make_fact("The left shelf is recommended.", tenant=platform)
     independent = make_fact(separate, tenant=platform)
+    other = make_fact("The user works in Boston.", tenant=platform)
     with db_conn.cursor() as cur:
         cur.execute(
             "INSERT INTO chat_sessions (tenant_id, session_key, channel) "
@@ -1315,7 +1317,10 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
         session_id = cur.fetchone()[0]
         cur.execute(
             "INSERT INTO chat_messages (session_id, message) VALUES (%s, %s) RETURNING id",
-            (session_id, Json({"role": "user", "content": original + " " + separate})),
+            (
+                session_id,
+                Json({"role": "user", "content": original + " " + separate + " I work in Boston."}),
+            ),
         )
         turn = cur.fetchone()[0]
         source = {
@@ -1331,7 +1336,7 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
             (
                 f"conversation:{key}#{turn}-{turn}",
                 Json({"extraction": "conversation", "source": source}),
-                [target, copied, independent],
+                [target, copied, independent, other],
             ),
         )
         cur.execute(
@@ -1347,7 +1352,17 @@ def test_preview_includes_same_turn_copies_and_their_dependents(
         assert _row(db_conn, copied)["is_active"] is True
         assert body["would_deactivate"] == [target, copied]
         assert body["references"]["episodes"] == 1
-        assert controls_client_as_operator.post(url, json={"reason": "outdated"}).status_code == 200
+        if operation == "forget":
+            result = controls_client_as_operator.post(url, json={"reason": "outdated"})
+        else:
+            result = controls_client_as_operator.patch(
+                f"{FACTS}/{target}",
+                json={"fact_text": "Use the right shelf.", "reason": "outdated"},
+            )
+        assert result.status_code == 200, result.text
+        assert result.json()["withdrawn_copy_ids"] == [copied]
+        assert result.json()["withdrawn_summary_ids"] == []
+        assert _row(db_conn, other)["is_active"] is True
         assert _row(db_conn, copied)["is_active"] is False
         assert _row(db_conn, independent)["is_active"] is True
         with db_conn.cursor() as cur:

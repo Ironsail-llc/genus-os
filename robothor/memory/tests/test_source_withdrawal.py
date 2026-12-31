@@ -299,3 +299,86 @@ def test_fact_changes_take_a_transaction_lock_before_row_locks():
     withdrawal.lock_fact_changes(cur, "test-tenant")
     assert "pg_advisory_xact_lock" in cur.calls[0][0]
     assert cur.calls[0][1] == ("test-tenant",)
+
+
+def test_shared_citation_does_not_link_unrelated_first_person_or_reply_facts(monkeypatch):
+    from robothor.memory import withdrawal
+
+    cited = source_withdrawal.TurnEvidence(
+        "session-a", 9, [10, 11], {10: "I live in Boston, work at Acme and have a Friday flight."}
+    )
+    monkeypatch.setattr(withdrawal, "fact_source_turns", lambda *_a, **_kw: cited)
+
+    def sibling(key, text, turn=10):
+        metadata = {
+            "extraction": "conversation",
+            "source": {
+                "kind": "conversation",
+                "ref": "session-a",
+                "start_ref": turn,
+                "end_ref": turn,
+                "turn_refs": [turn],
+            },
+        }
+        return key, text, "conversation:session-a#10-11", metadata
+
+    cur = Cursor(
+        [
+            ("shared", None),
+            [
+                sibling(21, "The user lives in Boston."),
+                sibling(22, "The user works at Acme."),
+                sibling(23, "The assistant confirmed the user's Friday flight.", 11),
+                sibling(24, "The assistant suggested a morning train.", 11),
+                sibling(25, "The user's return flight is on Sunday."),
+            ],
+        ]
+    )
+    siblings, _ = withdrawal._same_turn_dependents(
+        cur, tenant_id="test-tenant", fact_id=20, previous_text="The user's flight is on Friday."
+    )
+    assert siblings == [23]
+
+
+async def test_delayed_source_write_takes_locks_before_touching_any_fact(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from robothor.memory import facts
+
+    calls = []
+
+    class WriteCursor:
+        def execute(self, sql, params=()):
+            if "pg_advisory_xact_lock_shared" in sql:
+                calls.append("writer lock")
+
+    conn = SimpleNamespace(cursor=WriteCursor)
+    monkeypatch.setattr(facts, "get_connection", lambda: nullcontext(conn))
+    monkeypatch.setattr(facts, "_insert_fact", lambda *a, **kw: calls.append("fact") or 77)
+
+    def allow(*a, **kw):
+        calls.append("source")
+        return True
+
+    monkeypatch.setattr(source_withdrawal, "source_write_allowed", allow)
+    saved = await facts.store_fact(
+        {"fact_text": "The user lives in Boston.", "category": "personal"},
+        "conversation:session-a#10-10",
+        "conversation",
+        {
+            "extraction": "conversation",
+            "source": {
+                "kind": "conversation",
+                "ref": "session-a",
+                "start_ref": 10,
+                "end_ref": 10,
+                "turn_refs": [10],
+            },
+        },
+        tenant_id="test-tenant",
+        embedding=[1.0],
+        after_insert=lambda *_: calls.append("close"),
+    )
+    assert saved == 77
+    assert calls == ["writer lock", "source", "fact", "close"]
