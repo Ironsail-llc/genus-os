@@ -19,14 +19,21 @@ const STACK_URL = process.env.ROOMS_STACK_URL;
 const BRIDGE = process.env.ROOMS_STACK_BRIDGE_URL ?? "http://127.0.0.1:9171";
 const PASSWORD = process.env.ROOMS_STACK_PASSWORD ?? "";
 
+interface Stack {
+  company: string;
+  holding: string;
+  /** The holding's own review list: the stack's engine serves the company only. */
+  holdingList: { room: string; item: string; action: string };
+}
+
 /** Skip the whole file unless the stack is up (`rooms-stack.sh env`). */
 export function requireStack() {
   test.skip(!STACK_URL || !process.env.ROOMS_STACK_PEOPLE, "the rooms stack is not running (scripts/dev/rooms-stack.sh up)");
 }
 
-export function people(): Record<Name, Person> & { company: string; holding: string } {
+export function people(): Record<Name, Person> & Stack {
   const data = JSON.parse(readFileSync(process.env.ROOMS_STACK_PEOPLE ?? "", "utf8"));
-  return { ...data.people, company: data.company, holding: data.holding };
+  return { ...data.people, company: data.company, holding: data.holding, holdingList: data.holdingList };
 }
 
 /** A browser context signed in as `who`, through the sign-in form. */
@@ -131,4 +138,17 @@ export async function say(page: Page, text: string, where: { main?: boolean } = 
  */
 export function expectedToFailUntil(reason: string) {
   test.fail(true, `expected to fail until merged: ${reason}`);
+}
+
+/** A person in the CRM, "<first> Example", linked to a company in a role when given. */
+export async function addPerson(as: Awaited<ReturnType<typeof api>>, first: string, companyId?: string, role?: string): Promise<{ id: string; email: string }> {
+  const email = `${first.toLowerCase()}.${Date.now().toString(36)}@example.com`;
+  const made = await as.post("/api/people", { firstName: first, lastName: "Example", email });
+  expect(made.status, `add ${first}`).toBeLessThan(300);
+  const id = made.body.id as string;
+  if (companyId) {
+    const linked = await as.post(`/api/people/${id}/affiliations`, { companyId, role });
+    expect(linked.status, `link ${first}`).toBeLessThan(300);
+  }
+  return { id, email };
 }

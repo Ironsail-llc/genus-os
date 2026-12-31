@@ -4,7 +4,7 @@ import { ArrowUpRight, ExternalLink, Sparkles, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ReviewItem, ReviewSchema } from "@/lib/rooms/review";
+import { statusLabel, type ReviewItem, type ReviewSchema } from "@/lib/rooms/review";
 
 export interface ReviewComparePaneProps {
   schema: ReviewSchema;
@@ -17,10 +17,6 @@ interface EvidenceLink {
   label: string;
   url: string;
   note?: string;
-}
-
-function statusLabel(schema: ReviewSchema, statusId: string): string {
-  return schema.statuses.find((s) => s.id === statusId)?.label ?? statusId;
 }
 
 function formatValue(value: unknown): string {

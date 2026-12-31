@@ -6,6 +6,7 @@ import { useContext } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShowViewContext } from "@/components/canvas/show-view-context";
+import { messageContext } from "@/lib/views/on-screen";
 import { RoomCanvas } from "../room-canvas";
 
 vi.mock("@/components/canvas/view-pane", () => ({
@@ -53,6 +54,7 @@ describe("a view drawn in a workspace", () => {
     expect(conversation()).toBeNull();
     fireEvent.click(screen.getByText("Close view"));
     expect(screen.queryByTestId("view-pane")).toBeNull();
+    expect(messageContext("r1")).toBeUndefined();
     expect(screen.getByLabelText("Message")).toHaveValue("half a thought");
   });
 
@@ -63,6 +65,11 @@ describe("a view drawn in a workspace", () => {
     expect(back).toHaveFocus();
     fireEvent.click(back);
     expect(screen.queryByTestId("view-pane")).toBeNull();
+    // What they write next may be about it, until another view is up.
+    expect(messageContext("r1")?.viewId).toBe("v1");
+    fireEvent.click(screen.getByText("Show"));
+    expect(messageContext("r1")).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "Back to the conversation" }));
     expect(conversation()).toBeNull();
     expect(screen.getByLabelText("Message")).toHaveValue("half a thought");
   });

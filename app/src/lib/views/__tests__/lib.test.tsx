@@ -4,7 +4,7 @@ import { draftSince, queryView, ViewError } from "../api";
 import { useViewEdits } from "../edits";
 import { filterText, formatCell, opsFor } from "../format";
 import { parseViewRoute } from "@/hooks/use-view-route";
-import { takeLinkedView } from "../on-screen";
+import { messageContext, takeLinkedView } from "../on-screen";
 import { recordLink } from "@/lib/records/ref";
 import { leaveScreen, reportScreen, screenContext } from "../screen";
 import type { ViewSpec } from "../types";
@@ -76,6 +76,14 @@ describe("what a chat message says about the screen", () => {
     expect(screenContext()?.viewId).toBe("v2");
     leaveScreen("b");
     expect(screenContext()?.viewId).toBe("v1");
+    leaveScreen("a");
+  });
+
+  it("still means the view the chat took the screen from, until another is on it", () => {
+    expect(messageContext("r1", null)).toBeUndefined();
+    expect(messageContext("r1", "v1")).toEqual({ place: "work", roomId: "r1", viewId: "v1", selection: [] });
+    reportScreen("a", { viewId: "v2", selection: [] });
+    expect(messageContext(undefined, "v1")?.viewId).toBe("v2");
     leaveScreen("a");
   });
 });

@@ -1,13 +1,14 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { ListSkeleton } from "@/components/business/list-skeleton";
 import { ShowViewContext } from "@/components/canvas/show-view-context";
 import type { ShownView } from "@/components/canvas/view-pane";
 import { useElementWidth } from "@/components/records/use-element-width";
 import { focusAfterNavigation } from "@/lib/focus-after-navigation";
+import { onScreen } from "@/lib/views/on-screen";
 import { Button } from "@/components/ui/button";
 
 const ViewPane = dynamic(() => import("@/components/canvas/view-pane").then((m) => m.ViewPane), {
@@ -44,6 +45,15 @@ export function RoomCanvas({
     if (covers) focusAfterNavigation(back.current);
   }, [covers]);
   const close = useCallback(() => setView(null), []);
+  // They went back to write, perhaps about this very view.
+  const backToChat = () => {
+    onScreen.behind = view?.viewId ?? null;
+    close();
+  };
+  useEffect(() => {
+    if (view) onScreen.behind = null;
+  }, [view]);
+  useEffect(() => () => void (onScreen.behind = null), []);
 
   return (
     <ShowViewContext.Provider value={setView}>
@@ -57,7 +67,7 @@ export function RoomCanvas({
           >
             {covers && (
               <div className="shrink-0 border-b border-border px-3 py-1.5">
-                <Button ref={back} size="sm" variant="ghost" onClick={close}>
+                <Button ref={back} size="sm" variant="ghost" onClick={backToChat}>
                   <ArrowLeft aria-hidden /> Back to the conversation
                 </Button>
               </div>

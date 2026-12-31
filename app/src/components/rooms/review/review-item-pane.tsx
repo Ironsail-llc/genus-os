@@ -6,15 +6,16 @@ import { Check, ExternalLink, History, Loader2, Mail, Sparkles, UserRound } from
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type {
-  DecidePayload,
-  LinkedOperationAction,
-  ReviewAction,
-  ReviewDecision,
-  ReviewEditableField,
-  ReviewItem,
-  ReviewSchema,
-  ReviewSection,
+import {
+  statusLabel,
+  type DecidePayload,
+  type LinkedOperationAction,
+  type ReviewAction,
+  type ReviewDecision,
+  type ReviewEditableField,
+  type ReviewItem,
+  type ReviewSchema,
+  type ReviewSection,
 } from "@/lib/rooms/review";
 
 export interface ReviewItemPaneProps {
@@ -363,6 +364,12 @@ export function ReviewItemPane({
     );
   }
 
+  const needReason = schema.actions.filter((a) => a.requires_reason).map((a) => a.label).join(", ");
+
+  function requiredText(missing: string[]): string {
+    return `Required: ${missing.map((key) => editableFields.find((f) => f.key === key)?.label ?? key).join(", ")}.`;
+  }
+
   function missingRequiredFields(action: ReviewAction): string[] {
     return (action.requires_fields ?? []).filter((key) => {
       const val = draftFields[key] !== undefined ? draftFields[key] : item?.fields?.[key];
@@ -393,8 +400,7 @@ export function ReviewItemPane({
     }
     const missing = missingRequiredFields(action);
     if (missing.length > 0) {
-      const names = missing.map((key) => editableFields.find((f) => f.key === key)?.label ?? key);
-      setError(`Required: ${names.join(", ")}.`);
+      setError(requiredText(missing));
       return;
     }
     if (action.requires_reason && !reason.trim()) {
@@ -559,6 +565,9 @@ export function ReviewItemPane({
     );
   }
 
+  // Said beside the buttons: a disabled one cannot be asked why.
+  const unfilled = canDecide ? [...new Set(schema.actions.flatMap(missingRequiredFields))] : [];
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-background" data-testid="review-item-pane">
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -573,7 +582,7 @@ export function ReviewItemPane({
                   </span>
                 )}
                 {item.subtitle && <span>· {item.subtitle}</span>}
-                <Badge variant="outline">{item.status}</Badge>
+                <Badge variant="outline">{statusLabel(schema, item.status)}</Badge>
                 {item.crmPersonId && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px]">
                     <UserRound className="size-3" aria-hidden />
@@ -630,7 +639,8 @@ export function ReviewItemPane({
                 {decisions.map((d) => (
                   <li key={d.id} className="border-l-2 border-border pl-2.5">
                     <div className="font-medium text-foreground">
-                      {d.actionId} ({d.fromStatus} → {d.toStatus})
+                      {schema.actions.find((a) => a.id === d.actionId)?.label ?? d.actionId} (
+                      {statusLabel(schema, d.fromStatus)} → {statusLabel(schema, d.toStatus)})
                     </div>
                     {d.reason && <div className="text-muted-foreground">{d.reason}</div>}
                   </li>
@@ -657,11 +667,15 @@ export function ReviewItemPane({
             disabled={!canDecide || busyAction !== null}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="Reason or note (required for Hold / Reject)…"
+            aria-label="Reason or note"
+            placeholder={`Reason or note${needReason ? ` (required for ${needReason})` : ""}…`}
             className="h-8 text-xs"
             data-testid="review-decision-reason"
           />
           <div className="flex flex-wrap items-center justify-end gap-2">
+            {unfilled.length > 0 && (
+              <p className="mr-auto text-xs text-muted-foreground" data-testid="review-required">{requiredText(unfilled)}</p>
+            )}
             {schema.actions.map((action) => {
               const missing = missingRequiredFields(action);
               const blockedByDraft = Boolean(action.approves_action) && linkedActionMissing;
@@ -672,7 +686,7 @@ export function ReviewItemPane({
                   ? "Waiting for linked draft to load"
                   : "Linked draft could not be loaded — reload before approving"
                 : missing.length > 0
-                  ? `Confirm ${missing.join(", ")} first`
+                  ? requiredText(missing)
                   : undefined;
               return (
                 <Button

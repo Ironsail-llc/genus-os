@@ -6,7 +6,7 @@ import { BookmarkPlus, Search, SlidersHorizontal, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { ReviewItem, ReviewSchema, ReviewView } from "@/lib/rooms/review";
+import { statusLabel, type ReviewItem, type ReviewSchema, type ReviewView } from "@/lib/rooms/review";
 
 export interface ReviewListPaneProps {
   schema: ReviewSchema;
@@ -29,10 +29,6 @@ export interface ReviewListPaneProps {
   onSelectView: (viewId: string | null) => void;
   onSelectItem: (itemId: string) => void;
   onSaveView?: (name: string) => void;
-}
-
-function statusLabel(schema: ReviewSchema, statusId: string): string {
-  return schema.statuses.find((s) => s.id === statusId)?.label ?? statusId;
 }
 
 function formatCell(value: unknown): string {

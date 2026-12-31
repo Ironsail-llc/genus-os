@@ -12,7 +12,7 @@ import {
   TooltipProvider,
 } from "@/components/ui/tooltip";
 import { useVisualState } from "@/hooks/use-visual-state";
-import { STORED_VIEW, onScreen } from "@/lib/views/on-screen";
+import { STORED_VIEW, messageContext } from "@/lib/views/on-screen";
 import { ShowViewContext } from "@/components/canvas/show-view-context";
 import type { ShownView } from "@/components/canvas/view-pane";
 import { useThrottle } from "@/hooks/use-throttle";
@@ -227,6 +227,11 @@ export function ChatPanel({
   const showBeside = useContext(ShowViewContext);
   const showOnCanvas = showBeside ?? (roomId ? null : visualState.showView);
   const canvasHasView = visualState.currentView?.toolName === STORED_VIEW;
+  // On a phone the canvas is another face of this screen.
+  const canvasView = useRef<string | null>(null);
+  useEffect(() => {
+    canvasView.current = mobile && canvasHasView ? String(visualState.currentView?.props.viewId) : null;
+  });
   const messagesRef = useRef<ChatMessage[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -1083,7 +1088,7 @@ export function ChatPanel({
     setStreamingText("");
     turnRenders.current = [];
     turnView.current = null;
-    const uiContext = onScreen.read?.(roomId);
+    const uiContext = roomId ? messageContext(roomId) : messageContext(undefined, canvasView.current);
 
     const controller = new AbortController();
     abortRef.current = controller;

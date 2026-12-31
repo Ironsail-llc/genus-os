@@ -50,6 +50,11 @@ export interface ReviewSchema {
   actions: ReviewAction[];
 }
 
+/** What this list calls a status. */
+export function statusLabel(schema: ReviewSchema, statusId: string): string {
+  return schema.statuses.find((s) => s.id === statusId)?.label ?? statusId;
+}
+
 export type ReviewSection =
   | { kind: "summary"; title?: string; text: string }
   | { kind: "reasons"; title?: string; items: string[] }

@@ -5,9 +5,11 @@ Everything is the production engine (``robothor.engine.daemon.run``) except:
 
 * the model: ``fake_llm.install()`` answers every ``litellm.acompletion``
   from a script, so a run is deterministic and costs nothing;
-* one extra read-only tool, ``sample_sales_figures`` (``fixture_tools``), added
-  beside the built-in tools before the registry is first built, so a report's
-  provenance names a real tool call over fixture data;
+* two extra tools (``fixture_tools``), added beside the built-in tools before
+  the registry is first built: ``sample_sales_figures``, so a report's
+  provenance names a real tool call over fixture data, and
+  ``sample_draft_email``, which drafts an email for a review list as a
+  company's plugin would;
 * the mail transport: an approved workspace email (``robothor.rooms.outbound``)
   is appended to ``<workspace>/outbox.jsonl`` instead of being sent, so no
   email can leave the machine and the dry run can count what was "sent".
@@ -37,19 +39,19 @@ def _refuse_outside_a_dry_run() -> None:
         sys.exit("rooms stack: refusing to start outside development on a *_test database")
 
 
-def _add_fixture_tool() -> None:
+def _add_fixture_tools() -> None:
     from robothor.engine.tools import dispatch, registry
 
     schemas = registry.get_engine_schemas
 
     def with_fixture() -> dict[str, Any]:
-        return {**schemas(), fixture_tools.NAME: fixture_tools.SCHEMA}
+        return {**schemas(), **fixture_tools.SCHEMAS}
 
     registry.get_engine_schemas = with_fixture
     handlers = dispatch.builtin_handlers
 
     def with_fixture_handler() -> dict[str, Any]:
-        return {**handlers(), fixture_tools.NAME: fixture_tools.handle}
+        return {**handlers(), **fixture_tools.HANDLERS}
 
     dispatch.builtin_handlers = with_fixture_handler
 
@@ -77,7 +79,7 @@ def _fake_mail() -> None:
 def main() -> None:
     _refuse_outside_a_dry_run()
     fake_llm.install()
-    _add_fixture_tool()
+    _add_fixture_tools()
     _fake_mail()
     from robothor.engine.daemon import run
 
