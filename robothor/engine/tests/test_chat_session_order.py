@@ -203,3 +203,56 @@ async def test_old_then_current_withdrawal_preserves_only_remaining_rows(monkeyp
     assert await model_history("key", cached, tenant_id="test-tenant") == remaining
     remaining.clear()
     assert await model_history("key", cached, tenant_id="test-tenant") == []
+
+
+@pytest.mark.asyncio
+async def test_interrupted_reply_is_available_to_the_next_turn(monkeypatch):
+    from types import SimpleNamespace
+
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.chat_delivery import deliver_interruption
+    from robothor.engine.runtime.current import active_context
+
+    session = chat.ChatSession()
+    key = "agent:main:user:example"
+    auth = AuthContext(user_id="example", tenant_id="test-tenant", role="owner", typ="user")
+    context = SimpleNamespace(
+        tenant_id=auth.tenant_id, principal_id=auth.user_id, request_id="test"
+    )
+    permitted = []
+    release_save = asyncio.Event()
+    saved = asyncio.Event()
+    read_started = Event()
+
+    async def delayed_save(_key, question, reply, **kwargs):
+        await release_save.wait()
+        permitted.extend(
+            [{"role": "user", "content": question}, {"role": "assistant", "content": reply}]
+        )
+        saved.set()
+        return [3, 4]
+
+    def load_rows(key, *, tenant_id, limit):
+        snapshot = list(permitted)
+        read_started.set()
+        return HistoryRead(tenant_id, key, 7, 1), snapshot
+
+    monkeypatch.setattr("robothor.engine.chat_store.save_exchange_async", delayed_save)
+    monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", load_rows)
+    marker = active_context.set(context)
+    try:
+        result = {"text": "The first step finished", "run_id": "example"}
+        with patch("robothor.engine.chat_delivery._saved_request", return_value=result):
+            assert await deliver_interruption(asyncio.Queue(), session, auth, key, "Start the task")
+        followup = asyncio.create_task(
+            model_history(key, session.history, tenant_id=auth.tenant_id)
+        )
+        assert await asyncio.to_thread(read_started.wait, 3)
+    finally:
+        active_context.reset(marker)
+        release_save.set()
+    await asyncio.wait_for(saved.wait(), 3)
+    assert await asyncio.wait_for(followup, 3) == [
+        {"role": "user", "content": "Start the task"},
+        {"role": "assistant", "content": "The first step finished"},
+    ]
