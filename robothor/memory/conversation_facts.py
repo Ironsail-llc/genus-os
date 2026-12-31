@@ -1609,6 +1609,15 @@ _MODEL_DATES = re.compile(
 )
 
 
+def _has_statement(text: str) -> bool:
+    """A standalone reply can confirm earlier context. Beside a question,
+    an acknowledgement alone adds no claim to support an answer.
+    """
+    clauses = _clauses(text)
+    mixed = any(clause.question for clause in clauses)
+    return any(not clause.question and (not mixed or _content(clause.text)) for clause in clauses)
+
+
 def _trust(
     fact_text: str,
     cited: list[int],
@@ -2211,11 +2220,7 @@ def parse_conversation_response(
             speaker_role == "assistant"
             and item.get("speaker") == "user"
             and cites.all_user
-            and any(
-                not clause.question
-                for pos in cites.positions
-                for clause in _clauses(read.own_text[offset + pos])
-            )
+            and any(_has_statement(read.own_text[offset + pos]) for pos in cites.positions)
         ):
             fact["unconfirmed_statement"] = True
         if passes_quality_filter(fact, require_entities=False):
