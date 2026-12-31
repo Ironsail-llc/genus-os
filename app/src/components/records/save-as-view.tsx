@@ -6,7 +6,7 @@ import { VIEW_LIST_KEY } from "@/components/canvas/view/views-menu";
 import { Button } from "@/components/ui/button";
 import { goToWork } from "@/components/work/work-route";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import type { RecordsQuery } from "@/lib/records/api";
+import type { Organization, RecordsQuery } from "@/lib/records/api";
 import { createView } from "@/lib/views/api";
 import type { ViewFilter, ViewSpec } from "@/lib/views/types";
 
@@ -72,12 +72,19 @@ export function viewOf(query: RecordsQuery): ViewSpec {
   };
 }
 
-/** Keeps the list as a saved view and opens it, to filter, rename or share there. */
-export function SaveAsView({ query }: { query: RecordsQuery }) {
+/**
+ * Keeps the list as a saved view and opens it, to filter, rename or share there.
+ * A view reads the one organization acted in, so a list that holds others is
+ * not saved as something that would show fewer rows: it says how to save one.
+ */
+export function SaveAsView({ query, organizations }: { query: RecordsQuery; organizations: Organization[] }) {
   const client = useAppQueryClient();
-  const [state, setState] = useState<"idle" | "busy" | "failed">("idle");
+  const [state, setState] = useState<"idle" | "busy" | "failed" | "several">("idle");
+  const [own] = organizations;
+  const several = organizations.length > 1 && query.organization?.id !== own.id;
 
   const save = async () => {
+    if (several) return setState("several");
     setState("busy");
     try {
       const view = await createView(viewOf(query));
@@ -93,6 +100,11 @@ export function SaveAsView({ query }: { query: RecordsQuery }) {
       {state === "failed" && (
         <span role="alert" className="text-xs text-destructive">
           The view could not be saved. Try again.
+        </span>
+      )}
+      {state === "several" && several && (
+        <span role="alert" className="max-w-72 text-xs text-muted-foreground">
+          A view shows one organization&apos;s records. Choose {own.name} under Organization to save its list.
         </span>
       )}
       <Button size="sm" variant="ghost" disabled={state === "busy"} onClick={() => void save()}>

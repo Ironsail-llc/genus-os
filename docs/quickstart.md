@@ -426,7 +426,8 @@ The three findings a fresh install actually hits:
 
 `alerts.delivery` failing with "no alert channel can deliver" means a critical
 alert would reach no one: configure Telegram, or set
-`ROBOTHOR_ALERT_FALLBACK_CHANNELS` (for example `email:you@example.com`) and give
+`ROBOTHOR_ALERT_FALLBACK_CHANNELS` (for example `email:you@example.com`, or
+`email:you@example.com,+email:colleague@example.com` for two people) and give
 that channel its send credentials. See
 `docs/runbooks/PAGING.md`, "Fallback channels for a page" (repository only).
 

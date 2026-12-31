@@ -230,6 +230,14 @@ def classify_system_tool_access(
     return ("observe", reason)
 
 
+def _read_child_tenants(tenant_id: str) -> list[str]:
+    """Direct child tenant IDs from the CRM database. Raises when it cannot be read."""
+    from robothor.crm.dal import list_tenants
+
+    children: list[dict[str, Any]] = list_tenants(parent_id=tenant_id, active_only=True)
+    return [t["id"] for t in children if "id" in t]
+
+
 def _get_child_tenants(tenant_id: str) -> list[str]:
     """Return direct child tenant IDs from the CRM database.
 
@@ -237,10 +245,7 @@ def _get_child_tenants(tenant_id: str) -> list[str]:
     no children — callers always degrade gracefully.
     """
     try:
-        from robothor.crm.dal import list_tenants
-
-        children: list[dict[str, Any]] = list_tenants(parent_id=tenant_id, active_only=True)
-        return [t["id"] for t in children if "id" in t]
+        return _read_child_tenants(tenant_id)
     except Exception:
         logger.debug("Could not fetch child tenants for %s", tenant_id, exc_info=True)
         return []
@@ -251,6 +256,7 @@ def resolve_accessible_tenants(
     user_role: str | None = None,
     *,
     max_depth: int = 3,
+    strict: bool = False,
 ) -> tuple[str, ...]:
     """Return the tuple of tenant IDs a user may access.
 
@@ -266,6 +272,9 @@ def resolve_accessible_tenants(
         user_role: Role string (``"owner"``, ``"admin"``, ``"member"``,
             ``"viewer"``, or ``None``).
         max_depth: Maximum hierarchy depth to traverse (safety cap).
+        strict: Raise when the hierarchy cannot be read, instead of answering
+            with the part that could. For a caller that tells a person "this is
+            everything", as opposed to one that decides what is allowed.
 
     Returns:
         A tuple of tenant ID strings, always containing at least
@@ -286,7 +295,7 @@ def resolve_accessible_tenants(
         while queue and depth < max_depth:
             next_level: list[str] = []
             for parent in queue:
-                children = _get_child_tenants(parent)
+                children = _read_child_tenants(parent) if strict else _get_child_tenants(parent)
                 for child in children:
                     if child not in accessible:
                         accessible.append(child)
@@ -294,6 +303,8 @@ def resolve_accessible_tenants(
             queue = next_level
             depth += 1
     except Exception:
+        if strict:
+            raise
         logger.debug("Tenant hierarchy traversal failed, using partial results", exc_info=True)
 
     return tuple(accessible)

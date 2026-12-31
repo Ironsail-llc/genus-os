@@ -16,7 +16,7 @@ import { PANEL_WIDTH, panelFitsBeside, useElementWidth } from "@/components/reco
 import { useRecordsRoute, type RecordsTab } from "@/components/records/use-records-route";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { defaultQuery, type RecordKind, type RecordsQuery } from "@/lib/records/api";
+import { defaultQuery, type Organization, type RecordKind, type RecordsQuery } from "@/lib/records/api";
 import { cn } from "@/lib/utils";
 
 const KnowledgeView = dynamic(() => import("@/components/views/knowledge-view").then((m) => m.KnowledgeView), {
@@ -42,7 +42,7 @@ export function RecordsView({ visible }: { visible: boolean }) {
   const { data: session, status } = useSession();
   const role = session?.role;
   const canWrite = WRITERS.has(role ?? "");
-  const { tab, open, showTab, show } = useRecordsRoute();
+  const { tab, open, showTab, show } = useRecordsRoute(session?.tenantId);
   const kind: RecordKind = tab === "companies" ? "companies" : "people";
   const client = useAppQueryClient();
 
@@ -53,6 +53,8 @@ export function RecordsView({ visible }: { visible: boolean }) {
   const setList = (next: Partial<ListState>, of: RecordKind = kind) =>
     setLists((prev) => ({ ...prev, [of]: { ...prev[of], ...next } }));
   const [adding, setAdding] = useState(false);
+  // Which organizations the lists cover, as the server last said.
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
   // Knowledge keeps an unsaved draft, so once opened it stays mounted.
   const [knowledgeOpened, setKnowledgeOpened] = useState(false);
   if (tab === "knowledge" && !knowledgeOpened) setKnowledgeOpened(true);
@@ -114,10 +116,11 @@ export function RecordsView({ visible }: { visible: boolean }) {
               onQuery={(query) => setList({ query, offset: 0 })}
               onOffset={(offset) => setList({ offset })}
               openId={open?.id ?? null}
-              onOpen={(id) => show(kind === "people" ? "person" : "company", id)}
+              onOpen={(id, org) => show(kind === "people" ? "person" : "company", id, org)}
+              onOrganizations={setOrganizations}
               onAdd={canWrite ? () => setAdding(true) : undefined}
               enabled={visible}
-              actions={canWrite && <SaveAsView query={lists[kind].query} />}
+              actions={canWrite && <SaveAsView query={lists[kind].query} organizations={organizations} />}
             />
           </div>
           {open && (
@@ -126,13 +129,15 @@ export function RecordsView({ visible }: { visible: boolean }) {
               style={covering ? undefined : { width: PANEL_WIDTH }}
             >
               <RecordPanel
-                key={`${open.type}:${open.id}`}
+                key={`${open.type}:${open.id}:${open.org ?? ""}`}
                 open={open}
                 enabled={visible}
                 canWrite={canWrite}
                 covering={covering}
                 onClose={close}
-                show={show}
+                organizations={organizations}
+                // What a record links to is in the same organization.
+                show={(type, id) => show(type, id, open.org)}
                 onSeePeople={(company) => {
                   setList({ query: { ...defaultQuery("people"), company }, offset: 0 }, "people");
                   showTab("people");
@@ -154,11 +159,12 @@ export function RecordsView({ visible }: { visible: boolean }) {
       {adding && (
         <AddRecordDialog
           kind={kind}
+          organizations={organizations}
           onClose={() => setAdding(false)}
-          onSaved={(id) => {
+          onSaved={(id, org) => {
             setAdding(false);
             void client.invalidateQueries({ queryKey: ["records"] });
-            if (id) show(kind === "people" ? "person" : "company", id);
+            if (id) show(kind === "people" ? "person" : "company", id, org);
           }}
         />
       )}

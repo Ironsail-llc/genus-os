@@ -12,7 +12,8 @@ their own row (``crm_people.company_id``); both count, everywhere here.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from psycopg2.extras import RealDictCursor
 
@@ -20,6 +21,9 @@ from robothor.constants import DEFAULT_TENANT
 from robothor.crm.dal import CONTACT_ACTIVITY
 from robothor.crm.models import company_to_dict, person_to_dict
 from robothor.db.connection import get_connection
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 MAX_PAGE = 200
 
@@ -102,14 +106,15 @@ PEOPLE_COUNT = f"""
 """  # noqa: S608 - constants only
 
 
-def _order(sorts: dict[str, tuple[str, str]], sort: str, direction: str | None) -> str:
+def _order(sorts: dict[str, tuple[str, str]], sort: str, direction: str | None) -> tuple[str, str]:
+    """The sort expression and how it runs."""
     if sort not in sorts:
         raise ValueError(f"unknown sort {sort!r}")
     column, default = sorts[sort]
     chosen = direction or default
     if chosen not in {"asc", "desc"}:
         raise ValueError(f"unknown sort direction {chosen!r}")
-    return f"{column} {chosen.upper()} NULLS LAST"
+    return column, f"{chosen.upper()} NULLS LAST"
 
 
 def search_patterns(search: str | None) -> list[str]:
@@ -136,7 +141,72 @@ def _bounds(limit: int, offset: int) -> tuple[int, int]:
     return max(1, min(int(limit), MAX_PAGE)), max(0, int(offset))
 
 
-def list_people_page(
+@dataclass(frozen=True)
+class Listing:
+    """One tenant's filtered, ordered list as SQL, before any page is taken.
+
+    ``list_people_page`` and ``list_companies_page`` read a page of it;
+    ``robothor.tenancy.records`` reads the first keys of several, one tenant at
+    a time, to put them in one order.
+    """
+
+    tenant_id: str
+    id: str
+    columns: str
+    #: The tables to count from, and the same with what the columns and orders need.
+    counted: str
+    tables: str
+    where: str
+    sort: str
+    order: str
+    params: dict[str, Any]
+    #: Rows as the API answers them.
+    dress: Callable[[Any, str, list[dict[str, Any]]], list[dict[str, Any]]]
+
+    def total(self, cur: Any) -> int:
+        cur.execute(f"SELECT count(*) AS n {self.counted}{self.where}", self.params)  # noqa: S608
+        return int(cur.fetchone()["n"])
+
+    def rows(self, cur: Any, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self._read(
+            cur,
+            f"{self.columns} {self.tables} {self.where} ORDER BY {self.sort} {self.order}, "
+            f"{self.id} LIMIT %(limit)s OFFSET %(offset)s",
+            limit=limit,
+            offset=offset,
+        )
+
+    def keys(self, cur: Any, limit: int) -> list[tuple[Any, str]]:
+        """The sort value and id of the first ``limit`` rows, in order."""
+        cur.execute(
+            f"SELECT {self.sort} AS sort_value, {self.id} AS id {self.tables} {self.where} "  # noqa: S608
+            f"ORDER BY {self.sort} {self.order}, {self.id} LIMIT %(limit)s",
+            {**self.params, "limit": limit},
+        )
+        return [(r["sort_value"], str(r["id"])) for r in cur.fetchall()]
+
+    def rows_by_id(self, cur: Any, ids: list[str]) -> list[dict[str, Any]]:
+        return self._read(
+            cur,
+            f"{self.columns} {self.tables} {self.where} AND {self.id} = ANY(%(ids)s::uuid[])",
+            ids=ids,
+        )
+
+    def _read(self, cur: Any, sql: str, **more: Any) -> list[dict[str, Any]]:
+        cur.execute(f"SELECT {sql}", {**self.params, **more})  # noqa: S608 - constants only
+        return self.dress(cur, self.tenant_id, [dict(r) for r in cur.fetchall()])
+
+
+def _read_page(key: str, listing: Listing, limit: int, offset: int) -> dict[str, Any]:
+    limit, offset = _bounds(limit, offset)
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        total = listing.total(cur)
+        rows = listing.rows(cur, limit, offset)
+    return _page(key, rows, total, limit, offset)
+
+
+def people_listing(
     search: str | None = None,
     *,
     role: str | None = None,
@@ -146,20 +216,11 @@ def list_people_page(
     do_not_contact: bool | None = None,
     sort: str = "updated",
     direction: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
     contact_only: bool = False,
     tenant_id: str = DEFAULT_TENANT,
-) -> dict[str, Any]:
-    """One page of people with the total.
-
-    ``role`` with ``company_id`` means that role at that company. ``unaffiliated``
-    keeps people linked to no company. ``contact_only`` is for a caller who may
-    not read assistant chats: those count neither as recent activity nor towards
-    ``lastActivityAt``. Raises ``ValueError`` for an unknown sort.
-    """
-    order = _order(_PEOPLE_SORTS, sort, direction)
-    limit, offset = _bounds(limit, offset)
+) -> Listing:
+    """The people :func:`list_people_page` pages through, with its filters."""
+    column, order = _order(_PEOPLE_SORTS, sort, direction)
     counts = activity_sql(contact_only)
     where = ["p.tenant_id = %(tenant)s", "p.deleted_at IS NULL"]
     params: dict[str, Any] = {"tenant": tenant_id}
@@ -190,29 +251,50 @@ def list_people_page(
             "AND t.occurred_at >= now() - make_interval(days => %(days)s))"
         )
         params["days"] = int(active_within_days)
-    source = _PEOPLE_FROM + " WHERE " + " AND ".join(where)
+    activity = (
+        "LEFT JOIN LATERAL (SELECT max(t.occurred_at) AS last_at FROM timeline_activity t "
+        "WHERE t.tenant_id = p.tenant_id AND t.person_id = p.id "
+        f"AND {counts}) activity ON true "
+        f"LEFT JOIN LATERAL (SELECT {SHOWN_COMPANY} AS company) shown ON true"
+    )
+    return Listing(
+        tenant_id=tenant_id,
+        id="p.id",
+        columns="p.*, c.id AS company_id, c.name AS company_name, activity.last_at",
+        counted=_PEOPLE_FROM,
+        tables=f"{_PEOPLE_FROM} {activity}",
+        where=" WHERE " + " AND ".join(where),
+        sort=column,
+        order=order,
+        params=params,
+        dress=_people_rows,
+    )
 
-    with get_connection() as conn:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(f"SELECT count(*) AS n {source}", params)  # noqa: S608 - constants only
-        total = int(cur.fetchone()["n"])
-        activity = (
-            "LEFT JOIN LATERAL (SELECT max(t.occurred_at) AS last_at FROM timeline_activity t "
-            "WHERE t.tenant_id = p.tenant_id AND t.person_id = p.id "
-            f"AND {counts}) activity ON true "
-            f"LEFT JOIN LATERAL (SELECT {SHOWN_COMPANY} AS company) shown ON true"
-        )
-        cur.execute(
-            f"SELECT p.*, c.id AS company_id, c.name AS company_name, activity.last_at "  # noqa: S608
-            f"{_PEOPLE_FROM} {activity} WHERE {' AND '.join(where)} "
-            f"ORDER BY {order}, p.id LIMIT %(limit)s OFFSET %(offset)s",
-            {**params, "limit": limit, "offset": offset},
-        )
-        rows = [dict(r) for r in cur.fetchall()]
-        ids = [str(r["id"]) for r in rows]
-        links = _links(cur, tenant_id, ids)
-        repeated = _repeated_people(cur, tenant_id, ids)
-    people = [
+
+def list_people_page(
+    search: str | None = None,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    tenant_id: str = DEFAULT_TENANT,
+    **filters: Any,
+) -> dict[str, Any]:
+    """One page of people with the total; ``filters`` are :func:`people_listing`'s.
+
+    ``role`` with ``company_id`` means that role at that company. ``unaffiliated``
+    keeps people linked to no company. ``contact_only`` is for a caller who may
+    not read assistant chats: those count neither as recent activity nor towards
+    ``lastActivityAt``. Raises ``ValueError`` for an unknown sort.
+    """
+    listing = people_listing(search, tenant_id=tenant_id, **filters)
+    return _read_page("people", listing, limit, offset)
+
+
+def _people_rows(cur: Any, tenant_id: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ids = [str(r["id"]) for r in rows]
+    links = _links(cur, tenant_id, ids)
+    repeated = _repeated_people(cur, tenant_id, ids)
+    return [
         {
             **person_to_dict(row),
             "affiliations": links.get(str(row["id"]), []),
@@ -221,7 +303,6 @@ def list_people_page(
         }
         for row in rows
     ]
-    return _page("people", people, total, limit, offset)
 
 
 def _links(cur: Any, tenant_id: str, person_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
@@ -321,19 +402,16 @@ def find_possible_duplicates(
 # ── Companies ────────────────────────────────────────────────────────────────
 
 
-def list_companies_page(
+def companies_listing(
     search: str | None = None,
     *,
     without_people: bool = False,
     sort: str = "updated",
     direction: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
     tenant_id: str = DEFAULT_TENANT,
-) -> dict[str, Any]:
-    """One page of companies with the total, each with its parent and how many people."""
-    order = _order(_COMPANY_SORTS, sort, direction)
-    limit, offset = _bounds(limit, offset)
+) -> Listing:
+    """The companies :func:`list_companies_page` pages through, with its filters."""
+    column, order = _order(_COMPANY_SORTS, sort, direction)
     where = ["c.tenant_id = %(tenant)s", "c.deleted_at IS NULL"]
     params: dict[str, Any] = {"tenant": tenant_id}
     for i, pattern in enumerate(search_patterns(search)):
@@ -341,22 +419,39 @@ def list_companies_page(
         where.append(COMPANY_SEARCH.format(word=f"%(word{i})s"))
     if without_people:
         where.append("linked.people_count IS NULL")
-    kept = " WHERE " + " AND ".join(where)
-    counted = _COMPANY_FROM + (PEOPLE_COUNT if without_people else "") + kept
-    with get_connection() as conn:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(f"SELECT count(*) AS n {counted}", params)  # noqa: S608 - constants only
-        total = int(cur.fetchone()["n"])
-        cur.execute(
-            f"SELECT c.*, parent.name AS parent_name, linked.people_count "  # noqa: S608
-            f"{_COMPANY_FROM} {PEOPLE_COUNT} {kept} "
-            f"ORDER BY {order}, c.id LIMIT %(limit)s OFFSET %(offset)s",
-            {**params, "limit": limit, "offset": offset},
-        )
-        rows = [dict(r) for r in cur.fetchall()]
-        ids = [str(r["id"]) for r in rows]
-        repeated = _repeated(cur, "crm_companies", _COMPANY_MATCH, tenant_id, ids)
-    companies = [
+    return Listing(
+        tenant_id=tenant_id,
+        id="c.id",
+        columns="c.*, parent.name AS parent_name, linked.people_count",
+        counted=_COMPANY_FROM + (PEOPLE_COUNT if without_people else ""),
+        tables=f"{_COMPANY_FROM} {PEOPLE_COUNT}",
+        where=" WHERE " + " AND ".join(where),
+        sort=column,
+        order=order,
+        params=params,
+        dress=_company_rows,
+    )
+
+
+def list_companies_page(
+    search: str | None = None,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    tenant_id: str = DEFAULT_TENANT,
+    **filters: Any,
+) -> dict[str, Any]:
+    """One page of companies with the total, each with its parent and how many
+    people; ``filters`` are :func:`companies_listing`'s."""
+    listing = companies_listing(search, tenant_id=tenant_id, **filters)
+    return _read_page("companies", listing, limit, offset)
+
+
+def _company_rows(cur: Any, tenant_id: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    repeated = _repeated(
+        cur, "crm_companies", _COMPANY_MATCH, tenant_id, [str(r["id"]) for r in rows]
+    )
+    return [
         {
             **company_to_dict(row),
             "parentName": row["parent_name"],
@@ -365,7 +460,6 @@ def list_companies_page(
         }
         for row in rows
     ]
-    return _page("companies", companies, total, limit, offset)
 
 
 def list_affiliation_roles(*, tenant_id: str = DEFAULT_TENANT) -> list[dict[str, Any]]:

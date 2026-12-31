@@ -68,6 +68,14 @@ function contrast(of: Locator, paint: "color" | "fill" | "stroke"): Promise<numb
   }, paint);
 }
 
+/**
+ * Measured until the chart has settled: a shape it redraws between being found
+ * and being measured is off the page, has no colour, and would read as invisible.
+ */
+async function readable(of: Locator, paint: "color" | "fill" | "stroke", what: string, least: number) {
+  await expect.soft.poll(() => contrast(of, paint), { message: what, timeout: 5_000 }).toBeGreaterThan(least);
+}
+
 for (const theme of ["light", "dark"] as const) {
   test(`every part of a chart can be seen in the ${theme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
@@ -79,19 +87,19 @@ for (const theme of ["light", "dark"] as const) {
     for (const [name, chart] of [["bar", bar], ["line", line]] as const) {
       await chart.scrollIntoViewIfNeeded();
       await expect(chart.locator(".recharts-cartesian-axis-tick-value").first()).toBeVisible({ timeout: 20_000 });
-      expect.soft(await contrast(chart.locator(".recharts-cartesian-axis-tick-value"), "fill"), `${name} labels`).toBeGreaterThan(TEXT);
-      expect.soft(await contrast(chart.locator(".recharts-cartesian-grid line"), "stroke"), `${name} grid`).toBeGreaterThan(FAINT);
-      expect.soft(await contrast(chart.locator("line.recharts-cartesian-axis-line"), "stroke"), `${name} axis`).toBeGreaterThan(FAINT);
+      await readable(chart.locator(".recharts-cartesian-axis-tick-value"), "fill", `${name} labels`, TEXT);
+      await readable(chart.locator(".recharts-cartesian-grid line"), "stroke", `${name} grid`, FAINT);
+      await readable(chart.locator("line.recharts-cartesian-axis-line"), "stroke", `${name} axis`, FAINT);
     }
     await expect(bar.locator(".recharts-bar-rectangle path")).toHaveCount(POINTS.length);
-    expect.soft(await contrast(bar.locator(".recharts-bar-rectangle path"), "fill"), "bars").toBeGreaterThan(SHAPE);
-    expect.soft(await contrast(line.locator("path.recharts-line-curve"), "stroke"), "line").toBeGreaterThan(SHAPE);
+    await readable(bar.locator(".recharts-bar-rectangle path"), "fill", "bars", SHAPE);
+    await readable(line.locator("path.recharts-line-curve"), "stroke", "line", SHAPE);
 
     await pie.scrollIntoViewIfNeeded();
     await expect(pie.locator(".recharts-pie-label-text")).toHaveCount(POINTS.length, { timeout: 20_000 });
-    expect.soft(await contrast(pie.locator(".recharts-pie-label-text"), "fill"), "pie labels").toBeGreaterThan(TEXT);
-    expect.soft(await contrast(pie.locator(".recharts-legend-item-text > *, .recharts-legend-item-text:not(:has(*))"), "color"), "legend").toBeGreaterThan(TEXT);
-    expect.soft(await contrast(pie.locator("path.recharts-sector"), "fill"), "slices").toBeGreaterThan(SHAPE);
+    await readable(pie.locator(".recharts-pie-label-text"), "fill", "pie labels", TEXT);
+    await readable(pie.locator(".recharts-legend-item-text > *, .recharts-legend-item-text:not(:has(*))"), "color", "legend", TEXT);
+    await readable(pie.locator("path.recharts-sector"), "fill", "slices", SHAPE);
 
     for (const [name, chart, on] of [
       ["bar", bar, ".recharts-bar-rectangle"],
@@ -102,13 +110,13 @@ for (const theme of ["light", "dark"] as const) {
       await chart.locator(on).nth(1).hover({ force: true });
       const tip = chart.locator(".recharts-default-tooltip");
       await expect(tip).toBeVisible();
-      expect.soft(await contrast(tip.locator(".recharts-tooltip-label:not(:empty), .recharts-tooltip-item"), "color"), `${name} tooltip`).toBeGreaterThan(TEXT);
+      await readable(tip.locator(".recharts-tooltip-label:not(:empty), .recharts-tooltip-item"), "color", `${name} tooltip`, TEXT);
       await chart.screenshot({ path: test.info().outputPath(`${name}-${theme}.png`) });
     }
 
     const cards = page.getByTestId("metric-card");
-    expect.soft(await contrast(cards.locator("p, [data-testid=metric-value]"), "color"), "a number and its trend").toBeGreaterThan(TEXT);
-    expect.soft(await contrast(cards.locator("p span span"), "color"), "trend arrows").toBeGreaterThan(SHAPE);
+    await readable(cards.locator("p, [data-testid=metric-value]"), "color", "a number and its trend", TEXT);
+    await readable(cards.locator("p span span"), "color", "trend arrows", SHAPE);
     await cards.first().screenshot({ path: test.info().outputPath(`card-${theme}.png`) });
   });
 }

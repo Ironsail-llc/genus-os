@@ -622,7 +622,18 @@ ROBOTHOR_ALERT_FALLBACK_CHANNELS="email:ops@example.com,slack:C0123456"
 
 Each entry is `<channel>:<target>`: any channel `genus channel list` shows
 (email, Slack, an armed plugin channel), and the address that channel sends to.
-The first channel whose receipt is complete ends the attempt. The engine log
+The first channel whose receipt is complete ends the attempt, so a second
+address on its own is a backup and hears nothing while the first works. Start an
+entry with `+` to send to it **as well as** the one before it:
+
+```bash
+ROBOTHOR_ALERT_FALLBACK_CHANNELS="email:ops@example.com,+email:owner@example.com,slack:C0123456"
+```
+
+Both addresses get every page Telegram did not deliver; Slack is tried only when
+neither was delivered. `+` adds nobody to a page that Telegram delivered, so it
+means nothing on the first entry, and the engine log says so.
+A `+` entry that fails while the other delivers is logged and not retried. The engine log
 says which channel delivered each alert:
 
 | Log line | Meaning |
