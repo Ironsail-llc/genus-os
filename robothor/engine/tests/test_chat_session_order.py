@@ -14,7 +14,10 @@ from robothor.engine.models import AgentRun, RunStatus
 
 
 @pytest.mark.asyncio
-async def test_rapid_followup_waits_for_valid_prior_exchange(engine_config, monkeypatch):
+@pytest.mark.parametrize("first_save", [False, True], ids=["after-withdrawal", "first-exchange"])
+async def test_rapid_followup_waits_for_valid_prior_exchange(
+    engine_config, monkeypatch, first_save
+):
     chat._sessions.clear()
     runner = AsyncMock()
     runner.config = engine_config
@@ -42,6 +45,9 @@ async def test_rapid_followup_waits_for_valid_prior_exchange(engine_config, monk
 
     def eligible_rows(session_key, *, limit, tenant_id):
         read_started.set()
+        if first_save:
+            # The first exchange creates the session in the same transaction.
+            return (HistoryRead(tenant_id, session_key, 7, 0), None) if persisted else None
         rows = (
             [
                 {"role": "user", "content": "first"},
@@ -78,6 +84,16 @@ async def test_rapid_followup_waits_for_valid_prior_exchange(engine_config, monk
         {"role": "user", "content": "first"},
         {"role": "assistant", "content": "reply 1"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_failed_first_save_cannot_restore_missing_history(monkeypatch):
+    cached = ChatHistory([{"role": "assistant", "content": "unsaved reply"}])
+    cached.track_save(asyncio.create_task(asyncio.sleep(0, result=None)))
+    monkeypatch.setattr(
+        "robothor.engine.chat_store.load_model_history_if_withdrawn", lambda *a, **kw: None
+    )
+    assert await model_history("key", cached, tenant_id="test-tenant") == []
 
 
 @pytest.mark.asyncio
