@@ -413,6 +413,7 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     "first,second",
     [
         ("The user has a dog.", "The user's daughter has a dog."),
+        ("The user has a dog.", "The user has a dog collar."),
         ("The user lives in Boston.", "The user's daughter lives in Boston."),
         ("The user is attending the Denver offsite.", "Bob is attending the Denver offsite."),
         ("I keep a red notebook.", "Morgan and I keep a red notebook."),
