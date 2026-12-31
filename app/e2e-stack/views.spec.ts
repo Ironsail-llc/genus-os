@@ -126,3 +126,40 @@ test("on a phone the view takes the screen, and the chat is one tap away", async
     await page.getByTestId("chat-face-chat").click();
   });
 });
+
+test("a board counts every match, and loads the rest on request", async ({ browser }) => {
+  const word = unique("Relabel").replace(" ", "-");
+  const alice = await api("alice");
+  const made = [];
+  for (let n = 0; n < 60; n++) {
+    made.push(await alice.post("/api/tasks", { title: `${word} box ${n + 1}`, status: n < 45 ? "TODO" : "IN_PROGRESS" }));
+  }
+  expect(made.filter((m) => m.status >= 300)).toEqual([]);
+  const title = unique("Boxes");
+  const source = { name: "tasks", params: { filters: [], search: word, limit: 50 } };
+  const spec = { title, blocks: [{ id: "board", component: "render_task_board", source, props: { split: "status" } }] };
+  const kept = await alice.post("/api/views", { title, spec, visibility: "private" });
+  expect(kept.status, JSON.stringify(kept.body)).toBe(201);
+  try {
+    for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      const { context, page } = await signedIn(browser, "alice", size);
+      await page.goto("/?v=work&tab=views");
+      await page.getByText(title).first().click();
+      const board = page.getByTestId("view-pane").getByTestId("live-board");
+      const lane = (name: string) => board.getByRole("region", { name, exact: true }).getByRole("heading");
+      await expect(board.getByRole("status")).toHaveText("50 of 60 loaded", { timeout: 30000 });
+      await expect(lane("To do")).toHaveText(/45$/);
+      await expect(lane("In progress")).toHaveText(/15$/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      await board.getByRole("button", { name: "Load more" }).scrollIntoViewIfNeeded();
+      await page.screenshot({ path: test.info().outputPath(`board-${size.width}.png`) });
+      await board.getByRole("button", { name: "Load more" }).click();
+      await expect(board.getByRole("button", { name: "Load more" })).toHaveCount(0);
+      await expect(board.getByRole("article")).toHaveCount(60);
+      await expect(lane("To do")).toHaveText(/45$/);
+      await context.close();
+    }
+  } finally {
+    for (const { body } of made) await alice.call("DELETE", `/api/tasks/${body.id}`);
+  }
+});
