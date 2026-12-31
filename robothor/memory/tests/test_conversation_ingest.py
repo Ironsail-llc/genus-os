@@ -350,8 +350,9 @@ async def test_each_speakers_facts_get_that_speakers_origin() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("speaker", ["user", "assistant"])
-async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker) -> None:
-    turns = [_turn(31, "user", "Which day do I prefer for my weekly review?")]
+@pytest.mark.parametrize("prefix", ["", "Thanks. ", "Thank you.\n"])
+async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, prefix) -> None:
+    turns = [_turn(31, "user", prefix + "Which day do I prefer for my weekly review?")]
     store = Store(turns, scope=("user", f"person:{ALICE}"))
     output = json.dumps(
         {
@@ -386,6 +387,7 @@ async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker) ->
         ("Do you live in Lakeside?", "Yes, I live in Lakeside.", "The user lives in Lakeside."),
         (None, "Ich bevorzuge ruhige Arbeitsräume.", "The user prefers quiet workspaces."),
         (None, "I bought a road bike.", "The user purchased a bicycle."),
+        (None, "I bought a road bike. Any tips?", "The user purchased a bicycle."),
     ],
 )
 async def test_unconfirmed_statement_keeps_its_lower_origin(previous, answer, text) -> None:
