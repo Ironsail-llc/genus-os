@@ -61,7 +61,7 @@ __all__ = [
     "list_views",
     "review_linked_action_ids",
     "review_room_ids",
-    "set_suggested_view",
+    "save_suggested_view",
     "update_view",
     "upsert_item",
     "validate_action_expiry",
@@ -1816,7 +1816,7 @@ def get_linked_action(tenant_id: str, room_id: str, action_id: str | None) -> di
     }
 
 
-def set_suggested_view(
+def save_suggested_view(
     actor: Actor,
     room_id: str,
     *,

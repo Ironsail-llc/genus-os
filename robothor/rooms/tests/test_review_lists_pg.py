@@ -572,7 +572,7 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     assert rooms_db.cur.fetchone()[0] == "rejected"
 
     # 4. Suggested views are stored server-side per user (never leak to other room members).
-    saved_sv = review.set_suggested_view(
+    saved_sv = review.save_suggested_view(
         bob,
         room_a.id,
         filters=[{"field": "category", "op": "eq", "value": "alpha"}],

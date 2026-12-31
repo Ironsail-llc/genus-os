@@ -872,7 +872,7 @@ def test_room_review_set_view_tool_validates_columns_and_emits_user_event(
         }
         return saved_views[actor.user_id]
 
-    monkeypatch.setattr(review, "set_suggested_view", _fake_set_suggested)
+    monkeypatch.setattr(review, "save_suggested_view", _fake_set_suggested)
     monkeypatch.setattr(
         room_review,
         "_publish_view_event",
