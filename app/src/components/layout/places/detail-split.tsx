@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
+import { focusAfterNavigation } from "@/lib/focus-after-navigation";
 import { Button } from "@/components/ui/button";
 
 /**
@@ -36,7 +37,7 @@ export function DetailSplit({
   const row = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    back.current?.focus();
+    focusAfterNavigation(back.current);
     return () => row.current?.focus();
   }, [open]);
 

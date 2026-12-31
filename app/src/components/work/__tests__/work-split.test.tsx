@@ -79,6 +79,22 @@ describe("WorkSplit", () => {
     expect(screen.getByText("First row")).toHaveFocus();
   });
 
+  it("draws no focus ring on a page that opens with the detail, and moves focus once the person acts", () => {
+    width = 500;
+    vi.stubGlobal("navigator", { userActivation: { hasBeenActive: false } });
+    const { unmount } = render(
+      <WorkSplit full label="Workspace" backLabel="Back" onClose={() => {}} detail={<p>Open</p>}>
+        <p>List</p>
+      </WorkSplit>,
+    );
+    expect(document.body).toHaveFocus();
+    unmount();
+    vi.stubGlobal("navigator", { userActivation: { hasBeenActive: true } });
+    render(<Harness />);
+    fireEvent.click(screen.getByText("First row"));
+    expect(screen.getByRole("button", { name: "Back to tasks" })).toHaveFocus();
+  });
+
   it("follows its own width, not the window's", () => {
     width = 1200;
     render(<Harness />);

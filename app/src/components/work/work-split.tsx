@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, X } from "lucide-react";
+import { focusAfterNavigation } from "@/lib/focus-after-navigation";
 import { Button } from "@/components/ui/button";
 
 /** A list narrower than this is not worth reading, so the detail covers it instead. */
@@ -67,7 +68,7 @@ export function WorkSplit({
     };
   }, [open]);
   useLayoutEffect(() => {
-    if (covers) back.current?.focus({ preventScroll: true });
+    if (covers) focusAfterNavigation(back.current);
   }, [covers]);
 
   return (

@@ -7,6 +7,7 @@ import { ListSkeleton } from "@/components/business/list-skeleton";
 import { ShowViewContext } from "@/components/canvas/show-view-context";
 import type { ShownView } from "@/components/canvas/view-pane";
 import { useElementWidth } from "@/components/records/use-element-width";
+import { focusAfterNavigation } from "@/lib/focus-after-navigation";
 import { Button } from "@/components/ui/button";
 
 const ViewPane = dynamic(() => import("@/components/canvas/view-pane").then((m) => m.ViewPane), {
@@ -40,7 +41,7 @@ export function RoomCanvas({
 
   // The conversation under a covering view is out of reach: focus goes to the way back.
   useLayoutEffect(() => {
-    if (covers) back.current?.focus({ preventScroll: true });
+    if (covers) focusAfterNavigation(back.current);
   }, [covers]);
   const close = useCallback(() => setView(null), []);
 
