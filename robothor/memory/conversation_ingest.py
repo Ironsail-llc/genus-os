@@ -559,6 +559,26 @@ def _merge(total: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _is_courtesy(text: str) -> bool:
+    """A bare greeting or thanks provides no claim, even with a verbatim quote.
+
+    Match the whole turn. A confirmation can answer an earlier question, and
+    a statement alongside a greeting carries its own evidence.
+    """
+    words = set(re.findall(r"\w+", text.casefold()))
+    greetings = {"thanks", "thank", "hi", "hey", "hello", "acknowledged"}
+    return bool(words & greetings) and words <= greetings | {
+        "ok",
+        "okay",
+        "there",
+        "you",
+        "for",
+        "the",
+        "your",
+        "help",
+    }
+
+
 async def _write_window(
     facts: list[dict[str, Any]],
     window: list[ConversationTurn],
@@ -577,7 +597,8 @@ async def _write_window(
     # (with their own retention), and no raw transcript is stored with a fact.
     source_content = f"conversation:{session_key}#{window[0].ref}-{window[-1].ref}"
     result: dict[str, Any] = {}
-    assistant_refs = {turn.ref for turn in window if turn.role == "assistant"}
+    sources = {turn.ref: turn.role for turn in window if not _is_courtesy(turn.text)}
+    assistant_refs = {ref for ref, role in sources.items() if role == "assistant"}
     for speaker in ("user", "assistant", "external"):
         group = []
         for fact in facts:
@@ -585,7 +606,7 @@ async def _write_window(
                 continue
             # "assistant" is also the parser's fallback for an uncertain
             # speaker. A user's question alone cannot establish an answer.
-            if (
+            if sources.keys().isdisjoint(fact["turn_refs"]) or (
                 speaker == "assistant"
                 and assistant_refs.isdisjoint(fact["turn_refs"])
                 and not fact.get("unconfirmed_statement")
