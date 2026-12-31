@@ -40,7 +40,7 @@ from robothor.engine import live_control
 from robothor.engine.channel_streaming import channel_stream_scope
 from robothor.engine.channels import access
 from robothor.engine.chat import get_shared_session
-from robothor.engine.chat_history import append_turn
+from robothor.engine.chat_history import MAX_HISTORY, append_turn, model_history
 from robothor.engine.live_inbox import history_text
 from robothor.engine.models import RunStatus, TriggerType
 
@@ -285,11 +285,16 @@ async def handle_message(
     # behind its own conversation must not hold a slot another visitor could use.
     async with conversation_turn(session_key):
         session = get_shared_session(session_key)
-        history = list(session.history) if session.history else []
-        if history_limit is not None:
-            history = _last_turns(history, history_limit)
         steered: list[str] = []  # the /steer texts the run took (live_control.py)
         try:
+            history = await model_history(
+                session_key,
+                session.history,
+                tenant_id=resolved_tenant,
+                limit=max(len(session.history), MAX_HISTORY),
+            )
+            if history_limit is not None:
+                history = _last_turns(history, history_limit)
             progress: dict[str, Any] = (
                 {"on_tool": on_progress, "on_status": on_progress} if on_progress else {}
             )

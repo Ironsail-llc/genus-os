@@ -785,6 +785,7 @@ def _recent_fleet_surfaces(
             JOIN chat_sessions cs ON cs.id = cm.session_id
             WHERE cs.tenant_id = %s
               AND cm.message->>'origin' = 'channel_bus'
+              AND cm.memory_withdrawn_at IS NULL
               AND cm.message->>'author_agent_id' IS NOT NULL
               AND cm.message->>'author_agent_id' != 'main'
               AND cm.created_at > NOW() - (%s || ' hours')::interval

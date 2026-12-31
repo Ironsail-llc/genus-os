@@ -5,7 +5,6 @@ decomposition; telegram.py was 3,792 lines — the delivery layer's twin of the
 runner disease). This cluster is the interactive planning surface: propose a
 plan, iterate it with the operator, execute an approved plan, and the deep
 (RLM) variants.
-
 CONTRACT — the allowed composed surface, type-enforced by the TYPE_CHECKING
 stubs on the class: the bot/config/runner handles, the chat bookkeeping dicts,
 and the named TelegramBot helpers below. A new ``self.*`` dependency outside
@@ -31,6 +30,7 @@ if TYPE_CHECKING:
     from aiogram import Bot
     from aiogram.types import Message
 
+from robothor.engine.chat_history import model_exploration_output, model_history
 from robothor.engine.chat_plan_helpers import _extract_plan_text, _plan_is_expired
 from robothor.engine.chat_store import (
     clear_plan_state_async,
@@ -183,7 +183,7 @@ class PlanModeMixin:
         run_for_delivery: Any = None
         try:
             model = self._model_override.get(chat_id)
-            history = list(session.history)
+            history = await model_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute(
                 agent_id=self.config.default_chat_agent,
@@ -321,7 +321,7 @@ class PlanModeMixin:
 
         run_for_delivery: Any = None
         try:
-            history = list(session.history)
+            history = await model_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute_deep(
                 query=query,
@@ -623,11 +623,9 @@ class PlanModeMixin:
             user = plan.creator_sender_info or {}
             tenant_id = user.get("tenant_id") or self.config.tenant_id
             _identity = self._build_identity(user, chat_id, tenant_id)
-            exploration_output = ""
-            for msg in reversed(session.history):
-                if msg.get("role") == "assistant" and msg.get("content"):
-                    exploration_output = msg["content"]
-                    break
+            exploration_output = await model_exploration_output(
+                session_key, session.history, tenant_id=tenant_id
+            )
 
             context = (
                 f"Original request: {plan.original_message}\n\n"
@@ -805,7 +803,7 @@ class PlanModeMixin:
                 "End with [PLAN_READY]."
             )
 
-            history = list(session.history)
+            history = await model_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute(
                 agent_id=self.config.default_chat_agent,

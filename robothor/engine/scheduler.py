@@ -724,7 +724,7 @@ class CronScheduler:
         conversation_history = None
         if agent_config.session_target == "persistent":
             try:
-                from robothor.engine.chat_store import load_session
+                from robothor.engine.chat_store import load_model_session
 
                 session_key = f"cron:{dedup_key}"
                 hist_limit = (
@@ -732,7 +732,9 @@ class CronScheduler:
                     if agent_config.persistent_history_limit > 0
                     else 20
                 )
-                session_data = await asyncio.to_thread(load_session, session_key, limit=hist_limit)
+                session_data = await asyncio.to_thread(
+                    load_model_session, session_key, limit=hist_limit
+                )
                 if session_data and session_data.get("history"):
                     raw_history = session_data["history"]
                     # Drop any mid-thought assistant turns before they reach the
@@ -1024,7 +1026,7 @@ class CronScheduler:
             conversation_history = None
             try:
                 from robothor.engine.chat import get_main_session_key
-                from robothor.engine.chat_store import load_session
+                from robothor.engine.chat_store import load_model_session
 
                 session_key = get_main_session_key()
                 hist_limit = (
@@ -1033,7 +1035,7 @@ class CronScheduler:
                     else 40
                 )
                 session_data = await asyncio.to_thread(
-                    load_session, session_key, limit=hist_limit, tenant_id=tenant_id
+                    load_model_session, session_key, limit=hist_limit, tenant_id=tenant_id
                 )
                 if session_data and session_data.get("history"):
                     conversation_history = session_data["history"]

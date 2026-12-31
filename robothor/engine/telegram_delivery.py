@@ -40,6 +40,35 @@ def kept_answer(run: Any) -> str:
     return "" if reply_held(run) else (run.output_text or "")
 
 
+async def retain_first_failed_turn_session(
+    *, session_key: str, tenant_id: str, started_empty: bool, run: Any, sent: list[Any]
+) -> None:
+    """Verify an initially empty cache after a delivered failed first turn.
+
+    A failed run has no answer to persist, so its error remains only in the
+    current process. A session at revision zero lets the model reader verify
+    that cache without storing the diagnostic as a conversation fact.
+    """
+    from robothor.engine.agent_mode import reply_held
+
+    if (
+        not started_empty
+        or not run.error_message
+        or kept_answer(run)
+        or not sent
+        or reply_held(run)
+    ):
+        return
+    from robothor.engine.chat_store import upsert_session
+
+    try:
+        await asyncio.to_thread(
+            upsert_session, session_key, channel="telegram", tenant_id=tenant_id
+        )
+    except Exception as exc:
+        _bot_logger.warning("Could not retain first failed turn: %s", type(exc).__name__)
+
+
 class TelegramDeliveryMixin:
     """Records, on the run, whether its interactive reply was delivered."""
 

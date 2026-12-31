@@ -26,9 +26,22 @@ an assistant that cannot read a token cannot store one.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, SupportsIndex
 
-__all__ = ["MAX_HISTORY", "ChatHistory", "append_turn", "as_history"]
+__all__ = [
+    "MAX_HISTORY",
+    "ChatHistory",
+    "append_turn",
+    "as_history",
+    "model_history",
+    "model_exploration_output",
+]
+
+logger = logging.getLogger(__name__)
 
 
 def _clean(entry: Any) -> Any:
@@ -104,6 +117,82 @@ def as_history(rows: Any) -> ChatHistory:
 #: caller that remembered to append and forgot to trim is how a session grows
 #: without bound.
 MAX_HISTORY = 40  # 20 turns (user + assistant)
+
+
+@dataclass(frozen=True)
+class HistoryRead:
+    """The durable conversation generation a running turn actually read."""
+
+    tenant_id: str
+    session_key: str
+    session_id: int
+    revision: int
+
+
+_history_read: ContextVar[HistoryRead | None] = ContextVar("chat_history_read", default=None)
+
+
+def history_read(tenant_id: str, session_key: str) -> HistoryRead | None:
+    """Only the matching conversation can inherit a turn's read stamp."""
+    read = _history_read.get()
+    if read and (read.tenant_id, read.session_key) == (tenant_id, session_key):
+        return read
+    return None
+
+
+async def model_history(
+    session_key: str,
+    history: list[dict[str, Any]],
+    *,
+    tenant_id: str,
+    limit: int = MAX_HISTORY,
+) -> list[dict[str, Any]]:
+    """Use durable, nonwithdrawn rows after a source change, including for hot caches."""
+    _history_read.set(None)
+    if not history:
+        return []
+    from robothor.engine.chat_store import load_model_history_if_withdrawn
+
+    safe = await asyncio.to_thread(
+        load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
+    )
+    if safe is None:
+        return []
+    read, rows = safe
+    _history_read.set(read)
+    return list(as_history(rows)) if rows is not None else list(history)
+
+
+async def model_exploration_output(
+    session_key: str, history: list[dict[str, Any]], *, tenant_id: str
+) -> str:
+    """Return the last assistant reply still eligible for model context."""
+    safe = await model_history(session_key, history, tenant_id=tenant_id)
+    return next(
+        (
+            row["content"]
+            for row in reversed(safe)
+            if row.get("role") == "assistant" and isinstance(row.get("content"), str)
+        ),
+        "",
+    )
+
+
+async def compress_idle_history(
+    session_key: str, cached: list[dict[str, Any]], *, tenant_id: str, limit: int = MAX_HISTORY
+) -> tuple[list[dict[str, Any]], bool]:
+    """Compact only model-eligible history and identify safe cache replacements."""
+    from robothor.engine.context import maybe_compress
+
+    safe = await model_history(session_key, cached, tenant_id=tenant_id, limit=limit)
+    if len(safe) <= 5:
+        return safe, False
+    try:
+        compressed = await maybe_compress(list(safe), threshold=20_000)
+    except Exception as exc:
+        logger.debug("Idle compression failed: %s", exc)
+        return safe, False
+    return compressed, safe == cached and len(compressed) < len(safe)
 
 
 def append_turn(
