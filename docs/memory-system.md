@@ -1022,11 +1022,32 @@ support it. An older insight with no draft input record can be traced only
 through its citations. When the evidence changes before publication, insight
 discovery reports `skipped_stale` separately from `deduped`.
 
-The preview counts the named fact, active linked summaries, episodes and
-insights. An edit or forget returns the IDs of summaries actually retired.
-Separately active facts, original history and memory blocks remain. Earlier
-inputs folded into a withdrawn summary may stop appearing in current recall.
-Other generated context can still need correction.
+The preview counts the named fact, active copies, linked summaries,
+episodes and insights. An edit or forget returns the IDs of summaries
+actually retired. Earlier inputs folded into a withdrawn summary may
+stop appearing in current recall.
+
+For facts extracted from chat, changing the text or forgetting the fact
+also withdraws the exact messages cited by the extractor from memory
+search. The stored conversation, message IDs and range must agree.
+A reply immediately after the cited user message can repeat it, so the
+index omits that reply too. The change rebuilds affected passages from
+the remaining messages. A delayed extraction or index refresh cannot
+add the withheld text back from those messages.
+
+A message can support more than one fact. Genus retires automatic copies
+that rely on those messages in the same scope. It keeps separately
+confirmed facts and distinct, complete user sentences it can identify
+verbatim. If two automatic claims cannot be separated, both can leave
+recall. Check the number of affected fact rows before confirming.
+
+The chat transcript is still available for display. Manual notes, an
+unrelated conversation or a record without precise source links can
+still repeat the old wording. This change applies to new edits and
+forget requests. It does not rewrite past withdrawals. Apply migration
+209 before starting the new engines. If you roll back, keep the column
+and pause chat indexing until you restore a reader and writer that
+respect the withdrawal marks.
 
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
