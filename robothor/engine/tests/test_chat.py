@@ -737,6 +737,94 @@ class TestIdentityThreading:
         assert mock_runner.execute.call_args.kwargs["identity"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["plan", "approved", "deep-approved", "deep"])
+    async def test_service_turns_keep_their_origin_outside_normal_chat(
+        self, client, mock_runner, kind
+    ):
+        from robothor.auth.deps import AuthContext
+
+        service = AuthContext(
+            user_id="svc-agent", tenant_id="test-tenant", role="service", typ="service"
+        )
+        key = "agent:main:user:svc-agent"
+        initial = AgentRun(status=RunStatus.COMPLETED, output_text="Save the plan [PLAN_READY]")
+        final = AgentRun(status=RunStatus.COMPLETED, output_text="Work complete")
+        mock_runner.execute = AsyncMock(side_effect=[initial, final])
+        mock_runner.execute_deep = AsyncMock(return_value=final)
+        with (
+            patch("robothor.engine.chat._auth_context", return_value=service),
+            patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+            patch("robothor.engine.chat.save_plan_state_async", new_callable=AsyncMock),
+            patch("robothor.engine.chat_plan_claim.claim_plan", return_value=True),
+            patch("robothor.engine.chat_plan_claim.clear_claim"),
+        ):
+            if kind == "deep":
+                result = await client.post(
+                    "/chat/deep/start", json={"session_key": key, "query": "Review my list"}
+                )
+            else:
+                result = await client.post(
+                    "/chat/plan/start",
+                    json={
+                        "session_key": key,
+                        "message": "Review my list",
+                        "deep_plan": kind == "deep-approved",
+                    },
+                )
+                if kind.endswith("approved"):
+                    save.reset_mock()
+                    result = await client.post(
+                        "/chat/plan/approve",
+                        json={"session_key": key, "plan_id": _sessions[key].active_plan.plan_id},
+                    )
+            assert result.status_code == 200
+            save.assert_called_once()
+            assert save.call_args.kwargs.get("user_extras") == {
+                "sender_user_id": "svc-agent",
+                "sender_is_service": True,
+            }
+
+    @pytest.mark.asyncio
+    async def test_interrupted_service_request_keeps_its_origin(self):
+        from types import SimpleNamespace
+
+        from robothor.auth.deps import AuthContext
+        from robothor.engine.chat import ChatSession
+        from robothor.engine.chat_delivery import deliver_interruption
+        from robothor.engine.runtime.current import active_context
+
+        service = AuthContext(
+            user_id="svc-agent", tenant_id="test-tenant", role="service", typ="service"
+        )
+        request = SimpleNamespace(
+            tenant_id=service.tenant_id, principal_id=service.user_id, request_id="example"
+        )
+        saved = {"text": "Work stopped", "run_id": "example"}
+        marker = active_context.set(request)
+        try:
+            with (
+                patch("robothor.engine.chat_delivery._saved_request", return_value=saved),
+                patch(
+                    "robothor.engine.chat_store.save_exchange_async", new_callable=AsyncMock
+                ) as save,
+            ):
+                assert await deliver_interruption(
+                    asyncio.Queue(),
+                    ChatSession(),
+                    service,
+                    "agent:main:user:svc-agent",
+                    "Review my list",
+                )
+                save.assert_called_once()
+                assert save.call_args.kwargs["user_extras"] == {
+                    "sender_user_id": "svc-agent",
+                    "sender_is_service": True,
+                }
+                await asyncio.sleep(0)
+        finally:
+            active_context.reset(marker)
+
+    @pytest.mark.asyncio
     async def test_plan_start_passes_resolved_identity(self, client, mock_runner):
         identity = IdentityContext(
             tenant_id="test-tenant",
