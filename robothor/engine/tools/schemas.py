@@ -2939,7 +2939,8 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
             "view_update",
             "Change the view on screen in place: add a column, a filter, a sort or a block. "
             "Its id, rev and blocks are with the person's message; if not, call view_read. "
-            "Changing a saved view shows a draft and leaves the saved one as it was.",
+            "Changing a saved view shows a draft and leaves the saved one as it was. This never "
+            "saves, not even a new title: view_save does.",
             {
                 "view_id": _VIEW_ID,
                 "expected_rev": {"type": "integer", "description": "The rev you last got"},
@@ -2967,8 +2968,10 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
         ),
         "view_save": _room_tool(
             "view_save",
-            "Keep the view on screen under the person's saved views. Only when they ask. "
-            "visibility shared lets the whole company open it: confirm before sharing. Live "
+            "Keep the view on screen under the person's saved views: when they ask to save or "
+            "keep it, and only then. visibility shared lets the whole company open it. Asking to "
+            "save it for the whole company, everyone or the team is their yes: do not ask again. "
+            "Never share unasked. Live "
             "blocks show each person only the records they may see; text shows as written, and "
             "a view with fixed figures cannot be shared. replaces overwrites one of their saved views.",
             {

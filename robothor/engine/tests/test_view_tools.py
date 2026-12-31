@@ -164,6 +164,36 @@ def test_show_then_change_then_save(ours):
 
 
 @pytest.mark.integration
+def test_a_draft_says_that_it_is_not_saved_and_what_saves_it(ours):
+    ctx = _ctx(ours)
+    shown = _call("view_show", {"title": "Open", "blocks": BLOCKS}, ctx)
+    renamed = _call(
+        "view_update", {"view_id": shown["view_id"], "expected_rev": 1, "title": "Kept"}, ctx
+    )
+    for result in (shown, renamed):
+        assert result["saved"] is False
+        assert "not saved" in result["note"] and "view_save" in result["note"]
+
+    kept = _call("view_save", {"view_id": shown["view_id"], "visibility": "shared"}, ctx)
+    assert kept["saved"] is True and "note" not in kept
+    opened = _call("view_show", {"view_id": shown["view_id"]}, ctx)
+    assert opened["saved"] is True and "note" not in opened
+
+    # A viewer has no view_save to be sent to.
+    theirs = _call("view_show", {"title": "Open", "blocks": BLOCKS}, _ctx(ours, "viewer"))
+    assert theirs["saved"] is False
+    assert "not saved" in theirs["note"] and "view_save" not in theirs["note"]
+
+
+def test_asking_for_the_whole_company_is_the_yes_to_sharing():
+    from robothor.engine.tools.schemas import get_engine_schemas
+
+    about = get_engine_schemas()["view_save"]["function"]["description"]
+    assert "for the whole company" in about and "is their yes" in about
+    assert "confirm before sharing" not in about
+
+
+@pytest.mark.integration
 def test_no_result_carries_a_record(ours):
     ctx = _ctx(ours, "owner")
     shown = _call("view_show", {"title": "Open", "blocks": BLOCKS}, ctx)
@@ -262,7 +292,8 @@ def test_a_filter_kept_from_before_is_said(ours):
     changed = change(1, [urgent])
     assert changed["blocks"][0]["source"]["params"]["filters"] == [todo, urgent]
     assert "status" in changed["note"] and "remove" in changed["note"]
-    assert "note" not in change(2, [{"field": "status", "remove": True}, urgent])
+    after = change(2, [{"field": "status", "remove": True}, urgent])
+    assert "was kept" in changed["note"] and "was kept" not in after["note"]
 
 
 @pytest.mark.integration

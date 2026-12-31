@@ -38,15 +38,25 @@ _NO_PERSON = {
 }
 
 
-def _shown(view: dict[str, Any], **extra: Any) -> dict[str, Any]:
+def _shown(view: dict[str, Any], note: str = "", **extra: Any) -> dict[str, Any]:
+    # In words: a model that reads only "state": "draft" tells the person it is saved.
+    saved = view["state"] != "draft"
+    if not saved:
+        note += " This is a draft and is not saved. " + (
+            "Only view_save keeps it, when the person asks."
+            if view["canSave"]
+            else "This person's role cannot save views."
+        )
     return {
         "view_id": view["id"],
         "rev": view["rev"],
         "title": view["title"],
         "state": view["state"],
+        "saved": saved,
         "visibility": view["visibility"],
         "blocks": view["spec"]["blocks"],
         "link": view["link"],
+        **({"note": note.strip()} if note else {}),
         **extra,
     }
 
@@ -145,8 +155,8 @@ def _update(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
         changed = store.update_view(actor, view["id"], view["rev"], spec=spec)
     else:
         changed = store.create_view(actor, spec)
-        notes.append("The saved view is unchanged; this is a draft. Offer to save it.")
-    return _shown(changed, shown=True, **({"note": " ".join(notes)} if notes else {}))
+        notes.append("The saved view is unchanged. Offer to save this one.")
+    return _shown(changed, " ".join(notes), shown=True)
 
 
 @_tool("view_save")
@@ -161,8 +171,8 @@ def _save(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
         )
         if view["state"] == "draft":
             store.delete_view(actor, view["id"], view["rev"])
-        return _shown(kept, shown=True, saved=True)
+        return _shown(kept, shown=True)
     kept = store.update_view(
         actor, view["id"], view["rev"], title=title, visibility=visibility, save=True
     )
-    return _shown(kept, shown=True, saved=True)
+    return _shown(kept, shown=True)

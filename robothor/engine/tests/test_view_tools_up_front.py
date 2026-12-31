@@ -11,7 +11,7 @@ import pytest
 from robothor.engine.models import TriggerType
 from robothor.engine.tests.test_org_remote_tools_discoverable import _advertised, _main
 
-VIEWS = {"view_show", "view_update"}
+VIEWS = {"view_show", "view_update", "view_save"}
 ALICE = "aaaaaaaa-0000-4000-8000-00000000000a"
 
 
@@ -49,7 +49,7 @@ async def test_a_signed_in_persons_dashboard_turn_can_draw_at_once() -> None:
     prepared = await _prepare(TriggerType.WEBCHAT, ALICE, tools_eager=[])
     assert _advertised(prepared) >= VIEWS
     # The rest of the family stays behind the search.
-    assert {"view_save", "view_list", "view_read"} <= set(prepared.reachable_names)
+    assert {"view_list", "view_read"} <= set(prepared.reachable_names)
 
 
 @pytest.mark.asyncio

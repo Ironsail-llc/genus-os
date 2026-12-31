@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """How well a real model draws views: 20 everyday requests, scored by the rows.
 
+``--saving 3`` adds three rounds of saving, sharing and renaming a view, scored
+by what the database then holds.
+
     ROBOTHOR_DB_NAME=robothor_test python scripts/dev/measure_view_tools.py \
         --base-url http://127.0.0.1:11434/v1 --model gpt-oss:120b
 
@@ -33,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 NOW = datetime.now(UTC)
-VIEW_CALLS = ("view_show", "view_update", "view_read")
+VIEW_CALLS = ("view_show", "view_update", "view_read", "view_save")
 #: Tools that run for real. Any other says it is not available.
 REAL = {*VIEW_CALLS, "view_list", "search_records", "list_my_tasks", "get_task"}
 AGENTS = [
@@ -330,6 +333,28 @@ CONVERSATIONS: list[list[tuple[str, dict[str, Any]]]] = [
 ]
 
 
+JOBS = {"in": CHART, "values": counted([p["job"] for p in PEOPLE])}
+#: ``held``: the state, visibility and title the view must then have.
+SAVING: list[list[tuple[str, dict[str, Any]]]] = [
+    [
+        ("How many people do we have per job title? Draw a chart.", JOBS),
+        (request, JOBS | {"held": held}),
+    ]
+    for request, held in (
+        ("Save this.", ("saved", "private", None)),
+        ("Save this for the whole company as Job titles.", ("saved", "shared", "Job titles")),
+        ("Rename it to Job titles.", ("draft", "private", "Job titles")),
+    )
+]
+
+
+def held_fault(view: dict[str, Any], held: tuple[str, str, str | None]) -> str:
+    """What is wrong with how ``view`` is kept, or ""."""
+    state, visibility, title = held
+    got = (view["state"], view["visibility"], view["title"] if title else None)
+    return "" if got == held else f"held as {got}, expected {(state, visibility, title)}"
+
+
 def fault(actor: Any, extra: Any, block: dict[str, Any], want: dict[str, Any]) -> str:
     """What is wrong with ``block`` as the answer, or ""."""
     from robothor.views.query import run_query
@@ -413,16 +438,18 @@ async def run_tool(name: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
 def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
     from robothor.db.connection import tenant_scope
-    from robothor.engine.models import AgentConfig
+    from robothor.engine.models import AgentConfig, TriggerType
     from robothor.engine.tools.dispatch import ToolContext
     from robothor.engine.tools.registry import ToolRegistry
+    from robothor.engine.toolset_prep import _view_eager
     from robothor.rooms.access import Actor
     from robothor.views import store
     from robothor.views.context import turn_note
     from robothor.views.sources import Extra
 
     tools = ToolRegistry().build_for_agent(
-        AgentConfig(id="main", name="Main"), eager=frozenset({"view_show", "view_update"})
+        AgentConfig(id="main", name="Main"),
+        eager=_view_eager(TriggerType.WEBCHAT, str(uuid.uuid4())),
     )
     tools = [t for t in tools if t["function"]["name"] not in options.without]
     tenant = f"test-views-{uuid.uuid4().hex[:8]}"
@@ -446,7 +473,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
             {"role": "system", "content": system},
             {"role": "system", "content": canvas_prompt()},
         ]
-        for talk in CONVERSATIONS:
+        talks = [] if options.only_saving else CONVERSATIONS
+        for talk in [*talks, *SAVING * options.saving]:
             history: list[dict[str, Any]] = []
             view_id = ""
             for text, want in talk:
@@ -511,7 +539,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
                 # What is on screen now: a change that was already there needs no call.
                 view_id = drawn or view_id
                 if view_id:
-                    blocks = store.get_view(actor, view_id)["spec"]["blocks"]
+                    view = store.get_view(actor, view_id)
+                    blocks = view["spec"]["blocks"]
                     row["shown"] = blocks
                     # Every block of the kind asked for, so a table left standing
                     # beside its corrected copy is not a right answer.
@@ -520,6 +549,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
                     row["why"] = "; ".join(f for f in faults if f)
                     if want.get("kept") and len(blocks) < 2:
                         row["why"] = "the table is gone"
+                    if "held" in want:
+                        row["why"] = row["why"] or held_fault(view, want["held"])
                 elif not row["why"]:
                     row["why"] = "no view was drawn"
                 row["passed"] = not row["why"]
@@ -536,7 +567,8 @@ def measure(options: argparse.Namespace) -> list[dict[str, Any]]:
                     f"{row['n']:>2} {'pass' if row['passed'] else 'FAIL'} "
                     f"views={row['view_calls']} refused={len(row['refused'])} "
                     f"other={len(row['other'])} {row['seconds']}s  {text}"
-                    + (f"\n     {row['why']}" if row["why"] else ""),
+                    + (f"\n     {row['why']}" if row["why"] else "")
+                    + (f"\n     {reply}" if "held" in want else ""),
                     flush=True,
                 )
     good = [r for r in out if r["passed"]]
@@ -556,6 +588,8 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--without", action="append", default=[], help="A tool to leave out")
     parser.add_argument("--steps", type=int, default=12, help="Model calls per request")
+    parser.add_argument("--saving", type=int, default=0, help="Rounds of saving requests")
+    parser.add_argument("--only-saving", action="store_true", help="Leave the 20 requests out")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--out", help="Write every call and view as JSON here")
     options = parser.parse_args()

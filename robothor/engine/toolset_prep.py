@@ -510,7 +510,8 @@ def _view_eager(trigger_type: Any, actor_id: str | None) -> frozenset[str]:
 
     The dashboard's prompt tells the model to show rather than list, so the
     tools it names must be there to call: behind ``tool_search`` a model spends
-    its turn failing to reach them. Only a signed-in person's dashboard turn
+    its turn failing to reach them. ``view_save`` is one of them: without it a
+    model asked to save renames the view and says it is saved. Only a signed-in person's dashboard turn
     qualifies; a schedule has nobody, and other channels have no canvas.
     """
     from robothor.engine.models import TriggerType
@@ -518,7 +519,7 @@ def _view_eager(trigger_type: Any, actor_id: str | None) -> frozenset[str]:
 
     if trigger_type != TriggerType.WEBCHAT or canonical_uuid(actor_id) is None:
         return frozenset()
-    return frozenset({"view_show", "view_update"})
+    return frozenset({"view_show", "view_update", "view_save"})
 
 
 def _defers(registry: Any, agent_config: Any, **tier_kw: str) -> bool:

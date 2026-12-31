@@ -44,10 +44,10 @@ The core is three things, all cut to what the agent is allowed:
   `org_tool_read` and `org_tool_write`. Any other run is not shown them and
   finds them through `tool_search`.
 * on a signed-in person's turn in the dashboard (the chat or a workspace), the
-  tools that draw beside it, `view_show` and `view_update`, for an agent that is
+  tools that draw beside it, `view_show`, `view_update` and `view_save`, for an agent that is
   allowed them. No manifest names them, so an installed one gains them on
   upgrade. A scheduled run, or a turn on a channel without a dashboard, is not
-  shown them. They add about 1,200 estimated schema tokens to such a turn.
+  shown them. They add about 1,400 estimated schema tokens to such a turn.
 
 On a stock checkout an agent with no `tools_allowed` (so every registered tool)
 is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call
@@ -2186,7 +2186,7 @@ view may contain is [Views](VIEWS.md).
 |---|---|---|
 | `view_show` | `title` and `blocks`, or `view_id` alone to open an existing one | Makes a draft only this person can see |
 | `view_update` | `view_id`, `expected_rev`, any of `title`, `blocks`, `remove` | Changes blocks by id, in place. A saved view is left alone: the change is a new draft |
-| `view_save` | `view_id`, optional `title`, `visibility` (`private` or `shared`), `replaces` | Only when the person asks. Not for a `viewer` |
+| `view_save` | `view_id`, optional `title`, `visibility` (`private` or `shared`), `replaces` | Only when the person asks. Asking for the whole company is their yes to `shared`. Not for a `viewer` |
 | `view_list` | none | The person's saved views and the shared ones |
 | `view_read` | `view_id` | The definition and its `rev`, never the records |
 
@@ -2206,6 +2206,8 @@ view may contain is [Views](VIEWS.md).
   holds one right block per component. In `view_update`, `filters` are added to
   the ones there, field by field: `{field, remove: true}` takes one away and an
   empty list all of them. Blocks win over a `view_id` beside them.
+- **Saved or not.** Every result has `saved`, and a draft's `note` says that it
+  is not saved and that `view_save` keeps it. A new title is not a save.
 - **It cannot act.** No view tool, and no other agent tool, runs a record's
   action. A view offers actions; the server decides which ones this person may
   take, and only the person can press them.
