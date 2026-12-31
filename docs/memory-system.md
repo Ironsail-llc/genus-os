@@ -1022,11 +1022,39 @@ support it. An older insight with no draft input record can be traced only
 through its citations. When the evidence changes before publication, insight
 discovery reports `skipped_stale` separately from `deduped`.
 
-The preview counts the named fact, active linked summaries, episodes and
-insights. An edit or forget returns the IDs of summaries actually retired.
-Separately active facts, original history and memory blocks remain. Earlier
-inputs folded into a withdrawn summary may stop appearing in current recall.
-Other generated context can still need correction.
+The preview counts the named fact, active copies, linked summaries,
+episodes and insights. An edit or forget returns the IDs of automatic
+copies and summaries actually retired, separately. Earlier inputs folded into a withdrawn summary may
+stop appearing in current recall.
+
+For facts extracted from chat, changing the text or forgetting the fact
+also withdraws the exact messages cited by the extractor from memory
+search. The stored conversation, message IDs and range must agree.
+A reply immediately after the cited user message can repeat it, so the
+index omits that reply too. The change rebuilds affected passages from
+the remaining messages. An unchanged window keeps its vector. Changed
+passages are searchable by keyword immediately. The nightly backfill
+embeds their remaining text and any retained window missing a vector.
+It only updates a row when its ID and text still match. A delayed
+extraction or index refresh cannot add the withheld text back from
+those messages.
+
+A single message can give a home city and a flight date. Changing the
+date keeps the city. Genus checks each automatic fact in the same scope
+that cites those messages for a repeat of the old claim. It compares the
+subject, attribute and value when it can identify them, then looks for
+repeated phrases when it cannot. Confirmed facts stay available. A shared
+citation by itself does not retire a fact. The Forget preview lists
+affected rows. After editing or forgetting, the page shows how many
+copies and summaries were marked inactive.
+
+The chat transcript is still available for display. Manual notes, an
+unrelated conversation, an unrecognized paraphrase or a record without
+precise source links can still repeat the old wording. This change applies to new edits and
+forget requests. It does not rewrite past withdrawals. Apply migration
+212 before starting the new engines. If you roll back, keep the column
+and pause chat indexing until you restore a reader and writer that
+respect the withdrawal marks.
 
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the

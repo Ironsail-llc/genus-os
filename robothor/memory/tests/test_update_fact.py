@@ -63,9 +63,10 @@ class TestUpdateFactRip7Off:
             result = await update_fact(42, fact_text="new text", tenant_id="t1")
 
         assert result == {"ok": True, "fact_id": 42}
-        # SELECT + UPDATE; no audit INSERT.
-        assert cur.execute.call_count == 2
-        assert "UPDATE memory_facts" in cur.execute.call_args_list[1].args[0]
+        # Read first, lock before writing, no audit INSERT.
+        assert cur.execute.call_count == 3
+        assert "pg_advisory_xact_lock" in cur.execute.call_args_list[1].args[0]
+        assert "UPDATE memory_facts" in cur.execute.call_args_list[2].args[0]
 
 
 class TestUpdateFactNotFound:
@@ -106,10 +107,11 @@ class TestUpdateFactObserveMode:
             result = await update_fact(42, fact_text="new text", tenant_id="t")
 
         assert result == {"ok": True, "fact_id": 42}
-        # SELECT + audit INSERT + UPDATE = 3 executes
-        assert cur.execute.call_count == 3
+        # SELECT, audit INSERT, tenant lock, UPDATE.
+        assert cur.execute.call_count == 4
         assert "INSERT INTO memory_facts_audit" in cur.execute.call_args_list[1].args[0]
-        assert "UPDATE memory_facts" in cur.execute.call_args_list[2].args[0]
+        assert "pg_advisory_xact_lock" in cur.execute.call_args_list[2].args[0]
+        assert "UPDATE memory_facts" in cur.execute.call_args_list[3].args[0]
 
 
 class TestUpdateFactEnforceMode:
@@ -168,9 +170,10 @@ class TestUpdateFactCleanWrite:
             result = await update_fact(42, fact_text="new text", tenant_id="t")
 
         assert result == {"ok": True, "fact_id": 42}
-        assert cur.execute.call_count == 2  # SELECT + UPDATE, no audit
+        assert cur.execute.call_count == 3  # SELECT + lock + UPDATE, no audit
+        assert "pg_advisory_xact_lock" in cur.execute.call_args_list[1].args[0]
         assert "INSERT INTO memory_facts_audit" not in cur.execute.call_args_list[0].args[0]
-        assert "UPDATE memory_facts" in cur.execute.call_args_list[1].args[0]
+        assert "UPDATE memory_facts" in cur.execute.call_args_list[2].args[0]
 
 
 class TestUpdateFactNullStoredHashIsFirstTouch:
@@ -207,7 +210,9 @@ class TestUpdateFactNullStoredHashIsFirstTouch:
             result = await update_fact(42, fact_text="new text", tenant_id="t")
 
         assert result == {"ok": True, "fact_id": 42}
-        assert cur.execute.call_count == 2  # no audit, just SELECT + UPDATE
+        assert cur.execute.call_count == 3  # no audit, just SELECT + lock + UPDATE
+        assert "pg_advisory_xact_lock" in cur.execute.call_args_list[1].args[0]
+        assert "UPDATE memory_facts" in cur.execute.call_args_list[2].args[0]
 
 
 def _update_call(cur: MagicMock) -> tuple[str, tuple]:
