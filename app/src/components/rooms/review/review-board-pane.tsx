@@ -10,8 +10,10 @@ export interface ReviewBoardPaneProps {
   /** How many match in each status, loaded or not. */
   counts?: Record<string, number>;
   loadingMore?: boolean;
-  /** Loads more of one status; absent when every item is here. */
-  /** Load more, until there is another item whose status is one of the column's. */
+  /**
+   * Loads more, until there is another item whose status is one of the column's.
+   * Absent when every item is here.
+   */
   onMore?: (mine: (status: string) => boolean) => void;
   selectedItemId: string | null;
   checkedIds: ReadonlySet<string>;
