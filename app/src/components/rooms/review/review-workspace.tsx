@@ -601,7 +601,7 @@ export function ReviewWorkspace({
                   items={items}
                   counts={list.counts}
                   loadingMore={list.loadingMore}
-                  onMore={list.hasMore ? (status) => void list.more(status) : undefined}
+                  onMore={list.hasMore ? (mine) => void list.more(mine) : undefined}
                   selectedItemId={boardDetailOpen ? effectiveSelectedId : null}
                   checkedIds={checkedIds}
                   onSelectItem={handleOpenItemFromBoard}

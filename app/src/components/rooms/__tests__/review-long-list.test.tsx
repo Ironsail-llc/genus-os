@@ -90,6 +90,29 @@ it("counts every item in the board's columns and can fill each one", async () =>
   expect(within(approved).queryByRole("button", { name: "Show more" })).toBeNull();
 });
 
+it("fills the column of statuses the list no longer has, without reading the whole list", async () => {
+  // 20 of the 250 have such a status, 5 of them on each page of 50.
+  const offsets: number[] = [];
+  const old = ALL.map((item, n) => (n >= 200 || n % 50 >= 5 ? item : { ...item, status: "retired" }));
+  const plain = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://x");
+    if (!url.pathname.endsWith("/review/items")) return plain(input);
+    const offset = Number(url.searchParams.get("offset") ?? 0);
+    offsets.push(offset);
+    return reply({ items: old.slice(offset, offset + 50), total: 250, counts: { new: 210, approved: 20, retired: 20 } });
+  }));
+  show();
+  await screen.findByTestId("review-row-i-6");
+  fireEvent.click(screen.getByTestId("review-mode-board"));
+  const other = screen.getByTestId("review-board-col-__other__");
+  expect(within(other).getAllByTestId(/^review-board-card-/)).toHaveLength(5);
+  fireEvent.click(within(other).getByRole("button", { name: "Show more" }));
+  await waitFor(() => expect(within(other).getAllByTestId(/^review-board-card-/)).toHaveLength(10));
+  await new Promise((r) => setTimeout(r, 100));
+  expect(offsets).toEqual([0, 50]);
+});
+
 it("opens an item a link names, on a page nobody has loaded", async () => {
   show("i-240");
   await screen.findByTestId("review-row-i-1");

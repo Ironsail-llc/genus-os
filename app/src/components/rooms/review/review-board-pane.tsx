@@ -11,7 +11,8 @@ export interface ReviewBoardPaneProps {
   counts?: Record<string, number>;
   loadingMore?: boolean;
   /** Loads more of one status; absent when every item is here. */
-  onMore?: (status: string) => void;
+  /** Load more, until there is another item whose status is one of the column's. */
+  onMore?: (mine: (status: string) => boolean) => void;
   selectedItemId: string | null;
   checkedIds: ReadonlySet<string>;
   onSelectItem: (itemId: string) => void;
@@ -154,7 +155,7 @@ export function ReviewBoardPane({
                 })
               )}
               {onMore && count > colItems.length && (
-                <Button size="xs" variant="outline" disabled={loadingMore} onClick={() => onMore(status.id)}>
+                <Button size="xs" variant="outline" disabled={loadingMore} onClick={() => onMore((id) => (knownIds.has(id) ? id : "__other__") === status.id)}>
                   Show more
                 </Button>
               )}

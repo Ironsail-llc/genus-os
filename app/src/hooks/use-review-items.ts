@@ -31,15 +31,15 @@ export function useReviewItems(roomId: string, filters: ReviewFilter[], sort: Re
   }, [pages]);
 
   const { fetchNextPage } = query;
-  /** The next page; for a board column, page after page until one brings that status. */
+  /** The next page; for a board column, page after page until one brings an item of its own. */
   const more = useCallback(
-    async (status?: string) => {
+    async (mine?: (status: string) => boolean) => {
       const held = (all: Array<{ items: ReviewItem[] }> = []) =>
-        all.reduce((n, page) => n + page.items.filter((i) => i.status === status).length, 0);
+        all.reduce((n, page) => n + page.items.filter((i) => mine?.(i.status)).length, 0);
       const before = held(pages);
       for (;;) {
         const read = await fetchNextPage();
-        if (!status || !read.hasNextPage || read.isError || held(read.data?.pages) > before) return;
+        if (!mine || !read.hasNextPage || read.isError || held(read.data?.pages) > before) return;
       }
     },
     [fetchNextPage, pages],
