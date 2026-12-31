@@ -271,6 +271,14 @@ overlapping intervals with identical work, the second waits within its
 tool deadline for the first to settle. If the outcome is still unknown,
 it cannot send the action again.
 
+A sweep is different. When a plugin's step names no person, message or
+record (no arguments, or only on/off switches and a `limit`), each tick
+finds its own work, so a tick that a timeout or a restart cut short does
+not hold the next one. The next tick closes the interrupted one's record as
+`superseded`. The plugin must keep its own
+record of what it already did. When its step calls another tool, that
+inner call belongs to the step and is not recorded separately.
+
 A configured retry after a command reports failure runs the command
 again. A deliberate return to a browser step also gets a fresh response.
 An interrupted command or browser action may already have changed the

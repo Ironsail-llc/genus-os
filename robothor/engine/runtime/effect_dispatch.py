@@ -176,22 +176,41 @@ def _unknown(identifier: Any, message: str) -> dict[str, Any]:
     }
 
 
+def _as_the_scheduled_job(ctx: ToolContext) -> bool:
+    """Whether the call carries exactly the identity the host scheduled."""
+    context = active_context.get()
+    return (
+        context is not None
+        and context.tenant_id == ctx.tenant_id
+        and bool(ctx.agent_id)
+        and scheduled_workflow_call.get()
+        == (context.tenant_id, context.principal_id, context.request_id, ctx.agent_id)
+        and ctx.user_id == context.principal_id
+    )
+
+
 def effect_run_id(ctx: ToolContext) -> str | None:
     """The same dispatch identity for admission and native write receipts."""
     if ctx.run_id:
         return ctx.run_id
     context = active_context.get()
-    if (
-        context is not None
-        and context.tenant_id == ctx.tenant_id
-        and ctx.agent_id
-        and scheduled_workflow_call.get()
-        == (context.tenant_id, context.principal_id, context.request_id, ctx.agent_id)
-        and ctx.user_id == context.principal_id
-        and ctx.trigger_type == "workflow"
-    ):
+    if context is not None and ctx.trigger_type == "workflow" and _as_the_scheduled_job(ctx):
         return context.request_id
     return None
+
+
+async def _dispatch_inner(dispatch: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    """Run a scheduled tool's own call of another tool.
+
+    The job's call is the recorded action, and an interruption anywhere inside
+    leaves that record uncertain. The inner call must not see the outer record:
+    a native write uses it as its own id.
+    """
+    token = effects.active_effect.set(None)
+    try:
+        return await dispatch()
+    finally:
+        effects.active_effect.reset(token)
 
 
 async def invoke(
@@ -210,6 +229,11 @@ async def invoke(
         }
     scheduled = not ctx.run_id
     if scheduled:
+        # The engine always names the trigger of the step it runs. A call with
+        # the job's identity and no trigger is a tool handler reaching another
+        # tool through the registry.
+        if not ctx.trigger_type and _as_the_scheduled_job(ctx):
+            return await _dispatch_inner(dispatch)
         scheduled_id = effect_run_id(ctx)
         if not scheduled_id:
             return {
@@ -295,9 +319,21 @@ async def invoke(
     return result
 
 
-def _begin_outcome(*args: Any) -> dict[str, Any] | effects.EffectPendingError:
+def _begin_outcome(
+    context: ExecutionContext, run_id: str, agent_id: str, name: str, args: dict[str, Any]
+) -> dict[str, Any] | effects.EffectPendingError:
+    from robothor.engine.runtime.effect_tools import is_standing_pass
+
+    scheduled = scheduled_workflow_call.get() == (
+        context.tenant_id,
+        context.principal_id,
+        context.request_id,
+        agent_id,
+    )
     try:
-        return effects.begin(*args)
+        if scheduled and is_standing_pass(name, args):
+            return effects.begin(context, run_id, agent_id, name, args, standing_pass=True)
+        return effects.begin(context, run_id, agent_id, name, args)
     except effects.EffectPendingError as exc:
         return exc
 

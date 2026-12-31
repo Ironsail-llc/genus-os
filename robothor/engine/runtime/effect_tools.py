@@ -260,6 +260,33 @@ def fences_whole_tool(tool_name: str) -> bool:
     return declared is None or not declared.target or declared.fence == "tool"
 
 
+#: Arguments that only bound how much one pass takes on; they name no record.
+_PASS_SIZE_KEYS: frozenset[str] = frozenset({"limit", "batch_size"})
+
+
+def is_standing_pass(tool_name: str, arguments: Any) -> bool:
+    """Whether a scheduled call is a pass over whatever work is waiting.
+
+    ``{}``, ``{"sweep": true}`` or ``{"limit": 20}`` names no person, message or
+    record: the tool finds its own work when it runs, so the next tick's
+    identical call is new work and not a retry of an interrupted one. Only an
+    extension's tool that declares nothing about its writes qualifies. Any
+    text, list or record number may name what is written, and keeps the fence.
+    """
+    if not isinstance(arguments, dict) or spec(tool_name) is not None:
+        return False
+    if not all(
+        value is None
+        or isinstance(value, bool)
+        or (key in _PASS_SIZE_KEYS and isinstance(value, int))
+        for key, value in arguments.items()
+    ):
+        return False
+    from robothor.engine.tools.dispatch import builtin_handlers
+
+    return tool_name not in builtin_handlers()
+
+
 #: Read-backs that need one argument of the call. A row without it (a
 #: ``create_message`` with no ``externalId``, or one recorded before the tool
 #: declared a target) cannot be read back, so it keeps the fence window and

@@ -718,3 +718,162 @@ async def test_overlapping_intervals_wait_for_live_write_and_recheck(
         await asyncio.gather(*(t for t in (first, second) if t), return_exceptions=True)
         with effect_db() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+def _plugin_tool(monkeypatch, tool, spec=None):
+    monkeypatch.setattr(effect_tools, "plugin_specs", lambda: {tool: spec} if spec else {})
+
+
+async def _tick(engine_config, tenant, tool, args, handler, *, run_id=None):
+    engine, run = _scheduled_tool(engine_config, tenant, handler)
+    if run_id:
+        run.id = run_id
+    step = WorkflowStepDef(id="work", type=WorkflowStepType.TOOL, tool_name=tool, tool_args=args)
+    result = WorkflowStepResult(step_id="work", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    return result.tool_output
+
+
+def _forget(effect_db, tenant):
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("args", [{}, {"sweep": True}, {"sweep": True, "limit": 20}])
+@pytest.mark.parametrize("cut", ["cancelled", "timeout", "unknown"])
+async def test_a_sweep_that_was_cut_short_does_not_hold_the_next_tick(
+    effect_db, engine_config, monkeypatch, args, cut
+):
+    """Every tick of a sweep finds its own work: the next one repeats nothing."""
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, calls = str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) > 1:
+            return {"handled": 1}
+        if cut == "unknown":
+            return {"error": "lost reply", "outcome_unknown": True}
+        raise asyncio.CancelledError if cut == "cancelled" else TimeoutError
+
+    try:
+        if cut == "unknown":
+            assert (await _tick(engine_config, tenant, "synthetic_sweep", args, work))[
+                "outcome_unknown"
+            ]
+        else:
+            with pytest.raises((asyncio.CancelledError, TimeoutError)):
+                await _tick(engine_config, tenant, "synthetic_sweep", args, work)
+        assert await _tick(engine_config, tenant, "synthetic_sweep", args, work) == {"handled": 1}
+        assert len(calls) == 2
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT state,resolution->>'source',resolution->>'verified' "
+                "FROM agent_runtime_effects WHERE tenant_id=%s ORDER BY created_at",
+                (tenant,),
+            )
+            # The interrupted tick keeps saying that nobody verified it.
+            first, second = cur.fetchall()
+            assert first == ("finished", "superseded", "false")
+            assert second[:2] == ("finished", "tool_response")
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_a_retry_inside_the_same_run_still_waits_for_the_lost_sweep(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, run_id, calls = str(uuid4()), str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    try:
+        for _ in range(2):
+            answer = await _tick(
+                engine_config, tenant, "synthetic_sweep", {"sweep": True}, work, run_id=run_id
+            )
+        assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "spec"),
+    [
+        ("synthetic_sweep", {"sweep": True, "to": "someone"}, None),
+        ("synthetic_sweep", {"record": 41}, None),
+        ("synthetic_sweep", {"ids": [41]}, None),
+        ("synthetic_sweep", {}, effect_tools.EffectSpec(target=("thread_id",))),
+        ("synthetic_sweep", {}, effect_tools.EffectSpec(fence="tool")),
+        ("exec", {}, None),
+    ],
+)
+async def test_a_call_that_names_something_or_is_declared_still_holds_the_next_tick(
+    effect_db, engine_config, monkeypatch, tool, args, spec
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep", spec)
+    tenant, calls = str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    try:
+        await _tick(engine_config, tenant, tool, args, work)
+        assert (await _tick(engine_config, tenant, tool, args, work))["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize("wrong", [None, "agent_id", "tenant_id", "user_id", "trigger_type"])
+async def test_a_scheduled_tool_may_call_another_tool_only_as_itself(
+    effect_db, engine_config, monkeypatch, wrong
+):
+    """A plugin handler reaches a second tool through the registry with its own
+    identity and no trigger type. The outer call is the recorded action."""
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, inner = str(uuid4()), []
+
+    async def lookup():
+        inner.append(effects.active_effect.get())
+        return {"rows": [1]}
+
+    async def work(name, args):
+        assert effects.active_effect.get() is not None
+        identity = {
+            "agent_id": "workflow:synthetic-flow",
+            "tenant_id": tenant,
+            "user_id": "service:workflow:synthetic-flow",
+            "user_role": "service",
+        }
+        if wrong:
+            identity[wrong] = "wrong"
+        # Twice: a second identical call is a fresh one, never a replay.
+        for _ in range(2):
+            answer = await effect_dispatch.invoke(
+                "synthetic_lookup", {"q": "open"}, ToolContext(**identity), lookup
+            )
+        assert effects.active_effect.get() is not None
+        return answer
+
+    try:
+        answer = await _tick(engine_config, tenant, "synthetic_sweep", {}, work)
+        if wrong:
+            assert answer["error"] == "Trusted runtime identity is required for effect admission"
+            assert inner == []
+        else:
+            assert answer == {"rows": [1]}
+            # The inner call never borrows the outer call's write id.
+            assert inner == [None, None]
+            with effect_db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT tool_name FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,)
+                )
+                assert cur.fetchall() == [("synthetic_sweep",)]
+    finally:
+        _forget(effect_db, tenant)
