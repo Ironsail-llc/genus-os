@@ -1305,6 +1305,12 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
             "Use the left shelf. Keep the paper dry. I work in Boston.",
         ),
         (
+            "The user said the return flight is on Friday at noon.",
+            "The assistant said the return flight is on Friday.",
+            "The user's daughter has a return flight on Friday.",
+            "We both travel back on Friday. My flight is at noon. Keep the paper dry.",
+        ),
+        (
             "The user has a dog.",
             "The assistant confirmed the user has a dog.",
             "The user's daughter has a dog.",

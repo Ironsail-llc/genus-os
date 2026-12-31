@@ -414,6 +414,11 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     [
         ("The user has a dog.", "The user's daughter has a dog."),
         ("The user has a dog.", "The user has a dog collar."),
+        ("The user has a dog.", "The assistant has a dog."),
+        (
+            "The user said the return flight is on Friday at noon.",
+            "The assistant said the return flight is on Friday at midnight.",
+        ),
         ("The user lives in Boston.", "The user's daughter lives in Boston."),
         ("The user is attending the Denver offsite.", "Bob is attending the Denver offsite."),
         ("I keep a red notebook.", "Morgan and I keep a red notebook."),
@@ -434,6 +439,14 @@ def test_another_subject_can_share_a_predicate_in_either_direction(owner, first,
     "first,second",
     [
         ("Use the left shelf.", "The left shelf is recommended."),
+        (
+            "The user said the return flight is on Friday at noon.",
+            "The assistant said the return flight is on Friday.",
+        ),
+        (
+            "The user said the train leaves on Tuesday at 4pm.",
+            "The assistant confirmed the train leaves on Tuesday.",
+        ),
         ("The user has a dog.", "The assistant confirmed that the user has a dog."),
         (
             "The user placed the yellow stamp roll in the back drawer on Tuesday.",
