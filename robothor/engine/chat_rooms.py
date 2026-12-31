@@ -91,6 +91,12 @@ class ChatTarget:
             out["client_id"] = self.client_id
         return out
 
+    def plan_author(self, auth: Any, name: str) -> dict[str, str] | None:
+        """Freeze only a room request's writer for later approval saves."""
+        if self.room is None:
+            return None
+        return {"author_user_id": str(auth.user_id), "author_display_name": name}
+
     def for_model(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The history the model gets: each room user turn prefixed with its author."""
         if self.room is None:

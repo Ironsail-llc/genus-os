@@ -11,8 +11,11 @@ receipts, and effect records. Existing model choices, feature switches, operator
 permissions, and goal spending ceilings remain in effect. Paused goals stay paused.
 
 A saved plan can be approved once. Dashboard clients can recover an interrupted
-reply and record a stop request without resubmitting the original action. A tenant
-owner or administrator can resolve a terminal interactive action's uncertainty
+reply and record a stop request without resubmitting the original action. In a
+room, the saved request retains its writer after another person approves the plan
+or the engine reloads or interrupts the turn. Plan responses omit this storage
+marker. A tenant owner or administrator can resolve a terminal interactive
+action's uncertainty
 through authenticated `POST /chat/reconcile-effect`, supplying `session_key`,
 `request_id`, `effect_id`, and an audit `note`. This records an explicitly
 unverified operator reconciliation; it does not assert that the action succeeded.

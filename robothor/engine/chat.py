@@ -714,6 +714,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
         return target
     session_key = target.key
     session = _get_session(session_key)
+    room_author = target.plan_author(auth, chat_rooms.display_name(identity))
 
     # Expire stale plan if any
     if session.active_plan and _plan_is_expired(session.active_plan):
@@ -775,7 +776,12 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
             plan_text = _extract_plan_text(output) if run.status == RunStatus.COMPLETED else ""
 
             # Accumulate history so revisions have full context
-            append_turn(session, user_message=message, assistant_text=output)
+            append_turn(
+                session,
+                user_message=message,
+                assistant_text=output,
+                user_extras=service_sender(auth, room_author),
+            )
             if output and _config:
                 asyncio.create_task(
                     save_exchange_async(
@@ -785,7 +791,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                         channel="webchat",
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
-                        user_extras=service_sender(auth),
+                        user_extras=service_sender(auth, room_author),
                     )
                 )
 
@@ -800,6 +806,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                     deep_plan=deep_plan,
                     plan_hash=plan_hash(plan_text),
                     request_service_id=auth.user_id if auth.is_service else None,
+                    request_room_author=room_author,
                 )
                 # Publish only after the draft can survive a connection loss.
                 await save_plan_state_async(
@@ -890,8 +897,14 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
-    async def record_result(approved: PlanState, text: str) -> None:
+    async def record_result(approved: PlanState, text: str, label: str) -> None:
         """Both execution modes save the same authorship and retire only their own claim."""
+        append_turn(
+            session,
+            user_message=f"[{label}] {approved.original_message}",
+            assistant_text=text,
+            user_extras=plan_request_sender(approved),
+        )
         if text and _config:
             asyncio.create_task(
                 save_exchange_async(
@@ -953,14 +966,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                 # Track execution run ID
                 plan.execution_run_id = run.id
 
-                # Merge into history
-                append_turn(
-                    session,
-                    user_message=f"[Deep plan executed] {plan.original_message}",
-                    assistant_text=final_text,
-                )
-
-                await record_result(plan, final_text)
+                await record_result(plan, final_text, "Deep plan executed")
 
                 # Emit deep result + done
                 duration_s = (run.duration_ms or 0) / 1000
@@ -1047,14 +1053,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                 # Track execution run ID
                 plan.execution_run_id = run.id
 
-                # Merge execution result back into session history for continuity
-                append_turn(
-                    session,
-                    user_message=f"[Plan executed] {plan.original_message}",
-                    assistant_text=final_text,
-                )
-
-                await record_result(plan, final_text)
+                await record_result(plan, final_text, "Plan executed")
 
                 await queue.put(
                     {

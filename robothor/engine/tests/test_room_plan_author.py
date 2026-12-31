@@ -85,6 +85,10 @@ async def test_interrupted_room_plan_uses_saved_writer_not_approver(fake):  # no
     context = SimpleNamespace(tenant_id=TENANT, principal_id=CAROL, request_id="request")
     token = active_context.set(context)
     try:
+
+        async def saved(_target, saving):
+            await saving
+
         with (
             patch(
                 "robothor.engine.chat_delivery._saved_request",
@@ -92,7 +96,7 @@ async def test_interrupted_room_plan_uses_saved_writer_not_approver(fake):  # no
             ),
             patch("robothor.engine.chat_plan_claim.finish_plan", new_callable=AsyncMock),
             patch("robothor.engine.chat_store.save_exchange_async", new_callable=AsyncMock) as save,
-            patch.object(chat_rooms, "saved", new_callable=AsyncMock),
+            patch.object(chat_rooms, "saved", side_effect=saved),
         ):
             await deliver_plan_interruption(
                 asyncio.Queue(),

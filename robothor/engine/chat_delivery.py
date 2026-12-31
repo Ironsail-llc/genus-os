@@ -170,7 +170,13 @@ async def deliver_interruption(
         plan.execution_run_id = saved["run_id"]
         await finish_plan(session, plan, auth.tenant_id, session_key)
     target, extras = await _room_turn(auth, session_key)
-    append_turn(session, user_message=message, assistant_text=saved["text"], user_extras=extras)
+    request_extras = plan_request_sender(plan) if plan is not None else service_sender(auth, extras)
+    append_turn(
+        session,
+        user_message=message,
+        assistant_text=saved["text"],
+        user_extras=request_extras,
+    )
     saving = save_exchange_async(
         session_key,
         message,
@@ -178,7 +184,7 @@ async def deliver_interruption(
         channel="webchat",
         model_override=session.model_override,
         tenant_id=auth.tenant_id,
-        user_extras=plan_request_sender(plan) if plan is not None else service_sender(auth, extras),
+        user_extras=request_extras,
     )
     if target is None:
         asyncio.create_task(saving)

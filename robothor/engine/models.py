@@ -884,6 +884,7 @@ class PlanState:
     # Webchat saves the request again alongside the execution result.
     # This is storage-only provenance, never the authority to approve.
     request_service_id: str | None = None
+    request_room_author: dict[str, str] | None = None
 
 
 # ─── Deep Mode ─────────────────────────────────────────────────────────

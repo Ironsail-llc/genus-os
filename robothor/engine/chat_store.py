@@ -187,9 +187,9 @@ def with_sender(
 
 def plan_request_sender(plan: PlanState) -> dict[str, Any] | None:
     """Attribute the original words to their writer, regardless of who approved."""
-    if plan.request_service_id is None:
-        return None
-    return with_sender(None, user_id=plan.request_service_id, is_service=True)
+    if plan.request_service_id is not None:
+        return with_sender(None, user_id=plan.request_service_id, is_service=True)
+    return plan.request_room_author
 
 
 def service_sender(
