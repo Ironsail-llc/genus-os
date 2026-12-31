@@ -867,7 +867,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search keyword"},
-                    "objectName": {"type": "string", "description": "Limit to specific table"},
+                    "objectName": {
+                        "type": "string",
+                        "description": "One kind only: people, companies, notes or tasks",
+                    },
                     "limit": {
                         "type": "integer",
                         "description": "Max results (default 20)",
@@ -1667,11 +1670,14 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
     elif name == "search_records":
         from robothor.crm.dal import search_records
 
-        results = search_records(
-            query=arguments.get("query", ""),
-            object_name=arguments.get("objectName"),
-            limit=arguments.get("limit", 20),
-        )
+        try:
+            results = search_records(
+                query=arguments.get("query", ""),
+                object_name=arguments.get("objectName"),
+                limit=arguments.get("limit", 20),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
         return {"results": results, "count": len(results)}
 
     # ── CRM Conversations ──

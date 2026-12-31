@@ -5463,6 +5463,31 @@ def get_object_metadata(object_name: str) -> dict[str, Any] | None:
         return {"name": object_name, "columns": [dict(c) for c in cols]}
 
 
+#: What ``search_records`` may be asked to search, by the names people use.
+_SEARCHED = {
+    "people": "crm_people",
+    "companies": "crm_companies",
+    "notes": "crm_notes",
+    "tasks": "crm_tasks",
+}
+_SEARCHED_ALSO = {
+    "person": "people",
+    "contact": "people",
+    "contacts": "people",
+    "company": "companies",
+    "note": "notes",
+    "task": "tasks",
+}
+
+
+def _searched_table(object_name: str) -> str:
+    name = object_name.strip().lower().removeprefix("crm_")
+    table = _SEARCHED.get(_SEARCHED_ALSO.get(name, name))
+    if table is None:
+        raise ValueError(f"objectName {object_name!r} is not one of {', '.join(_SEARCHED)}")
+    return table
+
+
 def search_records(
     query: str,
     object_name: str | None = None,
@@ -5472,6 +5497,10 @@ def search_records(
     scope: DataScope | None = None,
 ) -> list[dict[str, Any]]:
     """Cross-table keyword search on CRM entities.
+
+    ``object_name``: one kind to search (``people``, ``companies``, ``notes``,
+    ``tasks``, or the table's own name). Any other raises ``ValueError``: a kind
+    that was ignored would answer with records nobody asked for.
 
     ``scope``: applied per sub-table since each has a different ownership
     shape —
@@ -5492,14 +5521,15 @@ def search_records(
     pattern = f"%{query}%"
 
     tables = {
-        "crm_people": ("first_name", "last_name", "email"),
+        "crm_people": ("concat_ws(' ', first_name, last_name)", "email"),
         "crm_companies": ("name", "domain_name"),
         "crm_notes": ("title", "body"),
         "crm_tasks": ("title", "body"),
     }
 
-    if object_name and object_name in tables:
-        tables = {object_name: tables[object_name]}
+    if object_name:
+        table = _searched_table(object_name)
+        tables = {table: tables[table]}
 
     restricted = scope is not None and scope.restricted
 

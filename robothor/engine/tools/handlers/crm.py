@@ -1221,14 +1221,17 @@ async def _search_records(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     )
 
     _mode = data_scoping_mode()
-    results = await asyncio.to_thread(
-        search_records,
-        query=args.get("query", ""),
-        object_name=args.get("objectName"),
-        limit=args.get("limit", 20),
-        tenant_id=ctx.tenant_id,
-        scope=scope_for_query(_mode, ctx.identity),
-    )
+    try:
+        results = await asyncio.to_thread(
+            search_records,
+            query=args.get("query", ""),
+            object_name=args.get("objectName"),
+            limit=args.get("limit", 20),
+            tenant_id=ctx.tenant_id,
+            scope=scope_for_query(_mode, ctx.identity),
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     _obs_scope = observe_scope(_mode, ctx.identity)
     if _obs_scope:
