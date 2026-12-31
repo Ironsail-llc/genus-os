@@ -234,7 +234,8 @@ describe("RunDetailDrawer: logs for this run", () => {
     // however old the run is.
     const since = "2099-01-01T08:55:00.000Z";
     const href = new URLSearchParams(link.getAttribute("href")!.slice(1));
-    expect(href.get("v")).toBe("logs");
+    expect(href.get("v")).toBe("admin");
+    expect(href.get("tab")).toBe("logs");
     expect(href.get("q")).toBe('"run_id=r1"');
     expect(href.get("since")).toBe(since);
     fireEvent.click(link);

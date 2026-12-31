@@ -14,6 +14,7 @@ interface TasksViewProps {
   onApprove: (taskId: string, resolution: string) => void;
   onReject: (taskId: string, reason: string) => void;
   onAnswer: (taskId: string, answer: string, advanceTo?: Task["status"]) => void | Promise<boolean>;
+  onResolve?: (taskId: string, resolution: string) => void;
 }
 
 export function TasksView({
@@ -23,6 +24,7 @@ export function TasksView({
   onApprove,
   onReject,
   onAnswer,
+  onResolve,
 }: TasksViewProps) {
   const [now] = useState(() => Date.now());
   const dayAgo = now - 86_400_000;
@@ -57,6 +59,7 @@ export function TasksView({
             onApprove={onApprove}
             onReject={onReject}
             onAnswer={onAnswer}
+            onResolve={onResolve}
             renderActions={(task) => <OpenAsWorkspace taskId={task.id} />}
           />
         )}

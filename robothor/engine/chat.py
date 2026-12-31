@@ -67,6 +67,7 @@ from robothor.engine.chat_plan_claim import (
 )
 from robothor.engine.chat_plan_helpers import _extract_plan_text, _plan_is_expired, _plan_to_dict
 from robothor.engine.chat_result import result_text
+from robothor.engine.chat_screen import screen_note
 from robothor.engine.chat_service_session import service_session_key
 from robothor.engine.chat_session_cache import SessionCache
 from robothor.engine.chat_sse import sse_response
@@ -378,6 +379,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
     if body.get("join_running"):
         return single_event_response(join_running_turn(session, auth, session_key, body))
     message = attached.text
+    on_screen = await screen_note(auth, body)  # for the model, this turn only
     inbox = LiveInbox()
     pending: list[str] = []
 
@@ -426,7 +428,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
             early = EarlyRelease(send_done)
             run = await _runner.execute(
                 agent_id=agent_id,
-                message=target.speaker(name, message),
+                message=target.speaker(name, message) + on_screen,
                 trigger_type=TriggerType.WEBCHAT,
                 trigger_detail=f"webchat:{session_key}",
                 on_content=on_content,

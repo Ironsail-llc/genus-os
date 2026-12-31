@@ -1,10 +1,13 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { BarChart3, Bot, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
+import { BarChart3, Bot, ClipboardCheck, ListChecks, PauseCircle, Archive, UserRound } from "lucide-react";
+import { ListSkeleton } from "@/components/business/list-skeleton";
 import { ChatPanel } from "@/components/chat-panel";
 import { EditionCard } from "@/components/rooms/edition-card";
+import { RoomCanvas } from "@/components/rooms/room-canvas";
 import { DEFAULT_ROOM_SLOTS, type RoomSlotContext, type RoomViewSlots } from "@/components/rooms/room-slots";
 import { useRoomEvents } from "@/hooks/use-rooms";
 import { can, type RoomAction } from "@/lib/rooms/access";
@@ -16,7 +19,12 @@ import type { Access, Edition, Room } from "@/lib/rooms/types";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useAppQueryClient } from "@/lib/query/query-client";
 
-const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks } as const;
+const ReviewWorkspace = dynamic(
+  () => import("@/components/rooms/review/review-workspace").then((m) => m.ReviewWorkspace),
+  { ssr: false, loading: () => <ListSkeleton testId="review-loading" label="Loading the list" className="p-4" /> },
+);
+
+const KIND_ICONS = { report: BarChart3, agent: Bot, task: ListChecks, review: ClipboardCheck } as const;
 
 export interface RoomViewProps {
   roomId: string;
@@ -24,13 +32,19 @@ export interface RoomViewProps {
   onLeave: () => void;
   /**
    * Record that this user has read the room. The shell passes `useRooms`'
-   * `markRead`, which also clears the rail's badge; on its own the view posts
+   * `markRead`, which also clears the list's badge; on its own the view posts
    * `POST /api/rooms/{id}/read` itself.
    */
   markRead?: (roomId: string) => Promise<void> | void;
   /** Places other lanes fill (`room-slots.ts`). */
   slots?: RoomViewSlots;
+  /** Where `onLeave` goes, when that is not the main conversation. */
+  leaveTo?: { label: string; href: string };
+  /** The item the link into this workspace named, handed to the slots. */
+  itemId?: string;
 }
+
+const MAIN_CONVERSATION = { label: "Back to the main conversation", href: MAIN_CONVERSATION_LINK };
 
 /** Shown, pinned or listed: a published edition that is not somebody's preview. */
 function isPublished(edition: Edition): boolean {
@@ -51,7 +65,14 @@ function isUnavailable(error: unknown): boolean {
  * message in without a refresh; other tenants' events never reach the browser
  * (`lib/event-bus/tenant-filter.ts`).
  */
-export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS }: RoomViewProps) {
+export function RoomView({
+  roomId,
+  onLeave,
+  markRead,
+  slots = DEFAULT_ROOM_SLOTS,
+  leaveTo = MAIN_CONVERSATION,
+  itemId,
+}: RoomViewProps) {
   const client = useAppQueryClient();
   const roomKey = useMemo(() => ["rooms", roomId, "detail"] as const, [roomId]);
   const editionsKey = useMemo(() => ["rooms", roomId, "editions"] as const, [roomId]);
@@ -111,7 +132,7 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
   const shown = picked ?? latest;
 
   if (roomQuery.isError && isUnavailable(roomQuery.error)) {
-    return <RoomUnavailable onLeave={onLeave} />;
+    return <RoomUnavailable onLeave={onLeave} leaveTo={leaveTo} />;
   }
   if (roomQuery.isError) {
     return (
@@ -155,7 +176,9 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
     editions: published,
     showEdition: (edition) => setPickedId(edition.id === latest?.id ? null : edition.id),
     refresh,
+    ...(itemId ? { itemId } : {}),
   };
+  const isReview = room.kind === "review";
   const isReport = room.kind === "report";
   const sections = slots.sections?.(ctx) ?? null;
   const showPane = isReport || published.length > 0 || sections !== null;
@@ -164,6 +187,20 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
   return (
     <section className="flex h-full min-h-0 w-full flex-col bg-background" data-testid="room-view" aria-label={room.title}>
       <RoomHeader room={room} actions={slots.headerActions?.(ctx)} />
+      <RoomCanvas alone={isReview}>
+      {isReview ? (
+        <ReviewWorkspace
+          // Another link to the same list opens its own item.
+          key={itemId}
+          initialItemId={itemId}
+          room={room}
+          canPost={canPost}
+          canDecide={can(access, "decide_review", archived)}
+          archived={archived}
+          chatRefresh={chatRefresh}
+          onActivityRead={read}
+        />
+      ) : (
       <div className={`flex min-h-0 flex-1 flex-col ${showPane ? "xl:flex-row" : ""}`}>
         {showPane && (
           <div
@@ -223,6 +260,8 @@ export function RoomView({ roomId, onLeave, markRead, slots = DEFAULT_ROOM_SLOTS
           </div>
         </div>
       </div>
+      )}
+      </RoomCanvas>
     </section>
   );
 }
@@ -351,7 +390,7 @@ function PastEditions({ editions, onPick }: { editions: Edition[]; onPick: (edit
   );
 }
 
-function RoomUnavailable({ onLeave }: { onLeave: () => void }) {
+function RoomUnavailable({ onLeave, leaveTo }: Required<Pick<RoomViewProps, "onLeave" | "leaveTo">>) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center" data-testid="room-unavailable">
       <p className="text-sm font-medium text-foreground">This {ROOM_LABEL.singular} isn&apos;t available</p>
@@ -359,14 +398,14 @@ function RoomUnavailable({ onLeave }: { onLeave: () => void }) {
         It may have been removed, or it hasn&apos;t been shared with you.
       </p>
       <a
-        href={MAIN_CONVERSATION_LINK}
+        href={leaveTo.href}
         onClick={(event) => {
           event.preventDefault();
           onLeave();
         }}
         className="mt-1 rounded-md border border-border px-2.5 py-1 text-xs text-foreground hover:bg-accent"
       >
-        Back to the main conversation
+        {leaveTo.label}
       </a>
     </div>
   );

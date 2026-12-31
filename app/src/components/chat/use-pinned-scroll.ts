@@ -15,6 +15,8 @@ export const PINNED_THRESHOLD_PX = 80;
  * scrolled up is left alone until they come back down. `repin` changing (the
  * reader sent a message) puts them back at the bottom wherever they were.
  *
+ * While not `active` nothing moves: an empty chat is read from its top.
+ *
  * The jump is instant: a smooth scroll restarted on every throttled delta never
  * finishes, and is the thing that dragged readers back down.
  *
@@ -23,7 +25,7 @@ export const PINNED_THRESHOLD_PX = 80;
  * render, so the list grows just after the jump. A ResizeObserver on the
  * container and its content keeps a pinned reader at the bottom through that.
  */
-export function usePinnedScroll<T extends HTMLElement>(follow: DependencyList, repin: unknown) {
+export function usePinnedScroll<T extends HTMLElement>(follow: DependencyList, repin: unknown, active = true) {
   const containerRef = useRef<T>(null);
   const pinned = useRef(true);
 
@@ -35,8 +37,8 @@ export function usePinnedScroll<T extends HTMLElement>(follow: DependencyList, r
 
   const toBottom = useCallback(() => {
     const el = containerRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, []);
+    if (el && active) el.scrollTop = el.scrollHeight;
+  }, [active]);
 
   useLayoutEffect(() => {
     pinned.current = true;

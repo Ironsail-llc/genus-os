@@ -1,3 +1,5 @@
+import { recordLink } from "@/lib/records/ref";
+
 /**
  * What a room id looks like, and where a room's link goes.
  *
@@ -12,9 +14,9 @@ export function isRoomId(value: unknown): value is string {
   return typeof value === "string" && ROOM_ID.test(value);
 }
 
-/** The link every room tool result carries. */
+/** A workspace's link. Links made before Work existed say `v=chat`, and still open it. */
 export function roomLink(roomId: string): string {
-  return `/?v=chat&room=${encodeURIComponent(roomId)}`;
+  return recordLink({ type: "workspace", id: roomId })!;
 }
 
 /** The main conversation's link. */

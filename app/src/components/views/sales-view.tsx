@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/business/page-header";
+import { WorkSplit } from "@/components/work/work-split";
+import { FilterSelect, WorkToolbar } from "@/components/work/work-toolbar";
 import { isOperatorRole } from "@/components/layout/nav-config";
 import { apiFetch } from "@/lib/api/client";
 import { BusinessReview, type BusinessSource } from "@/components/sales/business-review";
@@ -38,7 +40,12 @@ type Detail = { prospect: Prospect; contacts: { id: string; email: string; data:
 const switches = [ ["research_enabled", "Research"], ["enrichment_enabled", "Contact enrichment"],
   ["promotion_enabled", "Pipedrive sync"], ["sending_enabled", "Approved email delivery"], ["outcomes_enabled", "Customer outcomes"] ];
 
-export function SalesView({ visible, role }: { visible: boolean; role?: string | null }) {
+export function SalesView({ visible, role, embedded = false }: {
+  visible: boolean;
+  role?: string | null;
+  /** Inside a place with its own header: a toolbar in place of the title, and the dossier as its detail panel. */
+  embedded?: boolean;
+}) {
   const [data, setData] = useState<Overview | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +59,8 @@ export function SalesView({ visible, role }: { visible: boolean; role?: string |
   const [showRequests, setShowRequests] = useState(false);
   const [showReports, setShowReports] = useState(false);
   const [showSetup, setShowSetup] = useState(false);
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
   const permitted = isOperatorRole(role);
   const refresh = useCallback(async () => {
     const latest = await apiFetch<Overview>(API);
@@ -80,49 +89,13 @@ export function SalesView({ visible, role }: { visible: boolean; role?: string |
   }
   if (!visible) return null;
   if (!permitted) return <div className="p-6">Sales operator access required.</div>;
-  return <section className="h-full overflow-auto p-5 space-y-5" aria-label="Sales intelligence">
-    <PageHeader title="Sales" description="Evidence, review, conversations, and customer outcomes">
-      <Button variant="outline" disabled={busy} onClick={() => void refresh().catch((e) => setError(String(e)))}>Refresh</Button>
-    </PageHeader>
-    {error && <p role="alert" className="rounded border border-destructive p-3 text-destructive">{error}</p>}
-    {!data ? <ListSkeleton testId="sales-loading" label="Loading the sales workspace" /> : <>
-      <div className="flex flex-wrap gap-2" aria-label="Sales controls">{switches.map(([key, label]) =>
-        <Button key={key} variant="outline" disabled={busy} aria-pressed={data.settings[key] === true}
-          onClick={() => void mutate("/settings", { [key]: data.settings[key] !== true }, "PATCH")}>
-          {label}: {data.settings[key] === true ? "enabled" : "paused"}
-        </Button>)}</div>
-      <p className="text-sm text-muted-foreground">Every outbound message requires individual approval. Provider acceptance and confirmed delivery are tracked separately.</p>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="outline" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>Review integration setup</Button>
-        <Button variant="outline" aria-expanded={showReports} onClick={() => setShowReports(!showReports)}>Sales intelligence reports</Button>
-        <Button variant="outline" aria-expanded={showRequests} onClick={() => setShowRequests(!showRequests)}>Research requests</Button>
-        <Button variant="outline" aria-expanded={showBusiness} onClick={() => setShowBusiness(!showBusiness)}>Review imported practices</Button>
-        <Button variant="outline" aria-expanded={showReads} onClick={() => setShowReads(!showReads)}>Inspect provider reads</Button>
-        <Button variant="outline" aria-expanded={showDeployment} onClick={() => setShowDeployment(!showDeployment)}>Manage sales deployment</Button>
-        <Button variant="outline" aria-expanded={showSettings} onClick={() => setShowSettings(!showSettings)}>Review pilot settings</Button>
-        <Button variant="outline" aria-expanded={showLibrary} onClick={() => setShowLibrary(!showLibrary)}>Review sales library</Button>
-        <Button variant="outline" aria-expanded={showCalibration} onClick={() => setShowCalibration(!showCalibration)}>Assess qualification quality</Button>
-      </div>
-      {showBusiness && <BusinessReview prospects={data.prospects} sources={(data.settings.business_sources as BusinessSource[] | undefined) ?? []}
-        onChanged={async () => { await refresh(); if (detail) setDetail(await apiFetch<Detail>(`${API}/prospects/${detail.prospect.id}`)); }} />}
-      {showReads && <ReadRecovery />}
-      {showDeployment && <DeploymentControls onChanged={refresh} />}
-      {showSettings && <PilotSettings onChanged={refresh} />}
-      {showLibrary && <SalesLibrary onChanged={refresh} />}
-      {showCalibration && <CalibrationReview />}
-      {showSetup && <IntegrationSetup onChanged={refresh} />}
-      {showReports && <SalesReports />}
-      {showRequests && <ResearchRequests buyingCases={Object.keys((data.settings.active_policy_versions as Record<string, string> | undefined) ?? {})} />}
-      <div className="grid gap-5 xl:grid-cols-2">
-        <div className="space-y-3">
-          <h3 className="font-medium">Prospects ({data.prospects.length} shown)</h3>
-          {!data.prospects.length && <p className="text-sm text-muted-foreground">No prospects yet. Enable the configured discovery workflow to begin.</p>}
-          {data.prospects.map((p) => <button key={p.id} onClick={() => void openProspect(p.id)}
-            className="w-full rounded-lg border p-3 text-left hover:bg-muted/40">
-            <span className="font-medium">{p.name}</span><span className="float-right text-sm">{p.qualification?.score ?? "Unscored"} · {p.status}</span>
-            <p className="text-sm text-muted-foreground">{p.domain} · {p.qualification?.buying_case ?? "Research pending"}</p>
-          </button>)}
-          {detail && <article className="space-y-3 rounded-lg border p-4" aria-label="Prospect dossier">
+  const words = search.trim().toLowerCase();
+  const prospects = (data?.prospects ?? []).filter((p) =>
+    (!status || p.status === status) && (!words || `${p.name} ${p.domain}`.toLowerCase().includes(words)));
+  const statuses = [...new Set((data?.prospects ?? []).map((p) => p.status))].sort();
+  const refreshButton = <Button variant="outline" size={embedded ? "sm" : "default"} disabled={busy}
+    onClick={() => void refresh().catch((e) => setError(String(e)))}>Refresh</Button>;
+  const dossier = detail && <article className="space-y-3 rounded-lg border p-4" aria-label="Prospect dossier">
             <h3 className="font-medium">{detail.prospect.name}</h3>
             <p>{detail.prospect.dossier?.summary}</p>
             <p className="text-sm">Owner: {detail.prospect.owner}</p>
@@ -156,7 +129,48 @@ export function SalesView({ visible, role }: { visible: boolean; role?: string |
             <dl className="space-y-1 text-sm">{Object.entries(detail.retention).map(([key, value]) => <div key={key} className="flex justify-between gap-3">
               <dt>{key.replaceAll("_", " ")}</dt><dd>{value === null ? "Not yet measurable" : String(value)}</dd>
             </div>)}</dl>
-          </article>}
+          </article>;
+  const content = <>
+    {error && <p role="alert" className="rounded border border-destructive p-3 text-destructive">{error}</p>}
+    {!data ? <ListSkeleton testId="sales-loading" label="Loading the sales workspace" /> : <>
+      <div className="flex flex-wrap gap-2" aria-label="Sales controls">{switches.map(([key, label]) =>
+        <Button key={key} variant="outline" disabled={busy} aria-pressed={data.settings[key] === true}
+          onClick={() => void mutate("/settings", { [key]: data.settings[key] !== true }, "PATCH")}>
+          {label}: {data.settings[key] === true ? "enabled" : "paused"}
+        </Button>)}</div>
+      <p className="text-sm text-muted-foreground">Every outbound message requires individual approval. Provider acceptance and confirmed delivery are tracked separately.</p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>Review integration setup</Button>
+        <Button variant="outline" aria-expanded={showReports} onClick={() => setShowReports(!showReports)}>Sales intelligence reports</Button>
+        <Button variant="outline" aria-expanded={showRequests} onClick={() => setShowRequests(!showRequests)}>Research requests</Button>
+        <Button variant="outline" aria-expanded={showBusiness} onClick={() => setShowBusiness(!showBusiness)}>Review imported practices</Button>
+        <Button variant="outline" aria-expanded={showReads} onClick={() => setShowReads(!showReads)}>Inspect provider reads</Button>
+        <Button variant="outline" aria-expanded={showDeployment} onClick={() => setShowDeployment(!showDeployment)}>Manage sales deployment</Button>
+        <Button variant="outline" aria-expanded={showSettings} onClick={() => setShowSettings(!showSettings)}>Review pilot settings</Button>
+        <Button variant="outline" aria-expanded={showLibrary} onClick={() => setShowLibrary(!showLibrary)}>Review sales library</Button>
+        <Button variant="outline" aria-expanded={showCalibration} onClick={() => setShowCalibration(!showCalibration)}>Assess qualification quality</Button>
+      </div>
+      {showBusiness && <BusinessReview prospects={data.prospects} sources={(data.settings.business_sources as BusinessSource[] | undefined) ?? []}
+        onChanged={async () => { await refresh(); if (detail) setDetail(await apiFetch<Detail>(`${API}/prospects/${detail.prospect.id}`)); }} />}
+      {showReads && <ReadRecovery />}
+      {showDeployment && <DeploymentControls onChanged={refresh} />}
+      {showSettings && <PilotSettings onChanged={refresh} />}
+      {showLibrary && <SalesLibrary onChanged={refresh} />}
+      {showCalibration && <CalibrationReview />}
+      {showSetup && <IntegrationSetup onChanged={refresh} />}
+      {showReports && <SalesReports />}
+      {showRequests && <ResearchRequests buyingCases={Object.keys((data.settings.active_policy_versions as Record<string, string> | undefined) ?? {})} />}
+      <div className="grid gap-5 xl:grid-cols-2">
+        <div className="space-y-3">
+          <h3 className="font-medium">Prospects ({prospects.length} shown)</h3>
+          {!data.prospects.length && <p className="text-sm text-muted-foreground">No prospects yet. Enable the configured discovery workflow to begin.</p>}
+          {data.prospects.length > 0 && !prospects.length && <p className="text-sm text-muted-foreground">Nothing matches these filters.</p>}
+          {prospects.map((p) => <button key={p.id} onClick={() => void openProspect(p.id)}
+            className="w-full rounded-lg border p-3 text-left hover:bg-muted/40">
+            <span className="font-medium">{p.name}</span><span className="float-right text-sm">{p.qualification?.score ?? "Unscored"} · {p.status}</span>
+            <p className="text-sm text-muted-foreground">{p.domain} · {p.qualification?.buying_case ?? "Research pending"}</p>
+          </button>)}
+          {!embedded && dossier}
         </div>
         <div className="space-y-3">
           <h3 className="font-medium">Message review</h3>
@@ -184,5 +198,21 @@ export function SalesView({ visible, role }: { visible: boolean; role?: string |
         </div>
       </div>
     </>}
+  </>;
+  if (embedded) return <section className="h-full min-h-0" aria-label="Sales intelligence">
+    <WorkSplit label="Prospect" backLabel="Back to sales" onClose={() => setDetail(null)} 
+      detail={dossier && <div className="text-sm [&>article]:border-0">{dossier}</div>}>
+      <WorkToolbar search={search} onSearch={setSearch} searchLabel="Search prospects" actions={refreshButton}>
+        <FilterSelect label="Status" value={status} onChange={setStatus}
+          options={[{ value: "", label: "Any status" }, ...statuses.map((value) => ({ value, label: value }))]} />
+      </WorkToolbar>
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 pb-6">{content}</div>
+    </WorkSplit>
+  </section>;
+  return <section className="h-full overflow-auto p-5 space-y-5" aria-label="Sales intelligence">
+    <PageHeader title="Sales" description="Evidence, review, conversations, and customer outcomes">
+      {refreshButton}
+    </PageHeader>
+    {content}
   </section>;
 }

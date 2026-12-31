@@ -17,6 +17,11 @@ The script, by the latest turn:
   ``sample_sales_figures`` then ``room_publish_edition``;
 * "email the lapsed buyers": ``room_propose_email`` to two fixture contacts,
   with no workspace id (the turn's own workspace is meant);
+* "show me people at <company>": ``view_show``, a table of them; "only creators"
+  (or another role): ``view_update`` of the view the engine says is on screen;
+* "add <creator|order> <name> <email> <person id>", in a review list:
+  ``sample_draft_email``, then ``room_review_upsert_item`` with the draft, the
+  person, and suggestions in that list's own fields;
 * a run prompt whose instructions say "then start another run": ``room_run``
   on its own workspace, which an unattended run must be refused;
 * "(take your time)" anywhere: the answer waits ``SLOW_SECONDS`` first, so a
@@ -46,10 +51,73 @@ SLOW_SECONDS = 6.0
 
 #: Who wrote a room turn: the engine prefixes it ``[Name] ``.
 _SPEAKER = re.compile(r"^\[(?P<name>[^\]]{1,80})\]\s*(?P<text>.*)$", re.DOTALL)
+#: What a workspace turn says was on screen, before the speaker.
+_FOCUS = re.compile(r"^\[Workspace focus: .*\]\n")
 _ROOM_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 #: Who "the lapsed buyers" are, in the dry run's email step.
 LAPSED_BUYERS = ("buyer.one@example.org", "buyer.two@example.org")
+
+#: "add creator jane jane@example.com <person id>", in a review list.
+_ADD_ITEM = re.compile(
+    r"^add (?P<kind>creator|order) (?P<name>\S+) (?P<to>\S+@\S+) (?P<person>[0-9a-f-]{36})"
+)
+_SHOW_PEOPLE = re.compile(r"^show me people at (?P<company>[^\n(]+)", re.IGNORECASE)
+_ONLY = re.compile(r"^only (?P<role>\w+?)s\b", re.IGNORECASE)
+#: The view on screen, in the note the engine adds to the turn.
+_ON_SCREEN = re.compile(r'"view": (?=\{)')
+
+#: What the assistant suggests for an item, in each list's own fields.
+SUGGESTED: dict[str, dict[str, Any]] = {
+    "creator": {"fit_rating": 4, "trust_rating": 5},
+    "order": {"urgency": "High"},
+}
+
+
+def _view_blocks(company: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "people",
+            "component": "render_data_table",
+            "props": {"columns": ["name", "company", "role", "email", "city"]},
+            "source": {
+                "name": "people",
+                "params": {"filters": [{"field": "company", "op": "eq", "value": company}]},
+            },
+        }
+    ]
+
+
+def _view_update(text: str, role: str) -> dict[str, Any] | None:
+    """The change that keeps one role, for the view on screen; None with none there."""
+    seen = _ON_SCREEN.search(text)
+    if seen is None:
+        return None
+    view, _ = json.JSONDecoder().raw_decode(text, seen.end())
+    return {
+        "view_id": view["id"],
+        "expected_rev": view["rev"],
+        "blocks": [
+            {
+                "id": "people",
+                # Added to the company filter that is there.
+                "source": {"params": {"filters": [{"field": "role", "op": "eq", "value": role}]}},
+            }
+        ],
+    }
+
+
+def _review_item(asked: re.Match[str], action: str) -> dict[str, Any]:
+    kind, name = asked["kind"], asked["name"]
+    return {
+        "external_key": f"{kind}:{name}",
+        "title": f"{kind.capitalize()} {name}",
+        "suggested_fields": SUGGESTED[kind],
+        "sections": [{"kind": "summary", "text": f"Why {name} is on this list."}],
+        "crm_person_id": asked["person"],
+        "operation_action_id": action,
+    }
+
 
 #: What the dry run's report is.
 REPORT = {
@@ -115,7 +183,7 @@ def _last_tool(messages: list[dict[str, Any]]) -> tuple[str, Any] | None:
 def _last_user(messages: list[dict[str, Any]]) -> tuple[str, str]:
     for message in reversed(messages):
         if message.get("role") == "user":
-            text = _text(message.get("content")).strip()
+            text = _FOCUS.sub("", _text(message.get("content")).strip())
             match = _SPEAKER.match(text)
             if match:
                 return match.group("name"), match.group("text").strip()
@@ -181,6 +249,10 @@ def decide(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -
                     ],
                 },
             )
+        asked = _ADD_ITEM.match(_last_user(messages)[1])
+        if name == "sample_draft_email" and asked and "operation_action_id" in data:
+            item = _review_item(asked, data["operation_action_id"])
+            return call("room_review_upsert_item", item)
         link = data.get("link") if isinstance(data, dict) else None
         error = data.get("error") if isinstance(data, dict) else None
         if error:
@@ -198,6 +270,16 @@ def decide(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -
     # instructions; a model acts on the instructions, never on that data.
     text = text.split("<untrusted_content", 1)[0]
     lowered = text.lower()
+    if shown := _SHOW_PEOPLE.match(text):
+        company = shown["company"].strip()
+        return call("view_show", {"title": f"People at {company}", "blocks": _view_blocks(company)})
+    if only := _ONLY.match(text):
+        change = _view_update(text, only["role"].lower())
+        return call("view_update", change) if change else {"text": "Nothing is on screen."}
+    if asked := _ADD_ITEM.match(text):
+        subject = f"About {asked['kind']} {asked['name']}"
+        body = f"Hello {asked['name']},\n\nMay we talk this week?"
+        return call("sample_draft_email", {"to": asked["to"], "subject": subject, "body": body})
     if "create a daily sales report" in lowered:
         return {
             "text": (

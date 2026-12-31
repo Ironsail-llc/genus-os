@@ -368,6 +368,7 @@ def builtin_handlers() -> dict[str, Any]:
         reports,
         room_editions,
         room_periods,
+        room_review,
         room_runs,
         room_tasks,
         rooms,
@@ -379,6 +380,7 @@ def builtin_handlers() -> dict[str, Any]:
         todolist,
         toolsearch,
         vault,
+        views,
         vision,
         voice,
         web,
@@ -446,8 +448,10 @@ def builtin_handlers() -> dict[str, Any]:
         org,
         org_remote,
         room_editions,
+        room_review,
         room_runs,
         room_tasks,
+        views,
     ]:
         all_handlers.update(mod.HANDLERS)
 

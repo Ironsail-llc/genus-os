@@ -13,7 +13,7 @@
  * Nothing it accepts is ever read back by a page.
  */
 
-import { ALL_VIEW_IDS } from "@/components/layout/nav-config";
+import { VITAL_VIEW_IDS } from "@/components/layout/nav-config";
 import { ActionRateLimiter } from "@/lib/action-rate-limit";
 import { clientIpFromRequest } from "@/lib/auth-local";
 import { writeVital } from "@/lib/event-bus/redis-client";
@@ -56,13 +56,12 @@ export async function POST(req: Request) {
   const vital = parseVital(body);
   if (!vital) return Response.json({ error: "Not a web-vitals metric" }, { status: 400 });
   // Only views the dashboard has, so the field never takes arbitrary values.
-  if (vital.view && !(ALL_VIEW_IDS as readonly string[]).includes(vital.view)) delete vital.view;
+  if (vital.view && !VITAL_VIEW_IDS.has(vital.view)) delete vital.view;
 
   serverLog({ event: "web_vital", ...vital });
-  try {
-    await writeVital(vital);
-  } catch {
-    // The log line above is the record of last resort.
-  }
+  // Not awaited: a beacon that waits for a Redis that is down holds one of the
+  // browser's few connections, and the page's next screen waits behind it. The
+  // log line above is the record of last resort.
+  void writeVital(vital).catch(() => {});
   return NO_CONTENT();
 }

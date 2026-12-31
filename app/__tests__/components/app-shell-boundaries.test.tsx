@@ -83,10 +83,10 @@ vi.mock("next-auth/react", () => ({
   SessionProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-vi.mock("@/components/business/task-board", () => ({
-  TaskBoard: ({ tasks }: { tasks: unknown[] }) => {
-    if (tasksThrow) throw new Error("task board render failed");
-    return <div data-testid="task-board">{tasks.length} tasks</div>;
+vi.mock("@/components/work/tasks-tab", () => ({
+  TasksTab: () => {
+    if (tasksThrow) throw new Error("tasks render failed");
+    return <div data-testid="tasks-tab" />;
   },
 }));
 
@@ -139,6 +139,11 @@ import { AppShell } from "@/components/layout/app-shell";
  * One surface failing to render must not take the shell down: the chat panel
  * and each view sit behind their own boundary, mounted by the shell.
  */
+async function openTasks() {
+  fireEvent.click(screen.getByTestId("nav-work"));
+  fireEvent.click(await screen.findByTestId("tab-tasks"));
+}
+
 describe("AppShell surface boundaries", () => {
   beforeEach(() => {
     chatThrows = false;
@@ -174,9 +179,9 @@ describe("AppShell surface boundaries", () => {
     expect(screen.getByTestId("sidebar")).toBeInTheDocument();
     const notice = screen.getByTestId("surface-error-chat");
     expect(notice).toHaveTextContent(/Chat/);
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    await openTasks();
     // A view may load on first visit, so wait for it rather than expect it now.
-    expect(await screen.findByTestId("task-board")).toBeInTheDocument();
+    expect(await screen.findByTestId("tasks-tab")).toBeInTheDocument();
   });
 
   it("keeps the chat panel and other views when one view throws", async () => {
@@ -185,10 +190,10 @@ describe("AppShell surface boundaries", () => {
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
     // The failed view is hidden while another view is active.
     expect(screen.queryByTestId("surface-error-tasks")).toBeNull();
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    await openTasks();
     expect(await screen.findByTestId("surface-error-tasks")).toHaveTextContent(/Tasks/);
-    fireEvent.click(screen.getByTestId("nav-dashboard"));
-    expect((await screen.findByTestId("dashboard-view")).style.display).toBe("flex");
+    fireEvent.click(screen.getByTestId("nav-agents"));
+    expect((await screen.findByTestId("agents-view")).style.display).toBe("flex");
     expect(screen.queryByTestId("surface-error-tasks")).toBeNull();
   });
 

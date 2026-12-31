@@ -11,9 +11,23 @@ workspace is a *room* (`robothor/rooms/`, `/api/rooms`, `room_*`).
 | **Report** | A workspace with instructions and, usually, a schedule. Each run publishes an *edition* (charts, metrics, tables, commentary and suggested tasks) for one period. People with access open it, pick another period and carry on with the agent. |
 | **Agent** | Another conversation with any agent of the company, kept apart from the main one. |
 | **Task** | A CRM task opened as a workspace ("Open as workspace"). There is one per task. |
+| **Review list** | A queue of items to decide on, one by one or several at once. The Inbox shows the whole list as one line, never an entry per item. |
 
 A workspace never crosses companies: everyone in it, and everything it shows,
 belongs to the company that owns it.
+
+## Where to find them
+
+Workspaces are the first tab of **Work**, beside Tasks, Goals, Sales and Saved
+views. The list is grouped by kind, says how many messages you have not read,
+and can be searched and filtered; an owner or admin can also look through every
+workspace of the company there. A workspace opens over the list, and **Back to
+workspaces** returns to it as you left it. Its address is
+`/?v=work&room=<id>`; an older link, `/?v=chat&room=<id>`, opens the same page.
+
+A [view](VIEWS.md) the agent draws in a workspace opens beside that
+conversation, or over it when both do not fit, and never on the main chat's
+canvas.
 
 ## Who can do what
 
@@ -123,6 +137,25 @@ edition, not a sum of seven days.
 - Each edition says how it was made: the run, who it ran as, when it started,
   the tools it called and what the run cost. The server records this from the
   run; the agent cannot set it. Open "How this was made" on an edition to see it.
+
+## Review lists
+
+- **Long lists.** The list shows 200 items at a time, the undecided ones first
+  unless you sort it, with the true total and the true count in each status.
+  **Show more** brings the rest, and a link to an item opens it wherever it is.
+- **What a decision needs.** The fields still missing are named beside the
+  buttons, and the suggestions stay suggestions until you accept them.
+- **Changing your mind.** An approved draft can still be rejected until it
+  starts to go out, by somebody who may decide it. After that the item keeps
+  saying approved. To put an approved item on hold, reject it first.
+- **In the person's history.** When the item is about somebody in Records, the
+  decision is added to their history: what was decided and by whom, with a link
+  to the item. The list's title and the reason are left out, because more people
+  may read the person than the list. An item about a company alone adds nothing.
+- **When the email goes out**, not when it is approved, it is added to the
+  history of each recipient who is in Records, once: that it was sent, who
+  approved it, and a link to where it was written. The subject and the text are
+  left out, because the workspace may be shared with fewer people.
 
 ## When runs fail
 

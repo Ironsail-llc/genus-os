@@ -67,6 +67,8 @@ class ChatTarget:
     #: A workspace send's outbox id (``client_id``): stored on the user turn and
     #: echoed in history as ``clientId``; trusted for nothing else.
     client_id: str | None = None
+    #: Optional read-only UI focus from a workspace (selected item, view, filters).
+    ui_context: dict[str, Any] | None = None
 
     @property
     def label(self) -> str:
@@ -79,7 +81,22 @@ class ChatTarget:
 
     def speaker(self, name: str, message: str) -> str:
         """The current turn as the model reads it: ``[Name] text`` in a room."""
-        return f"[{name}] {message}" if self.room is not None and name else message
+        base = f"[{name}] {message}" if self.room is not None and name else message
+        if self.room is not None and self.ui_context:
+            parts: list[str] = []
+            if item_id := self.ui_context.get("selected_item_id"):
+                parts.append(f"selected_item_id={item_id}")
+            if view_id := self.ui_context.get("view_id"):
+                parts.append(f"view_id={view_id}")
+            if search := self.ui_context.get("search"):
+                parts.append(f"search={search!r}")
+            if filters := self.ui_context.get("filters"):
+                parts.append(f"filters={filters}")
+            if sort := self.ui_context.get("sort"):
+                parts.append(f"sort={sort}")
+            if parts:
+                return f"[Workspace focus: {'; '.join(parts)}]\n{base}"
+        return base
 
     def author(self, auth: Any, name: str, extras: dict[str, Any] | None) -> dict[str, Any] | None:
         """The stored user turn's extras, with its author in a room (and the
@@ -160,6 +177,52 @@ def _by_key(auth: Any, key: str, action: Action) -> Room | None:
     return room
 
 
+def _ui_context(source: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Bounded read-only UI focus passed by a workspace on a chat send.
+
+    Accepts canonical snake_case keys and camelCase aliases produced by the UI,
+    and supports both list-form (review filter/sort specs) and dict-form payloads.
+
+    One send may carry two sources in one object. What is on screen
+    (``chat_screen``) always names its ``place``, and its ``viewId`` is then a
+    saved view of the canvas, never one of the review list's own.
+    """
+    raw = source.get("ui_context")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    str_keys = (
+        ("workspace_kind", ("workspace_kind", "workspaceKind"), 32),
+        ("selected_item_id", ("selected_item_id", "selectedItemId"), 128),
+        ("view_id", ("view_id", "activeViewId", *(() if "place" in raw else ("viewId",))), 128),
+        ("search", ("search",), 200),
+    )
+    for canonical, aliases, max_len in str_keys:
+        for alias in aliases:
+            val = raw.get(alias)
+            if isinstance(val, str) and val.strip() and len(val) <= max_len:
+                out[canonical] = val.strip()
+                break
+
+    filters = raw.get("filters") if "filters" in raw else raw.get("activeFilters")
+    if isinstance(filters, dict) and 0 < len(filters) <= 16:
+        out["filters"] = dict(filters)
+    elif isinstance(filters, list) and 0 < len(filters) <= 16:
+        clean_filters = [dict(f) for f in filters if isinstance(f, dict) and len(f) <= 8]
+        if clean_filters:
+            out["filters"] = clean_filters
+
+    sort = raw.get("sort") if "sort" in raw else raw.get("activeSort")
+    if isinstance(sort, dict) and 0 < len(sort) <= 4:
+        out["sort"] = dict(sort)
+    elif isinstance(sort, list) and 0 < len(sort) <= 4:
+        clean_sort = [dict(s) for s in sort if isinstance(s, dict) and len(s) <= 4]
+        if clean_sort:
+            out["sort"] = clean_sort
+
+    return out or None
+
+
 async def resolve(
     auth: Any, source: Mapping[str, Any], action: Action = "read"
 ) -> ChatTarget | JSONResponse:
@@ -172,7 +235,7 @@ async def resolve(
         if room_id:
             room = await asyncio.to_thread(_by_id, auth, room_id, action)
             cid, refused = _client_id(source)
-            return refused or ChatTarget(room.session_key, room, cid)
+            return refused or ChatTarget(room.session_key, room, cid, _ui_context(source))
         if access.parse_room_key(key) is not None:
             found = await asyncio.to_thread(_by_key, auth, key, action)
             return ChatTarget(found.session_key, found) if found else ChatTarget(key)
@@ -195,7 +258,13 @@ def room_scope(target: ChatTarget) -> contextlib.AbstractContextManager[Any]:
         return contextlib.nullcontext()
     from robothor.rooms.run_context import RoomRun, room_run_scope
 
-    return room_run_scope(RoomRun.for_session(room.tenant_id, room.session_key))
+    return room_run_scope(
+        RoomRun.for_session(
+            room.tenant_id,
+            room.session_key,
+            ui_context=dict(target.ui_context or {}),
+        )
+    )
 
 
 def busy(target: ChatTarget) -> JSONResponse | None:

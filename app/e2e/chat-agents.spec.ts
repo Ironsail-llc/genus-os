@@ -46,6 +46,9 @@ function json(route: Route, body: unknown, status = 200) {
 }
 
 async function setupMocks(page: Page, sendBody: string) {
+  await page.route("**/api/auth/session", (route) =>
+    json(route, { user: { id: "u-alice", name: "Alice Example" }, role: "owner", expires: "2099-01-01T00:00:00.000Z" }),
+  );
   await page.route("**/api/bridge/api/agent-manifests", (route) => json(route, MANIFESTS));
   await page.route("**/api/chat/history*", (route) => json(route, { messages: [] }));
   await page.route("**/api/chat/plan/status*", (route) => json(route, { active: false }));

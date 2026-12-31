@@ -201,6 +201,17 @@ describe("RoomView", () => {
     expect(await screen.findByTestId("room-chat")).toHaveAttribute("data-readonly", "true");
   });
 
+  it("hands the slots the item a link named, and nothing when it named none", async () => {
+    const headerActions = vi.fn(() => null);
+    const { rerenderView } = view(
+      <RoomView roomId={REPORT_ID} onLeave={vi.fn()} itemId="item-7" slots={{ headerActions }} />,
+    );
+    await screen.findByTestId("room-view");
+    expect(headerActions).toHaveBeenLastCalledWith(expect.objectContaining({ itemId: "item-7" }));
+    rerenderView(<RoomView roomId={REPORT_ID} onLeave={vi.fn()} slots={{ headerActions }} />);
+    expect(headerActions).toHaveBeenLastCalledWith(expect.not.objectContaining({ itemId: expect.anything() }));
+  });
+
   it("shuts the conversation of an archived room, and tells the slots what is still allowed", async () => {
     rooms[REPORT_ID] = room({ access: "shared", archived: true });
     const headerActions = vi.fn(() => <div data-testid="actions-slot" />);

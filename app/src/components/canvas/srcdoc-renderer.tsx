@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "isomorphic-dompurify";
 import { useTheme } from "next-themes";
 
@@ -9,33 +9,11 @@ import { reportDashboardError } from "@/lib/dashboard/error-reporter";
 
 interface SrcdocRendererProps {
   html: string;
-  /**
-   * Trusted, parent-authored script injected into the srcdoc BEFORE the
-   * sanitized model HTML — e.g. CANVAS_SHIM_SOURCE, which defines
-   * `window.robothor`. This is OUR code, never the model's, so it is
-   * concatenated directly into the srcdoc template (not passed through
-   * DOMPurify), exactly like the height/error script below it.
-   */
-  bootstrap?: string;
-  /**
-   * `data-testid` for the rendered iframe. Defaults to "srcdoc-renderer" so
-   * existing callers (and the isolation test, which renders this component
-   * directly) are unaffected. Callers that mount a second SrcdocRenderer
-   * alongside another one in the DOM at the same time (e.g. CanvasView,
-   * which mounts next to the welcome dashboard's SrcdocRenderer) must pass a
-   * distinct id so `[data-testid="srcdoc-renderer"]` locators stay
-   * unambiguous.
-   */
-  testId?: string;
 }
 
 /** Render model HTML as a read-only, isolated document with no action channel. */
-export const SrcdocRenderer = forwardRef<HTMLIFrameElement, SrcdocRendererProps>(function SrcdocRenderer(
-  { html, bootstrap, testId = "srcdoc-renderer" },
-  forwardedRef,
-) {
+export function SrcdocRenderer({ html }: SrcdocRendererProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  useImperativeHandle(forwardedRef, () => iframeRef.current as HTMLIFrameElement, []);
   const [height, setHeight] = useState(400);
   const { resolvedTheme } = useTheme();
   const srcdoc = useMemo(() => {
@@ -55,15 +33,6 @@ export const SrcdocRenderer = forwardRef<HTMLIFrameElement, SrcdocRendererProps>
           ],
           ADD_ATTR: [
             "data-testid",
-            // Declarative canvas binding attrs (Task 1's trusted binder reads
-            // these). ALLOW_DATA_ATTR stays false below, so these five names
-            // are the ONLY data-* attributes that survive sanitization — every
-            // other data-* (and all scripts/event handlers) is still stripped.
-            "data-read",
-            "data-bind",
-            "data-propose",
-            "data-name",
-            "data-value",
             "viewBox",
             "points",
             "stroke",
@@ -118,7 +87,6 @@ ${CANVAS_BASE_STYLES}
   </style>
 </head>
 <body>
-${bootstrap ? `<script>${bootstrap}<\/script>` : ""}
 ${sanitized}
 <script>
   function reportHeight() {
@@ -138,7 +106,7 @@ ${sanitized}
 <\/script>
 </body>
 </html>`;
-  }, [html, bootstrap, resolvedTheme]);
+  }, [html, resolvedTheme]);
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
@@ -171,8 +139,8 @@ ${sanitized}
       style={{ height: `${height}px` }}
       sandbox="allow-scripts"
       title="Read-only generated dashboard"
-      data-testid={testId}
+      data-testid="srcdoc-renderer"
       referrerPolicy="no-referrer"
     />
   );
-});
+}

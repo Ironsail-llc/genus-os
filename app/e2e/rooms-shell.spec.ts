@@ -166,23 +166,55 @@ test.describe("Workspaces — the dashboard shell", () => {
     expect(sends[0]).toEqual({ message: "And margins?", request_id: expect.any(String), room: ROOM, client_id: expect.any(String) });
 
     // And home again: the main conversation, with no room on the request.
-    await page.locator('[data-testid="room-rail-main"]').click();
+    await page.getByTestId("nav-chat").click();
     await expect(page).toHaveURL(/\?v=chat$/);
     await expect(view).toHaveCount(0);
   });
 
-  test("at tablet width the collapsed rail opens on screen and opens a workspace", async ({ page }) => {
+  test("at tablet width a workspace has the whole width, and the list is one press back", async ({ page }) => {
     await setupMocks(page);
     await page.setViewportSize({ width: 900, height: 1000 });
-    await page.goto("/?v=chat", { waitUntil: "networkidle" });
+    await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
 
-    const toggle = page.locator('[data-testid="room-rail-toggle"]');
-    await expect(toggle).toBeVisible({ timeout: 15000 });
-    await toggle.click();
-    const item = page.locator(`[data-testid="room-rail-item-${ROOM}"]`);
+    await page.getByRole("button", { name: "Back to workspaces" }).click({ timeout: 15000 });
+    await expect(page.locator('[data-testid="room-view"]')).toHaveCount(0);
+    const item = page.locator(`[data-testid="workspace-${ROOM}"]`);
     await expect(item).toBeInViewport();
     await item.click();
     await expect(page.locator('[data-testid="room-view"]')).toBeVisible({ timeout: 15000 });
     await expect(page).toHaveURL(new RegExp(`room=${ROOM}`));
   });
+
+  for (const [width, covers] of [[1800, "false"], [1100, "true"], [390, "true"]] as const) {
+    test(`a view drawn in a workspace opens ${covers === "true" ? "over" : "beside"} its conversation at ${width}px`, async ({ page }) => {
+      await setupMocks(page);
+      await page.setViewportSize({ width, height: 900 });
+      await page.route("**/api/chat/send", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          body: `event: view\ndata: ${JSON.stringify({ view_id: "v1", rev: 1, title: "Open tasks" })}\n\nevent: done\ndata: ${JSON.stringify({ text: "Here they are." })}\n\n`,
+        }),
+      );
+      await page.route("**/api/bridge/api/views/v1", (route) =>
+        json(route, {
+          id: "v1", title: "Open tasks", visibility: "private", state: "draft", rev: 1, ownerId: "u-alice", ownerName: "Alice",
+          mine: true, canEdit: true, canSave: true, createdAt: "2026-11-22T08:00:00Z", updatedAt: "2026-11-22T08:00:00Z", link: "",
+          spec: { version: 1, title: "Open tasks", blocks: [{ id: "b1", component: "render_markdown", props: { content: "Three are open." } }] },
+        }),
+      );
+      await page.goto(`/?v=work&room=${ROOM}`, { waitUntil: "networkidle" });
+      const room = page.getByTestId("room-view");
+      await room.getByTestId("chat-input").fill("what is open?");
+      await room.getByTestId("send-button").click();
+      const shown = page.getByTestId("room-shown-view");
+      await expect(shown).toHaveAttribute("data-covers", covers, { timeout: 15000 });
+      await expect(shown.getByRole("heading", { name: "Open tasks" })).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath("view.png") });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      if (covers === "true") await shown.getByRole("button", { name: "Back to the conversation" }).click();
+      else await expect(room.getByTestId("chat-input")).toBeVisible();
+      await expect(room.getByTestId("shown-view")).toBeVisible();
+    });
+  }
 });

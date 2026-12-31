@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-#: A room's kind: a scheduled report, an extra thread with an agent, a CRM task.
-KINDS = frozenset({"report", "agent", "task"})
+#: A room's kind: a scheduled report, an extra thread with an agent, a CRM task, or a review list.
+KINDS = frozenset({"report", "agent", "task", "review"})
 #: The period an edition covers.
 GRAINS = frozenset({"day", "week", "month", "custom"})
 EDITION_KINDS = frozenset({"edition", "dashboard"})
@@ -21,6 +21,9 @@ SETTINGS_KEYS = frozenset(
         "default_grain",
         "schedule_text",
         "notify_default",
+        "review_schema",
+        "default_action_expiry_seconds",
+        "member_decidable_action_kinds",
     }
 )
 #: The dashboard components an edition's blocks may name.
@@ -40,7 +43,7 @@ ALLOWED_COMPONENTS = frozenset(
 
 def room_link(room_id: str) -> str:
     """The dashboard link every result that names a room carries."""
-    return f"/?v=chat&room={room_id}"
+    return f"/?v=work&room={room_id}"
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,10 @@ class RoomSummary:
     #: ``{id, seq, published_seq, title, period_start, period_end}`` of the latest published
     #: edition that is not a preview, or None.
     latest_edition: dict[str, Any] | None = None
+    #: The reader is an assigned member, not only shared with.
+    mine: bool = False
+    #: Scheduled runs that failed since the last one that worked.
+    failed_runs: int = 0
 
     @property
     def link(self) -> str:

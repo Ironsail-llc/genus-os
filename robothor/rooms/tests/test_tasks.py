@@ -395,6 +395,22 @@ def test_a_dismissed_suggestion_leaves_the_list_and_never_returns(db):
     assert tasks.list_tasks(actor(db, "bob"), room.id) == []
 
 
+def test_dismissing_a_reopened_suggestion_resolves_it_again(db):
+    """Reopening keeps the first ``resolved_at``, which must not hide the dismissal."""
+    from robothor.rooms import tasks
+
+    for status, resolution in (("TODO", "dismissed"), ("DONE", "Sent")):
+        room, task_id = _one_suggested(db)
+        db.cur.execute(
+            "UPDATE crm_tasks SET resolved_at = now(), resolution = 'Sent', status = %s "
+            "WHERE id = %s",
+            (status, task_id),
+        )
+        tasks.dismiss_task(actor(db, "bob"), room.id, task_id)
+        # A task that is still finished keeps what finished it.
+        assert task_row(db, task_id)["resolution"] == resolution
+
+
 def test_a_task_is_decided_once(db):
     from robothor.rooms import tasks
     from robothor.rooms.errors import TaskAlreadyAccepted, TaskAlreadyDismissed

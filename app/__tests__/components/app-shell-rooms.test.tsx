@@ -1,8 +1,7 @@
 /**
- * Workspaces in the shell: the rail beside the chat home, `?v=chat&room={id}`
- * opening a workspace in place of the main conversation (which stays mounted,
- * so nothing typed there is lost), opening one marking it read, and every
- * other view keeping the main conversation in its dock.
+ * Workspaces in the shell: the list in Work, `?v=work&room={id}` (and the old
+ * `?v=chat&room={id}`) opening one, opening it marking it read, and the main
+ * conversation staying mounted throughout so nothing typed there is lost.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,7 +34,7 @@ vi.mock("@/components/chat-panel", () => ({
   ),
 }));
 vi.mock("@/hooks/use-visual-state", () => ({
-  useVisualState: () => ({ viewStack: [], pendingAgentData: null }),
+  useVisualState: () => ({ viewStack: [], pendingAgentData: null, pushView: vi.fn() }),
   VisualStateProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 vi.mock("@/lib/event-bus/use-event-stream", () => ({
@@ -77,87 +76,75 @@ afterEach(() => {
 });
 
 describe("workspaces in the shell", () => {
-  it("shows the rail beside the main conversation on the chat home", async () => {
+  it("lists the workspaces in Work, and not beside the chat", async () => {
     window.history.replaceState(null, "", "/?v=chat");
     render(<AppShell />);
-    const nav = await screen.findByRole("navigation", { name: "Workspaces" });
-    expect(within(nav).getByTestId("room-rail-main")).toHaveAttribute("aria-current", "page");
-    expect(await within(nav).findByText("Weekly sales")).toBeInTheDocument();
-    expect(screen.getByTestId("chat-panel")).toBeVisible();
-    expect(screen.queryByTestId("room-view")).toBeNull();
+    expect(screen.queryByTestId(`workspace-${REPORT_ID}`)).toBeNull();
+    fireEvent.click(screen.getByTestId("nav-work"));
+    expect(await screen.findByTestId(`workspace-${REPORT_ID}`, {}, WAIT)).toHaveTextContent("Weekly sales");
+    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "dock");
   });
 
-  it("opens a workspace from the link, in place of the main conversation, and marks it read", async () => {
-    window.history.replaceState(null, "", `/?v=chat&room=${REPORT_ID}`);
+  it.each(["work", "chat"])("opens a workspace from a ?v=%s link and marks it read", async (view) => {
+    window.history.replaceState(null, "", `/?v=${view}&room=${REPORT_ID}`);
     render(<AppShell />);
     const roomView = await screen.findByTestId("room-view", {}, WAIT);
     expect(await within(roomView).findByRole("heading", { level: 1 })).toHaveTextContent("Weekly sales");
     expect(within(roomView).getByTestId("room-chat-panel")).toHaveAttribute("data-room", REPORT_ID);
-    // The main conversation stays mounted, hidden, so its state survives.
+    await waitFor(() => expect(window.location.search).toBe(`?v=work&room=${REPORT_ID}`));
+    // One conversation at a time: the main one stays mounted, out of sight.
     expect(screen.getByTestId("chat-panel")).not.toBeVisible();
+    expect(screen.queryByTestId("chat-panel-toggle")).toBeNull();
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(`/api/bridge/api/rooms/${REPORT_ID}/read`, expect.objectContaining({ method: "POST" })),
     );
-    // Its badge is gone for this user.
-    await screen.findByTestId(`room-rail-item-${REPORT_ID}`);
-    expect(screen.queryByTestId(`room-unread-${REPORT_ID}`)).toBeNull();
-    expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
+    const row = await screen.findByTestId(`workspace-${REPORT_ID}`);
+    expect(within(row).queryByLabelText(/unread/)).toBeNull();
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Work");
   });
 
-  it("moves between workspaces and back to the main conversation from the rail", async () => {
-    window.history.replaceState(null, "", "/?v=chat");
+  it("moves between workspaces, back to the list, and to the main conversation", async () => {
+    window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${AGENT_ID}`));
-    expect(window.location.search).toBe(`?v=chat&room=${AGENT_ID}`);
+    fireEvent.click(await screen.findByTestId(`workspace-${AGENT_ID}`, {}, WAIT));
+    expect(window.location.search).toBe(`?v=work&room=${AGENT_ID}`);
     expect(await screen.findByTestId("room-view", {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("room-rail-main"));
-    expect(window.location.search).toBe("?v=chat");
+    fireEvent.click(screen.getByRole("button", { name: "Back to workspaces" }));
     expect(screen.queryByTestId("room-view")).toBeNull();
+    fireEvent.click(screen.getByTestId("nav-chat"));
+    expect(window.location.search).toBe("?v=chat");
     expect(screen.getByTestId("chat-panel")).toBeVisible();
   });
 
   it("follows the back button out of a workspace", async () => {
-    window.history.replaceState(null, "", "/?v=chat");
+    window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${AGENT_ID}`));
+    fireEvent.click(await screen.findByTestId(`workspace-${AGENT_ID}`, {}, WAIT));
     await screen.findByTestId("room-view", {}, WAIT);
     await act(async () => {
-      window.history.replaceState(null, "", "/?v=chat");
+      window.history.replaceState(null, "", "/?v=work");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     expect(screen.queryByTestId("room-view")).toBeNull();
   });
 
-  it("keeps the main conversation in the dock on every other view, with no rail", async () => {
-    window.history.replaceState(null, "", `/?v=chat&room=${REPORT_ID}`);
-    render(<AppShell />);
-    await screen.findByTestId("room-view", {}, WAIT);
-    fireEvent.click(screen.getByTestId("nav-tasks"));
-    expect(window.location.search).toBe("?v=tasks");
-    expect(screen.queryByTestId("room-view")).toBeNull();
-    expect(screen.queryByRole("navigation", { name: "Workspaces" })).toBeNull();
-    expect(screen.getByTestId("chat-panel")).toHaveAttribute("data-variant", "dock");
-  });
-
-  it("shows no rail at all while nothing serves the rooms list", async () => {
+  it("opens Work on Tasks, with no Workspaces tab, while nothing serves the list", async () => {
     fetchMock.mockImplementation(async () => reply({ error: "Not found" }, 404));
-    window.history.replaceState(null, "", "/?v=chat");
+    window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/bridge/api/rooms", expect.anything()));
-    await act(async () => {});
-    expect(screen.queryByTestId("room-rail")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("tab-workspaces")).toBeNull());
+    expect(await screen.findByTestId("work-tasks", {}, WAIT)).toBeVisible();
     expect(screen.queryByText(/Workspaces unavailable/)).toBeNull();
-    expect(screen.getByTestId("chat-panel")).toBeVisible();
   });
 
-  it("collapses the rail to a button on a phone", async () => {
+  it("on a phone, a workspace covers the list and Back returns to it", async () => {
     mockScreenSize.mockReturnValue("mobile");
-    window.history.replaceState(null, "", "/?v=chat");
+    window.history.replaceState(null, "", "/?v=work");
     render(<AppShell />);
-    const toggle = await screen.findByTestId("room-rail-toggle");
-    expect(screen.queryByRole("navigation", { name: "Workspaces" })).toBeNull();
-    fireEvent.click(toggle);
-    fireEvent.click(await screen.findByTestId(`room-rail-item-${REPORT_ID}`));
+    fireEvent.click(await screen.findByTestId(`workspace-${REPORT_ID}`, {}, WAIT));
     expect(await screen.findByTestId("room-view", {}, WAIT)).toBeInTheDocument();
+    expect(screen.getByTestId("work-list")).toHaveAttribute("inert");
+    fireEvent.click(screen.getByRole("button", { name: "Back to workspaces" }));
+    expect(screen.getByTestId("work-list")).not.toHaveAttribute("inert");
   });
 });

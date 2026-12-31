@@ -1,3 +1,4 @@
+import { bridge, decision, id } from "@/components/views/inbox/__tests__/fixtures";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 
@@ -5,6 +6,7 @@ import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
 const mockVisual = vi.hoisted(() => ({
   viewStack: [] as Array<{ toolName: string; props: Record<string, unknown>; title: string }>,
   pendingAgentData: null as Record<string, unknown> | null,
+  showView: vi.fn(),
 }));
 // The shell's live readers (tasks, workspaces) share one event stream; jsdom
 // has no EventSource, so it is stood in for here as in app-shell.test.tsx.
@@ -18,6 +20,7 @@ vi.mock("@/hooks/use-visual-state", () => ({
     currentView: mockVisual.viewStack.at(-1) ?? null,
     viewStack: mockVisual.viewStack,
     pendingAgentData: mockVisual.pendingAgentData,
+    showView: mockVisual.showView,
     popView: vi.fn(),
     clearViews: vi.fn(),
     canvasMode: "idle",
@@ -108,6 +111,7 @@ describe("AppShell — URL-synced views", () => {
     mockSession.status = "authenticated";
     desktopViewport();
     window.history.replaceState(null, "", "/");
+    window.localStorage.clear();
     mockVisual.viewStack = [];
     mockVisual.pendingAgentData = null;
     global.fetch = vi.fn().mockResolvedValue({
@@ -118,6 +122,7 @@ describe("AppShell — URL-synced views", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.history.replaceState(null, "", "/");
   });
@@ -128,17 +133,22 @@ describe("AppShell — URL-synced views", () => {
     expect(screen.getByTestId("nav-chat")).toHaveAttribute("aria-current", "page");
   });
 
-  it("writes the active view into the query string", async () => {
+  it("writes the place, then the tab, into the query string", async () => {
     await renderShell();
-    fireEvent.click(screen.getByTestId("nav-runs"));
-    expect(window.location.search).toBe("?v=runs");
-    expect(screen.getByTestId("header-title").textContent).toBe("Runs");
+    fireEvent.click(screen.getByTestId("nav-admin"));
+    expect(window.location.search).toBe("?v=admin");
+    expect(screen.getByTestId("header-title").textContent).toBe("Admin");
+    expect(await screen.findByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
+    fireEvent.click(await screen.findByTestId("tab-fleet"));
+    expect(window.location.search).toBe("?v=admin&tab=fleet");
   });
 
-  it("lands on the view named in the URL", async () => {
+  it("lands on the place and tab an old link names, and corrects the address", async () => {
     window.history.replaceState(null, "", "/?v=fleet");
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe("Fleet");
+    expect(screen.getByTestId("header-title").textContent).toBe("Admin");
+    expect(await screen.findByTestId("tab-fleet")).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(window.location.search).toBe("?v=admin&tab=fleet"));
   });
 
   it("falls back to chat for an unknown view", async () => {
@@ -147,25 +157,24 @@ describe("AppShell — URL-synced views", () => {
     expect(screen.getByTestId("header-title").textContent).toBe("Chat");
   });
 
-  it("follows real back navigation", async () => {
+  it("follows real back navigation, across places and tabs", async () => {
     await renderShell();
-    fireEvent.click(screen.getByTestId("nav-runs"));
-    fireEvent.click(screen.getByTestId("nav-health"));
-    expect(screen.getByTestId("header-title").textContent).toBe("Health");
-    act(() => {
-      window.history.back();
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId("header-title").textContent).toBe("Runs")
-    );
+    fireEvent.click(screen.getByTestId("nav-admin"));
+    fireEvent.click(await screen.findByTestId("tab-fleet"));
+    fireEvent.click(screen.getByTestId("nav-inbox"));
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.getByTestId("header-title").textContent).toBe("Admin"));
+    expect(await screen.findByTestId("tab-fleet")).toHaveAttribute("aria-current", "page");
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.getByTestId("tab-runs")).toHaveAttribute("aria-current", "page"));
   });
 
-  it("does not stack history entries for the view already showing", async () => {
+  it("does not stack history entries for the place already showing", async () => {
     await renderShell();
-    fireEvent.click(screen.getByTestId("nav-runs"));
+    fireEvent.click(screen.getByTestId("nav-admin"));
     const push = vi.spyOn(window.history, "pushState");
-    fireEvent.click(screen.getByTestId("nav-runs"));
-    fireEvent.click(screen.getByTestId("nav-runs"));
+    fireEvent.click(screen.getByTestId("nav-admin"));
+    fireEvent.click(screen.getByTestId("nav-admin"));
     expect(push).not.toHaveBeenCalled();
   });
 
@@ -175,105 +184,108 @@ describe("AppShell — URL-synced views", () => {
     await renderShell();
     // The owner must not be told the screen is not theirs before the role is known.
     expect(screen.queryByTestId("settings-restricted")).toBeNull();
-    expect(await screen.findByTestId("settings-loading", {}, CHUNK_WAIT)).toBeInTheDocument();
+    expect(screen.queryByText("You don't have access to this")).toBeNull();
+    expect(await screen.findByLabelText("Loading")).toBeInTheDocument();
   });
 
   it("round-trips a settings sub-page", async () => {
     window.history.replaceState(null, "", "/?v=settings&s=flags");
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe("Settings");
+    expect(await screen.findByTestId("tab-settings")).toHaveAttribute("aria-current", "page");
     expect(await screen.findByTestId("settings-nav-flags", {}, CHUNK_WAIT)).toHaveAttribute(
       "aria-current",
       "page",
     );
   });
 
-  it("shows the canvas as an optional rail on the chat view", async () => {
+  it("keeps the canvas to Chat", async () => {
     await renderShell();
-    expect(screen.queryByTestId("canvas-rail")).toBeNull();
-    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
-    expect(screen.getByTestId("canvas-rail")).toBeInTheDocument();
-    // the rail belongs to chat only
-    fireEvent.click(screen.getByTestId("nav-runs"));
-    expect(screen.queryByTestId("canvas-rail")).toBeNull();
+    expect(screen.getByTestId("canvas-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-admin"));
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
+    expect(screen.queryByTestId("canvas-rail-toggle")).toBeNull();
   });
 
-  it("puts the conversation canvas in the chat rail", async () => {
-    await renderShell();
-    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
-    expect(await screen.findByTestId("live-canvas")).toBeInTheDocument();
-  });
-
-  it("makes the open canvas the main stage, with chat as a narrow side column", async () => {
-    await renderShell();
-    const chat = screen.getByTestId("chat-container");
-    expect(chat.className).toContain("flex-1");
-    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
-    const canvas = screen.getByTestId("canvas-rail");
-    expect(canvas.className).toContain("flex-1");
-    // canvas on the left, chat docked to its right at a fixed width
-    expect(canvas.compareDocumentPosition(chat) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(chat.className).not.toContain("flex-1");
-    expect(chat.className).toContain("shrink-0");
-  });
-
-  it("opens the canvas rail when the agent pushes a visual mid-chat", async () => {
+  it("opens a collapsed canvas on a visual the agent pushes mid-chat, without changing what is remembered", async () => {
     const { rerender } = await renderShell();
-    expect(screen.queryByTestId("canvas-rail")).toBeNull();
+    fireEvent.click(screen.getByTestId("canvas-rail-toggle"));
+    expect(screen.queryByTestId("canvas-panel")).toBeNull();
+    const stored = JSON.stringify({ ...window.localStorage });
     mockVisual.viewStack = [{ toolName: "render_bar_chart", props: {}, title: "bar chart" }];
     const { AppShell } = await import("../app-shell");
     rerender(<AppShell />);
-    expect(screen.getByTestId("canvas-rail")).toBeInTheDocument();
+    expect(screen.getByTestId("canvas-panel")).toBeInTheDocument();
     expect(await screen.findByTestId("live-canvas")).toBeInTheDocument();
+    expect(JSON.stringify({ ...window.localStorage })).toBe(stored);
+
+    // Closing the last view goes back to Today, not to a generated page.
+    mockVisual.viewStack = [];
+    rerender(<AppShell />);
+    expect(screen.getByTestId("today-panel")).toBeInTheDocument();
   });
 
-  it("opens the canvas rail when the agent asks for a dashboard mid-chat", async () => {
+  it("draws a dashboard the agent asks for mid-chat", async () => {
     const { rerender } = await renderShell();
-    expect(screen.queryByTestId("canvas-rail")).toBeNull();
+    expect(screen.getByTestId("today-panel")).toBeInTheDocument();
     mockVisual.pendingAgentData = { intent: "bar_chart" };
     const { AppShell } = await import("../app-shell");
     rerender(<AppShell />);
-    expect(screen.getByTestId("canvas-rail")).toBeInTheDocument();
+    expect(await screen.findByTestId("live-canvas")).toBeInTheDocument();
   });
 
-  it("hides settings navigation from a non-operator", async () => {
+  it.each(["/?v=admin", "/?v=runs", "/?v=audit", "/?v=agents&tab=automations"])("tells a viewer who follows %s that it is not theirs, and asks for nothing", async (link) => {
     mockSession.role = "viewer";
+    window.history.replaceState(null, "", link);
     await renderShell();
-    expect(screen.queryByTestId("nav-group-settings")).toBeNull();
+    expect(await screen.findByText("You don't have access to this", {}, CHUNK_WAIT)).toBeInTheDocument();
+    expect(screen.queryByTestId("nav-admin")).toBeNull();
+    const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(urls.filter((url) => /\/api\/(runs|automations|agent-manifests|models|health\/system|audit)/.test(url))).toEqual([]);
   });
 
-  it("shows the real Inbox at ?v=inbox rather than the coming-soon placeholder", async () => {
+  it("opens a linked view on the canvas beside Chat, and leaves a saved view's link to Work", async () => {
+    window.history.replaceState(null, "", `/?v=chat&view=${id(7)}`);
+    const { unmount } = await renderShell();
+    await waitFor(() => expect(mockVisual.showView).toHaveBeenCalledWith({ viewId: id(7), rev: 0, title: "View" }));
+    unmount();
+    mockVisual.showView.mockClear();
+    window.history.replaceState(null, "", `/?v=work&tab=views&view=${id(7)}`);
+    await renderShell();
+    expect(await screen.findByRole("button", { name: "Back to saved views" }, CHUNK_WAIT)).toBeInTheDocument();
+    expect(window.location.search).toBe(`?v=work&tab=views&view=${id(7)}`);
+    expect(mockVisual.showView).not.toHaveBeenCalled();
+  });
+
+  it("opens Records for a member, on people, without the operator's tab", async () => {
+    mockSession.role = "member";
+    window.history.replaceState(null, "", "/?v=records");
+    await renderShell();
+    expect(await screen.findByTestId("tab-people", {}, CHUNK_WAIT)).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByTestId("tab-knowledge")).toBeNull();
+  });
+
+  it("shows the real Inbox at ?v=inbox", async () => {
+    vi.stubGlobal("fetch", bridge([decision(1)]).fetchMock);
     window.history.replaceState(null, "", "/?v=inbox");
     await renderShell();
     expect(screen.getByTestId("header-title").textContent).toBe("Inbox");
     expect(await screen.findByTestId("inbox-view", {}, CHUNK_WAIT)).toBeInTheDocument();
-    expect(screen.queryByTestId("coming-soon-inbox")).toBeNull();
   });
 
   /**
-   * The three Observe screens were SOON placeholders until B14b. The shell has
-   * to mount the real views, and — because it keeps every opened view mounted and
-   * hides the inactive ones with `display: none` — it has to hand each of them
-   * the role, so the two that are operator-only do not put an operator-gated
-   * read on the bridge for a member who never navigated there.
+   * The shell keeps every opened view mounted and hides the inactive ones, so
+   * it hands each of these the role: the operator-only ones must not put an
+   * operator-gated read on the bridge for a member who never navigated there.
    */
   it.each([
     ["memory", "Memory"],
     ["audit", "Audit"],
     ["logs", "Logs"],
-  ])("shows the real %s view at ?v=%s", async (view, title) => {
+  ])("shows the %s view at its old link", async (view, title) => {
     window.history.replaceState(null, "", `/?v=${view}`);
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe(title);
+    expect(screen.getByTestId(`tab-${view}`).textContent).toBe(title);
     expect(await screen.findByTestId(`${view}-view`, {}, CHUNK_WAIT)).toBeInTheDocument();
-    expect(screen.queryByTestId(`coming-soon-${view}`)).toBeNull();
-  });
-
-  it("tells a member the Observe screens are not theirs, rather than asking the bridge", async () => {
-    mockSession.role = "member";
-    window.history.replaceState(null, "", "/?v=audit");
-    await renderShell();
-    expect(await screen.findByTestId("audit-not-yours", {}, CHUNK_WAIT)).toBeInTheDocument();
   });
 
   describe("command centre", () => {
@@ -305,56 +317,50 @@ describe("AppShell — URL-synced views", () => {
       );
     }
 
-    it("is in the nav for an owner whose account has child tenants, and opens at ?v=org", async () => {
+    it("is a tab for an owner whose account has child tenants, never the one Admin opens on", async () => {
       routedFetch(ACCESSIBLE);
       await renderShell();
 
-      fireEvent.click(await screen.findByTestId("nav-org"));
+      fireEvent.click(screen.getByTestId("nav-admin"));
+      const tab = await screen.findByTestId("tab-org");
+      expect(await screen.findByTestId("tab-runs")).toHaveAttribute("aria-current", "page");
+      fireEvent.click(tab);
 
-      expect(window.location.search).toBe("?v=org");
-      expect(screen.getByTestId("header-title").textContent).toBe("Command centre");
+      expect(window.location.search).toBe("?v=admin&tab=org");
       expect(await screen.findByTestId("command-centre-view", {}, CHUNK_WAIT)).toBeInTheDocument();
     });
 
     it("is not in the nav for an owner with no child tenants", async () => {
       routedFetch([ACCESSIBLE[0]]);
+      window.history.replaceState(null, "", "/?v=admin");
       await renderShell();
 
       await waitFor(() => expect(accessibleCalls().length).toBeGreaterThan(0));
-      expect(screen.queryByTestId("nav-org")).toBeNull();
+      expect(screen.queryByTestId("tab-org")).toBeNull();
     });
 
     it("asks for the accessible tenants once, for the nav and the tenant picker together", async () => {
       routedFetch(ACCESSIBLE);
+      window.history.replaceState(null, "", "/?v=admin");
       await renderShell();
 
-      await screen.findByTestId("nav-org");
+      await screen.findByTestId("tab-org");
       await new Promise((r) => setTimeout(r, 50));
       expect(accessibleCalls()).toHaveLength(1);
     });
   });
 
-  it("badges the sidebar Inbox from the same poll the view reads", async () => {
-    // One hook in the shell feeds both, so a single GET has to serve them.
-    const pending = {
-      count: 1,
-      pending: [
-        {
-          kind: "question",
-          id: "11111111-1111-4111-8111-111111111111",
-          run_id: "abcdef12-3456-4789-8abc-def012345678",
-          agent_id: "invoice-chaser",
-          question: "Which vendor should I chase first?",
-          detail: "",
-          options: [],
-          expires_at: "2026-06-15T13:00:00Z",
-          created_at: "2026-06-15T11:30:00Z",
-        },
-      ],
+  it("badges the sidebar Inbox and lists the same decisions on Today, from one read", async () => {
+    const open = {
+      decisions: [decision(1, { title: "Send the vendor note" })],
+      total: 1,
+      groups: [],
+      counts: { open: 1, mine: 0, unassigned: 1, expired: 0, practice: 0 },
+      scope: "tenant",
     };
     global.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : String(input);
-      const body = url.includes("/api/approvals") ? pending : { messages: [], active: false };
+      const body = url.includes("/api/decisions") ? open : { messages: [], active: false };
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -367,9 +373,10 @@ describe("AppShell — URL-synced views", () => {
 
     await waitFor(() => expect(screen.getByTestId("badge-inbox").textContent).toBe("1"));
 
-    const approvalCalls = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
-      ([input]) => String(input).includes("/api/approvals")
+    expect(await screen.findByText("Send the vendor note")).toBeInTheDocument();
+    const reads = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      ([input]) => String(input).includes("/api/decisions")
     );
-    expect(approvalCalls).toHaveLength(1);
+    expect(reads).toHaveLength(1);
   });
 });

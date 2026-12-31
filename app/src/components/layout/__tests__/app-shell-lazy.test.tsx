@@ -71,13 +71,13 @@ vi.mock("next-auth/react", () => ({
 /** A stand-in view: counts its mounts and holds a bit of state of its own. */
 function stub(name: string) {
   lazy.loaded.push(name);
-  return function StubView({ visible = true }: { visible?: boolean }) {
+  return function StubView({ visible = true, active = visible }: { visible?: boolean; active?: boolean }) {
     const [clicks, setClicks] = useState(0);
     useEffect(() => {
       lazy.mounts[name] = (lazy.mounts[name] ?? 0) + 1;
     }, []);
     return (
-      <div data-testid={`stub-${name}`} hidden={!visible} data-clicks={clicks}>
+      <div data-testid={`stub-${name}`} hidden={!active} data-clicks={clicks}>
         <button data-testid={`stub-${name}-click`} onClick={() => setClicks((c) => c + 1)} />
       </div>
     );
@@ -115,22 +115,21 @@ function viewModule(exportName: string, name: string) {
  * stay cached across tests and record its import only in the first.
  */
 const VIEW_MODULES: Array<[path: string, exportName: string, name: string]> = [
-  ["@/components/views/dashboard-view", "DashboardView", "dashboard"],
   ["@/components/views/sales-view", "SalesView", "sales"],
   ["@/components/views/inbox-view", "InboxView", "inbox"],
   ["@/components/views/goals-view", "GoalsView", "goals"],
-  ["@/components/views/tasks-view", "TasksView", "tasks"],
+  ["@/components/work/tasks-tab", "TasksTab", "tasks"],
   ["@/components/views/agents-view", "AgentsView", "agents"],
   ["@/components/views/marketplace-view", "MarketplaceView", "marketplace"],
   ["@/components/views/fleet-view", "FleetView", "fleet"],
   ["@/components/views/runs-view", "RunsView", "runs"],
-  ["@/components/views/automations-view", "AutomationsView", "workflows"],
+  ["@/components/views/automations-view", "AutomationsView", "automations"],
   ["@/components/views/health-view", "HealthView", "health"],
   ["@/components/views/memory-view", "MemoryView", "memory"],
   ["@/components/views/knowledge-view", "KnowledgeView", "knowledge"],
+  ["@/components/views/records-view", "RecordsView", "records"],
   ["@/components/views/audit-view", "AuditView", "audit"],
   ["@/components/views/logs-view", "LogsView", "logs"],
-  ["@/components/views/coming-soon-view", "ComingSoonView", "coming-soon"],
   ["@/components/views/settings-view", "SettingsView", "settings"],
 ];
 
@@ -192,12 +191,12 @@ describe("AppShell — views load on first visit", TEST_TIMEOUT, () => {
     fireEvent.click(await screen.findByTestId("stub-goals-click", {}, CHUNK_WAIT));
     expect(screen.getByTestId("stub-goals")).toHaveAttribute("data-clicks", "1");
 
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    fireEvent.click(screen.getByTestId("tab-tasks"));
     expect(await screen.findByTestId("stub-tasks", {}, CHUNK_WAIT)).toBeVisible();
     // Still in the document, only hidden, and never remounted.
     expect(screen.getByTestId("stub-goals")).not.toBeVisible();
 
-    fireEvent.click(screen.getByTestId("nav-goals"));
+    fireEvent.click(screen.getByTestId("tab-goals"));
     expect(screen.getByTestId("stub-goals")).toBeVisible();
     expect(screen.getByTestId("stub-goals")).toHaveAttribute("data-clicks", "1");
     expect(lazy.mounts.goals).toBe(1);
@@ -231,7 +230,7 @@ describe("AppShell — views load on first visit", TEST_TIMEOUT, () => {
     expect(reload.page).toHaveBeenCalledTimes(1);
 
     // Another screen still works, and the failed one's panel leaves with it.
-    fireEvent.click(screen.getByTestId("nav-tasks"));
+    fireEvent.click(screen.getByTestId("tab-tasks"));
     expect(await screen.findByTestId("stub-tasks", {}, CHUNK_WAIT)).toBeVisible();
     expect(screen.queryByTestId("view-load-failed")).toBeNull();
   });

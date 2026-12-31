@@ -1,20 +1,16 @@
 /**
  * E2E tests for conversation-driven dashboard generation.
  *
- * Home is the chat view; the real-data dashboard is Workspace > Dashboard
- * (`?v=dashboard`), and the generated canvas mounts only when the operator
- * asks for it — so a chat reply regenerates a canvas only while that view is
- * open. These specs pin both halves of that: silence by default, regeneration
- * once the AI view is up. Every spec that is about the dashboard opens the
- * dashboard explicitly rather than assuming it is what loads.
+ * Home is Chat with the canvas beside it. The canvas opens on Today, and the
+ * generated view mounts only when the operator asks for it, so a chat reply
+ * regenerates one only while that view is open. These specs pin both halves:
+ * silence by default, regeneration once the AI view is up.
  *
  * Uses Playwright route interception to mock backend APIs for deterministic testing.
  */
 import { test, expect, type Page, type Route } from "@playwright/test";
 
 const BASE_URL = "/";
-/** The dashboard is a view you navigate to now, not the landing screen. */
-const DASHBOARD_URL = "/?v=dashboard";
 
 /** Mock SSE stream for /api/chat/send */
 function mockChatSSE(events: Array<{ event: string; data: unknown }>): string {
@@ -183,9 +179,9 @@ async function waitForReply(page: Page) {
   await page.waitForTimeout(2000);
 }
 
-/** Open the AI canvas from Home and wait for the generated view. */
+/** Ask Today for a generated view and wait for the generated view. */
 async function openAiCanvas(page: Page) {
-  await page.locator('[data-testid="dashboard-generate-ai"]').click();
+  await page.locator('[data-testid="canvas-draw-ai"]').click();
   await expect(page.locator('[data-testid="live-canvas"]')).toBeVisible({ timeout: 15000 });
   await expect(page.locator('[data-testid="srcdoc-renderer"]')).toBeVisible({ timeout: 20000 });
 }
@@ -199,16 +195,16 @@ test.describe("Conversation-Driven Dashboard", () => {
       dashboardHtml: '<div class="p-4"><h2>Contacts</h2><p>15 contacts</p></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
 
     await sendChatMessage(page, "Show my contacts");
     await waitForReply(page);
 
     expect(generate.count).toBe(0);
     await expect(page.locator('[data-testid="srcdoc-renderer"]')).toHaveCount(0);
-    // Home is untouched by the conversation.
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible();
+    // Today is untouched by the conversation.
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible();
   });
 
   test("a health-related message regenerates nothing while the AI view is closed", async ({ page }) => {
@@ -217,8 +213,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       dashboardHtml: '<div class="p-4"><h2>Service Health</h2></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
 
     await sendChatMessage(page, "How are the services running?");
     await waitForReply(page);
@@ -236,8 +232,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       if (req.url().includes("/api/dashboard/welcome")) welcomeCalls++;
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
     expect(welcomeCalls).toBe(0);
 
     await openAiCanvas(page);
@@ -259,8 +255,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       welcomeHtml: '<div class="p-4"><h2>Welcome</h2></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
     await openAiCanvas(page);
 
     const iframe = page.locator('[data-testid="srcdoc-renderer"]');
@@ -281,8 +277,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       welcomeHtml: '<div class="p-4"><h2>Welcome Dashboard</h2></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
     await openAiCanvas(page);
 
     const iframe = page.locator('[data-testid="srcdoc-renderer"]');
@@ -312,8 +308,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       welcomeHtml: '<div class="p-4"><h2>Welcome</h2></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
     await openAiCanvas(page);
 
     await sendChatMessage(page, "Do the thing");
@@ -362,8 +358,8 @@ test.describe("Conversation-Driven Dashboard", () => {
       welcomeHtml: '<div class="p-4"><h2>Welcome</h2></div>',
     });
 
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
     await openAiCanvas(page);
 
     await sendChatMessage(page, "Check services");

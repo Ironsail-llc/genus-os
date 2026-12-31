@@ -141,7 +141,7 @@ immediate page.
 
 ## Dashboard
 
-The Helm's **Automations** view (`?v=workflows`) shows an **External: n8n**
+The Helm's **Automations** tab (Agents › Automations, `?v=agents&tab=automations`) shows an **External: n8n**
 section below Workflows. It is operator-only and read-only: the bridge route
 `GET /api/integrations/n8n/workflows` reads what the poller last stored in
 `n8n_workflows`, `n8n_executions` and `n8n_sync_state` and never calls n8n on

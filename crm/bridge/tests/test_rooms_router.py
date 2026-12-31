@@ -311,6 +311,62 @@ def test_list_mine_leaves_out_rooms_the_caller_is_not_in(world) -> None:
     assert w.client("eve").get("/api/rooms").json() == {"rooms": []}
 
 
+def test_list_mine_says_which_rooms_are_the_callers_own(world) -> None:
+    """``mine``: the caller is an assigned member; false when only shared with
+    them. It describes the list, and adds nothing to it."""
+    w = world
+    room = _room(w)
+
+    def listed(name: str) -> list[tuple[str, bool]]:
+        rooms = w.client(name).get("/api/rooms").json()["rooms"]
+        return [(r["id"], r["mine"]) for r in rooms]
+
+    assert listed("alice") == [(room.id, True)]
+    assert listed("bob") == [(room.id, False)]
+    assert listed("vera") == [(room.id, False)]
+    assert listed("carol") == []
+    # An admin who is not a member sees it in the company list only, not as theirs.
+    assert listed("dana") == []
+    rows = w.client("dana").get("/api/rooms?scope=all").json()["rooms"]
+    assert [(r["id"], r["mine"]) for r in rows] == [(room.id, False)]
+
+
+def test_list_counts_the_runs_that_failed_in_a_row(world) -> None:
+    from robothor.rooms import dal
+
+    w = world
+    room = _room(w)
+
+    def failed() -> int:
+        return w.client("bob").get("/api/rooms").json()["rooms"][0]["failedRuns"]
+
+    assert failed() == 0
+    dal.record_run_result(w.db.tenant, room.id, ok=False)
+    dal.record_run_result(w.db.tenant, room.id, ok=False)
+    assert failed() == 2
+    dal.record_run_result(w.db.tenant, room.id, ok=True)
+    assert failed() == 0
+
+
+def test_list_mine_adds_the_callers_archived_rooms_only_when_asked(world) -> None:
+    from robothor.rooms import dal
+
+    w = world
+    room = _room(w)
+    dal.archive_room(w.db.tenant, room.id)
+
+    def listed(name: str, query: str = "") -> list[tuple[str, bool]]:
+        rooms = w.client(name).get(f"/api/rooms{query}").json()["rooms"]
+        return [(r["id"], r["archived"]) for r in rooms]
+
+    for name in ("alice", "bob", "vera"):
+        assert listed(name) == [], name
+        assert listed(name, "?archived=true") == [(room.id, True)], name
+    # Still the caller's own memberships and nothing else.
+    for name in ("carol", "dana", "eve"):
+        assert listed(name, "?archived=true") == [], name
+
+
 def test_list_all_needs_an_admin(world) -> None:
     w = world
     room = _room(w)
@@ -799,7 +855,7 @@ def test_share_with_a_colleague_notifies_them_and_puts_it_in_their_rail(world) -
     assert notice["to_agent"] == w.ids.carol
     assert notice["tenant_id"] == w.db.tenant
     assert notice["metadata"]["room_id"] == room.id
-    assert notice["metadata"]["link"] == f"/?v=chat&room={room.id}"
+    assert notice["metadata"]["link"] == f"/?v=work&room={room.id}"
     assert room.session_key not in str(notice)
     share = _audits(w, "room.share")[0]
     assert share["actor"] == w.ids.alice

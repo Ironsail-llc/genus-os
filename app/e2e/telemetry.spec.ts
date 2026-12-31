@@ -393,7 +393,8 @@ test.describe("Observe › Logs › Datadog", () => {
     await expect
       .poll(() => new URL(seen.rows[seen.rows.length - 1] ?? "http://x").searchParams.get("q"))
       .toBe(`"run_id=${RUN_ID}"`);
-    expect(new URL(page.url()).searchParams.get("v")).toBe("logs");
+    expect(new URL(page.url()).searchParams.get("v")).toBe("admin");
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("logs");
     expect(new URL(page.url()).searchParams.get("q")).toBe(`"run_id=${RUN_ID}"`);
     // The search opens a little before the run started, not on the last hour.
     const since = new URL(seen.rows[seen.rows.length - 1]).searchParams.get("since");
@@ -424,9 +425,10 @@ test.describe("Observe › Logs › Datadog", () => {
 
   test("a member is not offered the Logs page", async ({ page }) => {
     await setupShell(page, "member");
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/?v=logs", { waitUntil: "networkidle" });
 
-    await expect(page.getByTestId("nav-runs")).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId("nav-logs")).toHaveCount(0);
+    await expect(page.getByTestId("place-no-access")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId("nav-admin")).toHaveCount(0);
+    await expect(page.getByTestId("telemetry-table")).toHaveCount(0);
   });
 });

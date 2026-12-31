@@ -9,6 +9,7 @@ import {
   Legend,
 } from "recharts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { CHART_COLORS, TOOLTIP } from "./chart-theme";
 
 interface PieChartProps {
   title: string;
@@ -16,25 +17,18 @@ interface PieChartProps {
   colors?: string[];
 }
 
-const DEFAULT_COLORS = [
-  "oklch(0.65 0.2 265)",
-  "oklch(0.696 0.17 162.48)",
-  "oklch(0.769 0.188 70.08)",
-  "oklch(0.627 0.265 303.9)",
-  "oklch(0.645 0.246 16.439)",
-];
-
 export function PieChart({
   title,
   data,
-  colors = DEFAULT_COLORS,
+  colors = CHART_COLORS,
 }: PieChartProps) {
   return (
     <Card className="glass-panel" data-testid="pie-chart">
       <CardHeader className="pb-2">
         <CardTitle className="text-sm font-medium">{title}</CardTitle>
       </CardHeader>
-      <CardContent>
+      {/* A label takes the colour of its slice by default. */}
+      <CardContent className="[&_.recharts-pie-label-text]:fill-foreground">
         <ResponsiveContainer width="100%" height={300}>
           <RechartsPieChart>
             <Pie
@@ -54,15 +48,8 @@ export function PieChart({
                 />
               ))}
             </Pie>
-            <Tooltip
-              contentStyle={{
-                backgroundColor: "oklch(0.18 0.006 285.885)",
-                border: "1px solid rgba(255,255,255,0.1)",
-                borderRadius: "8px",
-                color: "white",
-              }}
-            />
-            <Legend />
+            <Tooltip {...TOOLTIP} />
+            <Legend formatter={(name) => <span className="text-foreground">{name}</span>} />
           </RechartsPieChart>
         </ResponsiveContainer>
       </CardContent>

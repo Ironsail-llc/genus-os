@@ -1,29 +1,30 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import dynamic, { type DynamicOptionsLoadingProps } from "next/dynamic";
 import { useSession } from "next-auth/react";
+import { PanelRight, PanelRightOpen, Zap } from "lucide-react";
 import { Sidebar } from "./sidebar";
 import { MobileTabBar } from "./mobile-tab-bar";
-import {
-  isAuditReaderRole,
-  isComingSoonView,
-  viewGroupLabel,
-  viewTitles,
-  type ViewId,
-} from "./nav-config";
+import { CanvasPanel } from "./canvas-panel";
+import { isOperatorRole, places, visiblePlaces, type PlaceId } from "./nav-config";
+import { TodaySections } from "./today-panel";
+import { ViewBoundary } from "./places/lazy-view";
+import { PLACE_MOUNTS } from "./places/mounts";
+import { ShellContext, type ShellValue } from "./places/shell-context";
 import { ChatPanel } from "@/components/chat-panel";
-import { SurfaceBoundary, withSurfaceBoundary } from "@/components/surface-boundary";
+import { PageTitleShown } from "@/components/business/page-header";
+import { ShowViewContext } from "@/components/canvas/show-view-context";
+import type { ShownView } from "@/components/canvas/view-pane";
+import { SurfaceBoundary } from "@/components/surface-boundary";
 import { MfaSetupBanner } from "@/components/mfa-setup-banner";
-import { ErrorBoundary } from "@/components/error-boundary";
-import { isChunkLoadError } from "@/lib/chunk-load-error";
-import { reloadPage } from "@/lib/reload-page";
 import { ActingTenantBanner, TenantSwitcher } from "@/components/layout/tenant-switcher";
 import { useHasChildTenants } from "@/hooks/use-accessible-tenants";
 import { isRootAtHome } from "@/lib/tenant-session";
 import { ThemeToggle } from "@/components/business/theme-toggle";
 import { CommandPalette } from "@/components/business/command-palette";
+import { useServices } from "@/components/business/use-home-metrics";
+import { systemStatus, tasksToReview } from "@/lib/shell-status";
 import { useTasks } from "@/hooks/use-tasks";
 import { useAgents } from "@/hooks/use-agents";
 import { useInbox } from "@/hooks/use-inbox";
@@ -31,220 +32,10 @@ import { useScreenSize } from "@/hooks/use-mobile";
 import { useViewRoute } from "@/hooks/use-view-route";
 import { useVisualState } from "@/hooks/use-visual-state";
 import { QueryProvider } from "@/lib/query/query-client";
-import { PanelRight, PanelRightOpen, Zap } from "lucide-react";
+import { canvasStorageKey, readCanvasOpen, writeCanvasOpen } from "@/lib/chat/canvas-state";
+import { takeLinkedView } from "@/lib/views/on-screen";
 import { readChatDockOpen, subscribeChatDockOpen, writeChatDockOpen } from "@/lib/chat/dock-state";
-import { RoomRail } from "@/components/rooms/room-rail";
-import { ROOM_SLOTS_WITH_CONTROLS as DEFAULT_ROOM_SLOTS } from "@/components/rooms/room-controls-lazy";
-import { HUB_ROOM_SLOTS } from "@/components/rooms/room-sections";
-import { RoomRailHeader } from "@/components/rooms/new-in-workspaces";
 import { useRooms } from "@/hooks/use-rooms";
-
-// The conversation canvas (agent-pushed components + chat-driven dashboards)
-// loads only when the rail first opens, keeping it out of the chat bundle.
-const LiveCanvas = dynamic(
-  () => import("@/components/canvas/live-canvas").then((m) => m.LiveCanvas),
-  { ssr: false },
-);
-
-/**
- * What stands in a view's place while its chunk downloads on first visit.
- * A failed download is rethrown so the view's boundary shows it: the app
- * router's loader throws by itself, the pages-router one hands it here.
- */
-function ViewLoading({ error }: DynamicOptionsLoadingProps) {
-  if (error) throw error;
-  return (
-    <div
-      className="flex h-full flex-col gap-3 p-4"
-      data-testid="view-loading"
-      aria-busy="true"
-      aria-label="Loading"
-    >
-      <div className="h-6 w-48 animate-pulse rounded-md bg-muted" />
-      <div className="h-24 w-full max-w-3xl animate-pulse rounded-lg bg-muted/60" />
-      <div className="h-24 w-full max-w-3xl animate-pulse rounded-lg bg-muted/60" />
-    </div>
-  );
-}
-
-/**
- * What a view that failed leaves in its place. A chunk that did not download
- * usually means the Helm was updated since this tab opened (the new build no
- * longer serves the old chunk hashes), so the way out is a reload.
- */
-function ViewFailed({ chunk }: { chunk: boolean }) {
-  return (
-    <div
-      className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center"
-      data-testid="view-load-failed"
-    >
-      <p className="text-sm font-medium text-foreground">
-        {chunk ? "This screen could not be loaded" : "This screen failed to render"}
-      </p>
-      <p className="max-w-sm text-xs text-muted-foreground">
-        {chunk
-          ? "The Helm was probably updated since this tab was opened. Reload to get the new version; nothing has been changed."
-          : "Something in it threw while drawing. Reload the Helm, or pick another screen; nothing has been changed."}
-      </p>
-      <button
-        type="button"
-        onClick={reloadPage}
-        data-testid="view-load-failed-reload"
-        className="mt-1 rounded-md border border-border px-2.5 py-1 text-xs text-foreground hover:bg-accent"
-      >
-        Reload
-      </button>
-    </div>
-  );
-}
-
-/**
- * A wall around one lazily loaded view: its chunk failing to download (or the
- * view throwing) costs that screen, not the sidebar, the chat and every other
- * view. The panel shows only while the view is the active one.
- */
-function ViewBoundary({ visible, children }: { visible: boolean; children: ReactNode }) {
-  return (
-    <ErrorBoundary
-      fallback={(error) => (visible ? <ViewFailed chunk={isChunkLoadError(error)} /> : null)}
-    >
-      {children}
-    </ErrorBoundary>
-  );
-}
-
-// Each view is its own chunk, fetched the first time the operator opens it:
-// the first load of the Helm carries the shell and the chat, not sixteen
-// screens. The shell is client-only, so none of them renders on the server.
-const DashboardView = withSurfaceBoundary(
-  "Dashboard",
-  dynamic(
-    () => import("@/components/views/dashboard-view").then((m) => m.DashboardView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const SalesView = withSurfaceBoundary(
-  "Sales",
-  dynamic(
-    () => import("@/components/views/sales-view").then((m) => m.SalesView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const InboxView = withSurfaceBoundary(
-  "Inbox",
-  dynamic(
-    () => import("@/components/views/inbox-view").then((m) => m.InboxView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const GoalsView = withSurfaceBoundary(
-  "Goals",
-  dynamic(
-    () => import("@/components/views/goals-view").then((m) => m.GoalsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const TasksView = withSurfaceBoundary(
-  "Tasks",
-  dynamic(
-    () => import("@/components/views/tasks-view").then((m) => m.TasksView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const AgentsView = withSurfaceBoundary(
-  "Agents",
-  dynamic(
-    () => import("@/components/views/agents-view").then((m) => m.AgentsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const MarketplaceView = withSurfaceBoundary(
-  "Marketplace",
-  dynamic(
-    () => import("@/components/views/marketplace-view").then((m) => m.MarketplaceView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const FleetView = withSurfaceBoundary(
-  "Fleet",
-  dynamic(
-    () => import("@/components/views/fleet-view").then((m) => m.FleetView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const RunsView = withSurfaceBoundary(
-  "Runs",
-  dynamic(
-    () => import("@/components/views/runs-view").then((m) => m.RunsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const AutomationsView = withSurfaceBoundary(
-  "Automations",
-  dynamic(
-    () => import("@/components/views/automations-view").then((m) => m.AutomationsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const MemoryView = withSurfaceBoundary(
-  "Memory",
-  dynamic(
-    () => import("@/components/views/memory-view").then((m) => m.MemoryView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const KnowledgeView = withSurfaceBoundary(
-  "Knowledge",
-  dynamic(
-    () => import("@/components/views/knowledge-view").then((m) => m.KnowledgeView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const AuditView = withSurfaceBoundary(
-  "Audit",
-  dynamic(
-    () => import("@/components/views/audit-view").then((m) => m.AuditView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const LogsView = withSurfaceBoundary(
-  "Logs",
-  dynamic(
-    () => import("@/components/views/logs-view").then((m) => m.LogsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const CommandCentreView = withSurfaceBoundary(
-  "Command centre",
-  dynamic(
-    () => import("@/components/views/command-centre-view").then((m) => m.CommandCentreView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const HealthView = withSurfaceBoundary(
-  "Health",
-  dynamic(
-    () => import("@/components/views/health-view").then((m) => m.HealthView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-const SettingsView = withSurfaceBoundary(
-  "Settings",
-  dynamic(
-    () => import("@/components/views/settings-view").then((m) => m.SettingsView),
-    { ssr: false, loading: ViewLoading },
-  ),
-);
-// A workspace (room) opens in the chat view's place; its chunk (the edition
-// renderer, the room header) is fetched the first time one is opened.
-const RoomView = dynamic(
-  () => import("@/components/rooms/room-view").then((m) => m.RoomView),
-  { ssr: false, loading: ViewLoading },
-);
-const ComingSoonView = dynamic(
-  () => import("@/components/views/coming-soon-view").then((m) => m.ComingSoonView),
-  { ssr: false, loading: ViewLoading },
-);
 
 function HeaderClock() {
   const [time, setTime] = useState("");
@@ -280,36 +71,99 @@ export function AppShell() {
   );
 }
 
+/** Nothing outside this page changes the stored canvas choice while it is open. */
+const subscribeNothing = () => () => {};
+
+/**
+ * The canvas beside the chat. On a desktop it is a column, open unless this
+ * person collapsed it. On anything narrower the two do not fit side by side,
+ * so the chat and the canvas take turns at full width.
+ */
+function useCanvas({ person, inChat, sideBySide }: { person?: string; inChat: boolean; sideBySide: boolean }) {
+  const key = canvasStorageKey(person);
+  const stored = useSyncExternalStore(
+    subscribeNothing,
+    () => readCanvasOpen(key),
+    () => true,
+  );
+  // A choice made on this page applies at once and holds even if storage refuses it.
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const [face, setFace] = useState<"chat" | "canvas">("chat");
+  // What it shows: Today, or what the conversation drew.
+  const [drawing, setDrawing] = useState(false);
+  // On a narrow screen a page drawn unasked does not take the screen: the switch says it is there.
+  const [news, setNews] = useState(false);
+
+  // A visual the agent asks for mid-chat — a [RENDER:…] component or
+  // [DASHBOARD:…] data — must be seen where the operator is looking, so it
+  // takes the canvas and opens a collapsed one. That is not the person's
+  // choice, so it is not remembered. Adjusted during render rather than in an
+  // effect; closing it afterwards sticks until the next visual.
+  const { viewStack, pendingAgentData, dashboardCode } = useVisualState();
+  const [seenViews, setSeenViews] = useState(viewStack.length);
+  const [seenAgentData, setSeenAgentData] = useState(pendingAgentData);
+  const viewPushed = viewStack.length > seenViews;
+  const lastViewClosed = viewStack.length === 0 && seenViews > 0;
+  const agentAsked = pendingAgentData !== seenAgentData && Boolean(pendingAgentData);
+  if (viewStack.length !== seenViews) setSeenViews(viewStack.length);
+  if (pendingAgentData !== seenAgentData) setSeenAgentData(pendingAgentData);
+  if (viewPushed || agentAsked) {
+    setDrawing(true);
+    if (inChat && sideBySide) setChosen(true);
+    if (!sideBySide && face === "chat") setNews(true);
+  } else if (lastViewClosed) {
+    setDrawing(false);
+  }
+
+  const show = (next: "chat" | "canvas") => {
+    setFace(next);
+    if (next === "canvas") setNews(false);
+  };
+  const open = sideBySide ? (chosen ?? stored) : face === "canvas";
+  return {
+    open,
+    show,
+    /** Bring a view to the front: one just drawn for the person, or one they chose. */
+    reveal: () => {
+      setDrawing(true);
+      if (sideBySide) setChosen(true);
+      else show("canvas");
+    },
+    toggle: () => {
+      if (!sideBySide) return show(open ? "chat" : "canvas");
+      setChosen(!open);
+      writeCanvasOpen(key, !open);
+    },
+    news: news && face === "chat",
+    panel: {
+      drawing,
+      onDrawingChange: setDrawing,
+      hasView: viewStack.length > 0 || Boolean(dashboardCode),
+    },
+  };
+}
+
+const STATUS_TONES = {
+  good: { text: "text-success", dot: "bg-success" },
+  look: { text: "text-warning", dot: "bg-warning" },
+  unknown: { text: "text-muted-foreground", dot: "bg-muted-foreground/50" },
+} as const;
+
 function AppShellBody() {
   const screenSize = useScreenSize();
   const isMobile = screenSize === "mobile";
 
-  // Chat-first on both desktop and mobile; the view round-trips through ?v=.
-  const {
-    view,
-    settingsPage,
-    room: routeRoom,
-    query: logsQuery,
-    since: logsSince,
-    navigate,
-    openRoom,
-    openLogs,
-  } = useViewRoute();
+  // Chat-first everywhere; where the Helm is round-trips through `?v=`.
+  const route = useViewRoute();
+  const { place, navigate, openRoom, openLogs } = route;
+  const isChat = place === "chat";
 
-  // A view mounts the first time it is shown and then stays mounted, hidden by
-  // its own `visible` prop, so its state survives switching away. A view never
-  // opened is neither downloaded nor mounted. Adjusted during render, not in an
-  // effect, so the first frame of a newly opened view is already its skeleton.
-  const [visited, setVisited] = useState<ReadonlySet<ViewId>>(() => new Set([view]));
-  if (!visited.has(view)) setVisited(new Set(visited).add(view));
-  // Each opened view sits behind its own boundary, so a chunk that fails to
-  // download costs that screen and nothing else.
-  const mount = (id: ViewId, element: ReactNode) =>
-    visited.has(id) && (
-      <ViewBoundary key={id} visible={view === id}>
-        {element}
-      </ViewBoundary>
-    );
+  // A place mounts the first time it is shown and then stays mounted, hidden
+  // by its own `visible` prop, so its state survives switching away. Adjusted
+  // during render, not in an effect, so the first frame of a newly opened
+  // place is already its skeleton.
+  const [visited, setVisited] = useState<ReadonlySet<PlaceId>>(() => new Set([place]));
+  if (!visited.has(place)) setVisited(new Set(visited).add(place));
 
   // The role the auth layer already exposes. Used for nav gating only — server
   // -side authorization of these screens is NOT this component's job and is
@@ -319,11 +173,8 @@ function AppShellBody() {
   // "loading" with no data, and an owner must not be told a screen is not
   // theirs while the role is merely unknown.
   const { data: session, status } = useSession();
-  const roleLoading = status === "loading";
   const role = session?.role;
-  // Whether to offer the command centre: a parent tenant's owner or admin, at home.
-  const hasChildTenants = useHasChildTenants();
-  // The landing greets the owner by first name; none when the session has none.
+  // The opening screen greets the person by first name; none when the session has none.
   const ownerName = session?.user?.name?.trim().split(/\s+/)[0] || undefined;
 
   // The dock's open state is remembered per browser. The server cannot see that
@@ -361,63 +212,105 @@ function AppShellBody() {
     flushSync(() => setChatDockOpen(true));
     dockRef.current?.focus();
   };
-  const [canvasRailOpen, setCanvasRailOpen] = useState(false);
-  const { viewStack, pendingAgentData } = useVisualState();
-  const [seenVisualCount, setSeenVisualCount] = useState(viewStack.length);
-  const [seenAgentData, setSeenAgentData] = useState(pendingAgentData);
 
-  // Lift data fetching — single source for sidebar badges + views
-  const { tasks, isLoading: tasksLoading, approveTask, rejectTask, answerQuestion } =
-    useTasks({ live: true });
-  const { agents, summary: agentSummary, isLoading: agentsLoading } = useAgents();
-
-  // One poll for the waiting queue, feeding the view AND both Inbox badges.
+  // One reader of each listing, for the badges and every place that shows it.
+  const tasks = useTasks({ live: true });
+  const agents = useAgents();
+  const readAs = status === "loading" ? null : role;
+  const rooms = useRooms({ live: true, role: readAs });
+  // One poll for the waiting queue, feeding the view AND the Inbox badge.
   // Mounted here rather than in the view because the badge has to be right on
   // every screen — which is also why `active` sets the poll's cadence rather
   // than switching it off: a badge that only moved while its own screen was
-  // open would be telling the operator nothing, on every other screen. Two
-  // pollers on one operator-gated route would let the number beside the word
-  // disagree with the list behind it.
-  const inbox = useInbox({ active: view === "inbox" });
+  // open would be telling the operator nothing, on every other screen.
+  const inbox = useInbox({ active: place === "inbox", role: readAs });
 
-  const reviewCount = tasks.filter((t) => t.status === "REVIEW").length;
-  const unhealthyCount = agentSummary.degraded + agentSummary.failed;
-  const allHealthy = agentSummary.failed === 0 && agentSummary.degraded === 0;
+  const reviewCount = tasksToReview(tasks.tasks, role);
+  const unhealthyCount = agents.summary.degraded + agents.summary.failed;
+  const services = useServices();
+  const systems = systemStatus({
+    services: services.troubled.length,
+    agents: unhealthyCount,
+    known: services.health !== null && !(agents.isLoading && agents.agents.length === 0),
+    failed: Boolean(services.healthFailure || agents.error),
+  });
+  const badges = { inbox: inbox.count, work: reviewCount, agents: unhealthyCount };
 
-  const isChatView = view === "chat";
-  // The workspaces rail and a workspace in the main conversation's place live
-  // on the chat view only; every other view docks the main conversation.
-  const activeRoom = isChatView ? (routeRoom ?? null) : null;
-  const rooms = useRooms({ live: true });
-  const railHeader = <RoomRailHeader rooms={rooms.rooms} activeRoomId={activeRoom} onSelect={openRoom} isLoading={rooms.isLoading} error={rooms.error} />;
-  // On mobile chat is full-screen with its own header; on desktop it is the
-  // main column, optionally flanked by the canvas rail.
-  const mobileInChat = isMobile && isChatView;
-  // The canvas belongs to the main conversation: it is not drawn over a workspace.
-  const showCanvasRail = !isMobile && isChatView && canvasRailOpen && !activeRoom;
-  // No rail while nothing serves the rooms list (it answered 404).
-  const showRoomRail = isChatView && !showCanvasRail && rooms.available;
-  // Below desktop width the rail is one button with a list that drops down
-  // from it, so it sits ABOVE the chat in a column: in the row it shares on
-  // desktop, its list would open below the viewport and be clipped.
-  const railStacked = showRoomRail && screenSize !== "desktop";
+  // Whether to offer the command centre: a parent tenant's owner or admin, at home.
+  const hasChildTenants = useHasChildTenants();
+  const workspacesServed = rooms.available;
+  const rootAtHome = isRootAtHome(session);
+  const navContext = useMemo(
+    () => ({ hasChildTenants, workspacesServed, rootAtHome }),
+    [hasChildTenants, workspacesServed, rootAtHome],
+  );
+  const header = visiblePlaces(role, navContext).find((p) => p.id === place) ?? places.find((p) => p.id === place)!;
 
-  // A visual the agent asks for mid-chat — a [RENDER:…] component or
-  // [DASHBOARD:…] data — must be seen where the operator is looking, so it
-  // opens the rail (mounting the canvas, whose dashboard agent then renders
-  // the data). Adjusted during render rather than in an effect; closing the
-  // rail afterwards sticks until the next visual.
-  const canAutoOpen = isChatView && !isMobile && !activeRoom;
-  if (viewStack.length !== seenVisualCount) {
-    setSeenVisualCount(viewStack.length);
-    if (viewStack.length > seenVisualCount && canAutoOpen) setCanvasRailOpen(true);
-  }
-  if (pendingAgentData !== seenAgentData) {
-    setSeenAgentData(pendingAgentData);
-    if (pendingAgentData && canAutoOpen) setCanvasRailOpen(true);
-  }
+  const canvas = useCanvas({
+    person: session?.user?.id,
+    inChat: isChat,
+    sideBySide: screenSize === "desktop",
+  });
+  const canvasShown = isChat && canvas.open;
+  // On Chat a reply's view opens on the canvas; docked elsewhere, over the chat.
+  const { showView } = useVisualState();
+  const showInCanvas = (view: ShownView) => {
+    showView(view);
+    canvas.reveal();
+  };
+  // An empty chat with no canvas beside it opens on the same Today.
+  const landing = (
+    <TodaySections
+      onDraw={canvas.reveal}
+      onLastView={canvas.panel.hasView ? canvas.reveal : undefined}
+      // Side by side the canvas shows an opened view by itself.
+      onViewOpened={screenSize === "desktop" ? undefined : () => canvas.show("canvas")}
+    />
+  );
+  // Not asked for while the role is unknown, nor for a role that is refused it.
+  const mayListAgents = status === "loading" ? null : isOperatorRole(role);
+  // A link to a view, from the assistant or a colleague.
+  const openLinkedView = useEffectEvent(() => {
+    const view = takeLinkedView();
+    if (view) showInCanvas(view);
+  });
+  useEffect(() => {
+    if (route.view) openLinkedView();
+  }, [route.view]);
+  // Side by side the chat is a column; otherwise an open canvas has the screen.
+  const canvasCovers = canvasShown && screenSize !== "desktop";
+  // An open workspace has its own conversation: two side by side only confuse.
+  const docked = !isChat && !route.room;
+
+  const shell: ShellValue = {
+    route,
+    navigate,
+    openRoom,
+    openLogs,
+    screenSize,
+    role,
+    roleLoading: status === "loading",
+    ownerName,
+    rootAtHome,
+    navContext,
+    tabBadges: { tasks: reviewCount },
+    reviewCount,
+    inbox,
+    tasks,
+    agents,
+    rooms,
+  };
+
+  const nav = {
+    activePlace: place,
+    onNavigate: (next: PlaceId) => navigate(next),
+    badges,
+    role,
+    navContext,
+  };
 
   return (
+    <ShellContext.Provider value={shell}>
     <div className="flex h-full w-full flex-col">
       {/* Above the shell, not inside a view: an owner who owes a second factor
           must see it whatever they navigate to, and it has no dismiss. */}
@@ -430,27 +323,19 @@ function AppShellBody() {
         className="flex flex-col md:flex-row flex-1 min-h-0 w-full"
         data-testid="app-shell"
       >
-      <CommandPalette onNavigate={navigate} role={role} hasChildTenants={hasChildTenants} />
-      {/* Desktop sidebar — hidden on mobile */}
+      <CommandPalette onNavigate={navigate} role={role} navContext={navContext} />
       {!isMobile && (
         <Sidebar
-          activeView={view}
-          activeSettingsPage={settingsPage}
-          onNavigate={navigate}
+          {...nav}
           chatOpen={chatOpen}
-          onChatToggle={() => setChatDockOpen(!chatOpen)}
-          reviewCount={reviewCount}
-          unhealthyCount={unhealthyCount}
-          inboxCount={inbox.count}
-          role={role}
-          hasChildTenants={hasChildTenants}
+          onChatToggle={docked ? () => setChatDockOpen(!chatOpen) : undefined}
         />
       )}
 
       {/* Main content area — replaced by the chat panel on mobile */}
-      {!mobileInChat && (
+      {!(isMobile && isChat) && (
         <div className={`flex-1 min-w-0 min-h-0 flex flex-col relative ${isMobile ? "pb-14" : ""}`}>
-          {/* Header bar */}
+          {/* The one page header: it names the place, whichever tab is open. */}
           <header
             className="h-12 shrink-0 flex items-center gap-3 px-4 border-b border-border bg-background/80 backdrop-blur-sm"
             data-testid="header-bar"
@@ -465,30 +350,30 @@ function AppShellBody() {
               </span>
             )}
 
-            <div className="flex items-baseline gap-1.5 min-w-0">
-              {!isMobile && (
-                <span className="text-xs text-muted-foreground/70">{viewGroupLabel(view)} /</span>
-              )}
-              <span className="text-sm font-semibold tracking-tight truncate" data-testid="header-title">
-                {viewTitles[view]}
-              </span>
+            <div className="flex items-baseline gap-2.5 min-w-0">
+              <h1 className="text-sm font-semibold tracking-tight truncate" data-testid="header-title">
+                {header.label}
+              </h1>
+              <span className="hidden truncate text-xs text-muted-foreground lg:inline">{header.description}</span>
             </div>
 
             <div className="ml-auto flex items-center gap-3">
               <TenantSwitcher />
-              {!isMobile && isChatView && !activeRoom && (
+              {isChat && (
                 <button
-                  onClick={() => setCanvasRailOpen((prev) => !prev)}
-                  aria-pressed={canvasRailOpen}
+                  type="button"
+                  onClick={canvas.toggle}
+                  aria-pressed={canvas.open}
                   data-testid="canvas-rail-toggle"
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors ${
-                    canvasRailOpen
+                  className={`relative inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                    canvas.open
                       ? "border-primary/25 bg-primary/10 text-foreground"
                       : "border-border text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   <PanelRight className="size-3.5" />
                   Canvas
+                  {canvas.news && <NewsDot />}
                 </button>
               )}
               {!isMobile && (
@@ -497,13 +382,14 @@ function AppShellBody() {
                 </kbd>
               )}
               <span
-                className={`inline-flex items-center gap-1.5 text-xs font-medium ${allHealthy ? "text-success" : "text-warning"}`}
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${STATUS_TONES[systems.tone].text}`}
+                data-testid="system-status"
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${allHealthy ? "bg-success" : "bg-warning"}`}
+                  className={`w-1.5 h-1.5 rounded-full ${STATUS_TONES[systems.tone].dot}`}
                   data-testid="system-status-dot"
                 />
-                {!isMobile && (allHealthy ? "Nominal" : `${unhealthyCount} unhealthy`)}
+                <span className={isMobile ? "sr-only" : undefined}>{systems.text}</span>
               </span>
               <HeaderClock />
               <ThemeToggle />
@@ -511,205 +397,74 @@ function AppShellBody() {
           </header>
 
           <div className="flex-1 min-h-0 flex">
-            {/* Views mount on first visit and then stay mounted; the chat view hands the width to the panel. */}
             <div
-              className={`relative flex-1 min-w-0 min-h-0 ${isChatView && !isMobile ? "hidden" : ""}`}
+              className={`relative flex-1 min-w-0 min-h-0 ${isChat ? "hidden" : ""}`}
               data-testid="views-container"
             >
-              {mount("dashboard", <DashboardView visible={view === "dashboard"} />)}
-              {mount("sales", <SalesView visible={view === "sales"} role={role} />)}
-              {mount(
-                "inbox",
-                <InboxView
-                  visible={view === "inbox"}
-                  items={inbox.items}
-                  isLoading={inbox.isLoading}
-                  error={inbox.error}
-                  unrenderable={inbox.unrenderable}
-                  refusedAsNonOperator={inbox.refusedAsNonOperator}
-                  onRefresh={() => void inbox.refresh()}
-                  onAnswer={inbox.answer}
-                  onOpenRuns={() => navigate("runs")}
-                  role={role}
-                  roleLoading={roleLoading}
-                />,
-              )}
-              {mount("goals", <GoalsView visible={view === "goals"} />)}
-              {mount(
-                "tasks",
-                <TasksView
-                  visible={view === "tasks"}
-                  tasks={tasks}
-                  isLoading={tasksLoading}
-                  onApprove={approveTask}
-                  onReject={rejectTask}
-                  onAnswer={answerQuestion}
-                />,
-              )}
-              {mount(
-                "agents",
-                <AgentsView
-                  visible={view === "agents"}
-                  agents={agents}
-                  summary={agentSummary}
-                  isLoading={agentsLoading}
-                  role={role}
-                  roleLoading={roleLoading}
-                />,
-              )}
-              {mount("marketplace", <MarketplaceView visible={view === "marketplace"} />)}
-              {mount(
-                "knowledge",
-                <KnowledgeView visible={view === "knowledge"} role={role} roleLoading={roleLoading} />,
-              )}
-              {mount("org", <CommandCentreView visible={view === "org"} />)}
-              {mount("fleet", <FleetView visible={view === "fleet"} />)}
-              {mount(
-                "runs",
-                <RunsView
-                  visible={view === "runs"}
-                  // Only a role that may open the Logs page is offered the link.
-                  openLogs={isAuditReaderRole(role) ? openLogs : undefined}
-                />,
-              )}
-              {/*
-                Automations keeps the "workflows" view id: the sidebar, every
-                bookmark and the nav tests all address it by that name, and the
-                label has read "Automations" since B6. Only the contents changed.
-              */}
-              {mount(
-                "workflows",
-                <AutomationsView
-                  visible={view === "workflows"}
-                  role={role}
-                  roleLoading={roleLoading}
-                />,
-              )}
-              {/*
-                The three Observe screens. Each is handed the role because a
-                view stays mounted once opened: without it a member's Helm would
-                keep an operator-gated read on the bridge going for a screen
-                they may not see.
-              */}
-              {mount(
-                "memory",
-                <MemoryView visible={view === "memory"} role={role} roleLoading={roleLoading} />,
-              )}
-              {mount(
-                "audit",
-                <AuditView visible={view === "audit"} role={role} roleLoading={roleLoading} />,
-              )}
-              {mount(
-                "logs",
-                <LogsView
-                  visible={view === "logs"}
-                  role={role}
-                  roleLoading={roleLoading}
-                  rootAtHome={isRootAtHome(session)}
-                  hasChildTenants={hasChildTenants}
-                  query={logsQuery}
-                  since={logsSince}
-                />,
-              )}
-              {mount("health", <HealthView visible={view === "health"} />)}
-              {mount(
-                "settings",
-                <SettingsView
-                  visible={view === "settings"}
-                  page={settingsPage}
-                  onPageChange={(page) => navigate("settings", page)}
-                  role={role}
-                  roleLoading={roleLoading}
-                />,
-              )}
-              {isComingSoonView(view) && (
-                <ViewBoundary visible>
-                  <ComingSoonView view={view} />
-                </ViewBoundary>
-              )}
+              {/* The header above names the place and its tab bar the screen, so
+                  no screen draws its own title a second time. */}
+              <PageTitleShown value>
+              {(Object.keys(PLACE_MOUNTS) as (keyof typeof PLACE_MOUNTS)[]).map((id) => {
+                const Mount = PLACE_MOUNTS[id];
+                return (
+                  visited.has(id) && (
+                    <ViewBoundary key={id} visible={place === id}>
+                      <Mount visible={place === id} />
+                    </ViewBoundary>
+                  )
+                );
+              })}
+              </PageTitleShown>
             </div>
 
-            {/* The conversation canvas, when open, is the chat view's main
-                stage; chat docks beside it as a narrow column. */}
-            {showCanvasRail && (
-              <section
-                className="flex-1 min-w-0 min-h-0"
-                data-testid="canvas-rail"
-                aria-label="Canvas"
-              >
-                <LiveCanvas />
-              </section>
-            )}
-
-            {/* Chat — docked rail beside other views (and beside an open
-                canvas); the main column on chat otherwise. */}
+            {/* The main conversation: the page on Chat, a column beside an open
+                canvas, and a dock beside every other place. One element, so
+                it is never remounted and nothing typed in it is lost. */}
             {!isMobile && (
               <div
                 className={
-                  isChatView && !showCanvasRail
-                    ? `flex-1 min-w-0 min-h-0 flex ${railStacked ? "flex-col" : ""}`
-                    : isChatView
-                      ? "w-[420px] shrink-0 min-h-0 border-l border-border"
-                      : "shrink-0 border-l border-border transition-[width] duration-200 overflow-hidden"
+                  !isChat
+                    ? "shrink-0 border-l border-border transition-[width] duration-200 overflow-hidden"
+                    : canvasCovers
+                      ? "hidden"
+                      : canvasShown
+                        ? "w-[400px] shrink-0 min-h-0 border-r border-border"
+                        : "flex-1 min-w-0 min-h-0"
                 }
-                style={isChatView ? undefined : { width: chatOpen ? 400 : 0 }}
+                style={isChat ? undefined : { width: docked && chatOpen ? 400 : 0 }}
                 data-testid="chat-container"
               >
-                {showRoomRail && (
-                  <RoomRail
-                    rooms={rooms.rooms}
-                    activeRoomId={activeRoom}
-                    onSelect={openRoom}
-                    isLoading={rooms.isLoading}
-                    error={rooms.error}
-                    collapsed={railStacked}
-                    header={railHeader}
-                  />
-                )}
                 {/* A collapsed dock stays mounted (the chat keeps its state), so
-                    it is made inert: nothing hidden stays in the tab order. The
-                    main conversation stays mounted under an open workspace too. */}
+                    it is made inert: nothing hidden stays in the tab order. */}
                 <div
                   ref={dockRef}
                   tabIndex={-1}
-                  hidden={Boolean(activeRoom)}
-                  inert={(!isChatView && !chatOpen) || Boolean(activeRoom)}
-                  className={`focus:outline-none ${
-                    isChatView && !showCanvasRail
-                      ? `${railStacked ? "flex-1 min-h-0" : "h-full"} mx-auto w-full max-w-5xl`
-                      : isChatView
-                        ? "h-full w-full"
-                        : "h-full w-[400px]"
+                  hidden={Boolean(route.room) || canvasCovers}
+                  inert={canvasCovers || (!isChat && !(docked && chatOpen))}
+                  className={`h-full focus:outline-none ${
+                    !isChat ? "w-[400px]" : canvasShown ? "w-full" : "mx-auto w-full max-w-5xl"
                   }`}
                 >
                   <SurfaceBoundary name="Chat">
+                    <ShowViewContext.Provider value={isChat ? showInCanvas : null}>
                     <ChatPanel
-                      variant={isChatView && !showCanvasRail ? "page" : "dock"}
-                      ownerName={ownerName}
-                      docked={!isChatView}
+                      variant={isChat && !canvasShown ? "page" : "dock"}
+                      landing={landing}
+                      mayListAgents={mayListAgents}
+                      docked={!isChat}
                       onCollapse={collapseDockFromPanel}
                     />
+                    </ShowViewContext.Provider>
                   </SurfaceBoundary>
                 </div>
-                {activeRoom && (
-                  <div className="flex-1 min-w-0 min-h-0">
-                    <SurfaceBoundary name="Workspace">
-                      <RoomView
-                        key={activeRoom}
-                        roomId={activeRoom}
-                        onLeave={() => openRoom(null)}
-                        markRead={rooms.markRead}
-                        slots={{ ...DEFAULT_ROOM_SLOTS, ...HUB_ROOM_SLOTS }}
-                      />
-                    </SurfaceBoundary>
-                  </div>
-                )}
               </div>
             )}
 
+            {canvasShown && <CanvasPanel {...canvas.panel} />}
+
             {/* A collapsed dock leaves a slim tab at the right edge to reopen it; the
                 collapsed rail's own left border draws its edge. */}
-            {!isMobile && !isChatView && !chatOpen && (
+            {!isMobile && docked && !chatOpen && (
               <button
                 type="button"
                 ref={dockTabRef}
@@ -726,62 +481,55 @@ function AppShellBody() {
         </div>
       )}
 
-      {/* Mobile chat — full screen, no duplicate header */}
-      {mobileInChat && (
+      {/* Phone chat — full screen, no page header; the chat and the canvas take turns. */}
+      {isMobile && isChat && (
         <div className="flex-1 min-h-0 pb-14 flex flex-col" data-testid="chat-container">
-          {rooms.available && (
-          <RoomRail
-            rooms={rooms.rooms}
-            activeRoomId={activeRoom}
-            onSelect={openRoom}
-            isLoading={rooms.isLoading}
-            error={rooms.error}
-            collapsed
-            header={railHeader}
-          />
-          )}
-          {activeRoom && (
-            <div className="flex-1 min-h-0">
-              <SurfaceBoundary name="Workspace">
-                <RoomView
-                  key={activeRoom}
-                  roomId={activeRoom}
-                  onLeave={() => openRoom(null)}
-                  markRead={rooms.markRead}
-                  slots={{ ...DEFAULT_ROOM_SLOTS, ...HUB_ROOM_SLOTS }}
-                />
-              </SurfaceBoundary>
-            </div>
-          )}
-          <div className="flex-1 min-h-0" hidden={Boolean(activeRoom)}>
+          <div role="group" aria-label="Show" className="flex shrink-0 gap-1 border-b border-border p-1">
+            {(["chat", "canvas"] as const).map((face) => {
+              const on = (face === "canvas") === canvas.open;
+              return (
+                <button
+                  key={face}
+                  type="button"
+                  onClick={() => canvas.show(face)}
+                  aria-pressed={on}
+                  data-testid={`chat-face-${face}`}
+                  className={`relative min-h-[36px] flex-1 rounded-md text-xs font-medium transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                    on ? "bg-primary/10 text-foreground" : "text-muted-foreground"
+                  }`}
+                >
+                  {face === "chat" ? "Chat" : "Canvas"}
+                  {face === "canvas" && canvas.news && <NewsDot />}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex-1 min-h-0" hidden={canvas.open}>
             <SurfaceBoundary name="Chat">
-              <ChatPanel
-                mobile
-                variant="page"
-                ownerName={ownerName}
-                // No canvas on the mobile chat home: a quick action's view
-                // renders in the Dashboard view, so go there.
-                onViewOpened={() => navigate("dashboard")}
-              />
+              <ShowViewContext.Provider value={showInCanvas}>
+                <ChatPanel mobile variant="page" landing={landing} mayListAgents={mayListAgents} />
+              </ShowViewContext.Provider>
             </SurfaceBoundary>
           </div>
+          {canvas.open && <CanvasPanel {...canvas.panel} />}
         </div>
       )}
 
-      {/* Mobile bottom tab bar — fixed to bottom, always visible */}
-      {isMobile && (
-        <MobileTabBar
-          activeView={view}
-          activeSettingsPage={settingsPage}
-          onNavigate={navigate}
-          reviewCount={reviewCount}
-          unhealthyCount={unhealthyCount}
-          inboxCount={inbox.count}
-          role={role}
-          hasChildTenants={hasChildTenants}
-        />
-      )}
+      {isMobile && <MobileTabBar {...nav} />}
       </div>
     </div>
+    </ShellContext.Provider>
+  );
+}
+
+/** Something was drawn while the chat had the screen. */
+function NewsDot() {
+  return (
+    <span
+      role="status"
+      aria-label="New view"
+      data-testid="canvas-news"
+      className="ml-1 inline-block size-1.5 rounded-full bg-primary align-middle"
+    />
   );
 }

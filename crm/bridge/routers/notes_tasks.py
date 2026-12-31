@@ -6,7 +6,7 @@ import re
 from datetime import UTC
 
 from deps import get_actor_id, get_tenant_id
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 # Keep these at runtime, NOT under TYPE_CHECKING — FastAPI must see the
@@ -42,6 +42,7 @@ from robothor.crm.dal import (
     update_task,
 )
 from robothor.events.bus import publish
+from routers._operator import is_tenant_operator
 
 router = APIRouter(prefix="/api", tags=["notes", "tasks"])
 
@@ -312,13 +313,24 @@ def api_update_task(
 def api_resolve_task(
     task_id: str,
     body: dict,
+    request: Request,
     actor_id: str | None = Depends(get_actor_id),
     tenant_id: str = Depends(get_tenant_id),
 ):
     resolution = body.get("resolution", "")
     if not resolution:
         return JSONResponse({"error": "resolution required"}, status_code=400)
-    ok = resolve_task(task_id, resolution, agent_id=actor_id, tenant_id=tenant_id)
+    # A signed-in owner or admin of this tenant may resolve a task that waits on
+    # a person. Anybody else needs the name rule in resolve_task.
+    ok = resolve_task(
+        task_id,
+        resolution,
+        agent_id=actor_id,
+        tenant_id=tenant_id,
+        by_operator=is_tenant_operator(request),
+    )
+    if isinstance(ok, dict) and "error" in ok:
+        return JSONResponse(ok, status_code=422)
     if ok:
         publish(
             "agent",
@@ -418,6 +430,7 @@ def api_answer_task_question(
         by=by,
         advance_to=body.advanceTo,
         channel=body.channel,
+        only_if_waiting=body.onlyIfWaiting,
         tenant_id=tenant_id,
     )
     # answer_question shares the error-dict return contract of reject_task /

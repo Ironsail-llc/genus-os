@@ -717,6 +717,22 @@ Every mutation writes an audit row (`room.create`, `room.share`, …) and a
 `room.updated` event carrying ids only. `POST /api/rooms/{id}/read` needs only
 `bridge:read`, so a viewer can clear their own unread count.
 
+Each row of the list also says `mine` (the caller is an assigned member, not
+only shared with) and `failedRuns` (scheduled runs that failed since the last
+one that worked). They describe the rows; who sees which rows is unchanged.
+`?archived=true` adds the archived rooms the caller is a member of.
+
+### Views: live screens over the same records
+
+A view ([Views](VIEWS.md)) is a stored description of blocks, never of data.
+`robothor/views/` holds the two lists everything goes through: sources (what
+may be read, with a fixed `FROM`, a company scope and a list of fields) and
+actions (what may be done, by which role). The bridge serves them at
+`/api/views` (`crm/bridge/routers/views.py`) for signed-in people only. An
+agent can draw, change and save a view, and cannot run an action: the actions
+have no agent tool, and the route refuses a service token. Saved views live in
+`saved_views` (migration 210) under forced row-level security.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.
@@ -1602,6 +1618,16 @@ settles nothing. Audited with `decided_by` and `tenant_id` (identifiers only —
 the answer text is content, not an identifier). `escalation` stays
 platform-only (`require_operator`) and is proxied to the engine, because
 settling it means waking a coroutine in that process.
+
+**The Inbox list.** `GET /api/decisions` (`crm/bridge/routers/decisions.py` over
+`robothor/decisions/`) reads the same three sources plus tasks with
+`requires_human` as one paged SQL statement, so its totals are exact. What
+people change about an item (owner, backup, due date, dismissed) is a row in
+`decision_owners`; the source rows are never touched. The watchdog runs
+`robothor.decisions.reminders.sweep` every minute, and each notice is written in
+one transaction with its `decision_notices` claim, so a restart repeats nothing.
+`SUMMARY_SOURCES` in the router is where another list of work adds one line of
+its own. Rules and routes: [Decisions in the Inbox](DECISIONS.md).
 
 **Member approval** is the one place this gate widens, and the narrowest
 change that lets a person approve the email their own agent turn drafted.

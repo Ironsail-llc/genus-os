@@ -173,12 +173,11 @@ test.describe("Workflows › pause, run and schedule", () => {
     await expect(row).toContainText("06:00 AM");
   });
 
-  test("a member gets no buttons", async ({ page }) => {
+  test("a member is told the page is not theirs", async ({ page }) => {
     await setupMocks(page, "member");
     await page.goto(AUTOMATIONS_URL, { waitUntil: "networkidle" });
-    const section = page.locator('[data-testid="workflows-section"]');
-    await expect(section).toContainText("Operator access required", { timeout: 15000 });
-    await expect(section.getByRole("button")).toHaveCount(0);
+    await expect(page.getByTestId("place-no-access")).toContainText("You don't have access", { timeout: 15000 });
+    await expect(page.getByTestId("workflows-section")).toHaveCount(0);
   });
 
   test("fits a phone, with the schedule form open", async ({ page }) => {

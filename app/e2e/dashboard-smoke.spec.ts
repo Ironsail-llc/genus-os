@@ -1,16 +1,16 @@
 /**
  * E2E smoke tests for the Robothor Helm dashboard.
  *
- * Home is the chat view. The real-data dashboard is Workspace > Dashboard
- * (`?v=dashboard`): health, tasks and agents read from the BFF, with no model
- * call on load. The generated canvas is behind an explicit control, so the
- * iframe-sizing checks run after that control is used.
+ * Home is Chat with the canvas beside it. The canvas opens on Today: tasks,
+ * agents and services read from the BFF, with no model call on load. A
+ * generated view is behind an explicit control, so the iframe-sizing checks
+ * run after that control is used.
  */
 import { test, expect, type Page, type Route } from "@playwright/test";
 
 const BASE_URL = "/";
-/** The dashboard is a view you navigate to now, not the landing screen. */
-const DASHBOARD_URL = "/?v=dashboard";
+/** A place other than Chat, where the conversation is docked beside the page. */
+const DOCK_URL = "/?v=work&tab=tasks";
 
 /**
  * The visible header title. Until the streamed server render is swapped in, a
@@ -20,9 +20,9 @@ function headerTitle(page: Page) {
   return page.locator('[data-testid="header-title"]').filter({ visible: true });
 }
 
-/** Open the AI canvas from Home and wait for the generated view to render. */
+/** Ask Today for a generated view and wait for the generated view to render. */
 async function openAiCanvas(page: Page) {
-  await page.locator('[data-testid="dashboard-generate-ai"]').click();
+  await page.locator('[data-testid="canvas-draw-ai"]').click();
   await expect(page.locator('[data-testid="live-canvas"]')).toBeVisible({ timeout: 15000 });
   await expect(page.locator('[data-testid="srcdoc-renderer"]')).toBeVisible({ timeout: 20000 });
 }
@@ -97,30 +97,26 @@ async function setupMocks(page: Page) {
 }
 
 test.describe("Dashboard Layout", () => {
-  test("page loads with the real-data dashboard and chat panels", async ({ page }) => {
+  test("page loads with the chat and Today, and calls no model", async ({ page }) => {
     let welcomeCalls = 0;
     await setupMocks(page);
     page.on("request", (req) => {
       if (req.url().includes("/api/dashboard/welcome")) welcomeCalls++;
     });
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
 
     // App shell should exist
     const shell = page.locator('[data-testid="app-shell"]');
     await expect(shell).toBeVisible({ timeout: 10000 });
 
-    // Home is the real-data dashboard, beside the chat panel.
-    const home = page.locator('[data-testid="default-dashboard"]');
+    const home = page.locator('[data-testid="today-panel"]');
     const chatPanel = page.locator('[data-testid="chat-panel"]');
     await expect(home).toBeVisible({ timeout: 10000 });
     await expect(chatPanel).toBeVisible({ timeout: 10000 });
 
-    // Its sections carry real values, not empty cards.
-    const metrics = page.locator('[data-testid="metric-summary"]');
-    await expect(metrics).toContainText("2/2");
-    await expect(metrics).toContainText("Active Tasks");
-    await expect(metrics).toContainText("Agents Online");
-    await expect(page.locator('[data-testid="service-health"]')).toBeVisible();
+    // Its sections say what is true, not that they are empty cards.
+    await expect(page.locator('[data-testid="today-needs-you"]')).toContainText("Needs you");
+    await expect(page.locator('[data-testid="today-agents"]')).toContainText("No agent needs a look");
     await expect(page.locator('[data-testid="quick-action"]').first()).toBeVisible();
 
     // No generated view, and no model call, on load.
@@ -131,20 +127,20 @@ test.describe("Dashboard Layout", () => {
 
   test("the AI control mounts the generated canvas on click", async ({ page }) => {
     await setupMocks(page);
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
 
     await openAiCanvas(page);
 
-    // And the operator can get back to the real-data home.
-    await page.locator('[data-testid="dashboard-close-ai"]').click();
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible();
+    // And Today is one press back.
+    await page.locator('[data-testid="canvas-today"]').click();
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible();
   });
 
   test("chat container has usable width", async ({ page }) => {
     await setupMocks(page);
-    // Beside a view the chat panel is the docked rail — that is the width under test.
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
+    // Beside a page the chat panel is docked: that is the width under test.
+    await page.goto(DOCK_URL, { waitUntil: "networkidle" });
 
     const chatContainer = page.locator('[data-testid="chat-container"]');
     await expect(chatContainer).toBeVisible({ timeout: 10000 });
@@ -160,7 +156,7 @@ test.describe("Dashboard Layout", () => {
 test.describe("Chat dock", () => {
   test("collapses from its header, stays collapsed on reload, reopens from the edge", async ({ page }) => {
     await setupMocks(page);
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
+    await page.goto(DOCK_URL, { waitUntil: "networkidle" });
 
     const chatContainer = page.locator('[data-testid="chat-container"]');
     const toggle = page.locator('[data-testid="chat-panel-toggle"]');
@@ -173,7 +169,7 @@ test.describe("Chat dock", () => {
 
     // The choice survives a reload, server render and hydration included.
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-testid="work-tasks"]')).toBeVisible({ timeout: 10000 });
     await expect(chatContainer).toHaveAttribute("style", /width:\s*0px/);
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
@@ -186,8 +182,8 @@ test.describe("Chat dock", () => {
 test.describe("Generated canvas (iframe sizing)", () => {
   test("generated dashboard renders and iframe is not cut off", async ({ page }) => {
     await setupMocks(page);
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="today-panel"]')).toBeVisible({ timeout: 10000 });
 
     // Sizing only means anything once the canvas is on screen, and reaching it
     // is now an explicit act.
@@ -261,44 +257,34 @@ test.describe("Chat Panel", () => {
 });
 
 test.describe("Navigation", () => {
-  test("home is chat, and the dashboard is one deliberate step away", async ({ page }) => {
+  test("home is chat, with a greeting and what needs you beside the composer", async ({ page }) => {
     await setupMocks(page);
     await page.goto(BASE_URL, { waitUntil: "networkidle" });
 
-    // Landing on "/" gives the chat view, not the dashboard.
     await expect(headerTitle(page)).toHaveText("Chat");
     await expect(page.locator('[data-testid="nav-chat"]')).toHaveAttribute("aria-current", "page");
     await expect(page.locator('[data-testid="chat-panel"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('[data-testid="default-dashboard"]')).not.toBeVisible();
+    await expect(page.locator('[data-testid="today-greeting"]')).toHaveText(/^Good (morning|afternoon|evening)/);
+    await expect(page.locator('[data-testid="chat-input"]')).toBeVisible();
+  });
 
-    // Before the first message the chat home is a landing: a greeting, the
-    // dashboard's figures and its quick actions, with the composer below.
-    await expect(page.locator('[data-testid="chat-landing-greeting"]')).toHaveText(
+  test("collapsing the canvas gives the chat the page and its landing, and is remembered", async ({ page }) => {
+    await setupMocks(page);
+    await page.goto(BASE_URL, { waitUntil: "networkidle" });
+    await page.locator('[data-testid="canvas-rail-toggle"]').click();
+
+    await expect(page.locator('[data-testid="canvas-panel"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="chat-landing"] [data-testid="today-greeting"]')).toHaveText(
       /^Good (morning|afternoon|evening)/,
     );
-    await expect(page.locator('[data-testid="chat-landing-metrics"]')).toContainText("2/2");
+    await expect(page.getByTestId("chat-landing")).toContainText("What needs you today");
+    await expect(page.getByTestId("system-status")).not.toContainText("service");
     await expect(
       page.locator('[data-testid="chat-landing"] [data-testid="quick-action"]'),
     ).toHaveCount(4);
-    await expect(page.locator('[data-testid="chat-input"]')).toBeVisible();
 
-    // The dashboard is reachable by URL...
-    await page.goto(DASHBOARD_URL, { waitUntil: "networkidle" });
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
-    await expect(headerTitle(page)).toHaveText("Dashboard");
-    await expect(page.locator('[data-testid="nav-dashboard"]')).toHaveAttribute("aria-current", "page");
-  });
-
-  test("Workspace > Dashboard writes the view into the URL and Back returns to chat", async ({ page }) => {
-    await setupMocks(page);
-    await page.goto(BASE_URL, { waitUntil: "networkidle" });
-
-    await page.locator('[data-testid="nav-dashboard"]').click();
-    await expect(page.locator('[data-testid="default-dashboard"]')).toBeVisible({ timeout: 10000 });
-    expect(new URL(page.url()).search).toBe("?v=dashboard");
-
-    await page.goBack();
-    await expect(headerTitle(page)).toHaveText("Chat");
-    await expect(page.locator('[data-testid="default-dashboard"]')).not.toBeVisible();
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.locator('[data-testid="chat-landing"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-testid="canvas-panel"]')).toHaveCount(0);
   });
 });

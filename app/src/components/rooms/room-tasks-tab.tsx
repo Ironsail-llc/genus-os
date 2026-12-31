@@ -10,7 +10,7 @@ import { APPROVALS_ENDPOINT, postApprovalAnswer } from "@/lib/inbox/answer";
 import { OpenAsWorkspace } from "@/components/rooms/open-as-workspace";
 import { RoomEmailApproval } from "@/components/rooms/room-email-approval";
 import { readEmail } from "@/lib/rooms/email";
-import { normalizePending, type AnswerBody, type PendingItem, type PendingKind } from "@/lib/inbox/pending";
+import { DECISIONS_QUERY_KEY, normalizePending, type AnswerBody, type PendingItem, type PendingKind } from "@/lib/inbox/pending";
 import { acceptRoomTask, dismissRoomTask, fetchRoomTasks } from "@/lib/rooms/api";
 import { splitRoomTasks, TASK_STATUS_LABELS, type RoomTask } from "@/lib/rooms/hub";
 import { ROOM_LABEL } from "@/lib/rooms/labels";
@@ -143,6 +143,7 @@ export function RoomTasksTab({ ctx }: { ctx: RoomSlotContext }) {
         const item = proposalsQuery.data?.find((row) => row.id === id);
         setReceipts((prev) => ({ ...prev, [id]: { approved: body.approved === true, question: item?.question ?? "" } }));
         void client.invalidateQueries({ queryKey: tasksKey });
+        void client.invalidateQueries({ queryKey: DECISIONS_QUERY_KEY });
       }
       return outcome;
     },

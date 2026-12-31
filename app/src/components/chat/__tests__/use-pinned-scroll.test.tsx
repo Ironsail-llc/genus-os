@@ -15,12 +15,22 @@ function setGeometry(el: HTMLElement, { scrollHeight, clientHeight }: { scrollHe
   Object.defineProperty(el, "clientHeight", { configurable: true, value: clientHeight });
 }
 
-function Harness({ tick, repin }: { tick: number; repin: number }) {
-  const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([tick], repin);
+function Harness({ tick, repin, active }: { tick: number; repin: number; active?: boolean }) {
+  const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([tick], repin, active);
   return <div data-testid="box" ref={containerRef} onScroll={onScroll} />;
 }
 
 describe("usePinnedScroll", () => {
+  it("leaves an empty chat at its top, and goes to the newest text once there is some", () => {
+    const { getByTestId, rerender } = render(<Harness tick={0} repin={0} active={false} />);
+    const box = getByTestId("box");
+    setGeometry(box, { scrollHeight: 1000, clientHeight: 400 });
+    rerender(<Harness tick={1} repin={0} active={false} />);
+    expect(box.scrollTop).toBe(0);
+    rerender(<Harness tick={2} repin={0} active />);
+    expect(box.scrollTop).toBe(1000);
+  });
+
   it("follows new content while the reader is at the bottom", () => {
     const { getByTestId, rerender } = render(<Harness tick={0} repin={0} />);
     const box = getByTestId("box");
