@@ -38,7 +38,8 @@ view reloads, so nobody's change is overwritten unseen.
 
 **Saved views**, a tab in **Work**, lists your own and the ones shared with
 you. A list of people or companies in **Records** becomes one with **Save as
-view**; the button is there while the list has no filter a view cannot repeat.
+view**. The view keeps the search, every filter and the order, and is named
+after them, such as "People: creator at Acme Clinic".
 
 | Link | Opens |
 |---|---|
@@ -87,6 +88,21 @@ Filters are `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `contains` and
 keeps its meaning. `group` (`{field, measure, of, bucket}`) counts or sums over
 every matching record, for charts and numbers.
 
+`people` and `companies` are matched and searched as in Records, so both show
+the same rows and total:
+
+- `role`, `company` and `company_id` match any of a person's current company
+  links; the two company fields also match the company on the person's own row.
+  A role together with a company means that role at that company. `company_id`
+  with `is_null` finds people linked to no company.
+- `last_activity_at` is the last contact. Below owner and admin, assistant chats
+  do not count. `gte` `now-30d` finds people active in the last 30 days. `lt`
+  finds those whose last contact is older; people never contacted have no date,
+  so `is_null` finds them.
+- `people` on a company counts everyone linked to it; `eq` `0` finds companies
+  without people.
+- A search needs every word, in any of the fields Records searches.
+
 ## The API
 
 All under `/api/views`, for a signed-in person. A service token is refused.
@@ -107,7 +123,9 @@ on the server's lists.
 ## Adding a source or an action
 
 A source is one entry in `robothor/views/sources.py`: a fixed `FROM`, a scope
-that names the caller's company, and a list of fields. An action is one entry
+that names the caller's company, and a list of fields. Where a screen already
+lists the same records, use its own conditions, as `people` and `companies` use
+those in `robothor/crm/records.py`. An action is one entry
 in `robothor/views/actions.py`: its label, inputs, confirmation, roles and the
 function that does it. A request can only name what is listed there; no text
 from a request becomes part of a query.

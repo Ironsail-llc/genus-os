@@ -27,6 +27,13 @@ MAX_PAGE = 200
 #: meeting is filed under the time it will start), and not the instance's own work.
 _HAPPENED = "t.occurred_at <= now() AND t.activity_type NOT IN ('agent_run', 'memory_fact')"
 
+
+def activity_sql(contact_only: bool) -> str:
+    """What counts as activity (alias ``t``) for a caller: ``contact_only`` is for
+    one who may not read assistant chats."""
+    return _HAPPENED + (f" AND {CONTACT_ACTIVITY}" if contact_only else "")
+
+
 #: Sort key -> (ORDER BY expression, default direction). The only SQL a caller chooses.
 _PEOPLE_SORTS = {
     "name": ("lower(concat_ws(' ', nullif(p.first_name, ''), nullif(p.last_name, '')))", "asc"),
@@ -45,25 +52,36 @@ PEOPLE_SORTS = frozenset(_PEOPLE_SORTS)
 COMPANY_SORTS = frozenset(_COMPANY_SORTS)
 
 #: Live, active links of person ``p``; both ends in the person's own tenant.
-_ACTIVE_LINK = """
+ACTIVE_LINK = """
     FROM crm_affiliations a
     JOIN crm_companies ac ON ac.id = a.company_id AND ac.tenant_id = a.tenant_id
                          AND ac.deleted_at IS NULL
     WHERE a.tenant_id = p.tenant_id AND a.person_id = p.id AND a.is_active
 """
 
-_PEOPLE_FROM = """
-    FROM crm_people p
+PEOPLE_TABLES = """crm_people p
     LEFT JOIN crm_companies c ON c.id = p.company_id AND c.tenant_id = p.tenant_id
                              AND c.deleted_at IS NULL
 """
+_PEOPLE_FROM = f" FROM {PEOPLE_TABLES}"
 
-_COMPANY_FROM = """
-    FROM crm_companies c
+#: A person linked to no company, in either way.
+UNLINKED = f"(c.id IS NULL AND NOT EXISTS (SELECT 1 {ACTIVE_LINK}))"  # noqa: S608 - constants
+#: The first company the list shows for a person, else the one on their row.
+SHOWN_COMPANY = f"coalesce((SELECT min(lower(ac.name)) {ACTIVE_LINK}), lower(c.name))"  # noqa: S608
+#: One word of a search, once ``{word}`` is a parameter.
+PEOPLE_SEARCH = (
+    "(concat_ws(' ', p.first_name, p.last_name, p.email, p.phone, p.job_title, c.name) "
+    f"ILIKE {{word}} OR EXISTS (SELECT 1 {ACTIVE_LINK} AND ac.name ILIKE {{word}}))"  # noqa: S608
+)
+
+COMPANY_TABLES = """crm_companies c
     LEFT JOIN crm_companies parent ON parent.id = c.parent_company_id
                                   AND parent.tenant_id = c.tenant_id
                                   AND parent.deleted_at IS NULL
 """
+_COMPANY_FROM = f" FROM {COMPANY_TABLES}"
+COMPANY_SEARCH = "concat_ws(' ', c.name, c.domain_name, c.address_city, parent.name) ILIKE {word}"
 
 #: Who is linked to which company, each pair once. The two kinds of link are read
 #: apart and joined, because an OR across them can use no index.
@@ -78,7 +96,7 @@ _LINKED_PEOPLE = """
 """
 
 #: How many people each company has, counted once for the tenant and not per row.
-_PEOPLE_COUNT = f"""
+PEOPLE_COUNT = f"""
     LEFT JOIN (SELECT company_id, count(*) AS people_count FROM ({_LINKED_PEOPLE}) pairs
                GROUP BY company_id) linked ON linked.company_id = c.id
 """  # noqa: S608 - constants only
@@ -94,7 +112,7 @@ def _order(sorts: dict[str, tuple[str, str]], sort: str, direction: str | None) 
     return f"{column} {chosen.upper()} NULLS LAST"
 
 
-def _patterns(search: str | None) -> list[str]:
+def search_patterns(search: str | None) -> list[str]:
     """One LIKE pattern per word, with the wildcards the person typed escaped."""
     words = (search or "").split()[:8]
     return [
@@ -142,29 +160,26 @@ def list_people_page(
     """
     order = _order(_PEOPLE_SORTS, sort, direction)
     limit, offset = _bounds(limit, offset)
-    counts = _HAPPENED + (f" AND {CONTACT_ACTIVITY}" if contact_only else "")
+    counts = activity_sql(contact_only)
     where = ["p.tenant_id = %(tenant)s", "p.deleted_at IS NULL"]
     params: dict[str, Any] = {"tenant": tenant_id}
-    for i, pattern in enumerate(_patterns(search)):
+    for i, pattern in enumerate(search_patterns(search)):
         params[f"word{i}"] = pattern
-        where.append(
-            f"(concat_ws(' ', p.first_name, p.last_name, p.email, p.phone, p.job_title, c.name) "
-            f"ILIKE %(word{i})s OR EXISTS (SELECT 1 {_ACTIVE_LINK} AND ac.name ILIKE %(word{i})s))"
-        )
+        where.append(PEOPLE_SEARCH.format(word=f"%(word{i})s"))
     role = (role or "").strip().lower() or None
     if role:
         params["role"] = role
         at_company = " AND a.company_id = %(company)s" if company_id else ""
-        where.append(f"EXISTS (SELECT 1 {_ACTIVE_LINK} AND a.role = %(role)s{at_company})")
+        where.append(f"EXISTS (SELECT 1 {ACTIVE_LINK} AND a.role = %(role)s{at_company})")
     elif company_id:
         where.append(
             f"(p.company_id = %(company)s "
-            f"OR EXISTS (SELECT 1 {_ACTIVE_LINK} AND a.company_id = %(company)s))"
+            f"OR EXISTS (SELECT 1 {ACTIVE_LINK} AND a.company_id = %(company)s))"
         )
     if company_id:
         params["company"] = str(company_id)
     if unaffiliated:
-        where.append(f"c.id IS NULL AND NOT EXISTS (SELECT 1 {_ACTIVE_LINK})")
+        where.append(UNLINKED)
     if do_not_contact is not None:
         where.append("p.do_not_contact = %(opted_out)s")
         params["opted_out"] = do_not_contact
@@ -185,9 +200,7 @@ def list_people_page(
             "LEFT JOIN LATERAL (SELECT max(t.occurred_at) AS last_at FROM timeline_activity t "
             "WHERE t.tenant_id = p.tenant_id AND t.person_id = p.id "
             f"AND {counts}) activity ON true "
-            # The first company the list shows for the person, else the one on the row.
-            f"LEFT JOIN LATERAL (SELECT coalesce((SELECT min(lower(ac.name)) {_ACTIVE_LINK}), "
-            "lower(c.name)) AS company) shown ON true"
+            f"LEFT JOIN LATERAL (SELECT {SHOWN_COMPANY} AS company) shown ON true"
         )
         cur.execute(
             f"SELECT p.*, c.id AS company_id, c.name AS company_name, activity.last_at "  # noqa: S608
@@ -323,22 +336,20 @@ def list_companies_page(
     limit, offset = _bounds(limit, offset)
     where = ["c.tenant_id = %(tenant)s", "c.deleted_at IS NULL"]
     params: dict[str, Any] = {"tenant": tenant_id}
-    for i, pattern in enumerate(_patterns(search)):
+    for i, pattern in enumerate(search_patterns(search)):
         params[f"word{i}"] = pattern
-        where.append(
-            f"concat_ws(' ', c.name, c.domain_name, c.address_city, parent.name) ILIKE %(word{i})s"
-        )
+        where.append(COMPANY_SEARCH.format(word=f"%(word{i})s"))
     if without_people:
         where.append("linked.people_count IS NULL")
     kept = " WHERE " + " AND ".join(where)
-    counted = _COMPANY_FROM + (_PEOPLE_COUNT if without_people else "") + kept
+    counted = _COMPANY_FROM + (PEOPLE_COUNT if without_people else "") + kept
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(f"SELECT count(*) AS n {counted}", params)  # noqa: S608 - constants only
         total = int(cur.fetchone()["n"])
         cur.execute(
             f"SELECT c.*, parent.name AS parent_name, linked.people_count "  # noqa: S608
-            f"{_COMPANY_FROM} {_PEOPLE_COUNT} {kept} "
+            f"{_COMPANY_FROM} {PEOPLE_COUNT} {kept} "
             f"ORDER BY {order}, c.id LIMIT %(limit)s OFFSET %(offset)s",
             {**params, "limit": limit, "offset": offset},
         )

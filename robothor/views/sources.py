@@ -14,6 +14,17 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from robothor.crm.records import (
+    ACTIVE_LINK,
+    COMPANY_SEARCH,
+    COMPANY_TABLES,
+    PEOPLE_COUNT,
+    PEOPLE_SEARCH,
+    PEOPLE_TABLES,
+    SHOWN_COMPANY,
+    UNLINKED,
+    activity_sql,
+)
 from robothor.views.errors import InvalidView, ViewForbidden
 
 if TYPE_CHECKING:
@@ -37,6 +48,24 @@ class Statement:
 
 
 @dataclass(frozen=True)
+class Linked:
+    """How a field is matched when a row has many of it: a person's companies,
+    and their role at each. A filter asks whether any one of them fits."""
+
+    #: ``FROM ... WHERE ...`` for the links of a row, and the value on a link.
+    links: str
+    column: str
+    #: True when the row has none.
+    blank: str
+    #: The same value where the row itself holds one.
+    own: str = ""
+    #: Fields that are said of the same link: a role *at that company*.
+    same_link: tuple[str, ...] = ()
+    #: Stored in lower case, so compared in it.
+    lower: bool = False
+
+
+@dataclass(frozen=True)
 class Field:
     key: str
     label: str
@@ -54,6 +83,7 @@ class Field:
     order_sql: str = ""
     #: ``(action, input)`` that changes this cell in place.
     edit: tuple[str, str] | None = None
+    linked: Linked | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +103,9 @@ class Source:
     title_field: str
     #: SQL for the row's revision: an integer that changes whenever it does.
     rev_sql: str = "NULL"
+    #: The test of one searched word, ``{word}`` being the parameter, where the
+    #: list is searched as its own screen is. Else the ``searched`` fields.
+    search_sql: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,13 +127,19 @@ def micros(column: str) -> str:
 
 
 # ─── people and companies ────────────────────────────────────────────────
+#
+# Tables, links, activity and search are the Records screen's own
+# (robothor/crm/records.py), so a list saved from it holds the same rows.
 
 
 def _people(actor: Actor, _: Extra) -> tuple[Statement, Statement]:
+    # Below admin an assistant chat is neither shown nor counted, as in Records.
+    counts = activity_sql(contact_only=actor.role not in ADMIN_ROLES)
     return (
         Statement(
-            "crm_people p LEFT JOIN crm_companies c "
-            "ON c.id = p.company_id AND c.tenant_id = p.tenant_id AND c.deleted_at IS NULL"
+            f"{PEOPLE_TABLES} LEFT JOIN LATERAL (SELECT max(t.occurred_at) AS last_at "  # noqa: S608
+            "FROM timeline_activity t WHERE t.tenant_id = p.tenant_id AND t.person_id = p.id "
+            f"AND {counts}) activity ON true"
         ),
         Statement("p.tenant_id = %s AND p.deleted_at IS NULL", (actor.tenant_id,)),
     )
@@ -129,8 +168,25 @@ _PEOPLE = Source(
             "job_title", "Job title", "text", "p.job_title", searched=True,
             edit=("person.edit", "job_title"),
         ),
-        Field("company", "Company", "text", "c.name", searched=True),
-        Field("company_id", "Company id", "text", "p.company_id", hidden=True, sortable=False),
+        Field(
+            "company", "Company", "text",
+            f"coalesce((SELECT ac.name {ACTIVE_LINK} ORDER BY lower(ac.name), ac.id LIMIT 1), c.name)",
+            searched=True, order_sql=SHOWN_COMPANY,
+            linked=Linked(ACTIVE_LINK, "ac.name", UNLINKED, own="c.name"),
+        ),
+        Field(
+            "company_id", "Company id", "text", "p.company_id", hidden=True, sortable=False,
+            linked=Linked(ACTIVE_LINK, "a.company_id::text", UNLINKED, own="p.company_id::text"),
+        ),
+        Field(
+            "role", "Role", "text",
+            f"(SELECT string_agg(DISTINCT a.role, ', ' ORDER BY a.role) {ACTIVE_LINK})",
+            linked=Linked(
+                ACTIVE_LINK, "a.role", f"NOT EXISTS (SELECT 1 {ACTIVE_LINK})",
+                same_link=("company", "company_id"), lower=True,
+            ),
+        ),
+        Field("last_activity_at", "Last activity", "date", "activity.last_at"),
         Field("city", "City", "text", "p.city", edit=("person.edit", "city")),
         Field(
             "do_not_contact", "Do not contact", "boolean", "p.do_not_contact",
@@ -144,12 +200,16 @@ _PEOPLE = Source(
     date_field="created_at",
     title_field="name",
     rev_sql=micros("p.updated_at"),
+    search_sql=PEOPLE_SEARCH,
 )  # fmt: skip
 
 
 def _companies(actor: Actor, _: Extra) -> tuple[Statement, Statement]:
     return (
-        Statement("crm_companies c"),
+        Statement(
+            f"{COMPANY_TABLES} {PEOPLE_COUNT % {'tenant': '%s'}}",
+            (actor.tenant_id, actor.tenant_id),
+        ),
         Statement("c.tenant_id = %s AND c.deleted_at IS NULL", (actor.tenant_id,)),
     )
 
@@ -170,11 +230,8 @@ _COMPANIES = Source(
         Field("employees", "Employees", "number", "c.employees", edit=("company.edit", "employees")),
         Field("city", "City", "text", "c.address_city", searched=True, edit=("company.edit", "city")),
         Field("country", "Country", "text", "c.address_country", edit=("company.edit", "country")),
-        Field(
-            "people", "People", "number",
-            "(SELECT count(*) FROM crm_people q WHERE q.company_id = c.id "
-            "AND q.tenant_id = c.tenant_id AND q.deleted_at IS NULL)",
-        ),
+        Field("parent", "Part of", "text", "parent.name", searched=True),
+        Field("people", "People", "number", "coalesce(linked.people_count, 0)"),
         Field("ideal_customer", "Ideal customer", "boolean", "c.ideal_customer_profile",
               edit=("company.edit", "ideal_customer")),
         Field("created_at", "Added", "date", "c.created_at"),
@@ -185,6 +242,7 @@ _COMPANIES = Source(
     date_field="created_at",
     title_field="name",
     rev_sql=micros("c.updated_at"),
+    search_sql=COMPANY_SEARCH,
 )  # fmt: skip
 
 

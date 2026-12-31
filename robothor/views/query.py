@@ -16,6 +16,7 @@ from uuid import UUID
 
 from psycopg2.extras import RealDictCursor
 
+from robothor.crm.records import search_patterns
 from robothor.db.connection import get_connection
 from robothor.rooms.keys import canonical_uuid
 from robothor.views.actions import available
@@ -25,6 +26,7 @@ from robothor.views.sources import (
     NO_EXTRA,
     Extra,
     Field,
+    Linked,
     Source,
     Statement,
     get_source,
@@ -33,7 +35,7 @@ from robothor.views.sources import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from robothor.rooms.access import Actor
 
@@ -283,6 +285,42 @@ def _whole_day(column: str, op: str, text: str) -> Statement:
     }[op]
 
 
+def _on_link(linked: Linked, op: str, value: Any) -> Statement:
+    """The value on one link. ``neq`` is asked of all links, by its caller."""
+    if op == "contains":
+        return Statement("{} ILIKE %s", (_like(value),))
+    if op == "in":
+        return Statement("{} = ANY(%s)", ([v.lower() for v in value] if linked.lower else value,))
+    return Statement("{} = %s", (value.lower() if linked.lower else value,))
+
+
+def _linked_condition(
+    source: Source, linked: Linked, item: Mapping[str, Any], filters: Sequence[Mapping[str, Any]]
+) -> Statement:
+    op, value = item["op"], item["value"]
+    if op == "is_null":
+        return Statement(linked.blank if value else f"NOT {linked.blank}")
+    test = _on_link(linked, op, value)
+    parts, values = [test.sql.format(linked.column)], list(test.values)
+    for other in filters:
+        beside = source.fields[other["field"]].linked
+        if (
+            other["field"] in linked.same_link
+            and beside is not None
+            and op != "neq"
+            and other["op"] in ("eq", "in", "contains")
+        ):
+            also = _on_link(beside, other["op"], other["value"])
+            parts.append(also.sql.format(beside.column))
+            values.extend(also.values)
+    found = f"EXISTS (SELECT 1 {linked.links} AND {' AND '.join(parts)})"  # noqa: S608
+    if linked.own:
+        # COALESCE: a row with no value of its own does not have this one.
+        found = f"({found} OR COALESCE({test.sql.format(linked.own)}, FALSE))"
+        values.extend(test.values)
+    return Statement(f"NOT {found}" if op == "neq" else found, tuple(values))
+
+
 def _condition(field: Field, op: str, value: Any) -> Statement:
     column = f"({field.sql})"
     if field.hidden:
@@ -320,10 +358,19 @@ def _order(field: Field) -> str:
 def _where(source: Source, scope: Statement, params: Mapping[str, Any]) -> Statement:
     parts, values = [f"({scope.sql})"], list(scope.values)
     for item in params["filters"]:
-        condition = _condition(source.fields[item["field"]], item["op"], item["value"])
+        field = source.fields[item["field"]]
+        condition = (
+            _linked_condition(source, field.linked, item, params["filters"])
+            if field.linked
+            else _condition(field, item["op"], item["value"])
+        )
         parts.append(condition.sql)
         values.extend(condition.values)
-    if params["search"].strip():
+    if source.search_sql:
+        for pattern in search_patterns(params["search"]):
+            parts.append(source.search_sql.format(word="%s"))
+            values.extend([pattern] * source.search_sql.count("{word}"))
+    elif params["search"].strip():
         searched = [f.sql for f in source.fields.values() if f.searched]
         parts.append("(" + " OR ".join(f"({sql}) ILIKE %s" for sql in searched) + ")")
         values.extend([_like(params["search"].strip())] * len(searched))
