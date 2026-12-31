@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse
 
 from robothor.constants import PLATFORM_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.workflow_display import display_run_detail
 from routers._operator import require_tenant_admin
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def _workflow_run(workflow_id: str, run_id: str, tenant_id: str) -> dict | None:
         "SELECT id, workflow_id, status, trigger_type, trigger_detail, steps_total, "
         "steps_completed, steps_failed, steps_skipped, duration_ms, started_at, "
         f"completed_at, error_message, {_STARTED_BY}, "
-        "CASE WHEN trigger_type = 'plugin_job' THEN context END AS context "
+        "context "
         "FROM workflow_runs WHERE id = %s AND workflow_id = %s AND tenant_id = %s",
         (run_id, workflow_id, tenant_id),
     )
@@ -224,7 +225,9 @@ def _workflow_run(workflow_id: str, run_id: str, tenant_id: str) -> dict | None:
         {k: (str(v) if k == "agent_run_id" and v is not None else v) for k, v in _iso(s).items()}
         for s in steps
     ]
-    return detail
+    # The event can name a sensitive value repeated in another step. It is
+    # only an input to the masking pass, never a field on the response.
+    return display_run_detail(detail, related=context)
 
 
 @router.get("")

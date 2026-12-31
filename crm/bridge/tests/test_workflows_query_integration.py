@@ -100,3 +100,34 @@ def test_a_run_started_by_hand_names_the_person(db_conn, monkeypatch):
         detail = workflows._workflow_run("order-flow", ids[name], tenant)
         for row in (listed[ids[name]], detail):
             assert (row["started_by"], row["started_by_name"]) == who, name
+
+
+def test_detail_uses_the_saved_event_to_mask_step_text_without_serving_it(db_conn, monkeypatch):
+    from psycopg2.extras import Json
+
+    @contextmanager
+    def _fake():
+        yield db_conn
+
+    monkeypatch.setattr(workflows, "get_connection", _fake)
+    tenant, run = "test-run-display", str(uuid.uuid4())
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, %s)", (tenant, "Test"))
+        cur.execute(
+            "INSERT INTO workflow_runs (id, tenant_id, workflow_id, trigger_type, status, context) "
+            "VALUES (%s, %s, 'sample', 'hook', 'completed', %s)",
+            (run, tenant, Json({"event": {"password": "fictional event text"}})),
+        )
+        cur.execute(
+            "INSERT INTO workflow_run_steps (run_id, step_id, step_type, status, output_text) "
+            "VALUES (%s, 'read', 'tool', 'completed', 'echo fictional event text')",
+            (run,),
+        )
+    assert workflows._workflow_run("sample", run, "other") is None
+    detail = workflows._workflow_run("sample", run, tenant)
+    assert (
+        "context" not in detail and "fictional event text" not in detail["steps"][0]["output_text"]
+    )
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT output_text FROM workflow_run_steps WHERE run_id=%s", (run,))
+        assert cur.fetchone()[0] == "echo fictional event text"

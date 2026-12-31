@@ -7,7 +7,7 @@
 # released `vX.Y.Z` on PR close / unlabel.
 
 global:
-  imageTag: "v1.163.4"
+  imageTag: "v1.163.5"
   environment: staging
   authEnforce: true
   deployedFromPR: ""
