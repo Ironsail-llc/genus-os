@@ -720,11 +720,17 @@ class TestIdentityThreading:
         with (
             patch("robothor.engine.chat._auth_context", return_value=service_auth),
             patch("robothor.identity.resolve_identity") as mock_resolve,
+            patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+            patch("robothor.engine.chat.remember_exchange"),
         ):
             res = await client.post(
                 "/chat/send",
                 json={"session_key": "idtest:main:svc", "message": "hi"},
             )
+            assert save.call_args.kwargs["user_extras"] == {
+                "sender_user_id": "svc-agent",
+                "sender_is_service": True,
+            }
 
         assert res.status_code == 200
         mock_resolve.assert_not_called()
