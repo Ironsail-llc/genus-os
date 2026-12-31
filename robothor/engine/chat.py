@@ -715,7 +715,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
         return target
     session_key = target.key
     session = _get_session(session_key)
-    room_author = target.plan_author(auth, chat_rooms.display_name(identity))
+    room_author = target.display_author(auth, chat_rooms.display_name(identity))
 
     # Expire stale plan if any
     if session.active_plan and _plan_is_expired(session.active_plan):

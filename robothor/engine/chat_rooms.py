@@ -103,14 +103,14 @@ class ChatTarget:
         dashboard's outbox id, echoed back in history and used for nothing else)."""
         if self.room is None:
             return extras
-        out = {**(extras or {}), "author_user_id": str(auth.user_id), "author_display_name": name}
+        out = {**(extras or {}), **(self.display_author(auth, name) or {})}
         if self.client_id:
             out["client_id"] = self.client_id
         return out
 
-    def plan_author(self, auth: Any, name: str) -> dict[str, str] | None:
-        """Freeze only a room request's writer for later approval saves."""
-        if self.room is None:
+    def display_author(self, auth: Any, name: str) -> dict[str, str] | None:
+        """A room shows its human writer. A service has only a private sender."""
+        if self.room is None or getattr(auth, "is_service", False):
             return None
         return {"author_user_id": str(auth.user_id), "author_display_name": name}
 
