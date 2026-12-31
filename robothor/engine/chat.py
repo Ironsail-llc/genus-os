@@ -890,6 +890,22 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
+    async def record_result(approved: PlanState, text: str) -> None:
+        """Both execution modes save the same authorship and retire only their own claim."""
+        if text and _config:
+            asyncio.create_task(
+                save_exchange_async(
+                    session_key,
+                    approved.original_message,
+                    text,
+                    channel="webchat",
+                    model_override=session.model_override,
+                    tenant_id=auth.tenant_id,
+                    user_extras=service_sender(auth),
+                )
+            )
+        await finish_plan(session, approved, auth.tenant_id, session_key)
+
     async def run_approved() -> None:
         """Execute the approved plan — normal execution or deep reasoning."""
         try:
@@ -944,22 +960,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                     assistant_text=final_text,
                 )
 
-                # Persist to DB
-                if final_text and _config:
-                    asyncio.create_task(
-                        save_exchange_async(
-                            session_key,
-                            plan.original_message,
-                            final_text,
-                            channel="webchat",
-                            model_override=session.model_override,
-                            tenant_id=auth.tenant_id,
-                            user_extras=service_sender(auth),
-                        )
-                    )
-
-                # Retire only this approval; newer work may already be pending.
-                await finish_plan(session, plan, auth.tenant_id, session_key)
+                await record_result(plan, final_text)
 
                 # Emit deep result + done
                 duration_s = (run.duration_ms or 0) / 1000
@@ -1053,22 +1054,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                     assistant_text=final_text,
                 )
 
-                # Persist to DB
-                if final_text and _config:
-                    asyncio.create_task(
-                        save_exchange_async(
-                            session_key,
-                            plan.original_message,
-                            final_text,
-                            channel="webchat",
-                            model_override=session.model_override,
-                            tenant_id=auth.tenant_id,
-                            user_extras=service_sender(auth),
-                        )
-                    )
-
-                # Retire only this approval; newer work may already be pending.
-                await finish_plan(session, plan, auth.tenant_id, session_key)
+                await record_result(plan, final_text)
 
                 await queue.put(
                     {
