@@ -120,6 +120,11 @@ def _show(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
 @_tool("view_update")
 def _update(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
     view = store.get_view(actor, args.get("view_id"))
+    if args.get("expected_rev") is None:
+        return {
+            "error": f"expected_rev is missing. The view is at rev {view['rev']}.",
+            "current_rev": view["rev"],
+        }
     if view["rev"] != args.get("expected_rev"):
         raise StaleRevision(view["rev"])
     blocks, kept = tidy_changes(view["spec"], args.get("blocks"))
