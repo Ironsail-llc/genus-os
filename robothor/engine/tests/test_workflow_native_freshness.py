@@ -300,3 +300,30 @@ def test_unsupported_segment_source_stays_held():
     )
     with patch("robothor.engine.workflow_guidance.saved_guidance_current", return_value=True):
         assert not saved_memory_current(run, workflow)
+
+
+@pytest.mark.parametrize("tool", ["spawn_agent", "spawn_agents"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_child_answers_cannot_stand_in_for_the_childs_memory_receipts(tool, wrapped):
+    name, args = tool, {"agent_id": "example"}
+    if wrapped:
+        name, args = "tool_call", {"name": tool, "arguments": args}
+    output = {"answer": "Use the cedar shelf."}
+    step = RunStep(
+        step_type=StepType.TOOL_CALL, tool_name=name, tool_input=args, tool_output=output
+    )
+    assert observed_agent_memory(SimpleNamespace(steps=[step])) is None
+    workflow = parse_workflow(
+        {
+            "id": "child-answer",
+            "steps": [
+                {"id": "ask", "type": "tool", "tool_name": name, "tool_args": args},
+                {"id": "after", "type": "transform", "expression": "continued"},
+            ],
+        }
+    )
+    run = WorkflowRun(
+        tenant_id="sample",
+        context={"steps": {"ask": {"status": "completed", "tool_output": output}}},
+    )
+    assert not saved_memory_current(run, workflow)
