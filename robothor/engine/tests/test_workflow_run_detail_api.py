@@ -274,3 +274,26 @@ def test_legacy_event_echoes_stay_out_of_displayed_steps(client, monkeypatch):
     assert response.status_code == 200
     assert code not in response.text
     assert response.json()["steps"][0]["tool_output"]["rows"] == 1
+
+
+def test_repeated_event_value_stays_out_of_the_run_summary_and_other_steps(client, monkeypatch):
+    import sys
+    from copy import deepcopy
+
+    phrase = "fictional sample word"
+    context = {"event": {"password": phrase}, "steps": {}}
+    before = deepcopy(context)
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = context
+    run[_RUN_COLS.index("trigger_detail")] = f"event payload: {phrase}"
+    run[_RUN_COLS.index("error_message")] = "failed after " + phrase
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    step = dict(_STEPS[0], tool_output={"count": 9, "password": "another fictional sample"})
+    second = dict(_STEPS[1], error_message="skipped after another fictional sample")
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step, second])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert phrase not in response.text and "another fictional sample" not in response.text
+    assert response.json()["status"] == "failed"
+    assert response.json()["steps"][0]["tool_output"]["count"] == 9
+    assert context == before
