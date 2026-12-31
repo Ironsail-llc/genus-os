@@ -36,15 +36,31 @@ export function people(): Record<Name, Person> & Stack {
   return { ...data.people, company: data.company, holding: data.holding, holdingList: data.holdingList };
 }
 
+/**
+ * Each person signs in through the form once every few minutes, and their other
+ * contexts start from that sign-in: more than five a minute are refused.
+ */
+const KEEP_MS = 5 * 60_000;
+type State = Awaited<ReturnType<BrowserContext["storageState"]>>;
+const signIns = new Map<Name, { at: number; state: State }>();
+
 /** A browser context signed in as `who`, through the sign-in form. */
 export async function signedIn(browser: Browser, who: Name, viewport?: { width: number; height: number }): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext(viewport ? { viewport } : {});
+  const kept = signIns.get(who);
+  const fresh = kept && Date.now() - kept.at < KEEP_MS;
+  const context = await browser.newContext({ ...(viewport ? { viewport } : {}), ...(fresh ? { storageState: kept.state } : {}) });
   const page = await context.newPage();
+  if (fresh) {
+    await page.goto("/");
+    await expect(page).not.toHaveURL(/signin/);
+    return { context, page };
+  }
   await page.goto("/signin");
   await page.locator("#local-email").first().fill(`${who}@example.com`);
   await page.locator("#local-password").first().fill(PASSWORD);
   await page.locator('form button[type="submit"]').first().click();
   await page.waitForURL((url) => !url.pathname.startsWith("/signin"), { timeout: 30000 });
+  signIns.set(who, { at: Date.now(), state: await context.storageState() });
   return { context, page };
 }
 
