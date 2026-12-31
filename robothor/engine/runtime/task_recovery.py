@@ -20,13 +20,15 @@ logger = logging.getLogger(__name__)
 
 
 def task_options(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from robothor.engine.runtime.effect_dispatch import effect_run_id
+
     record = effects.active_effect.get()
     if record is None:
         return {}
     if (
         record["tool_name"] != "create_task"
         or record["tenant_id"] != ctx.tenant_id
-        or record["run_id"] != ctx.run_id
+        or record["run_id"] != effect_run_id(ctx)
         or record["fingerprint"] != effects.fingerprint("create_task", args)
     ):
         raise effects.EffectIdentityError(

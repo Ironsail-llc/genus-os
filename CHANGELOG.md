@@ -1,3 +1,9 @@
+## [1.163.7](https://github.com/Ironsail-llc/genus-os/compare/v1.163.6...v1.163.7) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** record direct writes in scheduled workflows (GEN-1250) ([04dfd6d](https://github.com/Ironsail-llc/genus-os/commit/04dfd6d50807783563716ace8376b7e0ad917688))
+
 ## [1.163.6](https://github.com/Ironsail-llc/genus-os/compare/v1.163.5...v1.163.6) (2026-12-31)
 
 ### Bug Fixes
