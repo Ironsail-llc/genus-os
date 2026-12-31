@@ -2264,9 +2264,15 @@ class WorkflowEngine:
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
                 wf = replace(parse_workflow(data), source=started_with)
-            if wf.id != run.workflow_id or not any(
-                step.id == resume_step_id and step.type == WorkflowStepType.APPROVAL
-                for step in wf.steps
+            # A persisted approval names the gate. The ledger claim requires
+            # that exact marker. A bare continuation cursor names the next step.
+            recorded = run.context.get("_resume_step")
+            if wf.id != run.workflow_id or (
+                recorded
+                and not any(
+                    step.id == recorded == resume_step_id and step.type == WorkflowStepType.APPROVAL
+                    for step in wf.steps
+                )
             ):
                 raise ValueError("The saved approval gate could not be verified.")
             run.definition = wf
