@@ -106,7 +106,7 @@ async def test_alert_forwards_non_default_tenant_id_on_digest_and_fallback(monke
     sent: list[dict] = []
     monkeypatch.setattr(dal, "send_notification", lambda **kw: sent.append(kw) or "notif-1")
     monkeypatch.setattr(alerts_mod, "_send_telegram", lambda *a, **kw: _async_return(False))
-    monkeypatch.setattr(alerts_mod, "alert_fallback_channels", lambda: [])
+    monkeypatch.setattr(alerts_mod, "alert_fallback_groups", lambda: [])
     monkeypatch.setattr(alerts_mod, "alert_webhook_url", lambda: "")
 
     # Warning digest path

@@ -121,13 +121,13 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def _switch(client, token: str, target: str, account: dict | None):
+async def _switch(client, token: str, target: str, account: dict | None, **body):
     with (
         patch("robothor.auth.accounts.get_account_by_id", return_value=account),
         patch("routers.auth.audited") as audit,
     ):
         response = await client.post(
-            "/api/auth/switch-tenant", json={"tenant": target}, headers=_bearer(token)
+            "/api/auth/switch-tenant", json={"tenant": target, **body}, headers=_bearer(token)
         )
     return response, audit
 
@@ -184,6 +184,27 @@ async def test_child_admin_cannot_reach_a_sibling(test_client, mode, hierarchy):
         test_client, token, "acme-child-b", _account("u-bob", "acme-child-a", "admin")
     )
     assert r.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("acting", "target", "status"),
+    [
+        ("acme-parent", "acme-child-a", 200),
+        ("acme-child-a", "acme-child-a", 200),
+        ("acme-child-a", "acme-child-b", 403),
+        ("acme-child-a", "acme-parent", 403),
+    ],
+)
+async def test_below_acting_reaches_no_further_than_the_acting_tenant(
+    test_client, mode, hierarchy, acting, target, status
+):
+    """A token for one record of a list goes no further than the list did."""
+    mode("enforce")
+    token = _token("u-alice", acting, "admin", home_tenant_id="acme-parent")
+    account = _account("u-alice", "acme-parent", "admin")
+    r, _ = await _switch(test_client, token, target, account, below_acting=True)
+    assert r.status_code == status, r.text
 
 
 @pytest.mark.asyncio

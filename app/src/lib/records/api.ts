@@ -4,11 +4,31 @@
  * A refused read throws `FetchRefused`, so the screen can tell "no access" from
  * "nothing there". A write never throws: it answers with an outcome the form
  * shows, because a form that loses what was typed is worse than a failed save.
+ *
+ * "Organization" is the part of the business (the tenant) that holds a record;
+ * "company" is where a person works. A parent organization's list may hold the
+ * records of those below it. Everything about one record goes to its own
+ * organization: `org` names it when it is not the one acted in.
  */
+import { ORGANIZATION_HEADER } from "@/lib/bridge/organization";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { readBridgeReply } from "@/lib/bridge/read-reply";
 
 const BASE = "/api/bridge/api";
+
+export interface Organization {
+  id: string;
+  name: string;
+  /** `federated`: held by a connected installation, not by this one. */
+  kind: "local" | "federated";
+}
+
+/** One record, and the organization to ask when it is not the one acted in. */
+export interface RecordAt {
+  type: "person" | "company";
+  id: string;
+  org?: string;
+}
 
 export interface CompanyLink {
   companyId: string;
@@ -28,6 +48,7 @@ export interface PersonRecord {
   doNotContact: boolean;
   updatedAt: string | null;
   createdAt: string | null;
+  organization?: Organization;
 }
 
 export interface PersonRow extends PersonRecord {
@@ -46,6 +67,7 @@ export interface CompanyRecord {
   parentCompanyId: string | null;
   updatedAt: string | null;
   createdAt: string | null;
+  organization?: Organization;
 }
 
 export interface CompanyRow extends CompanyRecord {
@@ -58,6 +80,7 @@ export interface CompanyStructure {
   company: CompanyRecord;
   parent: CompanyRecord | null;
   children: CompanyRecord[];
+  organization?: Organization;
 }
 
 export interface Affiliation extends CompanyLink {
@@ -119,6 +142,12 @@ export interface Page<T> {
   total: number;
   offset: number;
   hasMore: boolean;
+  /** The one acted in first, then those below it. More than one makes a list of several. */
+  organizations: Organization[];
+  /** Those that could not be read: their rows are missing here and from the total. */
+  unreadable: Organization[];
+  /** Set when the list is longer than pages over several organizations can reach. */
+  depthLimit?: number;
 }
 
 export type RecordKind = "people" | "companies";
@@ -127,6 +156,8 @@ export type RecordKind = "people" | "companies";
 export interface RecordsQuery {
   kind: RecordKind;
   search: string;
+  /** One organization of several to narrow to, or null for all of them. */
+  organization: { id: string; name: string } | null;
   /** People only. */
   role: string;
   /** People only. A company to narrow to, or `"none"` for people linked to no company. */
@@ -145,6 +176,7 @@ export function defaultQuery(kind: RecordKind): RecordsQuery {
   return {
     kind,
     search: "",
+    organization: null,
     role: "",
     company: null,
     activeWithinDays: null,
@@ -154,11 +186,14 @@ export function defaultQuery(kind: RecordKind): RecordsQuery {
   };
 }
 
-async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+const organizationHeader = (org?: string): Record<string, string> =>
+  org ? { [ORGANIZATION_HEADER]: encodeURIComponent(org) } : {};
+
+async function getJson<T>(path: string, signal?: AbortSignal, org?: string): Promise<T> {
   const endpoint = `${BASE}${path}`;
   let res: Response;
   try {
-    res = await fetch(endpoint, { signal, cache: "no-store" });
+    res = await fetch(endpoint, { signal, cache: "no-store", headers: organizationHeader(org) });
   } catch (err) {
     if (signal?.aborted) throw err;
     throw new FetchRefused(endpoint, 0);
@@ -191,19 +226,47 @@ export function pageParams(query: RecordsQuery, offset: number, limit = PAGE_SIZ
   return params;
 }
 
-type RawPage<K extends string, T> = Record<K, T[]> & { total: number; offset: number; hasMore: boolean };
+type RawPage<K extends string, T> = Record<K, T[]> & Omit<Page<T>, "rows" | "organizations" | "unreadable"> & {
+    organizations?: Organization[];
+    unreadable?: Organization[];
+  };
+
+/** Which organizations a list covers: those below the one acted in as well, or a record's own. */
+export interface ListScope {
+  below?: boolean;
+  org?: string;
+}
+
+/** The parameters that widen a read to the organizations below, or pick one of them. */
+function scoped(params: URLSearchParams, below: boolean | undefined, organization: { id: string } | null): string {
+  if (below) params.set("includeBelow", "true");
+  if (below && organization) params.set("organization", organization.id);
+  return params.size ? `?${params}` : "";
+}
+
+const pageOf = <T,>(rows: T[], reply: Omit<RawPage<never, T>, never>): Page<T> => ({
+  rows,
+  total: reply.total,
+  offset: reply.offset,
+  hasMore: reply.hasMore,
+  organizations: reply.organizations ?? [],
+  unreadable: reply.unreadable ?? [],
+  depthLimit: reply.depthLimit,
+});
 
 export async function fetchPeoplePage(
   query: RecordsQuery,
   offset: number,
   signal?: AbortSignal,
   limit?: number,
+  scope: ListScope = {},
 ): Promise<Page<PersonRow>> {
   const reply = await getJson<RawPage<"people", PersonRow>>(
-    `/people/page?${pageParams(query, offset, limit)}`,
+    `/people/page${scoped(pageParams(query, offset, limit), scope.below, query.organization)}`,
     signal,
+    scope.org,
   );
-  return { rows: reply.people, total: reply.total, offset: reply.offset, hasMore: reply.hasMore };
+  return pageOf(reply.people, reply);
 }
 
 export async function fetchCompaniesPage(
@@ -211,58 +274,67 @@ export async function fetchCompaniesPage(
   offset: number,
   signal?: AbortSignal,
   limit?: number,
+  scope: ListScope = {},
 ): Promise<Page<CompanyRow>> {
   const reply = await getJson<RawPage<"companies", CompanyRow>>(
-    `/companies/page?${pageParams(query, offset, limit)}`,
+    `/companies/page${scoped(pageParams(query, offset, limit), scope.below, query.organization)}`,
     signal,
+    scope.org,
   );
-  return { rows: reply.companies, total: reply.total, offset: reply.offset, hasMore: reply.hasMore };
+  return pageOf(reply.companies, reply);
 }
 
-export const fetchRoles = async (signal?: AbortSignal) =>
-  (await getJson<{ roles?: { role: string; count: number }[] }>("/affiliations/roles", signal)).roles ?? [];
+export const fetchRoles = async (organization: { id: string } | null, signal?: AbortSignal) =>
+  (
+    await getJson<{ roles?: { role: string; count: number }[] }>(
+      `/affiliations/roles${scoped(new URLSearchParams(), true, organization)}`,
+      signal,
+    )
+  ).roles ?? [];
 
-export const fetchPerson = (id: string, signal?: AbortSignal) => getJson<PersonRecord>(`/people/${id}`, signal);
+export const fetchPerson = (at: RecordAt, signal?: AbortSignal) =>
+  getJson<PersonRecord>(`/people/${at.id}`, signal, at.org);
 
-export const fetchStructure = (id: string, signal?: AbortSignal) =>
-  getJson<CompanyStructure>(`/companies/${id}/structure`, signal);
+export const fetchStructure = (at: RecordAt, signal?: AbortSignal) =>
+  getJson<CompanyStructure>(`/companies/${at.id}/structure`, signal, at.org);
 
-export const fetchAffiliations = async (personId: string, signal?: AbortSignal) =>
-  (await getJson<{ affiliations?: Affiliation[] }>(`/people/${personId}/affiliations?activeOnly=false`, signal))
+export const fetchAffiliations = async (at: RecordAt, signal?: AbortSignal) =>
+  (await getJson<{ affiliations?: Affiliation[] }>(`/people/${at.id}/affiliations?activeOnly=false`, signal, at.org))
     .affiliations ?? [];
 
-const plural = (type: "person" | "company") => (type === "person" ? "people" : "companies");
+const pathOf = (at: RecordAt) => `/${at.type === "person" ? "people" : "companies"}/${at.id}`;
 
-export const fetchDuplicates = async (type: "person" | "company", id: string, signal?: AbortSignal) =>
-  (await getJson<{ duplicates?: Duplicate[] }>(`/${plural(type)}/${id}/duplicates`, signal)).duplicates ?? [];
+export const fetchDuplicates = async (at: RecordAt, signal?: AbortSignal) =>
+  (await getJson<{ duplicates?: Duplicate[] }>(`${pathOf(at)}/duplicates`, signal, at.org)).duplicates ?? [];
 
-export const fetchRecordTasks = async (type: "person" | "company", id: string, signal?: AbortSignal) =>
-  (await getJson<{ tasks?: RecordTask[] }>(`/${plural(type)}/${id}/tasks`, signal)).tasks ?? [];
+export const fetchRecordTasks = async (at: RecordAt, signal?: AbortSignal) =>
+  (await getJson<{ tasks?: RecordTask[] }>(`${pathOf(at)}/tasks`, signal, at.org)).tasks ?? [];
 
-export const fetchRecordNotes = async (type: "person" | "company", id: string, signal?: AbortSignal) =>
+export const fetchRecordNotes = async (at: RecordAt, signal?: AbortSignal) =>
   (
     await getJson<{ notes?: RecordNote[] }>(
-      type === "person" ? `/people/${id}/notes` : `/notes?companyId=${id}`,
+      at.type === "person" ? `/people/${at.id}/notes` : `/notes?companyId=${at.id}`,
       signal,
+      at.org,
     )
   ).notes ?? [];
 
 export async function fetchHistory(
-  type: "person" | "company",
-  id: string,
+  at: RecordAt,
   limit: number,
   signal?: AbortSignal,
 ): Promise<{ rows: Activity[]; limited: boolean }> {
   const reply = await getJson<{ activities?: Activity[]; limited?: boolean }>(
-    `/${plural(type)}/${id}/timeline?limit=${limit}`,
+    `${pathOf(at)}/timeline?limit=${limit}`,
     signal,
+    at.org,
   );
   return { rows: reply.activities ?? [], limited: reply.limited === true };
 }
 
-export const fetchMessages = async (personId: string, limit: number, signal?: AbortSignal) =>
-  (await getJson<{ messages?: RecordMessage[] }>(`/people/${personId}/messages?limit=${limit}`, signal)).messages ??
-  [];
+export const fetchMessages = async (at: RecordAt, limit: number, signal?: AbortSignal) =>
+  (await getJson<{ messages?: RecordMessage[] }>(`/people/${at.id}/messages?limit=${limit}`, signal, at.org))
+    .messages ?? [];
 
 /* ── Writes ─────────────────────────────────────────────────────────────── */
 
@@ -280,12 +352,16 @@ export type SaveOutcome =
 /** The service did not say whether it saved: sending again could do it twice. */
 export const UNCONFIRMED = "The service did not confirm this. Check whether it was saved before trying again.";
 
-async function send(method: "POST" | "PATCH", path: string, body: object): Promise<SaveOutcome> {
+/** Nothing was written: the service would not act in that organization at all. */
+export const ORGANIZATION_CLOSED =
+  "This organization's records cannot be changed from here. Switching into it is off on this server, or not allowed for you.";
+
+async function send(method: "POST" | "PATCH", path: string, body: object, org?: string): Promise<SaveOutcome> {
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, {
       method,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...organizationHeader(org) },
       body: JSON.stringify(body),
     });
   } catch {
@@ -293,6 +369,7 @@ async function send(method: "POST" | "PATCH", path: string, body: object): Promi
   }
   const reply = (await res.clone().json().catch(() => null)) as Record<string, unknown> | null;
   if (res.ok) return { ok: true, id: String(reply?.id ?? "") };
+  if (res.status === 403 && org) return { ok: false, message: ORGANIZATION_CLOSED };
   if (res.status === 403) return { ok: false, message: "Your role can read records but not change them." };
   if (res.status >= 500) return { ok: false, message: UNCONFIRMED };
   return {
@@ -305,18 +382,19 @@ async function send(method: "POST" | "PATCH", path: string, body: object): Promi
 
 export type RecordFields = Record<string, string | number | boolean>;
 
-export const createRecord = (kind: RecordKind, body: RecordFields) => send("POST", `/${kind}`, body);
+export const createRecord = (kind: RecordKind, body: RecordFields, org?: string) =>
+  send("POST", `/${kind}`, body, org);
 
 /** Send only the fields that changed, and the copy they were changed from. */
-export const updateRecord = (kind: RecordKind, id: string, changes: RecordFields, expected: string | null) =>
-  send("PATCH", `/${kind}/${id}`, { ...changes, ...(expected ? { expectedUpdatedAt: expected } : {}) });
+export const updateRecord = (at: RecordAt, changes: RecordFields, expected: string | null) =>
+  send("PATCH", pathOf(at), { ...changes, ...(expected ? { expectedUpdatedAt: expected } : {}) }, at.org);
 
-export const createTask = (body: RecordFields) => send("POST", "/tasks", body);
-export const createNote = (body: RecordFields) => send("POST", "/notes", body);
-export const linkCompany = (personId: string, companyId: string, role: string) =>
-  send("POST", `/people/${personId}/affiliations`, { companyId, role });
-export const endCompanyLink = (personId: string, companyId: string, role: string) =>
-  send("POST", `/people/${personId}/affiliations/close`, { companyId, role });
+export const createTask = (body: RecordFields, org?: string) => send("POST", "/tasks", body, org);
+export const createNote = (body: RecordFields, org?: string) => send("POST", "/notes", body, org);
+export const linkCompany = (at: RecordAt, companyId: string, role: string) =>
+  send("POST", `/people/${at.id}/affiliations`, { companyId, role }, at.org);
+export const endCompanyLink = (at: RecordAt, companyId: string, role: string) =>
+  send("POST", `/people/${at.id}/affiliations/close`, { companyId, role }, at.org);
 
 /* ── Words ──────────────────────────────────────────────────────────────── */
 
