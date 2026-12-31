@@ -248,13 +248,27 @@ function normalizePreview(body: unknown): Preview {
 }
 
 /** Absent or malformed fields in older replies do not prove a withdrawal. */
-function withdrawnIds(body: unknown): number[] | null {
+function withdrawalReceipt(body: unknown): { ids: number[]; message: string } | null {
   if (!body || typeof body !== "object") return null;
-  const value = (body as Record<string, unknown>).withdrawn_summary_ids;
-  if (!Array.isArray(value) || !value.every((id) => Number.isSafeInteger(id) && id > 0)) {
-    return null;
+  const receipt = body as Record<string, unknown>;
+  function ids(value: unknown): number[] | null {
+    if (!Array.isArray(value) || !value.every((id) => Number.isSafeInteger(id) && id > 0)) {
+      return null;
+    }
+    return [...new Set<number>(value)];
   }
-  return [...new Set<number>(value)];
+  const summaries = ids(receipt.withdrawn_summary_ids);
+  const copies = ids("withdrawn_copy_ids" in receipt ? receipt.withdrawn_copy_ids : []);
+  if (!summaries || !copies) return null;
+  const changes: string[] = [];
+  if (copies.length) changes.push(copies.length === 1 ? "1 linked copy" : copies.length + " linked copies");
+  if (summaries.length) {
+    changes.push(summaries.length === 1 ? "1 linked summary" : summaries.length + " linked summaries");
+  }
+  return {
+    ids: [...copies, ...summaries],
+    message: changes.length ? changes.join(" and ") + " marked inactive." : "No linked summaries were marked inactive.",
+  };
 }
 
 function when(value: string | null): string {
@@ -335,7 +349,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
   const [limit, setLimit] = useState(PAGE_LIMIT);
 
   const [previews, setPreviews] = useState<Record<number, Preview>>({});
-  const [withdrawnReceipts, setWithdrawnReceipts] = useState<Record<number, number>>({});
+  const [withdrawnReceipts, setWithdrawnReceipts] = useState<Record<number, string>>({});
   const [reasons, setReasons] = useState<Record<number, string>>({});
   const reasonRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const [drafts, setDrafts] = useState<Record<number, EditDraft>>({});
@@ -408,8 +422,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
 
   /** Only a successful committed response can retire loaded rows. */
   const applyWithdrawalReceipt = useCallback((id: number, body: unknown) => {
-    const ids = withdrawnIds(body);
-    if (ids === null) return;
+    const receipt = withdrawalReceipt(body);
+    if (receipt === null) return;
+    const { ids, message } = receipt;
     const retired = new Set(ids);
     setFacts((previous) =>
       previous.map((row) => (retired.has(row.id) ? { ...row, isActive: false } : row))
@@ -419,7 +434,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
       for (const retiredId of ids) delete next[retiredId];
       return next;
     });
-    setWithdrawnReceipts((previous) => ({ ...previous, [id]: ids.length }));
+    setWithdrawnReceipts((previous) => ({ ...previous, [id]: message }));
   }, []);
 
   const openPreview = useCallback(
@@ -735,7 +750,7 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
           const trimmed = reason.trim().length;
           const reasonOk = trimmed >= REASON_MIN && reason.length <= REASON_MAX;
           const draft = drafts[fact.id];
-          const withdrawnCount = withdrawnReceipts[fact.id];
+          const withdrawnMessage = withdrawnReceipts[fact.id];
           const canForgetReplaced = !fact.isActive && fact.canForgetReplaced &&
             fact.supersededBy !== null && fact.readStamp !== null;
 
@@ -825,11 +840,9 @@ export function MemoryView({ visible = true, role, roleLoading = false }: Memory
                 </button>
               ) : null}
 
-              {withdrawnCount !== undefined ? (
+              {withdrawnMessage !== undefined ? (
                 <p data-testid={`memory-withdrawn-${fact.id}`} className="text-[11px] text-muted-foreground">
-                  {withdrawnCount === 0
-                    ? "No linked summaries were marked inactive."
-                    : `${withdrawnCount} linked ${withdrawnCount === 1 ? "summary" : "summaries"} marked inactive.`}
+                  {withdrawnMessage}
                 </p>
               ) : null}
 
@@ -1212,6 +1225,10 @@ function FactEditor({
         </span>
       </div>
 
+      <p className="text-xs text-muted-foreground">
+        Changing the text also retires matching automatic copies and linked summaries.
+        Independent facts stay available.
+      </p>
       <div className="flex flex-wrap items-center gap-2">
         <Button
           size="sm"

@@ -6,6 +6,7 @@ Independent facts and historical rows remain available.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from robothor.memory.confirmed import (
@@ -25,6 +26,14 @@ def lock_fact_changes(cur: Any, tenant_id: str) -> None:
     """Serialize edits before taking fact and same-source sibling row locks."""
     cur.execute(
         "SELECT pg_advisory_xact_lock(hashtext('memory:fact_change'), hashtext(%s))",
+        (tenant_id,),
+    )
+
+
+def lock_source_write(cur: Any, tenant_id: str) -> None:
+    """Allow concurrent extraction, but take the edit lock before any rows."""
+    cur.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtext('memory:fact_change'), hashtext(%s))",
         (tenant_id,),
     )
 
@@ -192,6 +201,76 @@ def archived_sibling_impact(
     return int(cur.fetchone()[0])
 
 
+# Third-person extraction can add a reporting clause or reverse the order
+# of a value and its label. Neither speaker boilerplate nor a common source
+# alone establishes that another row repeated the withdrawn claim.
+_REPORT_WORDS = frozenset(
+    [
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "is",
+        "are",
+        "was",
+        "were",
+        "of",
+        "in",
+        "on",
+        "to",
+        "for",
+        "at",
+        "by",
+        "with",
+        "from",
+        "it",
+        "s",
+        "user",
+        "assistant",
+        "i",
+        "my",
+        "me",
+        "you",
+        "your",
+        "stated",
+        "said",
+        "reported",
+        "confirmed",
+        "recommended",
+    ]
+)
+
+
+def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
+    from robothor.memory.conflicts import compare_slots, fact_slot
+
+    if not original.strip() or not candidate.strip():
+        return False
+    if original.strip().casefold() == candidate.strip().casefold():
+        return True
+    old = fact_slot({"fact_text": original}, owner=owner)
+    other = fact_slot({"fact_text": candidate}, owner=owner)
+    if old is not None and other is not None:
+        return compare_slots(other, old) == "repeat"
+
+    def words(text: str) -> list[str]:
+        return [w for w in re.findall(r"\w+", text.casefold()) if w not in _REPORT_WORDS]
+
+    a, b = words(original), words(candidate)
+    if min(len(a), len(b)) < 2:
+        return False
+    # Keep distinct values, negatives and named subjects. A full phrase
+    # repeated within a longer report is sufficient. For longer paraphrases,
+    # require the same sequence of substantive words after the lead verb.
+    if set(a) == set(b):
+        return a == b or len(a) == len(b) == 2
+    short, long = sorted((a, b), key=len)
+    if long[: len(short)] == short or long[-len(short) :] == short:
+        return True
+    return len(short) >= 5 and short[1:] == long[1 : len(short)]
+
+
 def _same_turn_dependents(
     cur: Any, *, tenant_id: str, fact_id: int, previous_text: str, lock: bool = True
 ) -> tuple[list[int], Any]:
@@ -224,6 +303,7 @@ def _same_turn_dependents(
             and cited[0] == turns.ref
             and set(cited[1]).issubset(turns.ids)
             and not turns.separate_statement(cited[1], previous_text, text)
+            and _repeats_claim(previous_text, text, scope[1] if scope[0] == "user" else None)
         ):
             related.append(int(sibling))
     return related, turns
@@ -236,6 +316,7 @@ def invalidate_fact_evidence(
     fact_id: int,
     tags_only: bool = False,
     previous_text: str | None = None,
+    withdrawn_copy_ids: list[int] | None = None,
 ) -> list[int]:
     """Retire only exact generated descendants in the caller's transaction."""
     cur = conn.cursor()
@@ -257,9 +338,11 @@ def invalidate_fact_evidence(
             "valid_to = COALESCE(valid_to, now()), updated_at = now(), "
             "metadata = COALESCE(metadata, '{}'::jsonb) || "
             "jsonb_build_object('withdrawn_from_fact_id', %s::int) "
-            "WHERE tenant_id = %s AND id = ANY(%s::int[]) AND is_active",
+            "WHERE tenant_id = %s AND id = ANY(%s::int[]) AND is_active RETURNING id",
             (fact_id, tenant_id, siblings),
         )
+        if withdrawn_copy_ids is not None:
+            withdrawn_copy_ids.extend(sorted(int(row[0]) for row in cur.fetchall()))
     summaries, evidence = _linked_evidence(cur, tenant_id, fact_id, siblings, lock=True)
     retired: list[int] = []
     if summaries:

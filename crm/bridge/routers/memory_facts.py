@@ -628,8 +628,13 @@ def forget_fact(
             "updated_at = now() WHERE id = %s AND tenant_id = %s",
             (identifier, tenant_id),
         )
+        copies: list[int] = []
         withdrawn_summary_ids = invalidate_fact_evidence(
-            conn, tenant_id=tenant_id, fact_id=identifier, previous_text=old_text
+            conn,
+            tenant_id=tenant_id,
+            fact_id=identifier,
+            previous_text=old_text,
+            withdrawn_copy_ids=copies,
         )
         fact = _load(cur, identifier, tenant_id)
 
@@ -642,7 +647,12 @@ def forget_fact(
         fact_id=identifier,
         reason=reason,
     )
-    return {"fact": fact, "forgotten": True, "withdrawn_summary_ids": withdrawn_summary_ids}
+    return {
+        "fact": fact,
+        "forgotten": True,
+        "withdrawn_summary_ids": withdrawn_summary_ids,
+        "withdrawn_copy_ids": copies,
+    }
 
 
 def _edited_text(raw: Any) -> str | None:
@@ -883,12 +893,14 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
             raise HTTPException(
                 status_code=409, detail="an active fact with this text already exists"
             ) from None
+        copies: list[int] = []
         withdrawn_summary_ids = (
             invalidate_fact_evidence(
                 conn,
                 tenant_id=tenant_id,
                 fact_id=identifier,
                 tags_only=not text_changed,
+                withdrawn_copy_ids=copies,
                 previous_text=old_text,
             )
             if text_changed or entities != old_entities
@@ -908,5 +920,6 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
     return {
         "fact": fact,
         "snapshot_id": snapshot_id,
+        "withdrawn_copy_ids": copies,
         "withdrawn_summary_ids": withdrawn_summary_ids,
     }

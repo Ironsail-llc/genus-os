@@ -62,7 +62,11 @@ from robothor.memory.visibility import (
     readers_for,
     served_reader,
 )
-from robothor.memory.withdrawal import invalidate_fact_evidence, lock_fact_changes
+from robothor.memory.withdrawal import (
+    invalidate_fact_evidence,
+    lock_fact_changes,
+    lock_source_write,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -733,6 +737,16 @@ async def store_fact(
     def _insert() -> int:
         with get_connection() as conn:
             cur = conn.cursor()
+            if source_type == "conversation":
+                lock_source_write(cur, resolved_tenant)
+                if not source_write_allowed(
+                    cur,
+                    tenant_id=resolved_tenant,
+                    source_type=source_type,
+                    source_content=source_content,
+                    metadata=metadata or {},
+                ):
+                    raise SourceChangedError
             fid = _insert_fact(
                 cur,
                 (
@@ -761,18 +775,6 @@ async def store_fact(
             )
             if after_insert is not None and fid:
                 after_insert(cur, fid)
-            if (
-                fid
-                and source_type == "conversation"
-                and not source_write_allowed(
-                    cur,
-                    tenant_id=resolved_tenant,
-                    source_type=source_type,
-                    source_content=source_content,
-                    metadata=metadata or {},
-                )
-            ):
-                raise SourceChangedError
             return fid
 
     # Off the event loop: the write path reaches this from the engine's loop.

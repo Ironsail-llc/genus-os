@@ -1023,8 +1023,8 @@ through its citations. When the evidence changes before publication, insight
 discovery reports `skipped_stale` separately from `deduped`.
 
 The preview counts the named fact, active copies, linked summaries,
-episodes and insights. An edit or forget returns the IDs of summaries
-actually retired. Earlier inputs folded into a withdrawn summary may
+episodes and insights. An edit or forget returns the IDs of automatic
+copies and summaries actually retired, separately. Earlier inputs folded into a withdrawn summary may
 stop appearing in current recall.
 
 For facts extracted from chat, changing the text or forgetting the fact
@@ -1035,14 +1035,18 @@ index omits that reply too. The change rebuilds affected passages from
 the remaining messages. A delayed extraction or index refresh cannot
 add the withheld text back from those messages.
 
-A message can support more than one fact. Genus retires automatic copies
-that rely on those messages in the same scope. It keeps separately
-confirmed facts and distinct, complete user sentences it can identify
-verbatim. If two automatic claims cannot be separated, both can leave
-recall. Check the number of affected fact rows before confirming.
+A single message can give a home city and a flight date. Changing the
+date keeps the city. Genus checks each automatic fact in the same scope
+that cites those messages for a repeat of the old claim. It compares the
+subject, attribute and value when it can identify them, then looks for
+repeated phrases when it cannot. Confirmed facts stay available. A shared
+citation by itself does not retire a fact. The Forget preview lists
+affected rows. After editing or forgetting, the page shows how many
+copies and summaries were marked inactive.
 
 The chat transcript is still available for display. Manual notes, an
-unrelated conversation or a record without precise source links can
+unrelated conversation, an unrecognized paraphrase or a record without
+precise source links can
 still repeat the old wording. This change applies to new edits and
 forget requests. It does not rewrite past withdrawals. Apply migration
 209 before starting the new engines. If you roll back, keep the column

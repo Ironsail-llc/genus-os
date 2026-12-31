@@ -1159,8 +1159,11 @@ def _reinforce_fact(
         cur = conn.cursor()
         if source_evidence is not None:
             from robothor.memory.source_withdrawal import source_write_allowed
+            from robothor.memory.withdrawal import lock_source_write
 
             source_content, source_type, metadata = source_evidence
+            if source_type == "conversation":
+                lock_source_write(cur, tenant_id or DEFAULT_TENANT)
             if not source_write_allowed(
                 cur,
                 tenant_id=tenant_id or DEFAULT_TENANT,
