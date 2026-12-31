@@ -61,6 +61,8 @@ const ACTIVITY: Record<string, string> = {
 
 /** A decision on a review list is stored as a note, and is not one anybody wrote. */
 const DECISIONS = "room_review_decisions";
+/** Rows that name a workspace, which checks who may open it. */
+const FROM_A_WORKSPACE = new Set([DECISIONS, "operation_actions"]);
 
 type Show = (type: "person" | "company", id: string) => void;
 
@@ -132,11 +134,12 @@ function RecordLink({ onClick, children }: { onClick: () => void; children: Reac
 }
 
 /** A real link, so it can open in a new tab; a plain click stays in the app. */
-/** What a history row is about, when that has a page: a task, or an item on a review list. */
+/** What a history row is about, when that has a page: a task, a workspace, or an item on its list. */
 function aboutRef(a: Activity): RecordRef | null {
   if (a.source_table === "crm_tasks" && a.source_id) return { type: "task", id: a.source_id };
-  if (a.source_table !== DECISIONS || !a.metadata?.room_id || !a.metadata.item_id) return null;
-  return { type: "review_item", id: `${a.metadata.room_id}:${a.metadata.item_id}` };
+  if (!FROM_A_WORKSPACE.has(a.source_table ?? "") || !a.metadata?.room_id) return null;
+  const { room_id: room, item_id: item } = a.metadata;
+  return item ? { type: "review_item", id: `${room}:${item}` } : { type: "workspace", id: String(room) };
 }
 
 function RefLink({ to, children }: { to: RecordRef; children: ReactNode }) {

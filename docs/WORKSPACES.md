@@ -153,7 +153,9 @@ edition, not a sum of seven days.
   to the item. The list's title and the reason are left out, because more people
   may read the person than the list. An item about a company alone adds nothing.
 - **When the email goes out**, not when it is approved, it is added to the
-  history of each recipient who is in Records, once.
+  history of each recipient who is in Records, once: that it was sent, who
+  approved it, and a link to where it was written. The subject and the text are
+  left out, because the workspace may be shared with fewer people.
 
 ## When runs fail
 

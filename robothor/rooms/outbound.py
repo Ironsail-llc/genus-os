@@ -46,7 +46,7 @@ from email.policy import SMTP
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 
 from robothor.db.connection import effective_tenant, get_connection, tenant_scope
 from robothor.operations.proposer import Proposer
@@ -563,22 +563,43 @@ def _settle_task_logged(tenant_id: str, action_id: str) -> None:
         )
 
 
-def _record_history(tenant_id: str, row: dict[str, Any]) -> None:
-    """A sent email, in the history of each recipient who is a known person.
+def _record_history(cur: Any, tenant_id: str, receipt: dict[str, Any]) -> None:
+    """A sent email, in the history of each recipient who is a known person: once,
+    in the receipt's own transaction.
 
-    Keyed by the provider's message id, so writing it again (a sweep after a
-    crash, or anything else that stores the same message) adds nothing."""
-    from robothor.engine.tools.handlers.gws import _record_sent_email
+    More people may read that history than the workspace, so it says only that an
+    email went out and who approved it, and names the workspace (or the review
+    item) for the screen to link to. The subject and the text stay behind the
+    workspace's own access check; so nothing is written to ``message`` either.
+    """
+    from robothor.engine.tools.handlers.gws import _resolve_person_by_email
 
-    payload, result = row["payload"], row.get("receipt") or {}
-    _record_sent_email(
-        result={"id": result.get("id"), "threadId": result.get("thread_id")},
-        to=", ".join(payload["recipient"]),
-        cc=", ".join(payload["cc"]),
-        subject=payload["subject"],
-        body=payload["body"],
-        tenant_id=tenant_id,
+    addresses = receipt["to"] + receipt["cc"]
+    known = {_resolve_person_by_email(a, tenant_id=tenant_id) for a in addresses} - {None}
+    if not known:
+        return
+    cur.execute(
+        "SELECT id FROM room_review_items WHERE tenant_id = %s AND operation_action_id = %s",
+        (tenant_id, receipt["action_id"]),
     )
+    item = cur.fetchone()
+    about = {"room_id": receipt["room_id"], **({"item_id": str(item["id"])} if item else {})}
+    who = (receipt["approved_by"] or {}).get("display_name")
+    for person in sorted(str(p) for p in known):
+        cur.execute(
+            "INSERT INTO timeline_activity (tenant_id, person_id, occurred_at, activity_type, "
+            "source_table, source_id, channel, direction, title, metadata) "
+            "VALUES (%s, %s, %s, 'email', 'operation_actions', %s, 'email', 'outbound', %s, %s) "
+            "ON CONFLICT (tenant_id, source_table, source_id) DO NOTHING",
+            (
+                tenant_id,
+                person,
+                receipt["sent_at"],
+                f"{receipt['action_id']}:{person}",
+                f"Approved by {who}" if who else "Approved",
+                Json(about),
+            ),
+        )
 
 
 def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
@@ -605,7 +626,7 @@ def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
         if receipt is None:
             return
         if receipt["status"] == "sent":
-            _record_history(tenant_id, dict(row))
+            _record_history(cur, tenant_id, receipt)
         room = dal.get_room(tenant_id, str(receipt["room_id"] or ""))
         if room is None:
             if effective_tenant() not in ("", tenant_id):

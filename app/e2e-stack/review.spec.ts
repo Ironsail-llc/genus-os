@@ -4,8 +4,8 @@
  * CRM with a draft email; a person rates and approves it on the list; the draft
  * is decided once and sent once; the Inbox shows the list as one line and never
  * the draft beside it; and the decision and the email are in that person's
- * history, where whoever may not open the list learns neither its title nor a
- * reason.
+ * history, where whoever may not open the list learns neither its title, nor a
+ * reason, nor what the email said.
  */
 import { expect, test, type Page } from "@playwright/test";
 import { addPerson, api, outboxCount, people, requireStack, roomLink, say, signedIn, unique } from "./stack";
@@ -137,19 +137,23 @@ for (const shape of SHAPES) {
         ((await carol.get(`/api/people/${person}/timeline`)).body.activities as Array<{ activity_type: string; title: string; snippet: string | null }>);
       await expect.poll(async () => (await history()).length, { timeout: 30000 }).toBe(2);
       const rows = await history();
-      expect(rows.map((r) => r.title).sort()).toEqual([`About ${shape.kind} ${first}`, `${shape.approved} by Alice`].sort());
-      expect(JSON.stringify(rows)).not.toContain(title);
+      expect(rows.map((r) => r.title).sort()).toEqual(["Approved by Alice", `${shape.approved} by Alice`].sort());
+      // Carol may open the person, not the list: no reader tells her what it says.
+      for (const part of ["timeline", "summary", "messages", "contact-360"]) {
+        const told = await carol.get(`/api/people/${person}/${part}`);
+        expect(told.status, part).toBe(200);
+        for (const secret of [title, `About ${shape.kind}`, "May we talk"]) expect(JSON.stringify(told.body), part).not.toContain(secret);
+      }
       expect((await inbox()).list).toBe(0);
       expect((await inbox()).all).not.toContain(item.operationActionId);
       expect(outboxCount()).toBe(sent + 1);
 
       await page.goto(`/?v=records&type=person&id=${person}`);
       await page.getByRole("tab", { name: "History" }).click();
-      const link = page.getByRole("link", { name: `${shape.approved} by Alice` });
-      const listed = page.getByRole("listitem").filter({ has: link });
-      await expect(listed).toContainText("Decision");
-      await expect(page.getByRole("listitem").filter({ hasText: `About ${shape.kind} ${first}` })).toContainText("Email sent");
-      await link.click();
+      const listed = (label: string) => page.getByRole("listitem").filter({ hasText: label });
+      await expect(listed("Decision")).toContainText(`${shape.approved} by Alice`);
+      await expect(listed("Email sent")).toContainText("Approved by Alice");
+      await listed("Email sent").getByRole("link").click();
       await expect(page.getByTestId("review-item-pane")).toContainText(first, { timeout: 30000 });
 
       // Carol reads the history, and the link gives away nothing more.

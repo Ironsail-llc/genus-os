@@ -275,6 +275,16 @@ describe("RecordsView record", () => {
             source_id: "d1",
             metadata: { room_id: ACME, item_id: BOB },
           },
+          {
+            id: 3,
+            activity_type: "email",
+            direction: "outbound",
+            occurred_at: STAMP,
+            title: "Approved by Alice",
+            source_table: "operation_actions",
+            source_id: "o1:p1",
+            metadata: { room_id: ACME },
+          },
         ],
       },
     };
@@ -286,6 +296,9 @@ describe("RecordsView record", () => {
     const row = link.closest("li")!;
     expect(within(row).getByText("Decision")).toBeInTheDocument();
     expect(within(row).queryByText("Note")).toBeNull();
+    const email = within(panel).getByRole("link", { name: "Approved by Alice" });
+    expect(email).toHaveAttribute("href", `?v=work&room=${ACME}`);
+    expect(within(email.closest("li")!).getByText("Email sent")).toBeInTheDocument();
   });
 
   it("does not open a web address that is not a web address", async () => {
