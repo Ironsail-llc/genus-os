@@ -138,6 +138,23 @@ edition, not a sum of seven days.
   the tools it called and what the run cost. The server records this from the
   run; the agent cannot set it. Open "How this was made" on an edition to see it.
 
+## Review lists
+
+- **Long lists.** The list shows 200 items at a time, the undecided ones first
+  unless you sort it, with the true total and the true count in each status.
+  **Show more** brings the rest, and a link to an item opens it wherever it is.
+- **What a decision needs.** The fields still missing are named beside the
+  buttons, and the suggestions stay suggestions until you accept them.
+- **Changing your mind.** An approved draft can still be rejected until it
+  starts to go out, by somebody who may decide it. After that the item keeps
+  saying approved. To put an approved item on hold, reject it first.
+- **In the person's history.** When the item is about somebody in Records, the
+  decision is added to their history: what was decided and by whom, with a link
+  to the item. The list's title and the reason are left out, because more people
+  may read the person than the list. An item about a company alone adds nothing.
+- **When the email goes out**, not when it is approved, it is added to the
+  history of each recipient who is in Records, once.
+
 ## When runs fail
 
 Nothing limits how much a workspace runs; instead, problems are made visible

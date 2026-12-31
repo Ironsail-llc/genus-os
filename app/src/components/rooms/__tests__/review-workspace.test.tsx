@@ -1092,3 +1092,40 @@ describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
     expect(screen.queryByTestId("review-bulk-linked-draft-notice")).toBeNull();
   });
 });
+
+describe("an item of another kind of list", () => {
+  it("speaks in that list's own words, and says beside the buttons what is missing", () => {
+    const orders: ReviewSchema = {
+      item_kind: "example.order",
+      columns: SCHEMA.columns,
+      statuses: [
+        { id: "waiting", label: "Awaiting release", needs_decision: true },
+        { id: "released", label: "Released", needs_decision: false },
+      ],
+      editable_fields: [{ key: "urgency", label: "Urgency", type: "select", options: ["Low", "High"] }],
+      actions: [
+        { id: "ok", label: "Release", style: "primary", next_status: "released", requires_fields: ["urgency"] },
+        { id: "no", label: "Decline", style: "destructive", next_status: "released", requires_reason: true },
+      ],
+    };
+    const item = { ...ITEMS[0], status: "waiting", fields: {}, suggestedFields: {}, operationActionId: null };
+    const past = {
+      id: "d1", itemId: item.id, itemRev: 1, actionId: "ok", fromStatus: "waiting", toStatus: "released",
+      decidedBy: "u1", reason: "", fieldChanges: {}, operationActionId: null, createdAt: null,
+    };
+    render(
+      <ReviewItemPane
+        schema={orders} item={item} decisions={[past]} linkedAction={null} canDecide onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Awaiting release")).toBeInTheDocument();
+    expect(screen.getByTestId("review-decision-history")).toHaveTextContent("Release (Awaiting release → Released)");
+    expect(screen.getByRole("textbox", { name: "Reason or note" })).toHaveAttribute(
+      "placeholder",
+      "Reason or note (required for Decline)…",
+    );
+    expect(screen.getByTestId("review-required")).toHaveTextContent("Required: Urgency.");
+    fireEvent.click(screen.getByTestId("field-urgency-opt-High"));
+    expect(screen.queryByTestId("review-required")).toBeNull();
+  });
+});
