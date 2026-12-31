@@ -14,6 +14,11 @@ def _ctx() -> ToolContext:
     return ToolContext(agent_id="main", tenant_id="test-tenant")
 
 
+@pytest.fixture(autouse=True)
+def _force_fallback_recall(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROBOTHOR_RIP_15_ENABLED", raising=False)
+
+
 @pytest.mark.asyncio
 async def test_empty_fact_search_suggests_team_knowledge_once_and_avoids_loops() -> None:
     with (
