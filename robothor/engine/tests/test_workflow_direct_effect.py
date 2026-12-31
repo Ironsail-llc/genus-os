@@ -1,0 +1,720 @@
+"""Scheduled direct workflow writes use the existing durable effect admission."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from uuid import uuid4
+
+import psycopg2
+import pytest
+from psycopg2.extras import Json
+
+from robothor.engine.models import (
+    RunStatus,
+    WorkflowRun,
+    WorkflowStepDef,
+    WorkflowStepResult,
+    WorkflowStepType,
+)
+from robothor.engine.runtime import (
+    ExecutionContext,
+    effect_dispatch,
+    effect_results,
+    effect_tools,
+    effects,
+)
+from robothor.engine.runtime.current import active_context
+from robothor.engine.runtime.effect_recovery import sweep_terminal
+from robothor.engine.tools.dispatch import ToolContext
+from robothor.engine.workflow import WorkflowEngine
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def effect_db(monkeypatch):
+    dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN")
+    if not dsn:
+        pytest.skip("requires an isolated migrated test database")
+
+    @contextmanager
+    def connect(autocommit: bool = False, read_only: bool = False):
+        conn = psycopg2.connect(dsn)
+        try:
+            if autocommit or read_only:
+                conn.autocommit = True
+                yield conn
+            else:
+                with conn:
+                    yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(effects, "get_connection", connect)
+    monkeypatch.setattr("robothor.db.connection.get_connection", connect)
+    return connect
+
+
+@pytest.mark.parametrize("option", ["read_only", "autocommit"])
+def test_effect_store_uses_the_same_connection_modes_as_the_engine(effect_db, option):
+    with effect_db(**{option: True}) as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1")
+        assert cur.fetchone() == (1,)
+        assert conn.autocommit
+    with effect_db() as conn:
+        assert not conn.autocommit
+
+
+@pytest.mark.asyncio
+async def test_uncertain_direct_write_fences_next_interval_but_not_another_target(
+    effect_db, monkeypatch
+):
+    tool = "synthetic_post_message"
+    monkeypatch.setattr(
+        effect_tools, "plugin_specs", lambda: {tool: effect_tools.EffectSpec(target=("thread_id",))}
+    )
+    monkeypatch.setattr("robothor.engine.tools.dispatch.builtin_handlers", lambda: {})
+    monkeypatch.setattr(
+        "robothor.engine.tools.read_only.declared_read_only_tools", lambda: frozenset()
+    )
+
+    async def admitted(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("robothor.engine.tools.dispatch._runtime_denial", admitted)
+    calls: list[str] = []
+    tenant = str(uuid4())
+    principal = "service:workflow:synthetic-flow"
+
+    async def execute(name, args, **kwargs):
+        assert kwargs["tenant_id"] == tenant
+        assert kwargs["user_id"] == principal
+        assert kwargs["user_role"] == "service"
+        ctx = ToolContext(
+            agent_id=kwargs["agent_id"],
+            run_id=kwargs.get("run_id", ""),
+            tenant_id=tenant,
+            user_id=principal,
+            user_role="service",
+            trigger_type=kwargs["trigger_type"],
+        )
+
+        async def write():
+            calls.append(args["thread_id"])
+            return {"error": "answer lost", "outcome_unknown": True}
+
+        return await effect_dispatch.invoke(name, args, ctx, write)
+
+    engine = WorkflowEngine.__new__(WorkflowEngine)
+    engine.config = SimpleNamespace(workspace="/tmp/synthetic")
+    engine.runner = SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    engine._workflows = {}
+
+    async def interval(thread: str, text: str, *, run_id: str | None = None):
+        run = WorkflowRun(
+            id=run_id or str(uuid4()),
+            workflow_id="synthetic-flow",
+            tenant_id=tenant,
+            trigger_type="cron",
+            user_id=principal,
+            user_role="service",
+        )
+        step = WorkflowStepDef(
+            id="post",
+            type=WorkflowStepType.TOOL,
+            tool_name=tool,
+            tool_args={"thread_id": thread, "text": text},
+        )
+        result = WorkflowStepResult(step_id="post", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result
+
+    first_id = str(uuid4())
+    first = await interval("alpha", "one", run_id=first_id)
+    assert first.tool_output["outcome_unknown"]
+    same_interval = await interval("alpha", "one", run_id=first_id)
+    assert same_interval.tool_output["not_sent"] is True
+    assert calls == ["alpha"]
+    second = await interval("alpha", "two")
+    assert second.tool_output["not_sent"] is True
+    assert calls == ["alpha"]
+    third = await interval("beta", "three")
+    assert third.tool_output["outcome_unknown"]
+    assert calls == ["alpha", "beta"]
+    scope = ExecutionContext(tenant, principal, first_id)
+    assert effects.attest(
+        scope, first.tool_output["effect_id"], actor="synthetic-operator", note="checked outcome"
+    )
+    assert effects.read(scope, first.tool_output["effect_id"])["resolution"]["source"] == (
+        "reconciled"
+    )
+    released = await interval("alpha", "four")
+    assert released.tool_output["outcome_unknown"]
+    assert calls == ["alpha", "beta", "alpha"]
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+        assert cur.fetchone()[0] == 3
+        cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+def _running_workflow(effect_db, tenant: str, run_id: str) -> None:
+    context = {"steps": {}}
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO workflow_runs(id,tenant_id,workflow_id,trigger_type,status,context) "
+            "VALUES (%s,%s,'synthetic-flow','cron','running',%s)",
+            (run_id, tenant, Json(context)),
+        )
+
+
+def test_completed_prior_interval_allows_a_new_scheduled_action(effect_db, monkeypatch):
+    tool = "synthetic_post_message"
+    monkeypatch.setattr(
+        effect_tools, "plugin_specs", lambda: {tool: effect_tools.EffectSpec(target=("thread_id",))}
+    )
+    tenant = str(uuid4())
+    principal = "service:workflow:synthetic-flow"
+    first_id, later_id = str(uuid4()), str(uuid4())
+    first = ExecutionContext(tenant, principal, first_id)
+    later = ExecutionContext(tenant, principal, later_id)
+    args = {"thread_id": "alpha", "text": "routine update"}
+    try:
+        initial = effects.begin(first, first_id, "workflow:synthetic-flow", tool, args)
+        assert effects.mark_dispatched(first, initial["id"], first_id)
+        assert effect_results.record(first, initial["id"], first_id, {"id": "accepted"})
+        same = effects.begin(first, first_id, "workflow:synthetic-flow", tool, args)
+        assert same["id"] == initial["id"] and same["state"] == "finished"
+        next_interval = effects.begin(later, later_id, "workflow:synthetic-flow", tool, args)
+        assert next_interval["id"] != initial["id"]
+        assert next_interval["state"] == "prepared"
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize(
+    "scheduled_role", ["service", "profile-reader", None, " Owner ", "guest", 6]
+)
+def test_scheduled_approval_resume_keeps_the_workflows_service_principal(effect_db, scheduled_role):
+    tenant, run_id = str(uuid4()), str(uuid4())
+    _running_workflow(effect_db, tenant, run_id)
+    try:
+        context = {"_resume_step": "gate"}
+        if scheduled_role is not None:
+            context["_resume"] = {
+                "owner": "first",
+                "resumable": True,
+                "service_role": scheduled_role,
+            }
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE workflow_runs SET status='awaiting_approval', "
+                "context=context || %s::jsonb WHERE id=%s",
+                (Json(context), run_id),
+            )
+        loaded = WorkflowEngine._load_suspended_run(WorkflowEngine.__new__(WorkflowEngine), run_id)
+        assert loaded is not None
+        run, gate = loaded
+        assert gate == "gate"
+        assert run.user_id == "service:workflow:synthetic-flow"
+        # The original, unmarked suspended row must never acquire a grant.
+        assert run.user_role == (
+            scheduled_role if scheduled_role in ("service", "profile-reader") else ""
+        )
+    finally:
+        _clean_workflow(effect_db, tenant)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_scheduled_write_inherits_its_inner_effect_admission(effect_db, monkeypatch):
+    tool = "synthetic_post_message"
+    monkeypatch.setattr(
+        effect_tools, "plugin_specs", lambda: {tool: effect_tools.EffectSpec(target=("thread_id",))}
+    )
+    monkeypatch.setattr("robothor.engine.tools.dispatch.builtin_handlers", lambda: {})
+    monkeypatch.setattr(
+        "robothor.engine.tools.read_only.declared_read_only_tools", lambda: frozenset()
+    )
+
+    async def admitted(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("robothor.engine.tools.dispatch._runtime_denial", admitted)
+    tenant = str(uuid4())
+    principal = "service:workflow:synthetic-flow"
+    calls: list[str] = []
+
+    async def execute(name, args, **kwargs):
+        assert name == "tool_call"
+        ctx = ToolContext(
+            agent_id=kwargs["agent_id"],
+            run_id=kwargs.get("run_id", ""),
+            tenant_id=kwargs["tenant_id"],
+            user_id=kwargs["user_id"],
+            user_role=kwargs["user_role"],
+            trigger_type=kwargs["trigger_type"],
+        )
+
+        async def write():
+            calls.append(args["arguments"]["thread_id"])
+            return {"error": "answer lost", "outcome_unknown": True}
+
+        return await asyncio.create_task(
+            effect_dispatch.invoke(args["name"], args["arguments"], ctx, write)
+        )
+
+    engine = WorkflowEngine.__new__(WorkflowEngine)
+    engine.config = SimpleNamespace(workspace="/tmp/synthetic")
+    engine.runner = SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    engine._workflows = {}
+
+    async def interval(text: str):
+        run = WorkflowRun(
+            id=str(uuid4()),
+            workflow_id="synthetic-flow",
+            tenant_id=tenant,
+            trigger_type="cron",
+            user_id=principal,
+            user_role="service",
+        )
+        step = WorkflowStepDef(
+            id="post",
+            type=WorkflowStepType.TOOL,
+            tool_name="tool_call",
+            tool_args={"name": tool, "arguments": {"thread_id": "alpha", "text": text}},
+        )
+        result = WorkflowStepResult(step_id="post", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result.tool_output
+
+    try:
+        assert (await interval("first"))["outcome_unknown"]
+        assert (await interval("second"))["not_sent"] is True
+        assert calls == ["alpha"]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["agent_id", "tenant_id", "user_id", "trigger_type", "marker"])
+async def test_workflow_effect_identity_requires_the_exact_host_scope(changed):
+    tenant, principal, request = str(uuid4()), "service:workflow:synthetic-flow", str(uuid4())
+    scope = ExecutionContext(tenant, principal, request)
+    kwargs = {
+        "agent_id": "workflow:synthetic-flow",
+        "tenant_id": tenant,
+        "user_id": principal,
+        "user_role": "service",
+        "trigger_type": "workflow",
+    }
+    if changed != "marker":
+        kwargs[changed] = "wrong"
+    calls = []
+
+    async def write():
+        calls.append(1)
+        return {"ok": True}
+
+    context_token = active_context.set(scope)
+    marker_token = effect_dispatch.scheduled_workflow_call.set(
+        None if changed == "marker" else (tenant, principal, request, "workflow:synthetic-flow")
+    )
+    try:
+        result = await effect_dispatch.invoke(
+            "synthetic_write", {"value": 1}, ToolContext(**kwargs), write
+        )
+    finally:
+        effect_dispatch.scheduled_workflow_call.reset(marker_token)
+        active_context.reset(context_token)
+    assert result["error"] == "Trusted runtime identity is required for effect admission"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_scheduled_read_keeps_empty_handler_run_and_no_effect_row(effect_db):
+    tenant, principal = str(uuid4()), "service:workflow:synthetic-flow"
+    seen = []
+
+    async def execute(name, args, **kwargs):
+        ctx = ToolContext(
+            agent_id=kwargs["agent_id"],
+            tenant_id=kwargs["tenant_id"],
+            user_id=kwargs["user_id"],
+            user_role=kwargs["user_role"],
+            trigger_type=kwargs["trigger_type"],
+        )
+        seen.append(ctx.run_id)
+
+        async def read():
+            return {"value": "synthetic"}
+
+        return await effect_dispatch.invoke(name, args, ctx, read)
+
+    engine = WorkflowEngine.__new__(WorkflowEngine)
+    engine.config = SimpleNamespace(workspace="/tmp/synthetic")
+    engine.runner = SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    engine._workflows = {}
+    run = WorkflowRun(
+        id=str(uuid4()),
+        workflow_id="synthetic-flow",
+        tenant_id=tenant,
+        trigger_type="cron",
+        user_id=principal,
+        user_role="service",
+    )
+    step = WorkflowStepDef(
+        id="read",
+        type=WorkflowStepType.TOOL,
+        tool_name="search_memory",
+        tool_args={"query": "synthetic"},
+    )
+    result = WorkflowStepResult(step_id="read", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    assert result.tool_output == {"value": "synthetic"}
+    assert seen == [""]
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+        assert cur.fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_manual_direct_step_keeps_its_existing_context_and_identity():
+    seen = []
+
+    async def execute(name, args, **kwargs):
+        seen.append((active_context.get(), effect_dispatch.scheduled_workflow_call.get(), kwargs))
+        return {"ok": True}
+
+    engine = WorkflowEngine.__new__(WorkflowEngine)
+    engine.config = SimpleNamespace(workspace="/tmp/synthetic")
+    engine.runner = SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    engine._workflows = {}
+    run = WorkflowRun(
+        workflow_id="synthetic-flow",
+        tenant_id=str(uuid4()),
+        trigger_type="manual",
+        user_id="synthetic-operator",
+        user_role="owner",
+    )
+    step = WorkflowStepDef(id="post", type=WorkflowStepType.TOOL, tool_name="synthetic_write")
+    result = WorkflowStepResult(step_id="post", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    assert result.tool_output == {"ok": True}
+    context, marker, kwargs = seen.pop()
+    assert context is None and marker is None
+    assert kwargs["user_id"] == "synthetic-operator" and kwargs["user_role"] == "owner"
+    assert kwargs.get("run_id", "") == ""
+
+
+def _unsettled(tenant: str, run_id: str):
+    scope = ExecutionContext(tenant, "service:workflow:synthetic-flow", run_id)
+    prepared = effects.begin(scope, run_id, "workflow:synthetic-flow", "create_note", {"body": "a"})
+    dispatching = effects.begin(
+        scope, run_id, "workflow:synthetic-flow", "create_note", {"body": "b"}
+    )
+    assert effects.mark_dispatched(scope, dispatching["id"], run_id)
+    return scope, prepared, dispatching
+
+
+def _clean_workflow(effect_db, tenant: str) -> None:
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+        cur.execute(
+            "DELETE FROM workflow_run_steps WHERE run_id IN "
+            "(SELECT id FROM workflow_runs WHERE tenant_id=%s)",
+            (tenant,),
+        )
+        cur.execute("DELETE FROM workflow_runs WHERE tenant_id=%s", (tenant,))
+
+
+def test_terminal_workflow_settles_unfinished_effects_at_checkpoint(effect_db):
+    tenant, run_id = str(uuid4()), str(uuid4())
+    _running_workflow(effect_db, tenant, run_id)
+    scope, prepared, dispatching = _unsettled(tenant, run_id)
+    run = WorkflowRun(
+        id=run_id,
+        workflow_id="synthetic-flow",
+        tenant_id=tenant,
+        trigger_type="cron",
+        user_id="service:workflow:synthetic-flow",
+        user_role="service",
+        status=RunStatus.FAILED,
+        completed_at=datetime.now(UTC),
+        context={"steps": {}},
+    )
+    try:
+        assert WorkflowEngine._persist_run_end(WorkflowEngine.__new__(WorkflowEngine), run)
+        assert effects.read(scope, prepared["id"])["state"] == "not_applied"
+        assert effects.read(scope, dispatching["id"])["state"] == "uncertain"
+    finally:
+        _clean_workflow(effect_db, tenant)
+
+
+def test_terminal_recovery_sweeps_stranded_workflow_effect(effect_db, monkeypatch):
+    tenant, run_id = str(uuid4()), str(uuid4())
+    _running_workflow(effect_db, tenant, run_id)
+    scope, prepared, dispatching = _unsettled(tenant, run_id)
+    unrelated_request = effects.begin(
+        ExecutionContext(tenant, scope.principal_id, "other-" + run_id),
+        run_id,
+        "workflow:synthetic-flow",
+        "create_note",
+        {"body": "other request"},
+    )
+    monkeypatch.setattr(effect_tools, "sweep", lambda tenant_id: None)
+    try:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE workflow_runs SET status='failed' WHERE id=%s", (run_id,))
+        assert sweep_terminal(tenant) >= 2
+        assert effects.read(scope, prepared["id"])["state"] == "not_applied"
+        assert effects.read(scope, dispatching["id"])["state"] == "uncertain"
+        assert effects.read(scope, unrelated_request["id"])["state"] == "prepared"
+    finally:
+        _clean_workflow(effect_db, tenant)
+
+
+def _scheduled_tool(engine_config, tenant, handler):
+    """Keep the handler's real context at the tool dispatch boundary."""
+    from robothor.engine.tools import dispatch
+
+    async def execute(name, args, **kwargs):
+        kwargs.pop("timeout")
+        ctx = ToolContext(**kwargs)
+        assert not ctx.run_id
+
+        async def work():
+            if handler is not None:
+                return await handler(name, args)
+            return await dispatch._dispatch_admitted(name, args, ctx)
+
+        return await effect_dispatch.invoke(name, args, ctx, work)
+
+    engine = WorkflowEngine(
+        engine_config, runner=SimpleNamespace(registry=SimpleNamespace(execute=execute))
+    )
+    run = WorkflowRun(
+        id=str(uuid4()),
+        tenant_id=tenant,
+        workflow_id="synthetic-flow",
+        user_id="service:workflow:synthetic-flow",
+        user_role="service",
+        trigger_type="cron",
+        context={"steps": {}},
+    )
+    return engine, run
+
+
+@pytest.mark.parametrize("kind", ["task", "note"])
+async def test_native_scheduled_write_receives_its_reserved_id(
+    effect_db, monkeypatch, engine_config, kind
+):
+    from robothor.crm import dal
+
+    tenant = str(uuid4())
+    monkeypatch.setattr(dal, "get_connection", effect_db)
+    engine, run = _scheduled_tool(engine_config, tenant, None)
+    table = {"note": "crm_notes", "task": "crm_tasks"}[kind]
+    step = WorkflowStepDef(
+        id="record",
+        type=WorkflowStepType.TOOL,
+        tool_name=f"create_{kind}",
+        tool_args={"title": "Queue inventory", "body": "Count paper"},
+    )
+    result = WorkflowStepResult(step_id="record", step_type=WorkflowStepType.TOOL)
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants (id, display_name) VALUES (%s, 'Example')", (tenant,))
+    try:
+        await engine._run_tool_step(step, run, result)
+        assert not result.error_message, result.tool_output
+        assert result.tool_output["id"]
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT w.id::text,e.run_id,e.state FROM {table} w "
+                "JOIN agent_runtime_effects e ON e.id=w.id AND e.tenant_id=w.tenant_id "
+                "WHERE w.tenant_id=%s",
+                (tenant,),
+            )
+            assert cur.fetchall() == [(str(result.tool_output["id"]), run.id, "confirmed")]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            if kind == "task":
+                cur.execute(
+                    "DELETE FROM crm_task_history WHERE task_id IN "
+                    "(SELECT id FROM crm_tasks WHERE tenant_id=%s)",
+                    (tenant,),
+                )
+            cur.execute(f"DELETE FROM {table} WHERE tenant_id=%s", (tenant,))
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+            cur.execute("DELETE FROM crm_tenants WHERE id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("tool", ["exec", "browser"])
+async def test_scheduled_step_uses_a_new_result_on_a_deliberate_visit(
+    effect_db, engine_config, monkeypatch, tool
+):
+    from robothor.engine.models import WorkflowDef
+
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"stdout": str(len(calls)), "exit_code": int(name == "exec" and len(calls) == 1)}
+
+    engine, run = _scheduled_tool(engine_config, tenant, work)
+    monkeypatch.setattr("robothor.engine.workflow._RETRY_BACKOFF_SECONDS", (0, 0))
+    monkeypatch.setattr(engine, "_persist_step_start", lambda *a, **kw: True)
+    monkeypatch.setattr(engine, "_persist_step", lambda *a, **kw: True)
+    step = WorkflowStepDef(
+        id="check",
+        type=WorkflowStepType.TOOL,
+        tool_name=tool,
+        tool_args={"command": "check"},
+        retry_count=1,
+    )
+    wf = WorkflowDef(id=run.workflow_id, name="Local check", steps=[step])
+    try:
+        await engine._execute_steps(run, wf)
+        if tool == "browser":
+            await engine._execute_steps(run, wf)
+        assert calls == [tool, tool]
+        assert run.context["steps"]["check"]["tool_output"]["stdout"] == "2"
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("pr_review_work", {}),
+        ("pr_review_intake", {"poll": True}),
+        ("sales_process_queue", {"stage": "scout"}),
+    ],
+)
+async def test_interrupted_queue_worker_leaves_its_next_tick_to_the_queue(
+    effect_db, engine_config, tool, args
+):
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+        return {"handled": 1}
+
+    step = WorkflowStepDef(
+        id="review",
+        type=WorkflowStepType.TOOL,
+        tool_name=tool,
+        tool_args=args,
+    )
+
+    async def tick():
+        engine, run = _scheduled_tool(engine_config, tenant, work)
+        result = WorkflowStepResult(step_id="review", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result.tool_output
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await tick()
+        assert await tick() == {"handled": 1}
+        assert calls == [tool, tool]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("tool", ["exec", "browser"])
+async def test_scheduled_polling_tools_still_hold_an_unresolved_dispatch(
+    effect_db, engine_config, tool
+):
+    tenant = str(uuid4())
+    calls = []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    step = WorkflowStepDef(
+        id="check", type=WorkflowStepType.TOOL, tool_name=tool, tool_args={"command": "check"}
+    )
+    try:
+        for attempt in range(2):
+            engine, run = _scheduled_tool(engine_config, tenant, work)
+            result = WorkflowStepResult(step_id="check", step_type=WorkflowStepType.TOOL)
+            await engine._run_tool_step(step, run, result)
+            if attempt:
+                assert result.tool_output["not_sent"] is True
+        assert calls == [tool]
+    finally:
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_overlapping_intervals_wait_for_live_write_and_recheck(
+    effect_db, engine_config, monkeypatch, unknown
+):
+    """A different interval can run once the first finishes with a known answer."""
+    tenant = str(uuid4())
+    entered, settle, conflict = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+    original = effect_dispatch._reserve
+
+    async def reserve(*a, **kw):
+        try:
+            return await original(*a, **kw)
+        except effects.EffectPendingError:
+            conflict.set()
+            raise
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) == 1:
+            entered.set()
+            await settle.wait()
+            if unknown:
+                return {"error": "lost reply", "outcome_unknown": True}
+        return {"id": str(len(calls))}
+
+    monkeypatch.setattr(effect_dispatch, "_reserve", reserve)
+    step = WorkflowStepDef(
+        id="repeat", type=WorkflowStepType.TOOL, tool_name="exec", tool_args={"command": "check"}
+    )
+
+    async def tick():
+        engine, run = _scheduled_tool(engine_config, tenant, work)
+        result = WorkflowStepResult(step_id="repeat", step_type=WorkflowStepType.TOOL)
+        await engine._run_tool_step(step, run, result)
+        return result.tool_output
+
+    first = asyncio.create_task(tick())
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        second = asyncio.create_task(tick())
+        await asyncio.wait_for(conflict.wait(), 5)
+        assert calls == ["exec"]
+        assert not second.done()
+        settle.set()
+        await asyncio.wait_for(first, 5)
+        answer = await asyncio.wait_for(second, 5)
+        if unknown:
+            assert answer["not_sent"] and answer["outcome_unknown"]
+            assert calls == ["exec"]
+        else:
+            assert answer == {"id": "2"}
+            assert calls == ["exec", "exec"]
+    finally:
+        settle.set()
+        await asyncio.gather(*(t for t in (first, second) if t), return_exceptions=True)
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))

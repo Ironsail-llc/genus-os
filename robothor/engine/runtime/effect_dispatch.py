@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,13 @@ if TYPE_CHECKING:
     from robothor.engine.tools.dispatch import ToolContext
 
 logger = logging.getLogger(__name__)
+
+# Only WorkflowEngine sets this around a scheduled direct tool invocation.
+# A ToolContext still carries no AgentRun id into the handler; admission may
+# use the workflow request id after verifying this exact host-origin scope.
+scheduled_workflow_call: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
+    "scheduled_workflow_call", default=None
+)
 
 
 def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
@@ -168,6 +176,24 @@ def _unknown(identifier: Any, message: str) -> dict[str, Any]:
     }
 
 
+def effect_run_id(ctx: ToolContext) -> str | None:
+    """The same dispatch identity for admission and native write receipts."""
+    if ctx.run_id:
+        return ctx.run_id
+    context = active_context.get()
+    if (
+        context is not None
+        and context.tenant_id == ctx.tenant_id
+        and ctx.agent_id
+        and scheduled_workflow_call.get()
+        == (context.tenant_id, context.principal_id, context.request_id, ctx.agent_id)
+        and ctx.user_id == context.principal_id
+        and ctx.trigger_type == "workflow"
+    ):
+        return context.request_id
+    return None
+
+
 async def invoke(
     name: str,
     args: dict[str, Any],
@@ -177,11 +203,24 @@ async def invoke(
     context = active_context.get()
     if context is None or _bypass(name, args, ctx):
         return await dispatch()
-    if context.tenant_id != ctx.tenant_id or not ctx.run_id or not ctx.agent_id:
+    if context.tenant_id != ctx.tenant_id or not ctx.agent_id:
         return {
             "error": "Trusted runtime identity is required for effect admission",
             "retryable": False,
         }
+    scheduled = not ctx.run_id
+    if scheduled:
+        scheduled_id = effect_run_id(ctx)
+        if not scheduled_id:
+            return {
+                "error": "Trusted runtime identity is required for effect admission",
+                "retryable": False,
+            }
+        # These native queue workers claim and resume individual tasks.
+        # The same stage or poll on the next tick can refer to different work.
+        if name in {"pr_review_work", "pr_review_intake", "sales_process_queue"}:
+            return await dispatch()
+        ctx = replace(ctx, run_id=scheduled_id)
     # Native admission resolves delegated/restored identity after the outer runtime
     # context is constructed. Use the executor's authenticated business principal.
     context = replace(context, principal_id=ctx.user_id or context.principal_id)
@@ -193,10 +232,26 @@ async def invoke(
     if name not in builtin_handlers() and name in await asyncio.to_thread(declared_read_only_tools):
         return await dispatch()
     try:
-        record = await _reserve(context, name, args, ctx)
-    except effects.EffectPendingError as exc:
-        _audit_held(name, args, ctx, exc)
-        return _refused(exc)
+        # Wait only for another live interval of this workflow. The
+        # registry deadline still bounds the call. Admission must recheck
+        # after the wait: a live write can become uncertain as it finishes.
+        delay = 0.1
+        while True:
+            try:
+                record = await _reserve(context, name, args, ctx)
+                break
+            except effects.EffectPendingError as exc:
+                if (
+                    scheduled
+                    and exc.same_action
+                    and exc.record.get("state") in {"prepared", "dispatching"}
+                    and exc.record.get("request_id") != context.request_id
+                ):
+                    await asyncio.sleep(delay)
+                    delay = min(2.0, delay * 2)
+                    continue
+                _audit_held(name, args, ctx, exc)
+                return _refused(exc)
     except Exception as exc:
         missing = _schema_behind(exc)
         if missing is not None:
@@ -336,7 +391,20 @@ async def _dispatch_reserved(
     try:
         from robothor.engine.runtime import effect_results
 
-        if not uncertain and not verify_success and effect_results.cacheable(result, name):
+        # A scheduled poll or retry needs a fresh handler result. Keep the
+        # intent and terminal state, including the fence on an unknown write.
+        revisit = name in {"exec", "browser"} and scheduled_workflow_call.get() == (
+            context.tenant_id,
+            context.principal_id,
+            context.request_id,
+            ctx.agent_id,
+        )
+        if (
+            not uncertain
+            and not verify_success
+            and not revisit
+            and effect_results.cacheable(result, name)
+        ):
             recorded = await asyncio.to_thread(
                 effect_results.record, context, record["id"], ctx.run_id, result
             )

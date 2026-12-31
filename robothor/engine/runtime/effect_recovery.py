@@ -86,9 +86,18 @@ def _sweep_terminal(tenant_id: str) -> int:
             cur.execute(
                 """WITH abandoned AS (
                     SELECT e.id FROM agent_runtime_effects e
-                    JOIN agent_runs r ON r.id::text=e.run_id AND r.tenant_id=e.tenant_id
                     WHERE e.tenant_id=%s AND e.state IN ('prepared','dispatching')
-                      AND r.status IN ('completed','failed','timeout','cancelled')
+                      AND (EXISTS (
+                        SELECT 1 FROM agent_runs r
+                        WHERE r.id::text=e.run_id AND r.tenant_id=e.tenant_id
+                          AND r.status IN ('completed','failed','timeout','cancelled')
+                      ) OR EXISTS (
+                        SELECT 1 FROM workflow_runs w
+                        WHERE w.id::text=e.run_id AND w.tenant_id=e.tenant_id
+                          AND e.request_id=e.run_id
+                          AND e.agent_id='workflow:' || w.workflow_id
+                          AND w.status IN ('completed','failed','timeout','cancelled')
+                      ))
                     ORDER BY e.created_at,e.id LIMIT 100
                     FOR UPDATE OF e SKIP LOCKED
                 ) UPDATE agent_runtime_effects e SET

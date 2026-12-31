@@ -20,6 +20,10 @@ def runs(effect_db):  # noqa: F811
         cur.execute(
             "CREATE TABLE IF NOT EXISTS agent_runs(id UUID PRIMARY KEY, tenant_id TEXT, status TEXT)"
         )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS workflow_runs("
+            "id UUID PRIMARY KEY, tenant_id TEXT, workflow_id TEXT, status TEXT)"
+        )
 
     def insert(ctx, status):
         run = str(uuid4())
