@@ -1029,6 +1029,44 @@ class TestMissingCorrection:
         assert [r["id"] for r in result] == ([old] if rewrite else [current])
         if rewrite:
             assert not result[0].get("dispute_source")
+            assert not result[0].get("conflict_open")
+            assert not result[0].get("conflict_with")
+
+    @pytest.mark.parametrize("newer", [False, True])
+    async def test_sweep_still_reads_both_sides_after_a_rewrite(
+        self, tenants, monkeypatch, verdict, newer
+    ):
+        from robothor.memory import facts
+        from robothor.memory.conflicts import _mark_conflicts, sweep_open_conflicts
+
+        async def embed(_: str) -> list[float]:
+            return _vec(50)
+
+        monkeypatch.setattr(facts.llm_client, "get_embedding_async", embed)
+        old = self._add("Wrap samples in yellow linen.", {"extraction": "conversation"})
+        current = self._add("Pack samples in a blue box.", {"operator_confirmed": True})
+        _mark_conflicts(current, [old], tenant_id=TENANT)
+        replacement = "Wrap samples in yellow linen with a tag." if not newer else "Use a blue bag."
+        receipt = await facts.update_fact(
+            current if newer else old, fact_text=replacement, tenant_id=TENANT
+        )
+        assert receipt.get("ok")
+        rows = await self._lexical(monkeypatch, limit=1)
+        assert [r["id"] for r in rows] == [old]
+        assert not rows[0].get("conflict_with")
+        assert not rows[0].get("dispute_source")
+        pair = _rows()
+        assert pair[old]["metadata"]["conflict_open"] == [current]
+        assert pair[current]["metadata"]["conflict_open"] == [old]
+        verdict.kind = "update"
+        verdict.calls.clear()
+        assert await sweep_open_conflicts(TENANT) == {"asked": 1, "resolved": 1}
+        assert verdict.calls == [(pair[current]["fact_text"], pair[old]["fact_text"])]
+        after = _rows()
+        assert not after[old]["is_active"] and after[current]["is_active"]
+        for key in ("conflict_open", "conflict_edited"):
+            assert not after[old]["metadata"].get(key)
+            assert not after[current]["metadata"].get(key)
 
     @pytest.mark.parametrize("limit", [1, 50])
     async def test_current_value_alone_keeps_the_existing_receipt(
