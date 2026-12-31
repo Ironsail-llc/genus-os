@@ -112,6 +112,10 @@ describe("words", () => {
   it("reads a filter back in plain words", () => {
     expect(filterText({ field: "status", op: "in", value: ["TODO", "DONE"] }, columns)).toBe("Status is one of To do, Done");
     expect(filterText({ field: "owner", op: "is_null", value: true }, columns)).toBe("Owner is empty");
+    expect(filterText({ field: "company_id", op: "eq", value: "22222222-2222-4222-8222-222222222222" }, columns)).toBe("At one company");
+    expect(filterText({ field: "company_id", op: "is_null", value: true }, columns)).toBe("Not linked to a company");
+    const seen = { key: "last_activity_at", label: "Last activity", type: "date" as const, sortable: true, filterable: true };
+    expect(filterText({ field: "last_activity_at", op: "gte", value: "now-30d" }, [seen])).toBe("Last activity is on or after 30 days ago");
   });
   it("offers only operators a column can take", () => {
     expect(opsFor(columns[1])).not.toContain("contains");

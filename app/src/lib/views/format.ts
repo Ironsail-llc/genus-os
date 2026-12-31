@@ -17,13 +17,22 @@ export function formatDate(value: string): string {
   });
 }
 
+/** `now-30d`, as a saved filter keeps it, in words. */
+function relativeDay(value: string): string | null {
+  const [, base, sign, count] = /^(now|today)(?:([+-])(\d+)d)?$/.exec(value) ?? [];
+  if (!base) return null;
+  if (!count) return base;
+  const days = `${Number(count)} ${Number(count) === 1 ? "day" : "days"}`;
+  return sign === "-" ? `${days} ago` : `${days} from now`;
+}
+
 /** A cell as text; "" when there is nothing in it. */
 export function formatCell(column: ViewColumn | undefined, value: CellValue | undefined): string {
   if (value === null || value === undefined || value === "") return "";
   const option = column?.options?.find((o) => o.value === value);
   if (option) return option.label;
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (column?.type === "date" && typeof value === "string") return formatDate(value);
+  if (column?.type === "date" && typeof value === "string") return relativeDay(value) ?? formatDate(value);
   if (typeof value === "number") return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
   if (column?.type === "badge") {
     const words = String(value).replace(/_/g, " ").toLowerCase();
@@ -59,6 +68,11 @@ export function opLabel(op: FilterOp, column: ViewColumn): string {
 
 export function filterText(filter: ViewFilter, columns: ViewColumn[]): string {
   const column = columns.find((c) => c.key === filter.field);
+  // An id is no word for a person: say what it picks out.
+  if (filter.field === "company_id") {
+    if (filter.op === "is_null") return filter.value === false ? "Linked to a company" : "Not linked to a company";
+    return filter.op === "neq" ? "Not at one company" : "At one company";
+  }
   if (!column) return "One record";
   if (filter.op === "is_null") return `${column.label} ${filter.value === false ? "is not empty" : "is empty"}`;
   const values = Array.isArray(filter.value) ? filter.value : [filter.value ?? null];

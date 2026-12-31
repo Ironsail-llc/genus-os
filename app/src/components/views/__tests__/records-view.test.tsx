@@ -202,11 +202,18 @@ describe("RecordsView list", () => {
     expect(block.source).toEqual({ name: "people", params: { sort: [{ field: "updated_at", dir: "desc" }] } });
   });
 
-  it("offers no view of a list a view would show differently, and none to a reader", async () => {
-    const { unmount } = render(<RecordsView visible />);
+  it("keeps a searched list as a view that says what it holds", async () => {
+    replies["POST /views"] = { status: 201, body: { id: "33333333-2222-4333-8444-555555555555" } };
+    render(<RecordsView visible />);
     await userEvent.type(await screen.findByRole("searchbox"), "ali");
-    expect(screen.queryByRole("button", { name: "Save as view" })).toBeNull();
-    unmount();
+    await userEvent.click(screen.getByRole("button", { name: "Save as view" }));
+    await waitFor(() => expect(last("/views", "POST")).toBeTruthy());
+    const spec = last("/views", "POST")!.body!.spec as { title: string; blocks: { source: { params: object } }[] };
+    expect(spec.title).toBe("People matching “ali”");
+    expect(spec.blocks[0].source.params).toMatchObject({ search: "ali" });
+  });
+
+  it("offers no view to a reader", async () => {
     session.role = "viewer";
     render(<RecordsView visible />);
     await screen.findByRole("button", { name: "Alice Example" });
