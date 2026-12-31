@@ -8,9 +8,25 @@ from __future__ import annotations
 
 from typing import Any
 
-from robothor.memory.confirmed import is_retirement_protected
+from robothor.memory.confirmed import (
+    NOT_AUTOMATIC_RETIRE_PROTECTED_SQL,
+    is_retirement_protected,
+)
+from robothor.memory.source_withdrawal import (
+    fact_source_turns,
+    trusted_source_refs,
+    withdraw_turns,
+)
 
 _SUMMARY_SOURCE = "[consolidated from similar facts]"
+
+
+def lock_fact_changes(cur: Any, tenant_id: str) -> None:
+    """Serialize edits before taking fact and same-source sibling row locks."""
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('memory:fact_change'), hashtext(%s))",
+        (tenant_id,),
+    )
 
 
 def linked_summaries(cur: Any, *, tenant_id: str, fact_id: int, lock: bool = True) -> list[int]:
@@ -143,12 +159,82 @@ def archived_sibling_impact(
     return int(cur.fetchone()[0])
 
 
+def _same_turn_dependents(
+    cur: Any, *, tenant_id: str, fact_id: int, previous_text: str
+) -> tuple[list[int], Any]:
+    """Find only automatic facts supported by the same exact cited turn."""
+    turns = fact_source_turns(cur, tenant_id=tenant_id, fact_id=fact_id, lock=True)
+    if turns is None:
+        return [], None
+    cur.execute(
+        "SELECT scope_kind, scope_id FROM memory_facts WHERE tenant_id = %s AND id = %s",
+        (tenant_id, fact_id),
+    )
+    scope = cur.fetchone()
+    if scope is None:
+        return [], turns
+    cur.execute(
+        "SELECT id, fact_text, source_content, metadata FROM memory_facts "
+        "WHERE tenant_id = %s AND scope_kind = %s AND scope_id IS NOT DISTINCT FROM %s "
+        "AND id <> %s AND source_type = 'conversation' "
+        "AND metadata#>>'{source,ref}' = %s "
+        "AND metadata#>'{source,turn_refs}' <@ to_jsonb(%s::bigint[]) "
+        f"AND {NOT_AUTOMATIC_RETIRE_PROTECTED_SQL} "
+        "ORDER BY id FOR UPDATE",
+        (tenant_id, scope[0], scope[1], fact_id, turns.ref, turns.ids),
+    )
+    related = []
+    for sibling, text, content, metadata in cur.fetchall():
+        cited = trusted_source_refs("conversation", content, metadata)
+        if (
+            cited
+            and cited[0] == turns.ref
+            and set(cited[1]).issubset(turns.ids)
+            and not turns.separate_statement(cited[1], previous_text, text)
+        ):
+            related.append(int(sibling))
+    return related, turns
+
+
 def invalidate_fact_evidence(
-    conn: Any, *, tenant_id: str, fact_id: int, tags_only: bool = False
+    conn: Any,
+    *,
+    tenant_id: str,
+    fact_id: int,
+    tags_only: bool = False,
+    previous_text: str | None = None,
 ) -> list[int]:
     """Retire only exact generated descendants in the caller's transaction."""
     cur = conn.cursor()
-    summaries = linked_summaries(cur, tenant_id=tenant_id, fact_id=fact_id)
+    siblings: list[int] = []
+    if not tags_only:
+        if previous_text is not None:
+            siblings, turns = _same_turn_dependents(
+                cur, tenant_id=tenant_id, fact_id=fact_id, previous_text=previous_text
+            )
+            if turns is not None:
+                withdraw_turns(cur, tenant_id, turns)
+        else:
+            from robothor.memory.source_withdrawal import withdraw_fact_turns
+
+            withdraw_fact_turns(cur, tenant_id=tenant_id, fact_id=fact_id)
+    if siblings:
+        cur.execute(
+            "UPDATE memory_facts SET is_active = false, "
+            "valid_to = COALESCE(valid_to, now()), updated_at = now(), "
+            "metadata = COALESCE(metadata, '{}'::jsonb) || "
+            "jsonb_build_object('withdrawn_from_fact_id', %s::int) "
+            "WHERE tenant_id = %s AND id = ANY(%s::int[]) AND is_active",
+            (fact_id, tenant_id, siblings),
+        )
+    summaries = sorted(
+        {
+            descendant
+            for source_id in [fact_id, *siblings]
+            for descendant in linked_summaries(cur, tenant_id=tenant_id, fact_id=source_id)
+        }
+    )
+
     retired: list[int] = []
     if summaries:
         cur.execute(
@@ -160,7 +246,15 @@ def invalidate_fact_evidence(
             (fact_id, tenant_id, summaries),
         )
         retired = sorted(int(row[0]) for row in cur.fetchall())
-    evidence = [*_archived_sources(cur, tenant_id, fact_id), *summaries]
+    evidence = sorted(
+        {
+            source_id
+            for linked_id in [fact_id, *siblings]
+            for source_id in _archived_sources(cur, tenant_id, linked_id)
+        }
+        | set(siblings)
+        | set(summaries)
+    )
     cur.execute(
         "UPDATE memory_episodes SET is_active = false "
         "WHERE tenant_id = %s AND is_active AND fact_ids && %s::int[]",

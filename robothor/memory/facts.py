@@ -62,7 +62,7 @@ from robothor.memory.visibility import (
     readers_for,
     served_reader,
 )
-from robothor.memory.withdrawal import invalidate_fact_evidence
+from robothor.memory.withdrawal import invalidate_fact_evidence, lock_fact_changes
 
 logger = logging.getLogger(__name__)
 
@@ -681,6 +681,8 @@ async def store_fact(
     """
     from robothor.engine.run_context import benchmark_write_refused
     from robothor.memory.quality import quality_mode, record_shadow_rejection, score_fact
+    from robothor.memory.source_guard import SourceChangedError
+    from robothor.memory.source_withdrawal import source_write_allowed
 
     # A benchmark run may only write the sandbox tenant (incident 2026-09-12).
     # Checked before the quality gate and the embedding: a fact we will not keep
@@ -759,10 +761,26 @@ async def store_fact(
             )
             if after_insert is not None and fid:
                 after_insert(cur, fid)
+            if (
+                fid
+                and source_type == "conversation"
+                and not source_write_allowed(
+                    cur,
+                    tenant_id=resolved_tenant,
+                    source_type=source_type,
+                    source_content=source_content,
+                    metadata=metadata or {},
+                )
+            ):
+                raise SourceChangedError
             return fid
 
     # Off the event loop: the write path reaches this from the engine's loop.
-    fact_id = await asyncio.to_thread(_insert)
+    try:
+        fact_id = await asyncio.to_thread(_insert)
+    except SourceChangedError:
+        logger.info("Skipped memory write because its source changed")
+        return 0
 
     # Shadow leaves a trace or it proves nothing. This repo already has one flag
     # whose "zero events" evidence was vacuous because observe wrote nothing.
@@ -986,6 +1004,7 @@ async def update_fact(
 
     with get_connection() as conn:
         cur = conn.cursor()
+        lock_fact_changes(cur, resolved_tenant)
         # Metadata is merged onto the stored object, never replaced, so keys the
         # caller did not send (operator_confirmed among them) survive.
         cur.execute(
@@ -1025,7 +1044,13 @@ async def update_fact(
         if cur.rowcount == 0:
             return {"error": "concurrent_change", "fact_id": fact_id}
         if fact_text != current_text or new_category != current_category:
-            invalidate_fact_evidence(conn, tenant_id=resolved_tenant, fact_id=fact_id)
+            invalidate_fact_evidence(
+                conn,
+                tenant_id=resolved_tenant,
+                fact_id=fact_id,
+                tags_only=fact_text == current_text,
+                previous_text=current_text,
+            )
 
     return {"ok": True, "fact_id": fact_id}
 

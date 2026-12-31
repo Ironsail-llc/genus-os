@@ -54,6 +54,7 @@ class _Plan:
     covered_through: int
     windows: list[Window]
     known: dict[str, list[float]]
+    source_refs: list[int]
 
 
 def _pending(tenant_id: str, after: int, batch: int) -> list[tuple[int, str]]:
@@ -97,7 +98,7 @@ def _plan(tenant_id: str, session_key: str, retention_days: int) -> _Plan | None
             """
             SELECT id, message, created_at, embedding::text AS embedding
             FROM chat_messages
-            WHERE session_id = %s AND id <= %s
+            WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id <= %s
               AND created_at >= NOW() - make_interval(days => %s)
             ORDER BY id
             """,
@@ -118,7 +119,9 @@ def _plan(tenant_id: str, session_key: str, retention_days: int) -> _Plan | None
             r["text"]: v for r in cur.fetchall() if (v := segments._parse_vector(r["embedding"]))
         }
         conn.commit()
-    return _Plan(session_key, int(row["covered"]), turn_windows(turns), known)
+    return _Plan(
+        session_key, int(row["covered"]), turn_windows(turns), known, [t.ref for t in turns]
+    )
 
 
 def _write(tenant_id: str, plan: _Plan, vectors: list[list[float] | None]) -> bool:
@@ -135,6 +138,16 @@ def _write(tenant_id: str, plan: _Plan, vectors: list[list[float] | None]) -> bo
             (tenant_id, plan.session_key),
         )
         if cur.fetchone()[0] != plan.covered_through:
+            conn.rollback()
+            return False
+        from robothor.memory.source_withdrawal import source_turns_available
+
+        cur.execute(
+            "SELECT id FROM chat_sessions WHERE tenant_id = %s AND session_key = %s",
+            (tenant_id, plan.session_key),
+        )
+        session = cur.fetchone()
+        if session is None or not source_turns_available(cur, int(session[0]), plan.source_refs):
             conn.rollback()
             return False
         write_windows(cur, tenant_id, plan.session_key, None, plan.windows, vectors)

@@ -92,6 +92,7 @@ from robothor.memory.importance import edit_assignments
 from robothor.memory.withdrawal import (
     archived_sibling_impact,
     invalidate_fact_evidence,
+    lock_fact_changes,
     recall_impact,
 )
 from robothor.sanitize import sanitize_log
@@ -594,12 +595,13 @@ def forget_fact(
 
     with get_connection() as conn:
         cur = conn.cursor()
+        lock_fact_changes(cur, tenant_id)
         # FOR UPDATE, so "is it already inactive" and "make it inactive" are one
         # decision. Two concurrent clicks would otherwise both read active, both
         # write, and both report success — with two audit rows for one act.
         cur.execute(
             "SELECT is_active, superseded_by IS NOT NULL, "
-            "COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb "
+            "COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb, fact_text "
             "FROM memory_facts WHERE id = %s AND tenant_id = %s FOR UPDATE",
             (identifier, tenant_id),
         )
@@ -607,6 +609,7 @@ def forget_fact(
         if row is None:
             raise HTTPException(status_code=404, detail="no fact with that id")
         is_active, replaced, forgotten = row[0], bool(row[1]), bool(row[2])
+        old_text = row[3]
         # A value since replaced is inactive but still shown, after the value
         # that replaced it, so it can still be forgotten, once. Its validity
         # bound (when it stopped being true) stays as it was.
@@ -624,7 +627,7 @@ def forget_fact(
             (identifier, tenant_id),
         )
         withdrawn_summary_ids = invalidate_fact_evidence(
-            conn, tenant_id=tenant_id, fact_id=identifier
+            conn, tenant_id=tenant_id, fact_id=identifier, previous_text=old_text
         )
         fact = _load(cur, identifier, tenant_id)
 
@@ -770,6 +773,7 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
 
     with get_connection() as conn:
         cur = conn.cursor()
+        lock_fact_changes(cur, tenant_id)
         cur.execute(
             "SELECT fact_text, entities, is_active, category, person_id, content_hash, "
             "scope_kind, scope_id FROM memory_facts WHERE id = %s AND tenant_id = %s FOR UPDATE",
@@ -879,7 +883,11 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
             ) from None
         withdrawn_summary_ids = (
             invalidate_fact_evidence(
-                conn, tenant_id=tenant_id, fact_id=identifier, tags_only=not text_changed
+                conn,
+                tenant_id=tenant_id,
+                fact_id=identifier,
+                tags_only=not text_changed,
+                previous_text=old_text,
             )
             if text_changed or entities != old_entities
             else []

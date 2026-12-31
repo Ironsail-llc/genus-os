@@ -322,11 +322,11 @@ def _load_conversation(
         session = cur.fetchone()
         if session is None:
             return None
-        cols = "SELECT id, message, created_at FROM chat_messages WHERE session_id = %s "
+        cols = "SELECT id, message, created_at FROM chat_messages WHERE session_id = %s AND memory_withdrawn_at IS NULL "
         cur.execute(
             "SELECT id, message, created_at, "
             "created_at > now() - make_interval(secs => %s) AS fresh "
-            "FROM chat_messages WHERE session_id = %s AND id > %s AND id <= %s "
+            "FROM chat_messages WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id > %s AND id <= %s "
             "ORDER BY id LIMIT %s",
             (HOLD_SECONDS, session["id"], after_ref, until or 2**62, limit + 1),
         )
