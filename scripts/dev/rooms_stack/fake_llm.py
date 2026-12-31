@@ -65,7 +65,7 @@ _ADD_ITEM = re.compile(
 _SHOW_PEOPLE = re.compile(r"^show me people at (?P<company>[^\n(]+)", re.IGNORECASE)
 _ONLY = re.compile(r"^only (?P<role>\w+?)s\b", re.IGNORECASE)
 #: The view on screen, in the note the engine adds to the turn.
-_ON_SCREEN = re.compile(r'"view": (\{[^{}]*\})')
+_ON_SCREEN = re.compile(r'"view": (?=\{)')
 
 #: What the assistant suggests for an item, in each list's own fields.
 SUGGESTED: dict[str, dict[str, Any]] = {
@@ -93,22 +93,15 @@ def _view_update(text: str, role: str) -> dict[str, Any] | None:
     seen = _ON_SCREEN.search(text)
     if seen is None:
         return None
-    view = json.loads(seen.group(1))
-    company = str(view["title"]).removeprefix("People at ")
+    view, _ = json.JSONDecoder().raw_decode(text, seen.end())
     return {
         "view_id": view["id"],
         "expected_rev": view["rev"],
         "blocks": [
             {
                 "id": "people",
-                "source": {
-                    "params": {
-                        "filters": [
-                            {"field": "company", "op": "eq", "value": company},
-                            {"field": "role", "op": "eq", "value": role},
-                        ]
-                    }
-                },
+                # Added to the company filter that is there.
+                "source": {"params": {"filters": [{"field": "role", "op": "eq", "value": role}]}},
             }
         ],
     }

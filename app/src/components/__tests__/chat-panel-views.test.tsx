@@ -78,6 +78,26 @@ describe("ChatPanel and views", () => {
     expect(visual.notifyConversationUpdate).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["marker in the reply", { event: "delta", data: { text: 'Here. [RENDER:render_contact_table:{"contacts":[]}]' } }],
+    ["render event", { event: "render", data: { component: "render_contact_table", props: { contacts: [] } } }],
+  ])("a %s does not cover the view drawn in the same turn, and still draws in the next", async (_, drawing) => {
+    const turns = [[VIEW, drawing], [drawing]];
+    const sent = backend([]);
+    const plain = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const reply = await plain(input, init);
+      return String(input) === "/api/chat/send" ? sse([...turns[sent.length - 1], { event: "done", data: { text: "Here." } }]) : reply;
+    }));
+    await send();
+    await waitFor(() => expect(visual.showView).toHaveBeenCalled());
+    await screen.findByTestId("shown-view");
+    expect(visual.setRender).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByTestId("chat-input"), { target: { value: "draw it" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+    await waitFor(() => expect(visual.setRender).toHaveBeenCalledTimes(1));
+  });
+
   it("a later reply does not draw over the view that is open", async () => {
     visual.currentView = { toolName: "view" };
     backend([{ event: "done", data: { text: LONG } }]);

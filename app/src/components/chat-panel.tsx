@@ -367,7 +367,8 @@ export function ChatPanel({
   const setRender = useCallback(
     (block: { component: string; props: Record<string, unknown> }) => {
       if (roomId) turnRenders.current.push({ component: block.component, props: block.props });
-      else visualState.setRender(block);
+      // A view drawn in this turn stays: a drawing beside it says the same thing, and less.
+      else if (!turnView.current) visualState.setRender(block);
     },
     [roomId, visualState],
   );

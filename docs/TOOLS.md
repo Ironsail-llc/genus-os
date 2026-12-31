@@ -47,7 +47,7 @@ The core is three things, all cut to what the agent is allowed:
   tools that draw beside it, `view_show` and `view_update`, for an agent that is
   allowed them. No manifest names them, so an installed one gains them on
   upgrade. A scheduled run, or a turn on a channel without a dashboard, is not
-  shown them. They add about 900 estimated schema tokens to such a turn.
+  shown them. They add about 1,200 estimated schema tokens to such a turn.
 
 On a stock checkout an agent with no `tools_allowed` (so every registered tool)
 is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call
