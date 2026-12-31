@@ -1770,11 +1770,19 @@ def _mark_conflicts(new_id: int, other_ids: list[int], *, tenant_id: str) -> Non
 def _clear_conflict(cur: Any, row_id: int, other: int, tenant: str) -> None:
     for a, b in ((row_id, other), (other, row_id)):
         cur.execute(
-            "UPDATE memory_facts SET metadata = jsonb_set(metadata, '{conflict_open}', "
-            "COALESCE((SELECT jsonb_agg(x) FROM jsonb_array_elements(metadata->'conflict_open') x "
-            "WHERE x <> to_jsonb(%s::int)), '[]'::jsonb)) "
-            "WHERE id = %s AND tenant_id = %s AND metadata ? 'conflict_open'",
-            (b, a, tenant),
+            """
+            UPDATE memory_facts SET metadata =
+                jsonb_set(metadata - 'conflict_edited', '{conflict_open}',
+                    COALESCE((SELECT jsonb_agg(x) FROM jsonb_array_elements(metadata->'conflict_open') x
+                              WHERE x <> to_jsonb(%s::int)), '[]'::jsonb))
+                || CASE WHEN jsonb_typeof(metadata->'conflict_edited') = 'array'
+                   THEN jsonb_strip_nulls(jsonb_build_object('conflict_edited',
+                       (SELECT jsonb_agg(x) FROM jsonb_array_elements(metadata->'conflict_edited') x
+                        WHERE x <> to_jsonb(%s::int))))
+                   ELSE '{}'::jsonb END
+            WHERE id = %s AND tenant_id = %s AND metadata ? 'conflict_open'
+            """,
+            (b, b, a, tenant),
         )
 
 
@@ -1817,7 +1825,7 @@ async def sweep_open_conflicts(
         with get_connection() as conn:
             cur = conn.cursor(cursor_factory=RealDictCursor)
             cur.execute(
-                "UPDATE memory_facts SET metadata = metadata - 'conflict_open' "
+                "UPDATE memory_facts SET metadata = metadata - 'conflict_open' - 'conflict_edited' "
                 "WHERE id IN (SELECT f.id FROM memory_facts f "
                 "WHERE f.tenant_id = %s AND f.is_active = TRUE "
                 "AND jsonb_array_length(COALESCE(f.metadata->'conflict_open', '[]'::jsonb)) > 0 "

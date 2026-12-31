@@ -1,3 +1,15 @@
+## [1.163.6](https://github.com/Ironsail-llc/genus-os/compare/v1.163.5...v1.163.6) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** protect saved workflow run details (GEN-1250) ([fdada27](https://github.com/Ironsail-llc/genus-os/commit/fdada27833a427568c422e5f74e7be839fcb9b8c))
+
+## [1.163.5](https://github.com/Ironsail-llc/genus-os/compare/v1.163.4...v1.163.5) (2026-12-31)
+
+### Bug Fixes
+
+* **memory:** surface a linked correction on an old match (GEN-1532) ([7479e38](https://github.com/Ironsail-llc/genus-os/commit/7479e38b5dff20050064f166c4dd0de7b2c9e1f2))
+
 ## [1.163.4](https://github.com/Ironsail-llc/genus-os/compare/v1.163.3...v1.163.4) (2026-12-31)
 
 ### Bug Fixes

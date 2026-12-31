@@ -132,6 +132,9 @@ def _normalize_fact(r: dict[str, Any]) -> dict[str, Any]:
         "earlier_of",
         "conflict_open",
         "conflict_with",
+        "dispute_source",
+        "keep_dispute_text",
+        "previously_disputed",
         # The current facts that replaced what a conversation row restates:
         # packing leaves the row out beside one of them
         # (``recall.superseded_restatements``).
