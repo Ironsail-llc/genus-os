@@ -280,3 +280,20 @@ async def test_idle_compression_keeps_ordinary_cache_behavior(monkeypatch):
     )
     assert result == cached[:2]
     assert cache_safe is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver_error", [False, True])
+async def test_chat_history_read_failure_hides_connection_details(monkeypatch, driver_error):
+    from psycopg2 import OperationalError
+
+    def unreachable(*args, **kwargs):
+        exc = OperationalError if driver_error else ConnectionError
+        raise exc("connection to private-store failed")
+
+    monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", unreachable)
+    with pytest.raises(RuntimeError, match="Cannot verify chat history") as exc:
+        await chat_history.model_history(
+            "agent:main:primary", [{"role": "user", "content": "cached"}], tenant_id="test-tenant"
+        )
+    assert "private-store" not in str(exc.value)
