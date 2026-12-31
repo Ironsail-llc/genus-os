@@ -43,6 +43,11 @@ The core is three things, all cut to what the agent is allowed:
   unattended run with the parent's grant), the remote tools `org_tools`,
   `org_tool_read` and `org_tool_write`. Any other run is not shown them and
   finds them through `tool_search`.
+* on a signed-in person's turn in the dashboard (the chat or a workspace), the
+  tools that draw beside it, `view_show` and `view_update`, for an agent that is
+  allowed them. No manifest names them, so an installed one gains them on
+  upgrade. A scheduled run, or a turn on a channel without a dashboard, is not
+  shown them. They add about 900 estimated schema tokens to such a turn.
 
 On a stock checkout an agent with no `tools_allowed` (so every registered tool)
 is shown 30 schemas instead of 206: about 6,600 estimated schema tokens per call

@@ -944,6 +944,7 @@ class AgentRunner(
             deep_plan=deep_plan,
             tenant_id=resolved_tenant,
             actor_id=effective_user_id,
+            trigger_type=trigger_type,
             capability=_tier,
             accessible_tenant_ids=_accessible_tenants,
         )
