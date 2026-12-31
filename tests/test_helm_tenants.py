@@ -400,3 +400,41 @@ def test_the_plugin_dir_init_step_refuses_a_hardlinked_file(tmp_path: Path) -> N
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode != 0
     assert "hardlinked" in result.stderr
+
+
+HOOKS_FOR_ONE_TENANT = [
+    *TWO_TENANTS,
+    "--set",
+    "hooks.enabled=true",
+    "--set",
+    "hooks.channels.example.stream=example",
+    "--set",
+    "tenants[0].hooks.enabled=true",
+    "--set",
+    "tenants[0].hooks.channels.example.stream=example",
+]
+
+
+def test_each_hooks_service_reaches_only_its_own_receiver() -> None:
+    """The components share labels, so one loose selector would mix two tenants' events."""
+    docs = _render(*HOOKS_FOR_ONE_TENANT)
+    pods = {
+        d["metadata"]["name"]: d["spec"]["template"]["metadata"]["labels"]
+        for d in docs
+        if d["kind"] == "Deployment"
+    }
+    for name in ("gos-genus-os-hooks", "gos-genus-os-hooks-acme-child-a"):
+        (service,) = [d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name]
+        selector = service["spec"]["selector"].items()
+        assert [pod for pod, labels in pods.items() if selector <= labels.items()] == [name]
+
+
+def test_a_receiver_changes_nothing_but_the_hooks_objects() -> None:
+    without = _kind_names(_render(*TWO_TENANTS, "--set", "hooks.enabled=true"))
+    added = _kind_names(_render(*HOOKS_FOR_ONE_TENANT)) - without
+    assert added == {
+        ("ConfigMap", "gos-genus-os-hooks-acme-child-a-webhooks"),
+        ("Deployment", "gos-genus-os-hooks-acme-child-a"),
+        ("PodDisruptionBudget", "gos-genus-os-hooks-acme-child-a"),
+        ("Service", "gos-genus-os-hooks-acme-child-a"),
+    }
