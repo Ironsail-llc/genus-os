@@ -162,3 +162,94 @@ async def test_unsaved_attempt_uses_the_allocated_session_and_stays_out_of_stora
     new_id = chat_store.upsert_session(key, tenant_id=tenant)
     assert new_id != read.session_id
     assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+
+
+def test_recreated_session_cannot_make_a_withdrawn_transcript_current(migrated_chat, monkeypatch):
+    """A session key can be reallocated between fetching and checking a transcript."""
+    db, tenant, key, old_id, _ = migrated_chat
+    raw = chat_store.load_session
+
+    def replace_after_read(*args, **kwargs):
+        data = raw(*args, **kwargs)
+        assert data["history"][0]["content"] == "withdrawn before migration"
+        assert chat_store.clear_session(key, tenant_id=tenant)
+        assert chat_store.upsert_session(key, tenant_id=tenant) != old_id
+        return data
+
+    monkeypatch.setattr(chat_store, "load_session", replace_after_read)
+    loaded = chat_store.load_model_session(key, tenant_id=tenant)
+    assert loaded.get("history", []) == []
+
+
+@pytest.mark.asyncio
+async def test_rehydrated_transcript_cannot_move_to_a_replacement(migrated_chat):
+    """A raw on-screen transcript may live beyond its session in another worker."""
+    _db, tenant, key, old_id, _ = migrated_chat
+    history = chat_history.as_history(chat_store.load_session(key, tenant_id=tenant)["history"])
+    assert history[0]["content"] == "withdrawn before migration"
+    assert chat_store.clear_session(key, tenant_id=tenant)
+    assert chat_store.upsert_session(key, tenant_id=tenant) != old_id
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["keep", "withdraw", "replace"])
+async def test_persistent_job_records_only_a_current_reply(
+    migrated_chat, tmp_path, monkeypatch, change
+):
+    """Change the source after a scheduled model has already read it."""
+    from unittest.mock import AsyncMock
+
+    from robothor.constants import DEFAULT_TENANT
+    from robothor.engine import scheduler
+    from robothor.engine.config import EngineConfig
+    from robothor.engine.models import AgentConfig, AgentRun, RunStatus
+
+    db, *_ = migrated_chat
+    tenant = DEFAULT_TENANT
+    agent = "revision-check"
+    key = f"cron:{agent}"
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO crm_tenants(id, display_name) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (tenant, tenant),
+        )
+    db.commit()
+    _, source = chat_store.save_exchange(
+        key, "check the value", "Result recorded.\nThe prior value was amber.", channel="cron"
+    )
+    reply = "Result retrieved.\nThe earlier value was amber."
+
+    async def run(**kwargs):
+        assert kwargs["conversation_history"][-1]["content"].endswith("amber.")
+        if change == "withdraw":
+            with db.cursor() as cur:
+                cur.execute(
+                    "UPDATE chat_messages SET memory_withdrawn_at = now() WHERE id = %s", (source,)
+                )
+            db.commit()
+        if change == "replace":
+            assert chat_store.clear_session(key, tenant_id=tenant)
+            chat_store.upsert_session(key, tenant_id=tenant)
+        return AgentRun(agent_id=agent, status=RunStatus.COMPLETED, output_text=reply)
+
+    engine = AsyncMock()
+    engine.execute.side_effect = run
+    cron = scheduler.CronScheduler(
+        EngineConfig(manifest_dir=tmp_path, workspace=tmp_path, tenant_id=tenant), engine
+    )
+    monkeypatch.setattr(cron, "_build_payload", lambda _: "check again")
+    monkeypatch.setattr(scheduler, "deliver", AsyncMock())
+    monkeypatch.setattr(scheduler, "record_scheduled_run", lambda *args: None)
+    monkeypatch.setattr(scheduler, "update_schedule_state", lambda **kwargs: None)
+    config = AgentConfig(id=agent, name=agent, session_target="persistent")
+    await cron._execute_and_deliver(agent, agent, config, "check")
+    assert chat_history.history_read(tenant, key) is None
+    raw = chat_store.load_session(key, tenant_id=tenant)["history"]
+    if change == "replace":
+        assert raw == []
+    else:
+        assert raw[-1]["content"] == reply
+    current = chat_store.load_model_session(key, tenant_id=tenant)["history"]
+    assert any(row["content"] == reply for row in current) is (change == "keep")
