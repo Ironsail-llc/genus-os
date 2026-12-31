@@ -1032,13 +1032,63 @@ describe("ReviewWorkspace integrated bulk, compare, and board flows", () => {
       expect(screen.getByTestId("review-bulk-result").textContent).toContain("100 updated"),
     );
     expect(chunkSizes).toEqual([100, 20]);
-    expect(screen.getByTestId("review-bulk-result").textContent).toContain("20 not sent");
-    // First 100 decided items were unticked; remaining 20 stay ticked for retry!
+    expect(screen.getByTestId("review-bulk-result").textContent).toContain("20 outcome unknown");
+    // First 100 decided items were unticked; remaining 20 stay ticked for review!
     expect((screen.getByTestId("review-check-bulk-item-1") as HTMLInputElement).checked).toBe(
       false,
     );
     expect((screen.getByTestId("review-check-bulk-item-101") as HTMLInputElement).checked).toBe(
       true,
     );
+  });
+
+  it("disables Bulk Approve when any selected item carries a linked draft and surfaces per-item error reasons", () => {
+    const schemaWithoutRequiredFields: ReviewSchema = {
+      ...SCHEMA,
+      actions: [
+        {
+          id: "approve",
+          label: "Approve",
+          style: "primary",
+          next_status: "approved",
+          approves_action: true,
+        },
+        { id: "hold", label: "Hold", style: "secondary", next_status: "hold" },
+      ],
+    };
+    const onBulkDecide = vi.fn();
+    const { rerender } = render(
+      <ReviewBulkBar
+        schema={schemaWithoutRequiredFields}
+        selectedItems={[ITEMS[0], ITEMS[1]]}
+        canDecide={true}
+        onClear={vi.fn()}
+        onBulkDecide={onBulkDecide}
+      />,
+    );
+
+    // ITEMS[0] has operationActionId: "action-1" -> Bulk Approve MUST be disabled with notice!
+    expect((screen.getByTestId("review-bulk-action-approve") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByTestId("review-bulk-action-hold") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(screen.getByTestId("review-bulk-linked-draft-notice")).toBeTruthy();
+
+    // Once only items without linked drafts are selected, Bulk Approve is enabled.
+    rerender(
+      <ReviewBulkBar
+        schema={schemaWithoutRequiredFields}
+        selectedItems={[ITEMS[1]]}
+        canDecide={true}
+        onClear={vi.fn()}
+        onBulkDecide={onBulkDecide}
+      />,
+    );
+    expect((screen.getByTestId("review-bulk-action-approve") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(screen.queryByTestId("review-bulk-linked-draft-notice")).toBeNull();
   });
 });

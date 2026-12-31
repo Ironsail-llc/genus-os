@@ -218,7 +218,7 @@ async def _room_review_set_view(args: dict[str, Any], ctx: ToolContext) -> dict[
         return _NOT_FOUND
     try:
         saved_view = await asyncio.to_thread(
-            review.set_suggested_view,
+            review.save_suggested_view,
             actor,
             room_id,
             filters=args.get("filters"),

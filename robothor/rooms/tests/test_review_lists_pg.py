@@ -572,7 +572,7 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     assert rooms_db.cur.fetchone()[0] == "rejected"
 
     # 4. Suggested views are stored server-side per user (never leak to other room members).
-    saved_sv = review.set_suggested_view(
+    saved_sv = review.save_suggested_view(
         bob,
         room_a.id,
         filters=[{"field": "category", "op": "eq", "value": "alpha"}],
@@ -689,13 +689,23 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     unlinked_room_action = ops.propose(
         "sales.email",
         f"unlinked-room:{uuid.uuid4()}",
-        {"room_id": room_a.id, "recipient": "lead@example.com", "subject": "Orphaned", "body": "Hi"},
+        {
+            "room_id": room_a.id,
+            "recipient": "lead@example.com",
+            "subject": "Orphaned",
+            "body": "Hi",
+        },
         proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
     )
     decided_item_pending_action = ops.propose(
         "sales.email",
         f"decided-pending:{uuid.uuid4()}",
-        {"room_id": room_a.id, "recipient": "lead2@example.com", "subject": "Follow-up", "body": "Hi"},
+        {
+            "room_id": room_a.id,
+            "recipient": "lead2@example.com",
+            "subject": "Follow-up",
+            "body": "Hi",
+        },
         proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
     )
     # Attach a pending draft directly to an already-decided item (needs_decision = FALSE).
@@ -762,6 +772,97 @@ def test_review_privilege_escalation_blocked_and_atomic_decision_rollback_on_pos
     # Non-admin duplicate strips member_decidable_action_kinds so members cannot clone privileges.
     bob_copy = rooms_def.duplicate_room(bob, room_a.id)
     assert "member_decidable_action_kinds" not in bob_copy.settings
+
+    # 9. Held items (decided_at set, needs_decision=True) CAN receive a replacement draft,
+    #    which cancels the old pending draft and lets Approve authorize the new draft cleanly!
+    old_hold_draft = ops.propose(
+        "plugin.email",
+        f"hold-old:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Draft v1", "body": "Initial text"},
+        proposed_by="example-plugin",
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    hold_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="hold-replace-1",
+        title="Hold Replace Candidate",
+        operation_action_id=old_hold_draft,
+    )
+    held_item, _ = review.decide_item(
+        bob,
+        room_a.id,
+        hold_item.id,
+        action_id="hold",
+        expected_rev=1,
+        reason="Please rewrite intro",
+    )
+    assert held_item.status == "hold" and held_item.needs_decision is True
+
+    new_hold_draft = ops.propose(
+        "plugin.email",
+        f"hold-new:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Draft v2", "body": "Improved text"},
+        proposed_by="example-plugin",
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    replaced = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="hold-replace-1",
+        title="Hold Replace Candidate",
+        operation_action_id=new_hold_draft,
+    )
+    assert replaced.operation_action_id == new_hold_draft
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (old_hold_draft,))
+    assert rooms_db.cur.fetchone()[0] == "cancelled"
+
+    approved_held, _ = review.decide_item(
+        bob,
+        room_a.id,
+        replaced.id,
+        action_id="approve",
+        expected_rev=replaced.rev,
+        field_updates={"fit_rating": 80, "trust_rating": 95},
+    )
+    assert approved_held.status == "approved"
+    rooms_db.cur.execute("SELECT status FROM operation_actions WHERE id = %s", (new_hold_draft,))
+    assert rooms_db.cur.fetchone()[0] == "approved"
+
+    # 10. Rejecting an expired plugin-proposed draft records the real human actor in operation_audit.
+    exp_plugin_action = ops.propose(
+        "plugin.email",
+        f"exp-plugin:{uuid.uuid4()}",
+        {"room_id": room_a.id, "subject": "Expired plugin", "body": "Old"},
+        proposed_by="example-plugin",
+        proposer=Proposer(run_id=None, room_id=room_a.id, user_id=alice.user_id),
+    )
+    exp_plugin_item = review.upsert_item(
+        tenant,
+        room_a.id,
+        external_key="exp-plugin-1",
+        title="Expired Plugin Item",
+        operation_action_id=exp_plugin_action,
+    )
+    rooms_db.cur.execute(
+        "UPDATE operation_actions SET expires_at = now() - interval '1 hour' WHERE id = %s",
+        (exp_plugin_action,),
+    )
+    rooms_db.cur.connection.commit()
+    review.decide_item(
+        bob,
+        room_a.id,
+        exp_plugin_item.id,
+        action_id="reject",
+        expected_rev=1,
+        reason="Expired plugin draft",
+    )
+    rooms_db.cur.execute(
+        "SELECT actor FROM operation_audit WHERE entity_id = %s AND event = 'action.cancelled' "
+        "ORDER BY created_at DESC LIMIT 1",
+        (exp_plugin_action,),
+    )
+    assert rooms_db.cur.fetchone()[0] == f"member:{bob.user_id}"
 
 
 def test_bulk_decide_items_and_sales_workspace_adapter_on_postgres(rooms_db, monkeypatch) -> None:
@@ -859,22 +960,84 @@ def test_bulk_decide_items_and_sales_workspace_adapter_on_postgres(rooms_db, mon
     assert p1_refreshed.status == "hold"
     assert p1_refreshed.decided_by == bob.user_id
 
-    # If the held prospect is later accepted directly in Sales, re-projection advances it to
-    # 'approved' (needs_decision=False) so it clears from the pending queue & Inbox rollup.
+    # If the held prospect is later rejected directly in Sales, re-projection advances it to
+    # 'rejected' (needs_decision=False) AND clears human Hold attribution so later recovery
+    # re-qualification returns it cleanly to 'new' (needs_decision=True).
     p1_settled = sales_rw.project_prospect_to_review_room(
         tenant,
         sales_room.id,
         {
             "id": "p-1",
-            "name": "Acme Bio (accepted in Sales)",
+            "name": "Acme Bio (rejected in Sales)",
             "domain": "acme.example",
-            "status": "accepted",
-            "fit_score": 91.0,
+            "status": "rejected",
+            "fit_score": 45.0,
         },
     )
     assert p1_settled.id == p1.id
-    assert p1_settled.status == "approved"
+    assert p1_settled.status == "rejected"
     assert p1_settled.needs_decision is False
+    assert p1_settled.decided_by is None
+    assert p1_settled.decided_at is None
+
+    p1_recovered = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "p-1",
+            "name": "Acme Bio (re-qualified)",
+            "domain": "acme.example",
+            "status": "qualified",
+            "fit_score": 92.0,
+        },
+    )
+    assert p1_recovered.status == "new"
+    assert p1_recovered.needs_decision is True
+
+    # Bulk Approve refuses items with a linked operation_action_id so unseen drafts are never approved in bulk!
+    from robothor.operations.proposer import Proposer
+    from robothor.operations.store import Operations
+
+    monkeypatch.setattr(
+        "robothor.operations.store.get_connection", committed_connection, raising=False
+    )
+    ops = Operations(tenant)
+    linked_sales_action = ops.propose(
+        "sales.email",
+        f"bulk-sales-draft:{uuid.uuid4()}",
+        {
+            "room_id": sales_room.id,
+            "recipient": "lead@example.com",
+            "subject": "Hi",
+            "body": "Body",
+        },
+        proposer=Proposer(run_id=None, room_id=sales_room.id, user_id=alice.user_id),
+    )
+    p_linked = sales_rw.project_prospect_to_review_room(
+        tenant,
+        sales_room.id,
+        {
+            "id": "pg-prospect-linked",
+            "name": "Delta Labs",
+            "domain": "delta.example.com",
+            "status": "qualified",
+            "fit_score": 89.0,
+            "operation_action_id": linked_sales_action,
+        },
+    )
+    bulk_approve_res = review.bulk_decide_items(
+        alice,
+        sales_room.id,
+        items=[{"item_id": p_linked.id, "expected_rev": p_linked.rev}],
+        action_id="approve",
+    )
+    assert bulk_approve_res["decided"] == []
+    assert len(bulk_approve_res["errors"]) == 1
+    assert "individually" in bulk_approve_res["errors"][0]["error"]
+    rooms_db.cur.execute(
+        "SELECT status FROM operation_actions WHERE id = %s", (linked_sales_action,)
+    )
+    assert rooms_db.cur.fetchone()[0] == "review"
 
     # Already-accepted sales prospect projects as 'approved' with needs_decision=False.
     p3 = sales_rw.project_prospect_to_review_room(

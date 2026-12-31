@@ -95,6 +95,8 @@ def test_the_schemas_take_the_contract_arguments():
         "schedule",
         "tz",
         "default_grain",
+        "review_schema",
+        "default_action_expiry_seconds",
         "share_with",
     }
     assert props("room_update") == {"room_id", "expected_rev", "changes"}

@@ -47,12 +47,21 @@ export function ReviewBulkBar({
 
   const count = selectedItems.length;
   const canCompare = Boolean(onCompare) && count >= 2 && count <= 3;
+  const hasLinkedAction = selectedItems.some((item) => Boolean(item.operationActionId));
   const bulkActions = schema.actions.filter(
     (action) => !action.requires_fields || action.requires_fields.length === 0,
   );
+  const blockedApproveNotice =
+    canDecide && hasLinkedAction && bulkActions.some((action) => Boolean(action.approves_action));
 
   async function runAction(action: ReviewAction) {
     if (!canDecide || busy) return;
+    if (action.approves_action && hasLinkedAction) {
+      setLocalError(
+        "Items with a linked draft must be approved individually after reviewing the exact action.",
+      );
+      return;
+    }
     setLocalError(null);
     if (action.requires_reason) {
       setReasonAction(action);
@@ -111,19 +120,27 @@ export function ReviewBulkBar({
 
         <div className="flex flex-wrap items-center gap-1.5">
           {canDecide &&
-            bulkActions.map((action) => (
-              <Button
-                key={action.id}
-                size="xs"
-                variant={actionVariant(action.style)}
-                disabled={busy}
-                data-testid={`review-bulk-action-${action.id}`}
-                onClick={() => void runAction(action)}
-              >
-                {busy && <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />}
-                {action.label}
-              </Button>
-            ))}
+            bulkActions.map((action) => {
+              const blockedByLinkedDraft = Boolean(action.approves_action) && hasLinkedAction;
+              return (
+                <Button
+                  key={action.id}
+                  size="xs"
+                  variant={actionVariant(action.style)}
+                  disabled={busy || blockedByLinkedDraft}
+                  title={
+                    blockedByLinkedDraft
+                      ? "Items with a linked draft must be approved individually after reviewing the exact action"
+                      : undefined
+                  }
+                  data-testid={`review-bulk-action-${action.id}`}
+                  onClick={() => void runAction(action)}
+                >
+                  {busy && <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />}
+                  {action.label}
+                </Button>
+              );
+            })}
           <Button
             size="xs"
             variant="ghost"
@@ -141,6 +158,16 @@ export function ReviewBulkBar({
           </Button>
         </div>
       </div>
+
+      {blockedApproveNotice && (
+        <div
+          className="text-[11px] text-muted-foreground"
+          data-testid="review-bulk-linked-draft-notice"
+        >
+          Bulk approve is disabled when selected items have a linked draft — open each item to
+          review the exact action before approving.
+        </div>
+      )}
 
       {reasonAction && canDecide && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-background p-2">

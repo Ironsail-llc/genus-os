@@ -12,7 +12,6 @@ export type RoomAction =
   | "request_period"
   | "accept_task"
   | "decide_review"
-  | "manage_views"
   | "edit_definition"
   | "share"
   | "archive"
@@ -29,7 +28,6 @@ const SHARED: RoomAction[] = [
   "request_period",
   "accept_task",
   "decide_review",
-  "manage_views",
   "duplicate",
 ];
 const ASSIGNED: RoomAction[] = [...SHARED, "edit_definition", "share", "archive", "restore_revision"];
