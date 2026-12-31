@@ -2197,7 +2197,7 @@ view may contain is [Views](VIEWS.md).
 - **As the person.** Every tool needs a verified person on the run. A view
   another company, or another person privately, holds is "not found".
 - **How they reach an agent.** Opt-in (`VIEW_TOOLS` in `OPT_IN_TOOLS`), always
-  given to the main agent, like the workspace tools. Migration 209 seeds the
+  given to the main agent, like the workspace tools. Migration 210 seeds the
   roles, tool by tool: `member` has all five and `viewer` all but `view_save`
   (`user` already has every tool).
 
