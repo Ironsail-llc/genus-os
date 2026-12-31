@@ -659,8 +659,9 @@ def _unused_status_import_guard() -> None:  # pragma: no cover
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["same", "corrected", "forgotten", "lost source"])
-async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, change):
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("change", ["same", "corrected", "forgotten", "lost source", "partial"])
+async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, change, wrapped):
     """The operator approved the old plan, not using its evidence after withdrawal."""
     from psycopg2.extras import RealDictCursor
 
@@ -674,6 +675,14 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
         "tool_name": "search_memory",
         "tool_args": {"query": "preferred delivery shelf"},
     }
+    if wrapped:
+        data["steps"][0].update(
+            tool_name="tool_call",
+            tool_args={
+                "name": "search_memory",
+                "arguments": '{"query":"preferred delivery shelf"}',
+            },
+        )
     engine = _engine(data)
     with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
@@ -686,6 +695,8 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
     output = _format_results([fact], "default")
     if change == "lost source":
         del output["results"][0]["id"]
+    if change == "partial":
+        output = {"preview": str(output), "truncated": True}
     engine.runner.registry.execute = AsyncMock(return_value=output)
     run = None
     try:
@@ -726,10 +737,11 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("reader", ["skill_view", "invoke_skill"])
 @pytest.mark.parametrize("case", ["current", "prerequisite", "edited", "unrelated"])
 async def test_approval_uses_only_the_skill_version_the_workflow_read(
-    tmp_path, no_alerts, monkeypatch, reader, case
+    tmp_path, no_alerts, monkeypatch, reader, case, wrapped
 ):
     from robothor.engine.tools.dispatch import ToolContext
     from robothor.engine.tools.handlers.skills import _invoke_skill, _skill_view
@@ -743,6 +755,9 @@ async def test_approval_uses_only_the_skill_version_the_workflow_read(
         path.write_text(f"---\nname: {name}\ndescription: Packing test\n{needs}---\n{line}\n")
 
     async def read(name, args, **kwargs):
+        from robothor.engine.wrapped_call import inner_call
+
+        name, args = inner_call(name, args)
         assert name == reader
         ctx = ToolContext(
             agent_id=kwargs["agent_id"], tenant_id=kwargs["tenant_id"], workspace=str(tmp_path)
@@ -759,6 +774,10 @@ async def test_approval_uses_only_the_skill_version_the_workflow_read(
         "tool_name": reader,
         "tool_args": {"name": "packing"},
     }
+    if wrapped:
+        data["steps"][0].update(
+            tool_name="tool_call", tool_args={"name": reader, "arguments": {"name": "packing"}}
+        )
     engine = _engine(data)
     engine.runner.registry.execute = AsyncMock(side_effect=read)
     run = await _run(engine, data["id"])
