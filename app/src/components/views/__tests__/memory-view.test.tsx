@@ -294,7 +294,8 @@ describe("Observe › Memory", () => {
     const card = await screen.findByTestId("memory-confirm-4711");
     expect(card.textContent).toContain("Alice prefers tea");
     expect(card.textContent).toContain("Linked generated summaries");
-    expect(card.textContent).toContain("Separately active facts stay available");
+    expect(card.textContent).toContain("Automatic copies from the same message");
+    expect(card.textContent).toContain("Independent facts stay available");
     expect(card.textContent).toContain("Earlier inputs folded into a withdrawn summary");
     expect(within(card).queryByTestId("memory-archived-inputs-4711")).toBeNull();
     expect(card.textContent).toContain("3");

@@ -1292,3 +1292,68 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
     assert reviewed.status_code == 200
     assert not still_current()
     assert [event["event_type"] for event in audit_rows] == ["memory.edit", "memory.edit"]
+
+
+def test_preview_includes_same_turn_copies_and_their_dependents(
+    controls_client_as_operator, live_db, make_fact, tenants, db_conn
+):
+    from psycopg2.extras import Json
+
+    platform, _ = tenants
+    key = "chat:" + uuid.uuid4().hex
+    original = "Use the left shelf."
+    separate = "Keep the paper dry."
+    target = make_fact(original, tenant=platform)
+    copied = make_fact("The left shelf is recommended.", tenant=platform)
+    independent = make_fact(separate, tenant=platform)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO chat_sessions (tenant_id, session_key, channel) "
+            "VALUES (%s, %s, 'webchat') RETURNING id",
+            (platform, key),
+        )
+        session_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO chat_messages (session_id, message) VALUES (%s, %s) RETURNING id",
+            (session_id, Json({"role": "user", "content": original + " " + separate})),
+        )
+        turn = cur.fetchone()[0]
+        source = {
+            "kind": "conversation",
+            "ref": key,
+            "turn_refs": [turn],
+            "start_ref": turn,
+            "end_ref": turn,
+        }
+        cur.execute(
+            "UPDATE memory_facts SET source_type='conversation', source_content=%s, metadata=%s "
+            "WHERE id=ANY(%s)",
+            (
+                f"conversation:{key}#{turn}-{turn}",
+                Json({"extraction": "conversation", "source": source}),
+                [target, copied, independent],
+            ),
+        )
+        cur.execute(
+            "INSERT INTO memory_episodes "
+            "(tenant_id, start_time, end_time, title, summary, fact_ids) "
+            "VALUES (%s, now(), now(), 'ep', 'ep', %s) RETURNING id",
+            (platform, [copied]),
+        )
+        episode = cur.fetchone()[0]
+    try:
+        url = f"{FACTS}/{target}/forget"
+        body = controls_client_as_operator.post(url + "/preview").json()
+        assert _row(db_conn, copied)["is_active"] is True
+        assert body["would_deactivate"] == [target, copied]
+        assert body["references"]["episodes"] == 1
+        assert controls_client_as_operator.post(url, json={"reason": "outdated"}).status_code == 200
+        assert _row(db_conn, copied)["is_active"] is False
+        assert _row(db_conn, independent)["is_active"] is True
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT is_active FROM memory_episodes WHERE id=%s", (episode,))
+            assert not cur.fetchone()[0]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM chat_messages WHERE session_id=%s", (session_id,))
+            cur.execute("DELETE FROM chat_sessions WHERE id=%s", (session_id,))
