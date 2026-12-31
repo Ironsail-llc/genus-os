@@ -109,6 +109,14 @@ class ApprovalRequest:
         return self.status == "pending"
 
     @property
+    def outcome(self) -> str:
+        """``status``, or ``expired`` from the deadline on: nobody can answer
+        any more, even before the driver has stamped the row."""
+        if self.is_pending and self.expires_at <= datetime.now(UTC):
+            return ApprovalDecision.EXPIRED.value
+        return self.status
+
+    @property
     def approved(self) -> bool:
         return self.status == "approved"
 
@@ -384,8 +392,10 @@ def expire_overdue_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[Approva
 
 
 def list_pending_approvals(*, tenant_id: str = DEFAULT_TENANT) -> list[ApprovalRequest]:
-    """Open questions, oldest deadline first — what the operator is holding up."""
-    return _list("status = 'pending'", "expires_at ASC", tenant_id)
+    """Open questions, oldest deadline first — what the operator is holding up.
+
+    One past its deadline is left out: it can no longer be answered."""
+    return _list("status = 'pending' AND expires_at > NOW()", "expires_at ASC", tenant_id)
 
 
 def begin_continuation(run: WorkflowRun, step_id: str) -> bool:

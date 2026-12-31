@@ -35,6 +35,10 @@ MAX_LIST_ACTIONS = 1000
 #: with ``robothor.decisions``; this bounds the older whole-list callers.
 MAX_LIST_REVIEW = 500
 
+#: How far back a list of expired items goes. Nothing is deleted: a link to an
+#: older item still opens it.
+EXPIRED_DAYS = 90
+
 
 class Conflict(ValueError):  # noqa: N818
     """A stale worker, approval, or conflicting idempotency key."""

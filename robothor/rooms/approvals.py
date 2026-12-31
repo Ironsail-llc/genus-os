@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from robothor.operations.store import NotPermitted, Operations
+from robothor.operations.store import EXPIRED_DAYS, NotPermitted, Operations
 from robothor.rooms import access
 from robothor.rooms.errors import RoomError
 from robothor.rooms.keys import canonical_uuid
@@ -184,7 +184,10 @@ def _eligible_in(
     if pending_only:
         sql += " AND a.status = 'review' AND a.expires_at > now()"
     if expired_only:
-        sql += " AND a.status = 'review' AND a.expires_at <= now()"
+        sql += (
+            " AND a.status = 'review' AND a.expires_at <= now() "
+            f"AND a.expires_at > now() - interval '{EXPIRED_DAYS} days'"
+        )
     sql += " ORDER BY a.expires_at, a.id"
     cur.execute(sql, params)
     return [

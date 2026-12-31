@@ -255,7 +255,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     # ``room_id`` / ``proposed_for_user_id`` (migration 169) are attribution on
     # the tenant's ledger row, not ownership: the row stays with the ledger.
     "operation_actions": _OPERATIONS,
-    # Who decides (migration 210) stays with the tenant's people.
+    # Who decides (migration 211) stays with the tenant's people.
     "decision_notices": _IDENTITY,
     "decision_owners": _OPERATIONS,
     "decision_settings": _IDENTITY,

@@ -137,6 +137,39 @@ def test_the_old_listing_counts_everything_and_adds_the_badge_total(admin, db_co
     assert body["waiting"] == 2
 
 
+def test_a_workflow_question_out_of_time_is_not_offered_or_counted(admin, db_conn):
+    from robothor.engine.approvals import request_approval
+
+    waiting, late = (
+        request_approval(
+            run_id=str(uuid.uuid4()),
+            workflow_id="weekly-report",
+            step_id="confirm",
+            prompt="Send it?",
+            tenant_id=CHILD,
+        ).id
+        for _ in range(2)
+    )
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE workflow_approvals SET expires_at = now() - interval '1 minute' WHERE id = %s",
+            (late,),
+        )
+    body = admin.get("/api/approvals").json()
+    assert [p["id"] for p in body["pending"]] == [waiting]
+    assert (body["count"], body["waiting"]) == (1, 1)
+    refused = admin.post(f"/api/approvals/workflow/{late}", json={"approved": True}).json()
+    assert refused["settled"] is False
+    assert "expired" in refused["message"]
+    # The one that still waits is settled by the first answer only.
+    answers = [
+        admin.post(f"/api/approvals/workflow/{waiting}", json={"approved": ok}).json()["settled"]
+        for ok in (True, False)
+    ]
+    assert answers == [True, False]
+    assert admin.get("/api/approvals").json()["waiting"] == 0
+
+
 def test_the_old_listing_says_how_many_wait_when_it_cannot_list_them_all(admin, monkeypatch):
     from robothor.operations import store
 

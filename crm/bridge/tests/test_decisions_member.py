@@ -81,6 +81,18 @@ def test_they_list_and_open_their_own(db, email, alice):  # noqa: F811
     assert alice.get(f"/api/decisions/item/action/{own_other}").status_code == 404
 
 
+def test_their_expired_list_goes_back_ninety_days(db, email, alice):  # noqa: F811
+    for age, listed in (("89 days", [email]), ("91 days", [])):
+        db.cur.execute(
+            "UPDATE operation_actions SET created_at = now() - interval '100 days', "
+            "expires_at = now() - %s::interval WHERE id = %s",
+            (age, email),
+        )
+        assert _ids(alice, "expired") == listed
+    # A link still opens it.
+    assert alice.get(f"/api/decisions/item/action/{email}").status_code == 200
+
+
 def test_they_put_their_expired_one_away(db, email, alice):  # noqa: F811
     _expire(db, email)
     assert _ids(alice) == []
