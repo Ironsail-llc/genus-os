@@ -238,6 +238,25 @@ def test_a_view_is_drawn_from_the_words_a_model_uses(ours):
 
 
 @pytest.mark.integration
+def test_a_filter_kept_from_before_is_said(ours):
+    ctx = _ctx(ours)
+    todo = {"field": "status", "op": "eq", "value": "TODO"}
+    block = {"component": "render_data_table", "source": {"name": "tasks", "filters": [todo]}}
+    shown = _call("view_show", {"title": "Open", "blocks": [block]}, ctx)
+
+    def change(rev, filters):
+        blocks = [{"id": "b1", "filters": filters}]
+        args = {"view_id": shown["view_id"], "expected_rev": rev, "blocks": blocks}
+        return _call("view_update", args, ctx)
+
+    urgent = {"field": "priority", "op": "eq", "value": "urgent"}
+    changed = change(1, [urgent])
+    assert changed["blocks"][0]["source"]["params"]["filters"] == [todo, urgent]
+    assert "status" in changed["note"] and "remove" in changed["note"]
+    assert "note" not in change(2, [{"field": "status", "remove": True}, urgent])
+
+
+@pytest.mark.integration
 def test_blocks_are_drawn_whatever_view_id_comes_with_them(ours):
     """A made-up id, or one of another view: what was asked for is the blocks."""
     ctx = _ctx(ours)

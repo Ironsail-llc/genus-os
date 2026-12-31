@@ -195,6 +195,7 @@ def test_a_choice_may_be_given_by_its_label():
         ({"field": "title", "op": "sounds_like", "value": "x"}, ("title", "contains")),
         ({"field": "title", "op": "eq", "value": "x", "not": True}, ("not",)),
         ("status = open", ("filter",)),
+        ({"field": "title", "remove": True}, ("remove",)),
     ],
 )
 def test_a_filter_is_never_dropped_or_guessed(item, words):
@@ -248,7 +249,51 @@ def current():
 
 
 def changed(current, *blocks):
-    return apply_changes(ADMIN, current, blocks=tidy_changes(current, list(blocks)))["blocks"]
+    return apply_changes(ADMIN, current, blocks=tidy_changes(current, list(blocks))[0])["blocks"]
+
+
+def narrowed(current, filters):
+    """The filters after a change, and the fields of those kept unasked."""
+    change = [{"id": "b1", "source": {"params": {"filters": filters}}}]
+    blocks, kept = tidy_changes(current, change)
+    out = apply_changes(ADMIN, current, blocks=blocks)["blocks"][0]["source"]["params"]["filters"]
+    return [(f["field"], f["op"], f["value"]) for f in out], kept
+
+
+def test_a_filter_is_added_to_the_ones_there(current):
+    """ "Only the nurses", said of the people at Acme, is not every nurse."""
+    acme = ("company", "eq", "Acme")
+    nurse = {"field": "jobTitle", "op": "eq", "value": "Nurse"}
+    assert narrowed(current, [nurse]) == ([acme, ("job_title", "eq", "Nurse")], ["company"])
+    both = [{"field": "company", "op": "eq", "value": "Acme"}, nurse]
+    assert narrowed(current, both) == ([acme, ("job_title", "eq", "Nurse")], [])
+
+
+def test_a_filter_on_the_same_field_takes_the_place_of_the_old(current):
+    other = [{"field": "company", "op": "eq", "value": "Other"}]
+    assert narrowed(current, other) == ([("company", "eq", "Other")], [])
+
+
+def test_a_filter_goes_when_it_is_said_to_go(current):
+    nurse = {"field": "job_title", "op": "eq", "value": "Nurse"}
+    gone = [{"field": "Company", "remove": True}, nurse]
+    assert narrowed(current, gone) == ([("job_title", "eq", "Nurse")], [])
+    assert narrowed(current, []) == narrowed(current, None) == ([], [])
+
+
+def test_the_same_records_drawn_another_way_keep_their_filters(current):
+    by_title = {"name": "people", "params": {"group": "jobTitle"}}
+    change = {"id": "b1", "component": "render_pie_chart", "source": by_title}
+    blocks, kept = tidy_changes(current, [change])
+    [got] = apply_changes(ADMIN, current, blocks=blocks)["blocks"]
+    assert got["component"] == "render_pie_chart" and kept == ["company"]
+    assert [f["value"] for f in got["source"]["params"]["filters"]] == ["Acme"]
+
+
+def test_another_source_starts_without_the_old_filters(current):
+    change = {"id": "b1", "source": {"name": "tasks", "params": {"filters": {"status": "TODO"}}}}
+    blocks, kept = tidy_changes(current, [change])
+    assert kept == [] and len(blocks[0]["source"]["params"]["filters"]) == 1
 
 
 def test_a_change_is_read_with_the_block_it_changes(current):
