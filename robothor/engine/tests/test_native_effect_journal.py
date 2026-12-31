@@ -70,6 +70,8 @@ async def test_new_native_run_recovers_original_effect_without_another_write(
         max_iterations=1,
         model_fallbacks=[],
         tools_allowed=["create_note", "get_note"],
+        # This script calls the two tools directly even when other tools are deferred.
+        tools_eager=["create_note", "get_note"],
     )
     host = replace(engine_config, tenant_id=tenant)
     original_context = ExecutionContext(
