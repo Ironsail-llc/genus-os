@@ -99,8 +99,15 @@ async function setup(page: Page) {
 }
 
 async function say(page: Page, text: string) {
-  await page.getByTestId("chat-input").fill(text);
-  await page.getByTestId("send-button").click();
+  const send = page.getByTestId("send-button");
+  // The shell draws its desktop layout first and then a phone's, with a new
+  // message box. On a slow machine the text can land in the first one.
+  await expect(async () => {
+    await page.getByTestId("chat-input").fill("");
+    await page.getByTestId("chat-input").fill(text);
+    await expect(send).toBeEnabled({ timeout: 1_000 });
+  }).toPass();
+  await send.click();
 }
 
 const noSideScroll = (page: Page) =>
