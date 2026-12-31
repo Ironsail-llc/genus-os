@@ -217,3 +217,151 @@ class TestRunDetailAuth:
         response, _ = _get(client, headers=self._bearer(role))
         assert response.status_code == 200
         assert response.json()["steps"][0]["tool_name"] == "search_records"
+
+
+def test_run_details_bound_and_redact_the_legacy_context(client, monkeypatch):
+    """Previously saved context must not undo redaction on the step columns."""
+    import json
+    import sys
+
+    from robothor.engine.workflow import STEP_IO_MAX_BYTES
+
+    marker = "sk-" + "a" * 32
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = {
+        "event": {"password": "fictional-password"},
+        "steps": {"first": {"tool_output": {"reply": marker, "data": "z" * 120_000}}},
+    }
+    run[_RUN_COLS.index("error_message")] = f"failed with {marker}"
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert marker not in response.text and "fictional-password" not in response.text
+    context = response.json()["context"]
+    assert len(context.encode()) <= STEP_IO_MAX_BYTES
+    assert json.loads(context)["_truncated"] is True
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_legacy_step_details_hide_named_values_and_their_text_copy(client, monkeypatch):
+    import sys
+
+    reply = {"password": "tip", "rows": 1}
+    step = dict(
+        _STEPS[0],
+        tool_name="vault_set",
+        tool_input={"key": "test", "value": "abc123"},
+        tool_output=reply,
+        output_text=str(reply),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert "abc123" not in response.text and "tip" not in response.text
+    assert response.json()["steps"][0]["tool_output"]["rows"] == 1
+
+
+def test_legacy_event_echoes_stay_out_of_displayed_steps(client, monkeypatch):
+    import sys
+
+    code = "fictional word pair"
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = {"event": {"password": code}}
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    step = dict(_STEPS[0], tool_input={"query": code}, tool_output={"note": code, "rows": 1})
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert code not in response.text
+    assert response.json()["steps"][0]["tool_output"]["rows"] == 1
+
+
+def test_repeated_event_value_stays_out_of_the_run_summary_and_other_steps(client, monkeypatch):
+    import sys
+    from copy import deepcopy
+
+    phrase = "fictional sample word"
+    context = {"event": {"password": phrase}, "steps": {}}
+    before = deepcopy(context)
+    run = list(_run_row())
+    run[_RUN_COLS.index("context")] = context
+    run[_RUN_COLS.index("trigger_detail")] = f"event payload: {phrase}"
+    run[_RUN_COLS.index("error_message")] = "failed after " + phrase
+    monkeypatch.setattr(sys.modules[__name__], "_run_row", lambda: tuple(run))
+    step = dict(_STEPS[0], tool_output={"count": 9, "password": "another fictional sample"})
+    second = dict(_STEPS[1], error_message="skipped after another fictional sample")
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [step, second])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert phrase not in response.text and "another fictional sample" not in response.text
+    assert response.json()["status"] == "failed"
+    assert response.json()["steps"][0]["tool_output"]["count"] == 9
+    assert context == before
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("vault_set", {"key": "sample", "value": "sample receipt text"}),
+        ("tool_call", {"name": "vault_set", "arguments": {"value": "sample receipt text"}}),
+        ("tool_call", {"name": "vault_set", "arguments": '{"value":"sample receipt text"}'}),
+        ("vault_set", '{"value":"sample receipt text"}'),
+    ],
+)
+def test_effective_argument_does_not_reappear_in_a_later_step(client, monkeypatch, tool, arguments):
+    import sys
+
+    first = dict(_STEPS[0], tool_name=tool, tool_input=arguments)
+    last = dict(
+        _STEPS[1],
+        output_text="received sample receipt text",
+        tool_output={"other": "unchanged", "echo": "saved sample receipt text"},
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [first, last])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    assert "sample receipt text" not in response.text
+    assert response.json()["steps"][1]["tool_output"]["other"] == "unchanged"
+
+
+def test_detail_processing_does_not_block_the_server_loop(client, monkeypatch):
+    import asyncio
+
+    from robothor.engine import health
+
+    seen = []
+
+    def read(*args):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            seen.append("worker")
+        else:
+            seen.append("loop")
+        return 200, {}
+
+    monkeypatch.setattr(health, "_workflow_run_detail", read)
+    response, _ = _get(client)
+    assert response.status_code == 200 and seen == ["worker"]
+
+
+def test_repeats_in_repr_and_json_are_masked_without_splitting_words(client, monkeypatch):
+    import json
+    import sys
+
+    word = "test\\mark'\"ä"
+    first = dict(_STEPS[0], tool_output={"password": word, "secret": "tip"})
+    last = dict(
+        _STEPS[1],
+        output_text=str({"previous": word}),
+        error_message=json.dumps({"other": word}),
+        tool_output={"comment": "multiple copies", "one": "tip"},
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_STEPS", [first, last])
+    response, _ = _get(client)
+    assert response.status_code == 200
+    payload = response.json()["steps"][1]
+    assert "mark" not in payload["output_text"]
+    assert "mark" not in payload["error_message"]
+    assert payload["tool_output"]["one"] != "tip"
+    assert payload["tool_output"]["comment"] == "multiple copies"
