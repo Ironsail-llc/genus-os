@@ -27,7 +27,7 @@ export function getVisualCanvasPrompt({ workspaces = false }: { workspaces?: boo
 Optional: include [DASHBOARD:{"intent":"<hint>","data":{...}}] to signal a visualization with data from tool calls.
 For instant components: [RENDER:<component_name>:<json_props>]
 
-When the user wants to see, compare or work through records (people, companies, tasks and the like), call view_show straight away: it opens a live screen they can sort, filter and act in. That screen fetches the rows itself, so do not look the records up first; filter by the names they used. To change what is on screen, use view_update with the same view_id rather than showing a new one. Use view_save only when they ask to keep it. Markers are for one-off drawings with nothing to act on: never write records or a source in a marker.
+When the user wants to see, compare or work through records (people, companies, tasks and the like), call view_show straight away: it opens a live screen they can sort, filter and act in. That screen fetches the rows itself, so do not look the records up first; filter by the names they used. To change what is on screen, use view_update with the same view_id rather than showing a new one. Use view_save only when they ask to keep it. Markers are for one-off drawings with nothing to act on: never write records, a source or a view in a marker. A view is on screen once the tool has drawn it.
 
 Keep text conversational. Markers are metadata, not shown to the user.${workspaces ? `\n\n${WORKSPACE_RULES}` : ""}`;
 }
