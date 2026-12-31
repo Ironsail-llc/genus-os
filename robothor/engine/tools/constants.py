@@ -720,7 +720,7 @@ WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({"run_workflow"})
 # `room_read`), and every handler re-checks the room's own access.
 #
 # The view tools (`view_*`) follow the workspace tools: the main agent's, with
-# their RBAC half in migration 209 (a viewer is shown views but keeps none).
+# their RBAC half in migration 210 (a viewer is shown views but keeps none).
 #
 # Spelled out rather than imported from robothor.sales so this module stays
 # import-light; test_opt_in_tools_are_not_default pins the two together.
