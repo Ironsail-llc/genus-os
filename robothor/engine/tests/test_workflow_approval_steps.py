@@ -660,7 +660,9 @@ def _unused_status_import_guard() -> None:  # pragma: no cover
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("change", ["same", "corrected", "forgotten", "lost source", "partial"])
+@pytest.mark.parametrize(
+    "change", ["same", "corrected", "forgotten", "lost source", "partial", "rejected"]
+)
 async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, change, wrapped):
     """The operator approved the old plan, not using its evidence after withdrawal."""
     from psycopg2.extras import RealDictCursor
@@ -704,7 +706,7 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
         assert run.status == RunStatus.AWAITING_APPROVAL
         engine.runner.registry.execute.assert_awaited_once()
         with get_connection() as conn, conn.cursor() as cur:
-            if change == "corrected":
+            if change in ("corrected", "rejected"):
                 cur.execute(
                     "UPDATE memory_facts SET fact_text='Use the oak shelf.' WHERE id=%s",
                     (fact["id"],),
@@ -712,12 +714,21 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
             if change == "forgotten":
                 cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (fact["id"],))
         decide_approval(
-            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            run.id,
+            "gate",
+            ApprovalDecision.REJECTED if change == "rejected" else ApprovalDecision.APPROVED,
+            decided_by="operator",
+            tenant_id=TENANT,
         )
         later = _engine(data)
-        resumed = await later.resume_run(run.id)
+        with patch.object(later, "_notify_run_failure") as notify:
+            resumed = await later.resume_run(run.id)
         assert resumed is not None
-        if change == "same":
+        if change == "rejected":
+            assert resumed.status == RunStatus.CANCELLED
+            assert "send" not in resumed.context["steps"]
+            notify.assert_not_called()
+        elif change == "same":
             assert resumed.status == RunStatus.COMPLETED
             assert resumed.context["steps"]["send"]["output_text"] == "sent"
         else:
@@ -875,5 +886,101 @@ async def test_a_gate_added_while_queued_records_the_service_that_starts_it(no_a
             run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
         )
         assert (await _engine(data).resume_run(run.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "reject",
+        "reject_cleanup",
+        "reject_using_secret",
+        "expired",
+        "expired_reject",
+        "expired_approve",
+    ],
+)
+async def test_a_settled_decision_survives_missing_context(no_alerts, decision):
+    from robothor.db.connection import get_connection
+    from robothor.engine.approvals import expire_overdue_approvals
+
+    data = _wf(
+        on_timeout={"expired_reject": "reject", "expired_approve": "approve"}.get(decision, "abort")
+    )
+    if decision in ("reject_cleanup", "reject_using_secret"):
+        data["steps"][1]["on_reject"] = "cleanup"
+        data["steps"].append(
+            {
+                "id": "cleanup",
+                "type": "transform",
+                "expression": "{{event.password}}"
+                if decision == "reject_using_secret"
+                else "cancelled",
+            }
+        )
+    marker = "fictional phrase for storage"
+    run = await _engine(data).execute(
+        data["id"], trigger_type="cron", initial_context={"event": {"password": marker}}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        if decision.startswith("expired"):
+            _force_expiry(run.id, "gate")
+            expire_overdue_approvals(tenant_id=TENANT)
+        else:
+            decide_approval(
+                run.id, "gate", ApprovalDecision.REJECTED, decided_by="operator", tenant_id=TENANT
+            )
+        fresh = _engine(data)
+        with patch.object(fresh, "_notify_run_failure") as notify:
+            resumed = await fresh.resume_run(run.id)
+        assert "send" not in resumed.context["steps"]
+        if decision in ("reject", "expired_reject"):
+            assert resumed.status == RunStatus.CANCELLED
+            notify.assert_not_called()
+        elif decision == "reject_cleanup":
+            assert resumed.status == RunStatus.COMPLETED
+            assert resumed.context["steps"]["cleanup"]["output_text"] == "cancelled"
+            notify.assert_not_called()
+        elif decision == "expired":
+            assert resumed.status == RunStatus.FAILED
+            assert "expired unanswered" in resumed.error_message
+        else:
+            assert resumed.status == RunStatus.FAILED
+            assert "redact" in resumed.error_message.lower()
+            assert "cleanup" not in resumed.context["steps"]
+        assert await fresh.resume_run(run.id) is None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context::text FROM workflow_runs WHERE id=%s", (run.id,))
+            assert marker not in cur.fetchone()[0]
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "hook", "cron"])
+async def test_ordinary_page_and_issue_fields_survive_a_gate(no_alerts, trigger):
+    data = _wf()
+    data["steps"][-1]["expression"] = "{{event.issue_key}} in {{event.project_key}}"
+    event = {
+        "next_page_token": None,
+        "previous_token": "",
+        "issue_key": "DOC-29",
+        "project_key": "DOC",
+    }
+    run = await _engine(data).execute(
+        data["id"], trigger_type=trigger, initial_context={"event": event}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed.status == RunStatus.COMPLETED
+        assert resumed.context["event"] == event
+        assert resumed.context["steps"]["send"]["output_text"] == "DOC-29 in DOC"
     finally:
         _cleanup(run.id)
