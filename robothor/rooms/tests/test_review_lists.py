@@ -507,7 +507,7 @@ def test_decide_item_enforces_human_access_rev_lock_required_fields_and_action_a
 
     # Shared member Alice cannot approve before confirming required human fields (AI suggestion alone is insufficient!).
     alice = Actor(user_id=ALICE, role="member", tenant_id=TENANT)
-    with pytest.raises(ValueError, match="fit_rating"):
+    with pytest.raises(ValueError, match="Fit rating is required"):
         review.decide_item(alice, ROOM_ID, created.id, action_id="approve", expected_rev=1)
 
     # Stale expected_rev is refused with RevisionConflict.

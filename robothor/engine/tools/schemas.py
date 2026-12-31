@@ -3085,6 +3085,7 @@ _ROOM_REVIEW_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "search": {"type": "string"},
             "limit": {"type": "integer"},
+            "offset": {"type": "integer", "description": "How many to skip; see total"},
         },
         [],
     ),

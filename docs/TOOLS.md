@@ -2078,7 +2078,7 @@ same way. What people see and may do in a workspace is
 | `room_task_dismiss` | `room_id`, `task_id`; a suggested task only, which then never returns | shared or more, not archived |
 | `room_open_task` | `task_id`; the task's own workspace, made on first open | a staff role (not viewer) to create one |
 | `room_propose_email` | `to`, `cc`, `subject`, `body` (plain addresses, no attachments), optional `room_id` (default: the workspace the turn is in), optional `expires_seconds` (300–604800, default 86400); proposes, never sends | the person's own turn in a task workspace whose open task is assigned to them |
-| `room_review_list_items` | `room_id` (optional when inside the workspace), `filters`, `sort`, `search`, `limit`; read-only list of items in a review list workspace | any access |
+| `room_review_list_items` | `room_id` (optional when inside the workspace), `filters`, `sort`, `search`, `limit`, `offset`; read-only list of items in a review list workspace, with the true `total` and the `counts` in each status | any access |
 | `room_review_get_item` | `room_id`, `item_id`; read-only detail of one review item, its evidence, AI suggestions, draft, and human decision history | any access |
 | `room_review_upsert_item` | `room_id`, `external_key`, `title`, `status`, `fields`, `suggested_fields`, `sections`, `crm_person_id`, `operation_action_id`; preserves human-confirmed editable fields and cancels superseded actions; never decides | post access or plugin/workflow call |
 | `room_review_set_view` | `room_id`, `filters`, `sort`, `search`, `select_item_id`, `label`; display-only filter/sort/highlight for the user's open review pane when asked in chat; never alters buttons or records a decision | the person's own interactive turn with read access |

@@ -1101,24 +1101,31 @@ def api_list_review_items(
     filters: str | None = Query(None),
     sort: str | None = Query(None),
     limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ) -> Any:
+    """One page of the list, with the true total and the count in each status."""
     import json
 
     actor = _human(request)
     try:
         parsed_filters = json.loads(filters) if filters else None
         parsed_sort = json.loads(sort) if sort else None
-        items = review.list_items(
+        page = review.page_items(
             actor,
             room_id,
             filters=parsed_filters,
             sort=parsed_sort,
             search=search,
             limit=limit,
+            offset=offset,
         )
     except ValueError as exc:
         return _invalid(exc)
-    return {"items": [review.item_json(it) for it in items]}
+    return {
+        "items": [review.item_json(it) for it in page.items],
+        "total": page.total,
+        "counts": page.counts,
+    }
 
 
 def _bulk_decide_json(result: dict[str, Any]) -> dict[str, Any]:
@@ -1239,12 +1246,10 @@ def api_decide_review_item(
             "forbidden",
             "This action requires an operator or workspace authorization.",
         )
-    except OpConflict:
-        return _problem(
-            409,
-            "conflict",
-            "Linked draft is missing, expired, or already decided.",
-        )
+    except OpConflict as exc:
+        return _problem(409, "conflict", review.refusal_text(exc))
+    except review.ReviewRefused as exc:
+        return _problem(422, "invalid_request", review.refusal_text(exc), field=exc.field)
     except ValueError as exc:
         return _invalid(exc)
     _audit(

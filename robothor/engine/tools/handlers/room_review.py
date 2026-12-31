@@ -70,14 +70,15 @@ async def _room_review_list_items(args: dict[str, Any], ctx: ToolContext) -> dic
             "error": "A verified person or bound workspace run is required to list review items."
         }
     try:
-        items = await asyncio.to_thread(
-            review.list_items,
+        page = await asyncio.to_thread(
+            review.page_items,
             actor,
             room_id,
             filters=args.get("filters"),
             sort=args.get("sort"),
             search=args.get("search"),
             limit=int(args.get("limit") or 50),
+            offset=int(args.get("offset") or 0),
         )
     except RoomNotFound:
         return _NOT_FOUND
@@ -86,8 +87,10 @@ async def _room_review_list_items(args: dict[str, Any], ctx: ToolContext) -> dic
     return {
         "room_id": room_id,
         "link": room_link(room_id),
-        "count": len(items),
-        "items": [review.item_json(it) for it in items],
+        "count": len(page.items),
+        "total": page.total,
+        "counts": page.counts,
+        "items": [review.item_json(it) for it in page.items],
     }
 
 

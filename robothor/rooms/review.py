@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,13 +24,15 @@ from psycopg2.extras import Json, RealDictCursor
 
 from robothor.db.connection import get_connection
 from robothor.events import bus
-from robothor.operations.store import Conflict, Operations
+from robothor.operations.store import Conflict, NotPermitted, Operations
 from robothor.rooms import access, dal
 from robothor.rooms.errors import RevisionConflict, RoomForbidden, RoomNotFound
 from robothor.rooms.keys import canonical_uuid
 from robothor.rooms.models import room_link
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from robothor.rooms.access import Actor
 
 logger = logging.getLogger(__name__)
@@ -44,7 +47,10 @@ __all__ = [
     "MAX_ACTION_EXPIRY_SECONDS",
     "MAX_BULK_DECIDE_ITEMS",
     "MIN_ACTION_EXPIRY_SECONDS",
+    "DraftNotUndoable",
     "ReviewItem",
+    "ReviewPage",
+    "ReviewRefused",
     "ReviewView",
     "action_expiry_seconds",
     "apply_query",
@@ -61,6 +67,8 @@ __all__ = [
     "item_json",
     "list_items",
     "list_views",
+    "page_items",
+    "refusal_text",
     "review_linked_action_ids",
     "review_room_ids",
     "save_suggested_view",
@@ -91,6 +99,20 @@ _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,79}$")
 _OPERATOR_ROLES = frozenset({"owner", "admin"})
 _UNSET: Any = object()
+#: A linked draft that is going out, went out, or may have.
+_DRAFT_LIVE = frozenset({"approved", "executing", "completed", "unknown"})
+
+
+class ReviewRefused(ValueError):  # noqa: N818 - a refusal the person can act on
+    """A decision that lacks something. The text is written for the person."""
+
+    def __init__(self, message: str, field: str | None = None) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+class DraftNotUndoable(Conflict):
+    """The decision would contradict a draft that is approved or past recall."""
 
 
 @dataclass(frozen=True)
@@ -739,7 +761,7 @@ def _list_room_items(tenant_id: str, room_id: str) -> list[ReviewItem]:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             "SELECT * FROM room_review_items WHERE tenant_id = %s AND room_id = %s "
-            "ORDER BY priority_score DESC NULLS LAST, updated_at DESC",
+            "ORDER BY priority_score DESC NULLS LAST, updated_at DESC, id",
             (tenant_id, rid),
         )
         return [_row_to_item(r) for r in cur.fetchall()]
@@ -953,6 +975,108 @@ def _validate_linked_action(tenant_id: str, room_id: str, action_id: str) -> Non
         )
 
 
+def _member_rule(
+    tenant_id: str, room_id: str, item_id: str, member_uid: str
+) -> Callable[[Any, dict[str, Any]], dict[str, Any] | None]:
+    """Whether this member may decide the draft linked to this item, asked under its row lock."""
+
+    def _check_review_member(lock_cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
+        from robothor.rooms.approvals import MEMBER_DECIDABLE_KINDS
+
+        if str(row.get("room_id") or "") != room_id:
+            return None
+        lock_cur.execute(
+            "SELECT r.settings FROM room_review_items i "
+            "JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id "
+            "JOIN room_members m ON m.tenant_id = r.tenant_id AND m.room_id = r.id "
+            "WHERE i.tenant_id = %s AND i.id = %s AND i.room_id = %s "
+            "AND i.operation_action_id = %s "
+            "AND r.kind = 'review' AND r.archived_at IS NULL "
+            "AND m.user_id = %s",
+            (tenant_id, item_id, room_id, row["id"], member_uid),
+        )
+        r_row = lock_cur.fetchone()
+        if r_row is None:
+            return None
+        settings = r_row.get("settings") or {}
+        room_allowed_kinds = settings.get("member_decidable_action_kinds") or ()
+        kind = str(row.get("kind") or "")
+        is_default_member_kind = kind in MEMBER_DECIDABLE_KINDS and row.get("proposed_by") is None
+        is_operator_allowed_kind = kind in room_allowed_kinds
+        if not (is_default_member_kind or is_operator_allowed_kind):
+            return None
+        return {"review_workspace": True, "room_id": room_id, "item_id": item_id}
+
+    return _check_review_member
+
+
+def _settle_linked_action(
+    tenant_id: str,
+    room_id: str,
+    item: ReviewItem,
+    schema: Mapping[str, Any],
+    action_spec: Mapping[str, Any],
+    reason: str,
+    actor_str: str,
+    *,
+    cur: Any,
+) -> dict[str, Any] | None:
+    """Carry a decision on ``item`` to its linked draft, or refuse the decision.
+
+    Everything here runs under the draft's row lock, in the transaction that
+    changes the item, so a refusal leaves both as they were. Returns the
+    approval to announce, if any.
+    """
+    action_id = str(item.operation_action_id)
+    if action_spec.get("approves_action"):
+        return _decide_linked_action(
+            tenant_id, room_id, item.id, action_id, True, actor_str, cur=cur
+        )
+    cancels = bool(action_spec.get("cancels_action"))
+    cur.execute(
+        "SELECT id, kind, status, proposed_by, room_id FROM operation_actions "
+        "WHERE tenant_id = %s AND id = %s FOR UPDATE",
+        (tenant_id, action_id),
+    )
+    draft = cur.fetchone()
+    status = draft["status"] if draft else None
+    if status in _DRAFT_LIVE and (cancels or _takes_back(schema, action_spec)):
+        if status != "approved":
+            gone = "is being carried out" if status == "executing" else "has already gone out"
+            raise DraftNotUndoable(
+                f"This draft {gone}, so it can no longer be taken back. Nothing was changed."
+            )
+        if not cancels:
+            raise DraftNotUndoable(
+                "This draft is already approved. Reject it first if it should not go out. "
+                "Nothing was changed."
+            )
+        if actor_str.startswith("member:"):
+            rule = _member_rule(tenant_id, room_id, item.id, actor_str.partition(":")[2])
+            if rule(cur, dict(draft)) is None:
+                raise NotPermitted("The member rule does not allow undoing this approval")
+    if cancels:
+        _cancel_linked_action(
+            tenant_id,
+            action_id,
+            reason,
+            actor_str,
+            room_id=room_id,
+            item_id=item.id,
+            cur=cur,
+            for_decision=True,
+        )
+    return None
+
+
+def _takes_back(schema: Mapping[str, Any], action_spec: Mapping[str, Any]) -> bool:
+    """Whether the action leaves the item undecided again, or where a refusal would."""
+    target = action_spec["next_status"]
+    return _status_needs_decision(schema, str(target)) or any(
+        a.get("cancels_action") and a["next_status"] == target for a in schema.get("actions", ())
+    )
+
+
 def _decide_linked_action(
     tenant_id: str,
     room_id: str,
@@ -963,8 +1087,6 @@ def _decide_linked_action(
     *,
     cur: Any = None,
 ) -> dict[str, Any] | None:
-    from robothor.operations.store import NotPermitted
-
     ops = Operations(tenant_id)
     if cur is not None:
         cur.execute(
@@ -977,42 +1099,11 @@ def _decide_linked_action(
                 "Linked action is not bound to this review workspace and cannot be decided here"
             )
     if actor_str.startswith("member:"):
-        member_uid = actor_str.partition(":")[2]
-
-        def _check_review_member(lock_cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
-            from robothor.rooms.approvals import MEMBER_DECIDABLE_KINDS
-
-            if str(row.get("room_id") or "") != room_id:
-                return None
-            lock_cur.execute(
-                "SELECT r.settings FROM room_review_items i "
-                "JOIN rooms r ON r.tenant_id = i.tenant_id AND r.id = i.room_id "
-                "JOIN room_members m ON m.tenant_id = r.tenant_id AND m.room_id = r.id "
-                "WHERE i.tenant_id = %s AND i.id = %s AND i.room_id = %s "
-                "AND i.operation_action_id = %s "
-                "AND r.kind = 'review' AND r.archived_at IS NULL "
-                "AND m.user_id = %s",
-                (tenant_id, item_id, room_id, row["id"], member_uid),
-            )
-            r_row = lock_cur.fetchone()
-            if r_row is None:
-                return None
-            settings = r_row.get("settings") or {}
-            room_allowed_kinds = settings.get("member_decidable_action_kinds") or ()
-            kind = str(row.get("kind") or "")
-            is_default_member_kind = (
-                kind in MEMBER_DECIDABLE_KINDS and row.get("proposed_by") is None
-            )
-            is_operator_allowed_kind = kind in room_allowed_kinds
-            if not (is_default_member_kind or is_operator_allowed_kind):
-                return None
-            return {"review_workspace": True, "room_id": room_id, "item_id": item_id}
-
         return ops.decide(
             action_id,
             approved,
             actor_str,
-            member_check=_check_review_member,
+            member_check=_member_rule(tenant_id, room_id, item_id, actor_str.partition(":")[2]),
             shared_workspace_member=True,
             cur=cur,
             announce=cur is None,
@@ -1031,8 +1122,6 @@ def _cancel_linked_action(
     cur: Any = None,
     for_decision: bool = False,
 ) -> None:
-    from robothor.operations.store import NotPermitted
-
     ops = Operations(tenant_id)
     if cur is not None:
         cur.execute(
@@ -1319,7 +1408,23 @@ def upsert_item(
     raise RevisionConflict(0)
 
 
-def list_items(
+@dataclass(frozen=True)
+class ReviewPage:
+    """Some of a list's items, with what the whole list holds."""
+
+    items: list[ReviewItem]
+    #: Every item that matches, on this page or not.
+    total: int
+    #: The same, by status.
+    counts: dict[str, int]
+
+
+def list_items(actor: Actor, room_id: str, **query: Any) -> list[ReviewItem]:
+    """The items of one :func:`page_items`."""
+    return page_items(actor, room_id, **query).items
+
+
+def page_items(
     actor: Actor,
     room_id: str,
     *,
@@ -1327,14 +1432,26 @@ def list_items(
     sort: list[dict[str, Any]] | None = None,
     search: str | None = None,
     limit: int = 200,
-) -> list[ReviewItem]:
+    offset: int = 0,
+) -> ReviewPage:
+    """One page of the matching items, with true totals.
+
+    With no ``sort`` asked for, items that still need a decision come first.
+    """
     room = access.require(actor, room_id, "read")
     if room.kind != "review":
         raise RoomNotFound(f"review workspace {room_id!r} not found")
     schema = dict(room.settings.get("review_schema") or {})
     items = _list_room_items(actor.tenant_id, room.id)
-    filtered = apply_query(items, schema, filters=filters, sort=sort, search=search)
-    return filtered[: max(1, min(limit, 500))]
+    matching = apply_query(items, schema, filters=filters, sort=sort, search=search)
+    if not sort:
+        matching.sort(key=lambda it: not it.needs_decision)
+    start = max(0, offset)
+    return ReviewPage(
+        items=matching[start : start + max(1, min(limit, 500))],
+        total=len(matching),
+        counts=dict(Counter(it.status for it in matching)),
+    )
 
 
 def get_item(actor: Actor, room_id: str, item_id: str) -> tuple[ReviewItem, list[dict[str, Any]]]:
@@ -1385,7 +1502,7 @@ def _execute_decision_tx(
             and action_spec.get("approves_action")
             and item.operation_action_id
         ):
-            raise ValueError(
+            raise ReviewRefused(
                 "Items with a linked draft must be approved individually after reviewing "
                 "the exact action payload"
             )
@@ -1411,29 +1528,20 @@ def _execute_decision_tx(
             cur=cur,
         )
 
-        approval_notice: dict[str, Any] | None = None
-        if item.operation_action_id:
-            if action_spec.get("approves_action"):
-                approval_notice = _decide_linked_action(
-                    actor.tenant_id,
-                    room_id,
-                    item.id,
-                    item.operation_action_id,
-                    True,
-                    actor_str,
-                    cur=cur,
-                )
-            elif action_spec.get("cancels_action"):
-                _cancel_linked_action(
-                    actor.tenant_id,
-                    item.operation_action_id,
-                    clean_reason or f"review action {action_id}",
-                    actor_str,
-                    room_id=room_id,
-                    item_id=item.id,
-                    cur=cur,
-                    for_decision=True,
-                )
+        approval_notice = (
+            _settle_linked_action(
+                actor.tenant_id,
+                room_id,
+                item,
+                schema,
+                action_spec,
+                clean_reason or f"review action {action_id}",
+                actor_str,
+                cur=cur,
+            )
+            if item.operation_action_id
+            else None
+        )
         conn.commit()
     return item, updated, decision_row, approval_notice
 
@@ -1455,14 +1563,15 @@ def _build_updated_item(
             raise ValueError(f"field {key!r} is not human-editable in this workspace")
         spec = editable_by_key[key]
         if "options" in spec and val is not None and val not in spec["options"]:
-            raise ValueError(f"invalid value {val!r} for {key!r}")
+            raise ReviewRefused(f"{spec['label']} is not one of its options.", field=key)
         if new_fields.get(key) != val:
             field_changes[key] = {"from": new_fields.get(key), "to": val}
             new_fields[key] = val
 
     for req_key in action_spec.get("requires_fields", ()):
         if new_fields.get(req_key) is None or new_fields.get(req_key) == "":
-            raise ValueError(f"required field {req_key!r} must be confirmed before {action_id!r}")
+            label = editable_by_key.get(req_key, {}).get("label") or req_key
+            raise ReviewRefused(f"{label} is required.", field=str(req_key))
 
     next_status = str(action_spec["next_status"])
     needs_decision = _status_needs_decision(schema, next_status)
@@ -1528,7 +1637,7 @@ def decide_item(
 
     clean_reason = (reason or "").strip()
     if action_spec.get("requires_reason") and not clean_reason:
-        raise ValueError(f"a reason is required for {action_id!r}")
+        raise ReviewRefused("A reason is required.", field="reason")
 
     actor_str = (
         f"operator:{actor.user_id}" if actor.role in _OPERATOR_ROLES else f"member:{actor.user_id}"
@@ -1577,6 +1686,19 @@ def decide_item(
     _publish_event("agent", "room.review_decision", event_payload, tenant_id=actor.tenant_id)
     _publish_event("agent", "room.review_item", event_payload, tenant_id=actor.tenant_id)
     return updated, decision_row
+
+
+def refusal_text(exc: Exception) -> str:
+    """Why a decision was refused, in fixed words: an exception's own never leave here."""
+    if isinstance(exc, ReviewRefused | DraftNotUndoable):
+        return str(exc.args[0])
+    if isinstance(exc, NotPermitted):
+        return "Deciding this draft needs an owner or admin, or a workspace that allows it."
+    if isinstance(exc, Conflict):
+        return "The linked draft is missing, expired, or already decided."
+    if isinstance(exc, RoomNotFound):
+        return "This item was not found."
+    return "This item could not be decided."
 
 
 def bulk_decide_items(
@@ -1651,7 +1773,7 @@ def bulk_decide_items(
                 }
             )
         except (RoomNotFound, ValueError) as exc:
-            errors.append({"item_id": item_id, "error": str(exc)})
+            errors.append({"item_id": item_id, "error": refusal_text(exc)})
         else:
             decided.append({"item_id": updated.id, "item": updated, "decision": decision_row})
 

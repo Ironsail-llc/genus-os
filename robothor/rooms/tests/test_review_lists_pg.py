@@ -343,7 +343,7 @@ def test_review_lifecycle_atomic_operation_approval_views_and_inbox_rollup(
         review.decide_item(svc, room.id, saved.id, action_id="hold", expected_rev=1)
 
     # Approve without required human fields is refused
-    with pytest.raises(ValueError, match="required field"):
+    with pytest.raises(ValueError, match="Fit rating is required"):
         review.decide_item(bob, room.id, saved.id, action_id="approve", expected_rev=1)
 
     # Shared non-admin member confirms ratings and approves -> atomically approves linked operation_action

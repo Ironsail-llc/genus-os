@@ -96,7 +96,13 @@ def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPa
     from robothor.rooms.errors import RevisionConflict, RoomForbidden
 
     monkeypatch.setattr(rooms_router, "_audit", lambda *a, **kw: None)
-    monkeypatch.setattr(review, "list_items", lambda actor, rid, **kw: [_sample_item()])
+    asked: dict[str, Any] = {}
+
+    def page_items(actor: Any, rid: str, **kw: Any) -> Any:
+        asked.update(kw)
+        return review.ReviewPage(items=[_sample_item()], total=250, counts={"new": 250})
+
+    monkeypatch.setattr(review, "page_items", page_items)
     monkeypatch.setattr(
         review,
         "get_linked_action",
@@ -138,6 +144,9 @@ def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPa
     assert resp.status_code == 200
     body = resp.json()
     assert len(body["items"]) == 1
+    assert (body["total"], body["counts"]) == (250, {"new": 250})
+    alice.get(f"/api/rooms/{ROOM_ID}/review/items?offset=200")
+    assert asked["offset"] == 200
     assert body["items"][0]["externalKey"] == "cand-1"
 
     detail = alice.get(f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}")
@@ -195,6 +204,39 @@ def test_review_items_list_detail_and_decide_routes(monkeypatch: pytest.MonkeyPa
         json={"actionId": "approve", "expectedRev": 1},
     )
     assert denied.status_code == 403
+
+
+def test_a_refused_decision_says_what_to_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robothor.operations.store import Conflict, NotPermitted
+    from robothor.rooms import review
+
+    refusals = {
+        "missing": review.ReviewRefused("Fit rating is required.", field="fit_rating"),
+        "gone": review.DraftNotUndoable("This draft has already gone out."),
+        "settled": Conflict("SELECT secret"),
+        "kind": NotPermitted("SELECT secret"),
+        "other": ValueError("SELECT secret"),
+    }
+
+    def decide(*args: Any, action_id: str, **kw: Any) -> Any:
+        raise refusals[action_id]
+
+    monkeypatch.setattr(review, "decide_item", decide)
+    alice = _client("member", ALICE)
+    said = {}
+    for action in refusals:
+        answer = alice.post(
+            f"/api/rooms/{ROOM_ID}/review/items/{ITEM_ID}/decide",
+            json={"actionId": action, "expectedRev": 1},
+        )
+        assert "secret" not in answer.text
+        detail = answer.json()["detail"]
+        said[action] = (answer.status_code, detail["field"], detail["message"])
+    assert said["missing"] == (422, "fit_rating", "Fit rating is required.")
+    assert said["gone"] == (409, None, "This draft has already gone out.")
+    assert said["settled"][0] == 409
+    assert said["kind"][0] == 403
+    assert said["other"] == (422, None, "The request is not valid.")
 
 
 def test_review_items_bulk_decide_route(monkeypatch: pytest.MonkeyPatch) -> None:
