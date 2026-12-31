@@ -308,3 +308,16 @@ def test_a_hostile_channel_path_never_reaches_the_log_raw(caplog):
     assert "\x1b" not in line
     assert "evil" not in line.split("reason=")[0]
     assert len(line) < 400
+
+
+@pytest.mark.parametrize("tenant", ["child-a", ""])
+def test_events_belong_to_the_tenant_the_receiver_runs_as(monkeypatch, tenant):
+    """A tenant cell's engine drops every event that does not name its tenant."""
+    for name in ("ROBOTHOR_TENANT_ID", "ROBOTHOR_DEFAULT_TENANT"):
+        monkeypatch.setenv(name, tenant)
+    monkeypatch.setenv("TEST_HOOKS_SECRET", SECRET)
+    redis = _FakeRedis()
+    with patch("robothor.engine.webhooks._get_async_redis", return_value=redis):
+        assert _signed_post(_client(), b'{"event_type": "order.new"}').status_code == 200
+    ((event,),) = redis.streams.values()
+    assert event["tenant_id"] == tenant

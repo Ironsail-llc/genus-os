@@ -294,8 +294,8 @@ CreateContainerConfigError.
       "dashboard" (list "dashboard-auth" "bridge-sso")
       "migrations" (list "database") -}}
 {{- $allowedRefs := index $allowedByComponent $component -}}
-{{- /* A tenant engine cell also reads its own provider class. */ -}}
-{{- if and (eq $component "engine") .tenant -}}
+{{- /* A tenant cell's engine and receiver also read its own provider class. */ -}}
+{{- if and (has $component (list "engine" "hooks")) .tenant -}}
 {{- $allowedRefs = append $allowedRefs (include "genus-os.cellProviderClass" .tenant) -}}
 {{- end -}}
 {{- range $secretName := ($cv.secretRefs | default list) -}}
@@ -537,12 +537,53 @@ vaultKey.enabled is false.
 
 {{/*
 The hooks component: where its channels ConfigMap is mounted, and the
-webhooks.yaml it holds (hooks.channels under `channels:`).
+webhooks.yaml it holds. Pass the channel map.
 */}}
 {{- define "genus-os.hooksWebhooksDir" -}}/etc/robothor/webhooks{{- end -}}
 
 {{- define "genus-os.hooksWebhooksYaml" -}}
-{{- toYaml (dict "channels" (.Values.hooks.channels | default dict)) -}}
+{{- toYaml (dict "channels" (. | default dict)) -}}
+{{- end -}}
+
+{{/*
+A receiver's channel definitions, mounted at /etc/robothor/webhooks and read
+through ROBOTHOR_WEBHOOKS_CONFIG. Holds channel shape only: each channel names
+its signing secret by `secret_env`. Pass .root + .name (the receiver's) +
+.channels, and .tenant for a tenant cell's.
+*/}}
+{{- define "genus-os.hooksConfigMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .name }}-webhooks
+  labels:
+    {{- include "genus-os.labels" (dict "root" .root "component" "hooks" "tenant" .tenant) | nindent 4 }}
+data:
+  webhooks.yaml: |
+    {{- include "genus-os.hooksWebhooksYaml" .channels | nindent 4 }}
+{{- end -}}
+
+{{/*
+The Secret classes a tenant cell's receiver reads, as a JSON list: its
+hooks.secretRefs, else those of its engine's that a receiver may read, since
+the channels' signing secrets are in the class the engine reads them from.
+Pass .root + .tenant (the tenants[] entry).
+*/}}
+{{- define "genus-os.cellHooksSecretRefs" -}}
+{{- $th := .tenant.hooks | default dict -}}
+{{- if hasKey $th "secretRefs" -}}
+{{- $th.secretRefs | default list | toJson -}}
+{{- else -}}
+{{- $engineRefs := .root.Values.engine.secretRefs | default list -}}
+{{- if hasKey .tenant "secretRefs" -}}{{- $engineRefs = .tenant.secretRefs | default list -}}{{- end -}}
+{{- $refs := list -}}
+{{- range $ref := $engineRefs -}}
+{{- if has $ref (list "cache" "engine-providers" (include "genus-os.cellProviderClass" (toString $.tenant.id))) -}}
+{{- $refs = append $refs $ref -}}
+{{- end -}}
+{{- end -}}
+{{- $refs | toJson -}}
+{{- end -}}
 {{- end -}}
 
 {{/*

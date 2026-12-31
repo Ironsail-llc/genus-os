@@ -4,16 +4,16 @@ orchestrator, hooks). Pass:
   .root      — top-level dot
   .component — string key into .root.Values (e.g. "engine")
 
-Optional, for the engine only (all default to the root engine's own values,
-so the root engine passes none of them except its tenant):
+Optional, for the engine and hooks (all default to the root tenant's own
+values, so its workloads pass none of them except the tenant):
   .values        — the component's values map (default .root.Values.<component>)
   .name          — resource name (default <fullname>-<component>)
-  .tenant        — tenant engine cell id: genus-os/tenant on every label and
+  .tenant        — tenant cell id: genus-os/tenant on every label and
                    selector this renders
-  .podTenant     — genus-os/tenant on the POD labels only (the root engine:
+  .podTenant     — genus-os/tenant on the POD labels only (the root tenant:
                    its Deployment selector is immutable and must not gain it)
   .narrowService — also put .podTenant in the Service and PDB selectors, which
-                   are mutable (the root engine, once tenant cells exist)
+                   are mutable (the root tenant, once cells have one too)
   .workspace     — workspace map, same shape as .root.Values.workspace
   .workspaceKey  — its values path, for error messages (default "workspace")
   .claimName     — workspace PVC name (default genus-os.workspaceClaimName)
@@ -234,7 +234,7 @@ spec:
         checksum/config: {{ $root.Values.global.imageTag | sha256sum }}
         {{- with $root.Values.global.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
         {{- if $isHooks }}
-        checksum/webhooks: {{ include "genus-os.hooksWebhooksYaml" $root | sha256sum }}
+        checksum/webhooks: {{ include "genus-os.hooksWebhooksYaml" $cv.channels | sha256sum }}
         {{- end }}
         {{- with $cv.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
     spec:

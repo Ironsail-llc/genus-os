@@ -598,6 +598,14 @@ tenants: []
 #    googleWorkspace:            # never inherited from engine.googleWorkspace
 #      enabled: false
 #      secretName: ""            # default <fullname>-engine-<id>-google
+#    hooks:                      # its own webhook receiver, as <fullname>-hooks-<id>;
+#      enabled: false            # needs hooks.enabled. Unset keys come from hooks:
+#      channels: {}              # required, never inherited from hooks.channels
+#      env: {}                   # merged over hooks.env
+#      secretRefs: []            # default: this cell's engine's, less the classes a
+#                                # receiver may not read. Also replicaCount, resources,
+#                                # podLabels, podAnnotations, nodeSelector, tolerations,
+#                                # affinity
 #    coding:                     # never inherited from engine.coding; same keys.
 #      enabled: false            # Paths land on this cell's own workspace volume
 
