@@ -59,7 +59,10 @@ async def attach_plan(
                     restored.active_plan = PlanState(
                         **{k: v for k, v in saved.items() if k in names}
                     )
-                    outcome["plan"] = saved
+                    # The stored plan also carries writer markers for future
+                    # saves; only the established public plan fields leave here.
+                    public = _plan_to_dict(restored.active_plan)
+                    outcome["plan"] = {key: value for key, value in saved.items() if key in public}
         return
     if (
         outcome.get("state") == "completed"

@@ -24,22 +24,26 @@ from robothor.engine import chat_store
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
 
 #: Fields a stored turn carries for conversation memory's attribution only
 #: (``chat_store.build_user_extras`` / ``with_sender``): never shown in history.
-_PRIVATE_FIELDS = frozenset({"sender_user_id", "sender_telegram_id"})
+_PRIVATE_FIELDS = frozenset({"sender_user_id", "sender_telegram_id", "sender_is_service"})
+
+
+def shown_messages(messages: Sequence[Any]) -> list[Any]:
+    """Remove attribution fields from browser-visible chat messages."""
+    return [
+        {k: v for k, v in m.items() if k not in _PRIVATE_FIELDS} if isinstance(m, dict) else m
+        for m in messages
+    ]
 
 
 def _shown(page: dict[str, Any]) -> dict[str, Any]:
-    messages = [
-        {k: v for k, v in m.items() if k not in _PRIVATE_FIELDS} if isinstance(m, dict) else m
-        for m in page.get("messages", [])
-    ]
-    return {**page, "messages": messages}
+    return {**page, "messages": shown_messages(page.get("messages", []))}
 
 
 def _whole(value: str | None) -> int | None:

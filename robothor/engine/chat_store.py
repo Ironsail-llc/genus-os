@@ -30,6 +30,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
     from datetime import datetime
 
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.models import PlanState
+
 logger = logging.getLogger(__name__)
 
 #: How long an un-pinned, unreferenced chat turn is kept (lifecycle step 10).
@@ -169,11 +172,33 @@ def build_user_extras(
     return extras
 
 
-def with_sender(extras: dict[str, Any] | None, *, user_id: Any) -> dict[str, Any] | None:
-    """A webchat user turn's extras with its authenticated member (``sender_user_id``)."""
-    if not user_id:
+def with_sender(
+    extras: dict[str, Any] | None, *, user_id: Any, is_service: bool = False
+) -> dict[str, Any] | None:
+    """A webchat turn's verified sender and whether it came from a service."""
+    if not user_id and not is_service:
         return extras
-    return {**(extras or {}), "sender_user_id": str(user_id)}
+    return {
+        **(extras or {}),
+        **({"sender_user_id": str(user_id)} if user_id else {}),
+        **({"sender_is_service": True} if is_service else {}),
+    }
+
+
+def plan_request_sender(plan: PlanState) -> dict[str, Any] | None:
+    """Attribute the original words to their writer, regardless of who approved."""
+    if plan.request_service_id is not None:
+        return with_sender(None, user_id=plan.request_service_id, is_service=True)
+    return plan.request_room_author
+
+
+def service_sender(
+    auth: AuthContext, extras: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Preserve service provenance without inferring authorship from a plan approval."""
+    if not getattr(auth, "is_service", False):
+        return extras
+    return with_sender(extras, user_id=auth.user_id, is_service=True)
 
 
 @contextlib.contextmanager
