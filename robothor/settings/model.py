@@ -1518,7 +1518,8 @@ class EngineSettings(SettingsGroup):
         "delivered through when the primary pager (Telegram) is not configured or "
         "fails, for example 'email:ops@example.com,slack:C0123456'. Any channel "
         "`genus channel list` shows can be named; the first that delivers ends "
-        "the attempt. Empty means no fallback, which `genus doctor` reports when "
+        "the attempt. Start an entry with + to send to it as well as the one "
+        "before it: 'email:a@example.com,+email:b@example.com'. Empty means no fallback, which `genus doctor` reports when "
         "the primary cannot deliver either.",
         since="unreleased",
     )
