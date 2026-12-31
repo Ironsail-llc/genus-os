@@ -525,3 +525,139 @@ class TestMalformedToolArgs:
         assert result.status == WorkflowStepStatus.FAILED
         assert _step_inserts(statements), "no step row was written"
         engine.runner.registry.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_named_credentials_stay_out_of_both_result_copies(engine_config, no_side_effects):
+    returned = {"nested": {"password": "tip"}, "total": 1}
+    engine = _engine(engine_config, _definition({"query": "x"}), returned)
+    with _capture_sql() as statements:
+        run = await _run(engine)
+    assert run.status == RunStatus.COMPLETED
+    assert run.context["steps"]["lookup"]["tool_output"] == returned
+    final = next(pair for pair in _step_updates(statements) if "tool_output" in pair[0])
+    stored = json.loads(_set_value(*final, "tool_output"))
+    assert stored["total"] == 1
+    assert stored["nested"]["password"] != "tip"
+    assert "tip" not in _set_value(*final, "output_text")
+    for _, params in statements:
+        assert "tip" not in json.dumps(params, default=str)
+
+
+@pytest.mark.asyncio
+async def test_event_secrets_stay_out_of_rendered_inputs_and_copied_outputs(
+    engine_config, no_side_effects
+):
+    word = "synthetic phrase nine"
+    engine = _engine(
+        engine_config,
+        _definition({"query": "{{ event.password }}"}),
+        {"note": f"accepted {word}", "count": 3},
+    )
+    with _capture_sql() as statements:
+        run = await engine.execute(
+            "step-io-flow",
+            trigger_type="manual",
+            initial_context={"event": {"password": word}},
+            user_id="alice",
+            user_role="owner",
+        )
+    assert run.status == RunStatus.COMPLETED
+    assert engine.runner.registry.execute.await_args.args[1]["query"] == word
+    assert word in run.context["steps"]["lookup"]["tool_output"]["note"]
+    assert _step_inserts(statements)
+    for _, params in statements:
+        assert word not in json.dumps(params, default=str)
+
+
+def test_a_redacted_event_cannot_corrupt_the_owner_or_restart_cursor() -> None:
+    from robothor.engine.workflow import _safe_checkpoint
+
+    context = {
+        "event": {"password": "abc", "token": "com"},
+        "_resume": {"owner": "abcdef", "definition_sha256": "cabc" * 16, "count": 1},
+        "_resume_cursor": "compare",
+        "_resume_results": [["read", "tool", "completed"]],
+    }
+    saved = _safe_checkpoint(context)
+    assert saved["_checkpoint_redacted"]
+    for key in ("_resume", "_resume_cursor", "_resume_results"):
+        assert saved[key] == context[key]
+    assert "abc" not in json.dumps(saved["event"])
+
+
+def test_checkpoint_redacts_event_and_result_without_changing_live_values() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    marker = "sk-" + "a" * 32
+    context = {
+        "_resume": {"owner": "engine-1", "resumable": True},
+        "event": {"password": "fictional-password", "channel": "example"},
+        "steps": {"report": {"tool_output": {"value": marker}, "output_text": marker}},
+    }
+    run = WorkflowRun(workflow_id="test", context=context)
+    encoded = _run_context_json(run)
+    assert marker not in encoded and "fictional-password" not in encoded
+    assert run.context["steps"]["report"]["tool_output"]["value"] == marker
+    stored = json.loads(encoded)
+    assert stored["_resume"]["owner"] == "engine-1"
+    assert stored["event"]["channel"] == "example"
+    assert stored["_checkpoint_redacted"] is True
+
+
+def test_checkpoint_scrubs_named_credential_echoes_from_storage_and_step_views() -> None:
+    from robothor.engine.workflow import _run_context_json, _safe_step_data
+
+    value = "Synthetic Word Pair Nine"
+    step = {
+        "status": "completed",
+        "tool_output": {"nested": {"password": value}, "message": f"Received {value}"},
+        "output_text": f"Result contained {value}",
+    }
+    context = {"steps": {"lookup": step}}
+    stored = json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context)))
+    displayed = _safe_step_data(step)
+    assert value not in json.dumps(stored)
+    assert value not in json.dumps(displayed)
+    assert stored["steps"]["lookup"]["tool_output"]["nested"]["password"] == "<redacted>"
+    assert stored["steps"]["lookup"]["tool_output"]["message"] == "Received <redacted>"
+    assert stored["_checkpoint_redacted"] is True
+    assert step["tool_output"]["nested"]["password"] == value
+
+
+def test_checkpoint_scrubs_short_exact_echoes() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    context = {"steps": {"lookup": {"tool_output": {"password": "tip", "note": "Use tip now"}}}}
+    stored = json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context)))
+    assert "tip" not in json.dumps(stored)
+    assert stored["steps"]["lookup"]["tool_output"]["note"] == "Use <redacted> now"
+
+
+def test_checkpoint_preserves_safe_credential_status_without_restart_hold() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    context = {"event": {"payload": {"credential_status": "active", "status": "approved"}}}
+    stored = json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context)))
+    assert stored == context
+
+
+def test_checkpoint_still_redacts_unknown_credential_status_and_references() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    context = {"event": {"payload": {"credential_status": "$SOME_TOKEN", "note": "$SOME_TOKEN"}}}
+    stored = json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context)))
+    assert "$SOME_TOKEN" not in json.dumps(stored)
+    assert stored["_checkpoint_redacted"] is True
+
+
+def test_unmodified_checkpoint_keeps_large_synthetic_data_for_resume() -> None:
+    from robothor.engine.workflow import _run_context_json
+
+    context = {
+        "_resume": {"owner": "engine-1"},
+        "steps": {"report": {"tool_output": {"report": "data " * 26000}}},
+    }
+    assert (
+        json.loads(_run_context_json(WorkflowRun(workflow_id="test", context=context))) == context
+    )

@@ -808,3 +808,35 @@ async def test_approval_uses_only_the_skill_version_the_workflow_read(
         later.runner.registry.execute.assert_not_called()
     finally:
         _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_use_missing_checkpoint_values_after_approval(no_alerts):
+    import json
+
+    from robothor.db.connection import get_connection
+
+    data = _wf()
+    marker = "fictional phrase for storage"
+    engine = _engine(data)
+    run = await engine.execute(
+        data["id"], trigger_type="cron", initial_context={"event": {"password": marker}}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert run.context["event"]["password"] == marker
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context FROM workflow_runs WHERE id=%s", (run.id,))
+            saved = cur.fetchone()[0]
+        assert marker not in json.dumps(saved)
+        assert saved["_checkpoint_redacted"]
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed is not None and resumed.status == RunStatus.FAILED
+        assert "redact" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        assert await _engine(data).resume_run(run.id) is None
+    finally:
+        _cleanup(run.id)
