@@ -156,7 +156,7 @@ async def test_a_step_takes_what_a_run_of_its_type_looks_at(b, kind):
     with (
         patch("robothor.engine.config.load_agent_config_or_reason", return_value=(config, "")),
         patch("robothor.engine.delivery.deliver", AsyncMock()),
-        patch("robothor.engine.approvals.request_approval", return_value=unanswered),
+        patch("robothor.engine.approvals.get_approval", return_value=unanswered),
         patch(f"{llm}.pooled_acompletion", model),
         patch(f"{llm}.resolve_tier_model", side_effect=lambda tier, **kw: kw["explicit"]),
         patch(f"{llm}.chain_with_last_resort", side_effect=lambda model: [model]),
@@ -167,6 +167,17 @@ async def test_a_step_takes_what_a_run_of_its_type_looks_at(b, kind):
         looked_at = set(Read.names)
 
     assert run.step_results[0].status == "completed", run.step_results[0].error_message
+    if kind == "approval":
+        # A settled gate reads its decision policy. A newly pending gate
+        # additionally reads the declared deadline before checkpointing.
+        with (
+            patch("robothor.engine.approvals.get_approval", return_value=None),
+            patch.object(
+                b.engine, "_persist_step", return_value=SimpleNamespace(newly_created=False)
+            ),
+        ):
+            await b.engine.execute(WF, trigger_type="manual")
+        looked_at |= Read.names
     assert looked_at - ANY == set(yaml.safe_load(f"{{{STEPS[kind]}}}"))
     assert (await taken(b))[f"a step of type {kind}"] == (looked_at | ANY)
 

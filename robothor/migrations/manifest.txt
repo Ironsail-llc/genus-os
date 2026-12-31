@@ -220,5 +220,6 @@ crm/205_chat_messages_and_child_rls.sql
 crm/206_run_child_tenant_rls.sql
 crm/207_team_knowledge.sql
 crm/208_review_lists.sql
+crm/208_workflow_resume_claim.sql
 crm/209_saved_views.sql
 crm/210_decision_owners.sql
