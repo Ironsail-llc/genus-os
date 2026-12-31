@@ -1,3 +1,9 @@
+## [1.165.0](https://github.com/Ironsail-llc/genus-os/compare/v1.164.1...v1.165.0) (2026-12-31)
+
+### Features
+
+* **records:** a parent organization sees the records below it (GEN-1574) ([#1133](https://github.com/Ironsail-llc/genus-os/issues/1133)) ([f1848d4](https://github.com/Ironsail-llc/genus-os/commit/f1848d4361e85547c02d1174491b54205b8f5fda)), closes [#1134](https://github.com/Ironsail-llc/genus-os/issues/1134)
+
 ## [1.164.1](https://github.com/Ironsail-llc/genus-os/compare/v1.164.0...v1.164.1) (2026-12-31)
 
 ### Bug Fixes
