@@ -286,6 +286,8 @@ class _Authors:
         return self._members[uid]
 
     def is_owner(self, message: dict[str, Any]) -> bool:
+        if message.get("sender_is_service") is True:
+            return False
         telegram = message.get("sender_telegram_id")
         if telegram:
             return self.direct_chat is not None and str(telegram) == self.direct_chat
@@ -568,8 +570,18 @@ async def _write_window(
     # (with their own retention), and no raw transcript is stored with a fact.
     source_content = f"conversation:{session_key}#{window[0].ref}-{window[-1].ref}"
     result: dict[str, Any] = {}
+    assistant_refs = {turn.ref for turn in window if turn.role == "assistant"}
     for speaker in ("user", "assistant", "external"):
-        group = [_prepared(f, session_key, owner) for f in facts if f["speaker_role"] == speaker]
+        group = []
+        for fact in facts:
+            if fact["speaker_role"] != speaker:
+                continue
+            # "assistant" is also the parser's fallback for an uncertain
+            # speaker. A user's question alone cannot establish an answer.
+            if speaker == "assistant" and assistant_refs.isdisjoint(fact["turn_refs"]):
+                result["facts_without_speaker"] = result.get("facts_without_speaker", 0) + 1
+                continue
+            group.append(_prepared(fact, session_key, owner))
         if not group:
             continue
         # Someone else's words, relayed in a user turn or said by a guest: they

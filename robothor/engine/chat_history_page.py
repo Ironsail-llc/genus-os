@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 #: Fields a stored turn carries for conversation memory's attribution only
 #: (``chat_store.build_user_extras`` / ``with_sender``): never shown in history.
-_PRIVATE_FIELDS = frozenset({"sender_user_id", "sender_telegram_id"})
+_PRIVATE_FIELDS = frozenset({"sender_user_id", "sender_telegram_id", "sender_is_service"})
 
 
 def _shown(page: dict[str, Any]) -> dict[str, Any]:

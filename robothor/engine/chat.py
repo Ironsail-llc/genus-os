@@ -464,8 +464,10 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                     model_override=session.model_override,
                     tenant_id=auth.tenant_id,
                     user_extras=with_sender(
-                        target.author(auth, name, attached.extras), user_id=auth.user_id
-                    ),  # fmt: skip
+                        target.author(auth, name, attached.extras),
+                        user_id=auth.user_id,
+                        is_service=bool(getattr(auth, "is_service", False)),
+                    ),
                     user_at=received_at,
                 )
                 if target.room is None:

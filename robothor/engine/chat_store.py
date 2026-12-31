@@ -169,11 +169,17 @@ def build_user_extras(
     return extras
 
 
-def with_sender(extras: dict[str, Any] | None, *, user_id: Any) -> dict[str, Any] | None:
-    """A webchat user turn's extras with its authenticated member (``sender_user_id``)."""
-    if not user_id:
+def with_sender(
+    extras: dict[str, Any] | None, *, user_id: Any, is_service: bool = False
+) -> dict[str, Any] | None:
+    """A webchat turn's verified sender and whether it came from a service."""
+    if not user_id and not is_service:
         return extras
-    return {**(extras or {}), "sender_user_id": str(user_id)}
+    return {
+        **(extras or {}),
+        **({"sender_user_id": str(user_id)} if user_id else {}),
+        **({"sender_is_service": True} if is_service else {}),
+    }
 
 
 @contextlib.contextmanager
