@@ -1186,12 +1186,15 @@ def upsert_item(
     for attempt in range(3):
         existing = _fetch_item_by_key(tenant_id, room.id, external_key.strip())
 
+        upstream_override = False
         if existing is not None and existing.decided_at is not None:
             # Preserve the human reviewer's recorded decision across automated refreshes,
             # except when a trusted adapter (`allow_terminal_status=True`) projects a terminal
             # upstream outcome (needs_decision=False) over a non-terminal Hold so settled
             # records clear from "Needs decision" and the Inbox rollup.
-            incoming_status = str(status).strip() if status is not None and str(status).strip() else None
+            incoming_status = (
+                str(status).strip() if status is not None and str(status).strip() else None
+            )
             if (
                 allow_terminal_status
                 and existing.needs_decision
@@ -1200,6 +1203,7 @@ def upsert_item(
             ):
                 effective_status = incoming_status
                 needs_decision = False
+                upstream_override = True
             else:
                 effective_status = existing.status
                 needs_decision = existing.needs_decision
@@ -1264,8 +1268,8 @@ def upsert_item(
             else (existing.crm_company_id if existing else None),
             operation_action_id=effective_action_id,
             rev=(existing.rev + 1) if existing else 1,
-            decided_by=existing.decided_by if existing else None,
-            decided_at=existing.decided_at if existing else None,
+            decided_by=None if upstream_override else (existing.decided_by if existing else None),
+            decided_at=None if upstream_override else (existing.decided_at if existing else None),
         )
         try:
             saved = (
@@ -1356,6 +1360,7 @@ def _execute_decision_tx(
     clean_reason: str,
     field_updates: Mapping[str, Any] | None,
     actor_str: str,
+    allow_linked_action_approval: bool = True,
 ) -> tuple[ReviewItem, ReviewItem, dict[str, Any], dict[str, Any] | None]:
     """Lock the item row, validate revision/fields, update item + decision + linked action in one transaction."""
     iid = canonical_uuid(item_id)
@@ -1375,6 +1380,15 @@ def _execute_decision_tx(
         item = _row_to_item(row)
         if item.rev != expected_rev:
             raise RevisionConflict(item.rev)
+        if (
+            not allow_linked_action_approval
+            and action_spec.get("approves_action")
+            and item.operation_action_id
+        ):
+            raise ValueError(
+                "Items with a linked draft must be approved individually after reviewing "
+                "the exact action payload"
+            )
 
         updated, field_changes = _build_updated_item(
             item,
@@ -1487,6 +1501,7 @@ def decide_item(
     expected_rev: int,
     reason: str = "",
     field_updates: Mapping[str, Any] | None = None,
+    allow_linked_action_approval: bool = True,
 ) -> tuple[ReviewItem, dict[str, Any]]:
     """Record a human decision on a review item.
 
@@ -1530,6 +1545,7 @@ def decide_item(
         clean_reason=clean_reason,
         field_updates=field_updates,
         actor_str=actor_str,
+        allow_linked_action_approval=allow_linked_action_approval,
     )
 
     if approval_notice is not None:
@@ -1624,6 +1640,7 @@ def bulk_decide_items(
                 expected_rev=expected_rev,
                 reason=reason,
                 field_updates=field_updates,
+                allow_linked_action_approval=False,
             )
         except RevisionConflict as exc:
             conflicts.append(

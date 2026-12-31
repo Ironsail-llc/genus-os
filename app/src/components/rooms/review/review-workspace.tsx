@@ -265,6 +265,7 @@ export function ReviewWorkspace({
         const allDecided: Array<{ itemId: string }> = [];
         const allConflicts: Array<{ itemId: string; currentRev: number }> = [];
         const allErrors: Array<{ itemId: string; error: string }> = [];
+        let unknownChunkCount = 0;
         let unsentCount = 0;
         let batchFailureMessage: string | null = null;
 
@@ -280,7 +281,8 @@ export function ReviewWorkspace({
             allConflicts.push(...result.conflicts);
             allErrors.push(...result.errors);
           } catch (err) {
-            unsentCount = payloadItems.length - offset;
+            unknownChunkCount = chunk.length;
+            unsentCount = Math.max(0, payloadItems.length - (offset + chunk.length));
             batchFailureMessage =
               err instanceof RoomRequestError
                 ? err.serverMessage || err.message
@@ -317,22 +319,34 @@ export function ReviewWorkspace({
           );
         }
         if (allErrors.length > 0) {
-          parts.push(`${allErrors.length} ${allErrors.length === 1 ? "error" : "errors"}`);
+          const details = allErrors
+            .slice(0, 2)
+            .map((e) => {
+              const title = titleById.get(e.itemId) ?? e.itemId;
+              return e.error ? `${title}: ${e.error}` : title;
+            })
+            .join("; ");
+          const suffix = allErrors.length > 2 ? ` +${allErrors.length - 2} more` : "";
+          parts.push(
+            `${allErrors.length} ${allErrors.length === 1 ? "error" : "errors"} (${details}${suffix})`,
+          );
+        }
+        if (unknownChunkCount > 0) {
+          parts.push(
+            `${unknownChunkCount} outcome unknown — list refreshed${batchFailureMessage ? ` (${batchFailureMessage})` : ""}`,
+          );
         }
         if (unsentCount > 0) {
-          parts.push(
-            `${unsentCount} not sent${batchFailureMessage ? ` (${batchFailureMessage})` : ""}`,
-          );
+          parts.push(`${unsentCount} not sent`);
         }
         if (parts.length > 0) {
           setBulkResultBanner(parts.join(" · "));
         } else {
           setBulkResultBanner(batchFailureMessage ?? "No items updated");
         }
-        if (allDecided.length > 0 || allConflicts.length > 0 || unsentCount === 0) {
-          void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
-          if (effectiveSelectedId) void client.invalidateQueries({ queryKey: detailKey });
-        }
+        // Always refresh the list after a bulk attempt so any partial server commits are reflected.
+        void client.invalidateQueries({ queryKey: ["rooms", room.id, "review-items"] });
+        if (effectiveSelectedId) void client.invalidateQueries({ queryKey: detailKey });
       } finally {
         setBulkBusy(false);
       }

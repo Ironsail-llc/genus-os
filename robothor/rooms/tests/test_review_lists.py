@@ -390,12 +390,22 @@ def _patch_review_deps(monkeypatch: pytest.MonkeyPatch, store: _FakeReviewStore)
         clean_reason: str,
         field_updates: Any,
         actor_str: str,
+        allow_linked_action_approval: bool = True,
     ) -> tuple[Any, Any, dict[str, Any], dict[str, Any] | None]:
         item = store.items.get(item_id)
         if item is None or item.room_id != room_id:
             raise RoomNotFound(f"review item {item_id!r} not found")
         if item.rev != expected_rev:
             raise RevisionConflict(item.rev)
+        if (
+            not allow_linked_action_approval
+            and action_spec.get("approves_action")
+            and item.operation_action_id
+        ):
+            raise ValueError(
+                "Items with a linked draft must be approved individually after reviewing "
+                "the exact action payload"
+            )
         updated, field_changes = review._build_updated_item(
             item,
             schema=schema,
@@ -844,6 +854,16 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
         status="new",
         priority_score=88.0,
         fields={"score": 88.0, "channel": "Instagram", "fit_rating": 75, "quality_rating": 100},
+        allow_editable_fields=True,
+    )
+    item_linked = review.upsert_item(
+        TENANT,
+        ROOM_ID,
+        external_key="bulk-linked",
+        title="Linked Draft Example",
+        status="new",
+        priority_score=85.0,
+        fields={"score": 85.0, "channel": "Instagram", "fit_rating": 75, "quality_rating": 100},
         operation_action_id=action_1,
         allow_editable_fields=True,
     )
@@ -875,6 +895,7 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
         ROOM_ID,
         items=[
             {"item_id": item_ok.id, "expected_rev": 1},
+            {"item_id": item_linked.id, "expected_rev": 1},
             {"item_id": item_stale.id, "expected_rev": 99},
             {"item_id": item_missing_fields.id, "expected_rev": 1},
             {"item_id": str(uuid.uuid4()), "expected_rev": 1},
@@ -888,7 +909,8 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
     assert result["decided"][0]["item"].status == "approved"
     assert result["decided"][0]["item"].rev == 2
     assert result["decided"][0]["decision"]["action_id"] == "approve"
-    assert store.action_decisions == [(action_1, True, f"member:{ALICE}")]
+    # Bulk Approve must NOT authorize unseen linked operation_actions!
+    assert store.action_decisions == []
     assert len(store.decisions) == 1
 
     assert len(result["conflicts"]) == 1
@@ -896,8 +918,9 @@ def test_bulk_decide_items_succeeds_partially_with_conflicts_and_errors(
     assert result["conflicts"][0]["expected_rev"] == 99
     assert result["conflicts"][0]["current_rev"] == 1
 
-    assert len(result["errors"]) == 2
+    assert len(result["errors"]) == 3
     error_ids = {e["item_id"] for e in result["errors"]}
+    assert item_linked.id in error_ids
     assert item_missing_fields.id in error_ids
     assert all(e["error"] for e in result["errors"])
 
