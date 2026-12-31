@@ -943,6 +943,40 @@ def _record_decision(
     return dict(cur.fetchone())
 
 
+def _record_history(
+    cur: Any, item: ReviewItem, schema: Mapping[str, Any], decision_id: str
+) -> None:
+    """The decision, in the history of the person the item is about.
+
+    More people may read that history than the list, so it says only what was
+    decided and by whom, and names the item for the screen to link to: the
+    list's title and the reason stay behind the list's own access check.
+    """
+    if not item.crm_person_id:
+        return
+    label = next((st["label"] for st in schema["statuses"] if st["id"] == item.status), "Decided")
+    cur.execute(
+        """INSERT INTO timeline_activity
+               (tenant_id, person_id, occurred_at, activity_type, source_table, source_id,
+                title, metadata)
+           SELECT p.tenant_id, p.id, now(), 'note', 'room_review_decisions', %s,
+                  %s || coalesce(' by ' || (SELECT nullif(btrim(u.display_name), '')
+                                              FROM user_accounts u
+                                             WHERE u.id::text = %s), ''), %s
+             FROM crm_people p
+            WHERE p.tenant_id = %s AND p.id = %s AND p.deleted_at IS NULL
+           ON CONFLICT (tenant_id, source_table, source_id) DO NOTHING""",
+        (
+            decision_id,
+            label,
+            item.decided_by,
+            Json({"room_id": item.room_id, "item_id": item.id}),
+            item.tenant_id,
+            item.crm_person_id,
+        ),
+    )
+
+
 def _list_decisions(tenant_id: str, room_id: str, item_id: str) -> list[dict[str, Any]]:
     with get_connection(read_only=True) as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1527,6 +1561,7 @@ def _execute_decision_tx(
             operation_action_id=item.operation_action_id,
             cur=cur,
         )
+        _record_history(cur, updated, schema, str(decision_row["id"]))
 
         approval_notice = (
             _settle_linked_action(

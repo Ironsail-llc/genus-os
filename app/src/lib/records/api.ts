@@ -93,6 +93,7 @@ export interface Activity {
   direction?: string | null;
   title?: string | null;
   snippet?: string | null;
+  metadata?: Record<string, unknown> | null;
   person_id?: string | null;
   person_name?: string | null;
 }

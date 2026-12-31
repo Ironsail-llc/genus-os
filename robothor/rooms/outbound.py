@@ -17,10 +17,12 @@ The flow, on the operations ledger (``operation_actions``):
    sending mailbox and the do-not-contact list are checked again, the email
    goes out through the workspace mail provider, and ``finish_action``
    records the provider's receipt. A failed send is recorded and not retried.
-4. **Receipt.** One assistant turn in the workspace conversation (``kind:
+4. **History.** A sent email joins the history of every recipient who is a
+   person in the CRM, once.
+5. **Receipt.** One assistant turn in the workspace conversation (``kind:
    "room_email_receipt"``) says what happened, and ``room.message`` is
    published. Rejection, expiry, refusal and an unconfirmed send get one too.
-5. **The task is done.** A sent email's receipt completes the task it was for
+6. **The task is done.** A sent email's receipt completes the task it was for
    (``DONE``, its resolution naming the email); any other outcome leaves the
    task open. It is its own step after the receipt, recorded by its own audit
    row (``room.email.task_settled``): a failure there never holds back the
@@ -561,6 +563,24 @@ def _settle_task_logged(tenant_id: str, action_id: str) -> None:
         )
 
 
+def _record_history(tenant_id: str, row: dict[str, Any]) -> None:
+    """A sent email, in the history of each recipient who is a known person.
+
+    Keyed by the provider's message id, so writing it again (a sweep after a
+    crash, or anything else that stores the same message) adds nothing."""
+    from robothor.engine.tools.handlers.gws import _record_sent_email
+
+    payload, result = row["payload"], row.get("receipt") or {}
+    _record_sent_email(
+        result={"id": result.get("id"), "threadId": result.get("thread_id")},
+        to=", ".join(payload["recipient"]),
+        cc=", ".join(payload["cc"]),
+        subject=payload["subject"],
+        body=payload["body"],
+        tenant_id=tenant_id,
+    )
+
+
 def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
     from robothor.engine import chat_store
     from robothor.events import bus
@@ -584,6 +604,8 @@ def _write_note(tenant_id: str, action_id: str, error: str | None) -> None:
         receipt = _receipt(tenant_id, dict(row), error) if row else None
         if receipt is None:
             return
+        if receipt["status"] == "sent":
+            _record_history(tenant_id, dict(row))
         room = dal.get_room(tenant_id, str(receipt["room_id"] or ""))
         if room is None:
             if effective_tenant() not in ("", tenant_id):

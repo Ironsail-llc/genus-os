@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -22,13 +22,16 @@ from robothor.rooms import dal, review
 from robothor.rooms.access import Actor
 from robothor.rooms.tests.test_review_lists_pg import GENERIC_SCHEMA
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 pytestmark = pytest.mark.integration
 
 RATED = {"fit_rating": 4, "trust_rating": 5}
 
 
 @pytest.fixture
-def lists(rooms_db, monkeypatch) -> SimpleNamespace:
+def lists(rooms_db, monkeypatch) -> Iterator[SimpleNamespace]:
     from robothor.events import bus
     from robothor.rooms.tests.conftest import committed_connection
 
@@ -88,8 +91,9 @@ def lists(rooms_db, monkeypatch) -> SimpleNamespace:
         found, decisions = review.get_item(alice, it.room_id, it.id)
         return found.status, found.rev, len(decisions)
 
-    return SimpleNamespace(
+    yield SimpleNamespace(
         tenant=tenant,
+        other=rooms_db.other,
         alice=alice,
         bob=bob,
         cur=rooms_db.cur,
@@ -100,6 +104,10 @@ def lists(rooms_db, monkeypatch) -> SimpleNamespace:
         decide=decide,
         stored=stored,
     )
+    rooms_db.cur.execute(
+        "DELETE FROM crm_people WHERE tenant_id = %s OR tenant_id = %s", (tenant, rooms_db.other)
+    )
+    rooms_db.cur.execute("DELETE FROM user_accounts WHERE tenant_id = %s", (tenant,))
 
 
 def test_every_item_of_a_long_list_is_reachable_with_true_totals(lists) -> None:
@@ -210,3 +218,81 @@ def test_a_missing_field_or_reason_is_named(lists) -> None:
     with pytest.raises(Conflict):
         # An approval still needs a draft that waits.
         Operations(lists.tenant).decide(str(uuid.uuid4()), True, "operator:x")
+
+
+def _person(lists, tenant: str | None = None) -> str:
+    person = str(uuid.uuid4())
+    lists.cur.execute(
+        "INSERT INTO crm_people (id, tenant_id, first_name, last_name) "
+        "VALUES (%s, %s, 'Jane', 'Example')",
+        (person, tenant or lists.tenant),
+    )
+    return person
+
+
+def _history(lists, person: str) -> list[dict[str, Any]]:
+    from robothor.crm.dal import get_person_timeline
+
+    return get_person_timeline(person, contact_only=True, tenant_id=lists.tenant)
+
+
+def _account(lists, who: Actor, name: str) -> None:
+    lists.cur.execute(
+        "INSERT INTO user_accounts (id, tenant_id, email, display_name, role) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (who.user_id, lists.tenant, f"{name.lower()}@example.com", name, who.role),
+    )
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_decision_is_in_the_persons_history_without_what_only_the_list_may_show(
+    lists, bulk: bool
+) -> None:
+    _account(lists, lists.bob, "Bob")
+    person, room_id = _person(lists), lists.room()
+    it = review.upsert_item(
+        lists.tenant, room_id, external_key="jane", title="Private title", crm_person_id=person
+    )
+    if bulk:
+        made = review.bulk_decide_items(
+            lists.bob,
+            room_id,
+            items=[{"item_id": it.id, "expected_rev": it.rev}],
+            action_id="reject",
+            reason="A private reason",
+        )
+        assert len(made["decided"]) == 1
+    else:
+        review.decide_item(
+            lists.bob,
+            room_id,
+            it.id,
+            action_id="reject",
+            expected_rev=it.rev,
+            reason="A private reason",
+        )
+    [row] = _history(lists, person)
+    assert (row["source_table"], row["title"]) == ("room_review_decisions", "Rejected by Bob")
+    assert row["metadata"] == {"room_id": room_id, "item_id": it.id}
+    for private in ("reason", "Private", "Candidates"):
+        assert private not in f"{row['title']} {row['snippet']}"
+
+
+def test_a_refused_decision_and_a_stranger_leave_no_history(lists) -> None:
+    person, stranger = _person(lists), _person(lists, lists.other)
+    it, action = lists.item(lists.room())
+    lists.cur.execute(
+        "UPDATE room_review_items SET crm_person_id = %s WHERE id = %s", (person, it.id)
+    )
+    lists.set_status(action, "completed")
+    with pytest.raises(review.DraftNotUndoable):
+        lists.decide(lists.alice, it, "reject")
+    assert _history(lists, person) == []
+
+    # An id of another company's person: the decision stands, their history does not change.
+    it = review.upsert_item(
+        lists.tenant, lists.room(), external_key="x", title="X", crm_person_id=stranger
+    )
+    assert lists.decide(lists.alice, it, "hold").status == "hold"
+    lists.cur.execute("SELECT count(*) FROM timeline_activity WHERE person_id = %s", (stranger,))
+    assert lists.cur.fetchone()[0] == 0

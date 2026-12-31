@@ -32,7 +32,7 @@ import {
   type CompanyStructure,
   type PersonRecord,
 } from "@/lib/records/api";
-import { openRecord, recordHref } from "@/lib/records/ref";
+import { openRecord, recordHref, type RecordRef } from "@/lib/records/ref";
 import { AddNoteDialog, AddTaskDialog, EditRecordDialog, LinkCompanyDialog } from "./record-dialogs";
 import { DoNotContact, ReadFailure, sentence } from "./records-list";
 import type { OpenRecord } from "./use-records-route";
@@ -58,6 +58,9 @@ const ACTIVITY: Record<string, string> = {
   agent_run: "Agent run",
   memory_fact: "Remembered",
 };
+
+/** A decision on a review list is stored as a note, and is not one anybody wrote. */
+const DECISIONS = "room_review_decisions";
 
 type Show = (type: "person" | "company", id: string) => void;
 
@@ -129,15 +132,22 @@ function RecordLink({ onClick, children }: { onClick: () => void; children: Reac
 }
 
 /** A real link, so it can open in a new tab; a plain click stays in the app. */
-function TaskLink({ id, children }: { id: string; children: ReactNode }) {
+/** What a history row is about, when that has a page: a task, or an item on a review list. */
+function aboutRef(a: Activity): RecordRef | null {
+  if (a.source_table === "crm_tasks" && a.source_id) return { type: "task", id: a.source_id };
+  if (a.source_table !== DECISIONS || !a.metadata?.room_id || !a.metadata.item_id) return null;
+  return { type: "review_item", id: `${a.metadata.room_id}:${a.metadata.item_id}` };
+}
+
+function RefLink({ to, children }: { to: RecordRef; children: ReactNode }) {
   return (
     <a
       className="font-medium text-primary hover:underline [overflow-wrap:anywhere]"
-      href={recordHref({ type: "task", id })}
+      href={recordHref(to)}
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
-        openRecord({ type: "task", id });
+        openRecord(to);
       }}
     >
       {children}
@@ -204,30 +214,33 @@ function History({ open, enabled, show }: { open: OpenRecord; enabled: boolean; 
     <div className="space-y-3">
       {rows.length ? (
         <ul className="divide-y divide-border">
-          {rows.map((a) => (
-            <li key={a.id} className="space-y-0.5 py-2 text-sm">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs text-muted-foreground">
-                  {ACTIVITY[a.activity_type] ?? "Activity"}
-                  {a.direction === "inbound" ? " received" : a.direction === "outbound" ? " sent" : ""}
-                  {open.type === "company" && a.person_id && (
-                    <>
-                      {" · "}
-                      <RecordLink onClick={() => show("person", a.person_id!)}>{a.person_name || "No name"}</RecordLink>
-                    </>
-                  )}
-                </span>
-                <When at={a.occurred_at} />
-              </div>
-              {a.title &&
-                (a.source_table === "crm_tasks" && a.source_id ? (
-                  <TaskLink id={a.source_id}>{a.title}</TaskLink>
-                ) : (
-                  <p className="font-medium [overflow-wrap:anywhere]">{a.title}</p>
-                ))}
-              {a.snippet && <p className="line-clamp-3 text-muted-foreground [overflow-wrap:anywhere]">{a.snippet}</p>}
-            </li>
-          ))}
+          {rows.map((a) => {
+            const about = aboutRef(a);
+            return (
+              <li key={a.id} className="space-y-0.5 py-2 text-sm">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-xs text-muted-foreground">
+                    {a.source_table === DECISIONS ? "Decision" : (ACTIVITY[a.activity_type] ?? "Activity")}
+                    {a.direction === "inbound" ? " received" : a.direction === "outbound" ? " sent" : ""}
+                    {open.type === "company" && a.person_id && (
+                      <>
+                        {" · "}
+                        <RecordLink onClick={() => show("person", a.person_id!)}>{a.person_name || "No name"}</RecordLink>
+                      </>
+                    )}
+                  </span>
+                  <When at={a.occurred_at} />
+                </div>
+                {a.title &&
+                  (about ? (
+                    <RefLink to={about}>{a.title}</RefLink>
+                  ) : (
+                    <p className="font-medium [overflow-wrap:anywhere]">{a.title}</p>
+                  ))}
+                {a.snippet && <p className="line-clamp-3 text-muted-foreground [overflow-wrap:anywhere]">{a.snippet}</p>}
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <p className="text-sm text-muted-foreground">
@@ -327,7 +340,7 @@ function TasksAndNotes({
         {(rows) =>
           rows.map((t) => (
             <li key={t.id} className="flex items-baseline justify-between gap-2 py-1.5 text-sm">
-              <TaskLink id={t.id}>{t.title}</TaskLink>
+              <RefLink to={{ type: "task", id: t.id }}>{t.title}</RefLink>
               <span className="shrink-0 text-xs text-muted-foreground">
                 {TASK_STATUS[t.status] ?? t.status}
                 {t.due_at && t.status !== "DONE" ? `, due ${isoDate(t.due_at)}` : ""}

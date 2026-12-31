@@ -57,7 +57,11 @@ def mail(db, monkeypatch):
     monkeypatch.setattr(outbound, "send_raw", send_raw)
     db.sent, db.mail_state = sent, state
     yield db
-    db.cur.execute("DELETE FROM crm_people WHERE tenant_id = %s", (db.tenant,))
+    for table in ("message_participant", "message", "message_thread", "crm_people"):
+        db.cur.execute(
+            f"DELETE FROM {table} WHERE tenant_id = ANY(%s)",  # noqa: S608 - constants only
+            ([db.tenant, db.other],),
+        )
 
 
 def bobs_room(db, **kw):
@@ -231,6 +235,65 @@ def test_delivering_again_sends_nothing_more(mail):
 
     assert len(mail.sent) == 1
     assert len(notes(mail, room)) == 1
+
+
+def _known(db, tenant: str, address: str) -> str:
+    person = str(uuid.uuid4())
+    db.cur.execute(
+        "INSERT INTO crm_people (id, tenant_id, first_name, email) VALUES (%s, %s, 'Known', %s)",
+        (person, tenant, address),
+    )
+    return person
+
+
+def _history(db, person: str) -> list[tuple[Any, ...]]:
+    db.cur.execute(
+        "SELECT activity_type, direction, title, snippet FROM timeline_activity "
+        "WHERE person_id = %s",
+        (person,),
+    )
+    return db.cur.fetchall()
+
+
+def test_a_sent_email_is_in_the_history_of_each_known_recipient_once(mail):
+    from robothor.rooms import outbound
+
+    carol, dave = _known(mail, mail.tenant, TO[0]), _known(mail, mail.tenant, TO[1].upper())
+    elsewhere = _known(mail, mail.other, CC[0])
+    proposed = approved(mail, bobs_room(mail))
+    assert _history(mail, carol) == [], "approved is not sent"
+
+    assert outbound.deliver(mail.tenant, proposed.action_id) == "sent"
+    outbound.deliver(mail.tenant, proposed.action_id)
+    outbound.sweep(mail.tenant)
+
+    row = ("email", "outbound", "Renewal follow-up", "Hello,\nShall we renew?")
+    assert [_history(mail, p) for p in (carol, dave, elsewhere)] == [[row], [row], []]
+
+
+def test_history_that_was_not_written_is_written_by_the_sweep(mail, monkeypatch):
+    """The engine stopped after the send and before its receipt."""
+    from robothor.rooms import outbound
+
+    carol = _known(mail, mail.tenant, TO[0])
+    proposed = approved(mail, bobs_room(mail))
+    with monkeypatch.context() as stopped:
+        stopped.setattr(outbound, "_note", lambda *a, **k: None)
+        assert outbound.deliver(mail.tenant, proposed.action_id) == "sent"
+    assert _history(mail, carol) == []
+    outbound.sweep(mail.tenant)
+    outbound.sweep(mail.tenant)
+    assert len(_history(mail, carol)) == 1
+
+
+def test_an_email_that_failed_is_in_nobodys_history(mail):
+    from robothor.rooms import outbound
+
+    carol = _known(mail, mail.tenant, TO[0])
+    proposed = approved(mail, bobs_room(mail))
+    mail.mail_state["fail"] = RuntimeError("no route")
+    assert outbound.deliver(mail.tenant, proposed.action_id) == "failed"
+    assert _history(mail, carol) == []
 
 
 def test_concurrent_executors_send_once(mail):

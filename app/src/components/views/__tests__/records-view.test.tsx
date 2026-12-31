@@ -262,6 +262,32 @@ describe("RecordsView record", () => {
     expect(calls.some((c) => /\/(runs|memory)$/.test(c.path))).toBe(false);
   });
 
+  it("shows a decision as a decision, not a note, and links to its item on the review list", async () => {
+    replies[`GET /people/${ALICE}/timeline`] = {
+      body: {
+        activities: [
+          {
+            id: 2,
+            activity_type: "note",
+            occurred_at: STAMP,
+            title: "Approved by Bob",
+            source_table: "room_review_decisions",
+            source_id: "d1",
+            metadata: { room_id: ACME, item_id: BOB },
+          },
+        ],
+      },
+    };
+    render(<RecordsView visible />);
+    const panel = await openAlice();
+    await userEvent.click(within(panel).getByRole("tab", { name: "History" }));
+    const link = await within(panel).findByRole("link", { name: "Approved by Bob" });
+    expect(link).toHaveAttribute("href", `?v=work&room=${ACME}&item=${BOB}`);
+    const row = link.closest("li")!;
+    expect(within(row).getByText("Decision")).toBeInTheDocument();
+    expect(within(row).queryByText("Note")).toBeNull();
+  });
+
   it("does not open a web address that is not a web address", async () => {
     replies[`GET /people/${ALICE}`] = { body: person(ALICE, "Alice", { linkedinUrl: "javascript:alert(1)" }) };
     render(<RecordsView visible />);
