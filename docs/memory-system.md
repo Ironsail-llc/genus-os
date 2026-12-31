@@ -1904,9 +1904,12 @@ least as well as the assistant's. Otherwise the parser uses the lower
 - A claim attributed to the user can fall short of `user_stated` even
   when the owner made a statement. For example, the owner may confirm a
   question from the preceding window or the model may translate the
-  answer. When every citation points to a user turn in the new window and
-  the owner's cited text contains a statement, the writer keeps the claim
-  at the lower trust level without attaching the owner as its subject.
+  answer. To keep such a claim at lower trust, every citation must point
+  to a user turn in the new window and the owner's words must include a
+  statement. A greeting or acknowledgement beside a question can leave
+  no statement to support the claim. When the question and proposed
+  answer share content words, the writer checks names and numbers against
+  the cited statements alone. A retained claim has no owner subject link.
 
 If neither condition holds, the writer skips the claim and continues with
 the others. A question alone cannot establish its answer. This relies on
