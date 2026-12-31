@@ -7,6 +7,7 @@ Independent facts and historical rows remain available.
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from robothor.memory.confirmed import (
@@ -235,6 +236,23 @@ _REPORT_WORDS = frozenset(
 )
 
 
+def _placement_without_day(text: str) -> str:
+    """A location can itself end in 'on ...'. Only drop a recognized day."""
+    text = text.strip().casefold().rstrip(" .!?")
+    clause, sep, day = text.rpartition(" on ")
+    if not sep:
+        return text
+    if _ON_WEEKDAY.fullmatch(f"on {day}"):
+        return clause
+    for fmt in ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            time.strptime(day, fmt)
+        except ValueError:
+            continue
+        return clause
+    return text
+
+
 def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     from robothor.memory.conflicts import compare_slots, fact_slot
     from robothor.memory.conversation_facts import _RELATIVE_PERIOD, _SAME_DAY, _negated
@@ -299,10 +317,7 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
             and _KEEP_REQUEST.match(second.strip().casefold())
             and len(right) >= 5
         ):
-            # Only omit a trailing weekday, never an arbitrary qualifier.
-            placed = _ON_WEEKDAY.sub("", first.strip().casefold().rstrip(" .!?"))
-            if words(placed)[1:] == right[1:]:
-                return True
+            return words(_placement_without_day(first))[1:] == right[1:]
     return False
 
 
