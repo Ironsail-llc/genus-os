@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.engine.tools.handlers.rooms import _actor
 from robothor.views import store
-from robothor.views.errors import StaleRevision, ViewError, ViewNotFound
+from robothor.views.errors import InvalidView, StaleRevision, ViewError, ViewNotFound
 from robothor.views.spec import apply_changes
+from robothor.views.wording import example, tidy, tidy_changes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -64,7 +65,10 @@ def _refused(exc: ViewError) -> dict[str, Any]:
             ),
             "current_rev": exc.current_rev,
         }
-    return {"error": str(exc)}
+    out: dict[str, Any] = {"error": str(exc)}
+    if isinstance(exc, InvalidView) and exc.blocks:
+        out["examples"] = [example(component, source) for component, source in exc.blocks[:3]]
+    return out
 
 
 def _tool(name: str) -> Callable[[Callable[[Actor, dict[str, Any]], dict[str, Any]]], None]:
@@ -106,9 +110,10 @@ def _read(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
 
 @_tool("view_show")
 def _show(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
-    if args.get("view_id"):
+    # Blocks are what was asked for: a view_id beside them is blank or made up.
+    if args.get("view_id") and not args.get("blocks"):
         return _shown(store.get_view(actor, args["view_id"]), shown=True)
-    spec = {"version": 1, "title": args.get("title"), "blocks": args.get("blocks")}
+    spec = {"version": 1, "title": args.get("title"), "blocks": tidy(args.get("blocks"))}
     return _shown(store.create_view(actor, spec), shown=True)
 
 
@@ -121,7 +126,7 @@ def _update(actor: Actor, args: dict[str, Any]) -> dict[str, Any]:
         actor,
         view["spec"],
         title=args.get("title"),
-        blocks=args.get("blocks"),
+        blocks=tidy_changes(view["spec"], args.get("blocks")),
         remove=args.get("remove"),
     )
     if view["state"] == "draft":

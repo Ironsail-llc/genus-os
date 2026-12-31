@@ -20,7 +20,7 @@ from robothor.crm.records import search_patterns
 from robothor.db.connection import get_connection
 from robothor.rooms.keys import canonical_uuid
 from robothor.views.actions import available
-from robothor.views.errors import InvalidView
+from robothor.views.errors import Faults, InvalidView
 from robothor.views.refs import parse_id
 from robothor.views.sources import (
     NO_EXTRA,
@@ -77,7 +77,7 @@ _RELATIVE = re.compile(r"\A(today|now)(?:([+-])(\d{1,4})d)?\Z")
 
 def _only(value: Any, allowed: set[str], what: str) -> Mapping[str, Any]:
     if not isinstance(value, dict):
-        raise InvalidView(f"{what} must be an object")
+        raise InvalidView(f"{what} must be an object of {', '.join(sorted(allowed))}")
     unknown = sorted(str(k) for k in set(value) - allowed)
     if unknown:
         raise InvalidView(f"{what}: unknown {', '.join(unknown)}; use {', '.join(sorted(allowed))}")
@@ -142,8 +142,13 @@ def _value(source: Source, field: Field, value: Any) -> Any:
     if field.hidden:  # an id: compared as one
         found = parse_id(source.ref_type, text) if field.key == "id" else canonical_uuid(text)
         if found is None:
-            raise InvalidView(f"{what} is not an id")
+            beside = field.key.removesuffix("_id")
+            by_name = f"; to match by name use {beside}" if beside in source.fields else ""
+            raise InvalidView(f"{what} is not an id{by_name}")
         return found
+    if field.options and text not in {known for known, _ in field.options}:
+        known = ", ".join(known for known, _ in field.options)
+        raise InvalidView(f"{field.key} is never {text!r}; use {known}")
     return text
 
 
@@ -204,44 +209,57 @@ def _group(source: Source, raw: Any) -> dict[str, Any]:
     return out
 
 
+def _sort(source: Source, item: Any, group: Mapping[str, Any] | None) -> dict[str, Any]:
+    by = _only(item, {"field", "dir"}, "a sort")
+    direction = by.get("dir", "asc")
+    if direction not in ("asc", "desc"):
+        raise InvalidView("dir must be asc or desc")
+    key = by.get("field")
+    if group is None:
+        key = _field(source, key, "sort").key
+    elif not isinstance(key, str) or key not in {"value", group.get("field")}:
+        raise InvalidView("a grouped list sorts by its field or by value")
+    return {"field": key, "dir": direction}
+
+
 def validate_params(source_name: Any, params: Any) -> dict[str, Any]:
     """The request in its full form, or ``InvalidView`` naming what is wrong."""
     source = get_source(source_name)
-    given = _only(
-        {} if params is None else params,
-        {"filters", "sort", "search", "limit", "offset", "group"},
-        "params",
-    )
+    faults = Faults()
+    allowed = {"filters", "sort", "search", "limit", "offset", "group"}
+    given = {} if params is None else params
+    with faults.noted():
+        _only(given, allowed, "params")
+    if not isinstance(given, dict):
+        faults.refuse()
     filters = given.get("filters") or []
     if not isinstance(filters, list) or len(filters) > MAX_FILTERS:
-        raise InvalidView(f"filters must be a list of at most {MAX_FILTERS}")
-    group = _group(source, given["group"]) if given.get("group") is not None else None
+        faults.add(f"filters must be a list of at most {MAX_FILTERS} of {{field, op, value}}")
+        filters = []
+    group = None
+    if given.get("group") is not None:
+        with faults.noted():
+            group = _group(source, given["group"])
     sort = given.get("sort") or []
     if not isinstance(sort, list) or len(sort) > MAX_SORT:
-        raise InvalidView(f"sort must be a list of at most {MAX_SORT}")
-    order = []
-    for item in sort:
-        by = _only(item, {"field", "dir"}, "a sort")
-        direction = by.get("dir", "asc")
-        if direction not in ("asc", "desc"):
-            raise InvalidView("dir must be asc or desc")
-        key = by.get("field")
-        if group is None:
-            key = _field(source, key, "sort").key
-        elif not isinstance(key, str) or key not in {"value", group.get("field")}:
-            raise InvalidView("a grouped list sorts by its field or by value")
-        order.append({"field": key, "dir": direction})
-    out: dict[str, Any] = {
-        "filters": [_filter(source, f) for f in filters],
-        "sort": order,
-        "search": _text(given.get("search") or "", "search", MAX_SEARCH_CHARS)
-        if given.get("search") is not None
-        else "",
-        "limit": _whole(
-            given.get("limit", GROUP_LIMIT if group else DEFAULT_LIMIT), "limit", 1, MAX_LIMIT
-        ),
-        "offset": _whole(given.get("offset", 0), "offset", 0, MAX_OFFSET),
-    }
+        faults.add(f"sort must be a list of at most {MAX_SORT} of {{field, dir}}")
+        sort = []
+    out: dict[str, Any] = {"filters": [], "sort": [], "search": ""}
+    for item in filters:
+        with faults.noted():
+            out["filters"].append(_filter(source, item))
+    if group is not None or given.get("group") is None:  # else its fields are not known
+        for item in sort:
+            with faults.noted():
+                out["sort"].append(_sort(source, item, group))
+    with faults.noted():
+        out["search"] = _text(given.get("search") or "", "search", MAX_SEARCH_CHARS)
+    with faults.noted():
+        default = GROUP_LIMIT if group else DEFAULT_LIMIT
+        out["limit"] = _whole(given.get("limit", default), "limit", 1, MAX_LIMIT)
+    with faults.noted():
+        out["offset"] = _whole(given.get("offset", 0), "offset", 0, MAX_OFFSET)
+    faults.refuse()
     if group is not None:
         out["group"] = group
     return out
@@ -285,13 +303,17 @@ def _whole_day(column: str, op: str, text: str) -> Statement:
     }[op]
 
 
-def _on_link(linked: Linked, op: str, value: Any) -> Statement:
+#: One of a list of words, in any case, as search and order compare them.
+_ANY_CASE = "= ANY(SELECT lower(word) FROM unnest(%s::text[]) word)"
+
+
+def _on_link(op: str, value: Any) -> Statement:
     """The value on one link. ``neq`` is asked of all links, by its caller."""
     if op == "contains":
         return Statement("{} ILIKE %s", (_like(value),))
     if op == "in":
-        return Statement("{} = ANY(%s)", ([v.lower() for v in value] if linked.lower else value,))
-    return Statement("{} = %s", (value.lower() if linked.lower else value,))
+        return Statement(f"lower({{}}) {_ANY_CASE}", (value,))
+    return Statement("lower({}) = lower(%s)", (value,))
 
 
 def _linked_condition(
@@ -300,7 +322,7 @@ def _linked_condition(
     op, value = item["op"], item["value"]
     if op == "is_null":
         return Statement(linked.blank if value else f"NOT {linked.blank}")
-    test = _on_link(linked, op, value)
+    test = _on_link(op, value)
     parts, values = [test.sql.format(linked.column)], list(test.values)
     for other in filters:
         beside = source.fields[other["field"]].linked
@@ -310,7 +332,7 @@ def _linked_condition(
             and op != "neq"
             and other["op"] in ("eq", "in", "contains")
         ):
-            also = _on_link(beside, other["op"], other["value"])
+            also = _on_link(other["op"], other["value"])
             parts.append(also.sql.format(beside.column))
             values.extend(also.values)
     found = f"EXISTS (SELECT 1 {linked.links} AND {' AND '.join(parts)})"  # noqa: S608
@@ -339,6 +361,11 @@ def _condition(field: Field, op: str, value: Any) -> Statement:
         if _DAY.match(value):
             return _whole_day(column, op, value)
         value = _resolve_moment(value)
+    if field.type == "text" and not field.hidden:
+        if op == "in":
+            return Statement(f"lower({column}) {_ANY_CASE}", (value,))
+        compare = "=" if op == "eq" else "IS DISTINCT FROM"
+        return Statement(f"lower({column}) {compare} lower(%s)", (value,))
     if op == "in":
         return Statement(f"{column} = ANY(%s)", (value,))
     if op == "neq":

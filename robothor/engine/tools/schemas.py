@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from robothor.engine.prompts import EVIDENCE_OUTRANKS_NAMES
@@ -2879,27 +2880,37 @@ def _view_blocks() -> dict[str, Any]:
     from robothor.views.actions import ACTIONS
     from robothor.views.query import ALL_OPS, MEASURES
     from robothor.views.sources import SOURCES, visible_columns
+    from robothor.views.wording import EXAMPLES
+
+    def named(field: Any) -> str:
+        choices = [value for value, _ in field.options]
+        # A long list is told when one is refused.
+        return f"{field.key}({'|'.join(choices)})" if 0 < len(choices) <= 8 else str(field.key)
 
     sources = "; ".join(
-        f"{s.name}: {', '.join(f.key for f in visible_columns(s))}" for s in SOURCES.values()
+        f"{s.name}: {', '.join(named(f) for f in visible_columns(s))}" for s in SOURCES.values()
     )
+    examples = "\n".join(json.dumps(block, separators=(",", ":")) for block in EXAMPLES)
     return {
         "type": "array",
         "items": {"type": "object"},
         "description": (
-            "Each block is {id?, component, source, props, actions?} with a live "
-            "source, or {component, props} with fixed data (as in room_publish_edition). "
+            "Each block is {id?, component, source, props, actions?}. "
             "source is {name, params: {filters: [{field, op, value}], sort: [{field, dir}], "
-            "search, limit, group: {field, measure, of, bucket}}}. "
+            "search, limit, group: {field, measure, of, bucket: day|week|month}}}: what to "
+            "fetch. props: how to draw it. "
             f"op: {', '.join(ALL_OPS)}. Dates may be today, today-7d, now. "
             f"measure: {', '.join(MEASURES)}. "
-            "Live components: render_data_table and render_record {columns}, "
+            "Components and their props: render_data_table and render_record {columns}, "
             "render_task_board {split, columns}, render_timeline {date, heading, detail}, "
-            "render_metric_card, and with group: render_metric_grid, render_bar_chart, "
-            "render_line_chart, render_pie_chart. All take props.title. "
-            "render_form takes props {action, target: {type, id}}. "
+            "render_metric_card (the number of matches), and with params.group: "
+            "render_bar_chart, render_line_chart, render_pie_chart, render_metric_grid. "
+            "columns is a list of field names. All take props.title. "
+            "render_form takes props {action, target: {type, id}}. Text and fixed figures: "
+            "{component, props} as in room_publish_edition. "
             f"actions (default: all the person may take): {', '.join(ACTIONS)}. "
-            f"Sources and fields: {sources}. agents and runs need an owner or admin."
+            f"Sources and fields: {sources}. agents and runs need an owner or admin. "
+            f"Examples:\n{examples}"
         ),
     }
 
@@ -2908,15 +2919,15 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
     return {
         "view_show": _room_tool(
             "view_show",
-            "Show the person a live, interactive view beside the chat: a table they can sort, "
-            "filter, select from and act in, a board, a record, numbers, charts, a timeline. "
-            "Use it when they ask to see, list or compare people, companies, tasks, "
-            "workspaces, agents or runs. The rows are read by their screen, so you are not "
-            "told them: use the read tools when you need the content yourself. Pass title "
-            "and blocks for a new view, or view_id alone to open an existing one. To change "
-            "what is on screen use view_update, not a second view. Only the person can act "
-            "on a record in it; never say you did. Where they have no dashboard open, give "
-            "them the link.",
+            "Show the person a live view beside the chat: a table they can sort, filter and "
+            "act in, a board, a record, a number, charts, a timeline. Call it straight away "
+            "when they ask to see, open, list, count, chart or compare people, companies, "
+            "tasks, workspaces, agents or runs. Their screen fetches the rows, so do not look "
+            "records up first: filter by the names they used, no ids needed. You are not told "
+            "the rows; use the read tools only when you must speak about them. Pass title and "
+            "blocks for a new view, or view_id alone to open an existing one. To change what "
+            "is on screen use view_update. Only the person can act on a record in it; never "
+            "say you did. Where they have no dashboard open, give them the link.",
             {
                 "title": {"type": "string", "description": "Short title in plain words"},
                 "blocks": _view_blocks(),
@@ -2926,9 +2937,9 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
         ),
         "view_update": _room_tool(
             "view_update",
-            "Change the view on screen in place: add a column, a filter or a block. Pass the "
-            "rev you last got as expected_rev and only what changes. Changing a saved view "
-            "shows a draft and leaves the saved one as it was.",
+            "Change the view on screen in place: add a column, a filter, a sort or a block. "
+            "Its id, rev and blocks are with the person's message; if not, call view_read. "
+            "Changing a saved view shows a draft and leaves the saved one as it was.",
             {
                 "view_id": _VIEW_ID,
                 "expected_rev": {"type": "integer", "description": "The rev you last got"},
@@ -2937,9 +2948,12 @@ def _view_schemas() -> dict[str, dict[str, Any]]:
                     "type": "array",
                     "items": {"type": "object"},
                     "description": (
-                        "Blocks as in view_show, by id. A known id is merged: props and "
-                        "source.params key by key, null removes a key. A new id is a whole "
-                        "block, added at the end."
+                        "Only what changes, as in view_show. With the id of a block on screen "
+                        "that block is changed: props and source.params key by key, null "
+                        "removes a key. A list you give (filters, columns, sort) replaces the "
+                        "old one, so repeat what should stay. A new block, such as a chart, is "
+                        "whole and added at the end; give it the same filters if it is about "
+                        "the same records."
                     ),
                 },
                 "remove": {
