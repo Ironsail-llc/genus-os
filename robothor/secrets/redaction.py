@@ -1009,21 +1009,37 @@ def _safe_credential_status(key: str, value: Any) -> bool:
     )
 
 
-def _checkpoint_named_values(value: Any, depth: int, found: set[str]) -> None:
-    """Collect credential values only from this payload, never a process-wide registry."""
+def _checkpoint_named_values(
+    value: Any, depth: int, found: set[str], tool: str | None = None
+) -> None:
+    """Collect sensitive fields in this payload only, including wrapped arguments."""
     if depth > _MAX_RESULT_DEPTH:
         return
-    if isinstance(value, dict):
+    if tool and isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return
+        _checkpoint_named_values(value, depth + 1, found, tool)
+    elif isinstance(value, dict):
+        named = SECRET_TOOL_ARGUMENTS.get((tool or "").strip(), frozenset())
         for key, item in value.items():
             if (
                 isinstance(item, str)
                 and item
                 and item != PLACEHOLDER
-                and _argument_reads_as_a_credential(str(key))
+                and (key in named or _argument_reads_as_a_credential(str(key)))
                 and not _safe_credential_status(str(key), item)
             ):
                 found.add(item)
-            _checkpoint_named_values(item, depth + 1, found)
+            nested = None
+            if key == "tool_input":
+                nested = value.get("tool_name")
+            elif key == "arguments":
+                nested = value.get("name")
+            _checkpoint_named_values(
+                item, depth + 1, found, nested if isinstance(nested, str) else None
+            )
     elif isinstance(value, (list, tuple)):
         for item in value:
             _checkpoint_named_values(item, depth + 1, found)
@@ -1039,7 +1055,7 @@ def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> 
         if isinstance(value.get("tool_name"), str) and "tool_input" in value:
             value = {
                 **value,
-                "tool_input": redact_tool_arguments(value["tool_name"], value["tool_input"]),
+                "tool_input": _redact_wrapped_arguments(value["tool_name"], value["tool_input"], 0),
             }
         return {
             key: PLACEHOLDER
@@ -1054,7 +1070,10 @@ def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> 
         # Do not compile credential values into the process-wide regex cache.
         for item in echoes:
             if item in value:
-                value = redact_known_value(value, item, PLACEHOLDER)
+                # Substituted markers never become input to a shorter match.
+                value = PLACEHOLDER.join(
+                    part.replace(item, PLACEHOLDER) for part in value.split(PLACEHOLDER)
+                )
         return redact_result_text(value)
     return value
 
