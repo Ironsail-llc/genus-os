@@ -1056,6 +1056,20 @@ forget requests. It does not rewrite past withdrawals. Apply migration
 and pause chat indexing until you restore a reader and writer that
 respect the withdrawal marks.
 
+**What a later turn can see.** The transcript a person reads can
+include messages withheld from the model. Before reusing a cached
+conversation, the engine checks its stored revision. A withdrawal
+advances the revision. The engine rebuilds the relevant history from
+eligible messages, including after a restart. If a previous reply is
+still being saved, the reader waits for that save before reloading a
+changed conversation. A missing session yields no history. A failed
+read stops the turn. An edit cannot recall an already delivered prompt.
+
+Apply migration 213 before starting these readers. It marks conversations
+that already contain withdrawals. Keep the revision and trigger on
+rollback. An older reader may use withdrawn text from a cache or the
+transcript. Pause affected conversations until the readers are current.
+
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
 result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip
