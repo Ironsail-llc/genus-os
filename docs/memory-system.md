@@ -1897,7 +1897,12 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
 owner turn relays someone else's words, or another person's words carry it at
-least as well as the assistant's. Otherwise it is `agent_generated`.
+least as well as the assistant's. Otherwise the parser assigns
+`agent_generated` as a fallback. Before saving a fact with that label, the
+writer checks that at least one cited turn came from the assistant. A
+question alone cannot establish an answer. The writer skips a claim with
+no such citation and continues with the other facts in that window.
+This check establishes who spoke. It cannot verify every word of a claim.
 
 | What the owner wrote | Fact | Origin |
 |---|---|---|
@@ -1921,6 +1926,11 @@ A fact naming what the owner only pointed at ("the keto diet" for "I stopped
 that", "the Sony a6400" for "the Sony") takes the assistant's word, and the
 owner's own sentence in a turn that also quotes or pastes anything is never
 `user_stated`.
+
+Webchat records `sender_is_service` on new turns from a service. These
+turns count as someone else's words, even in the main session. The chat
+history page hides the marker along with the sender IDs. Earlier turns
+keep their original attribution data.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the
