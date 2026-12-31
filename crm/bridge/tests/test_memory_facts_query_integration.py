@@ -1322,6 +1322,18 @@ def test_reconfirmed_fact_keeps_its_episode_until_a_reviewed_change(
             "The user has a dog.",
             "My daughter and I each have a dog. Keep the paper dry.",
         ),
+        (
+            "The user has a ticket from Denver to Boston.",
+            "The assistant confirmed the user has a ticket from Denver to Boston.",
+            "The user has a ticket to Denver from Boston.",
+            "I have my Denver to Boston ticket and my return ticket. Keep the paper dry.",
+        ),
+        (
+            "The assistant recommended the user to keep the red box on the top shelf.",
+            "The assistant recommended the user to keep the red box on the top shelf!",
+            "The user put the red box on the top shelf of the west cabinet.",
+            "The top shelf was suggested. I put it in the west cabinet. Keep the paper dry.",
+        ),
     ],
 )
 def test_preview_includes_same_turn_copies_and_their_dependents(

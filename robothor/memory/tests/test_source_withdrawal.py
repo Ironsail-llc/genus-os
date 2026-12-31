@@ -414,6 +414,15 @@ def test_shared_subject_words_alone_do_not_prove_a_copy():
     [
         ("The user has a dog.", "The user's daughter has a dog."),
         ("The user has a dog.", "The user has a dog collar."),
+        (
+            "The user has a ticket from Denver to Boston.",
+            "The user has a ticket to Denver from Boston.",
+        ),
+        ("The user keeps a map in the car.", "The user keeps a map on the car."),
+        (
+            "The user put the red box on the top shelf of the west cabinet.",
+            "The assistant recommended the user to keep the red box on the top shelf.",
+        ),
         ("The user has a dog.", "The assistant has a dog."),
         (
             "The user said the return flight is on Friday at noon.",
