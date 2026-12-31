@@ -242,6 +242,40 @@ class TestChatAbort:
         assert data["aborted"] is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "writer", "extra"),
+    [
+        ("inject", "save_message_async", {"message": "Use the new heading."}),
+        ("clear", "clear_session_async", {}),
+    ],
+)
+async def test_history_control_waits_for_the_ordered_write(client, route, writer, extra):
+    """A subsequent page can read the database instead of the in-memory tail."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def write(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    with patch(f"robothor.engine.chat.{writer}", side_effect=write) as persist:
+        response = asyncio.create_task(
+            client.post(f"/chat/{route}", json={"session_key": "history:controls", **extra})
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            assert not response.done(), "history change acknowledged before the write finished"
+        finally:
+            release.set()
+            result = await asyncio.wait_for(response, timeout=3)
+            await asyncio.wait_for(finished.wait(), timeout=3)
+    assert result.json()["ok"] is True
+    persist.assert_awaited_once()
+
+
 class TestChatClear:
     @pytest.mark.asyncio
     async def test_clear_resets_session(self, client):
