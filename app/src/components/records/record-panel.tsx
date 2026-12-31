@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery, type UseQueryResult } from "@tanstack/react-query";
-import { ArrowLeft, Copy, FileQuestion, X } from "lucide-react";
+import { ArrowLeft, Copy, FileQuestion, Lock, X } from "lucide-react";
 
 import { isoDate } from "@/components/business/affiliation-dates";
 import { EmptyState } from "@/components/business/empty-state";
@@ -30,11 +30,12 @@ import {
   type Affiliation,
   type CompanyRecord,
   type CompanyStructure,
+  type Organization,
   type PersonRecord,
 } from "@/lib/records/api";
 import { openRecord, recordHref, type RecordRef } from "@/lib/records/ref";
 import { AddNoteDialog, AddTaskDialog, EditRecordDialog, LinkCompanyDialog } from "./record-dialogs";
-import { DoNotContact, ReadFailure, sentence } from "./records-list";
+import { DoNotContact, OrganizationTag, ReadFailure, sentence } from "./records-list";
 import type { OpenRecord } from "./use-records-route";
 
 const TASK_STATUS: Record<string, string> = {
@@ -65,6 +66,9 @@ const DECISIONS = "room_review_decisions";
 const FROM_A_WORKSPACE = new Set([DECISIONS, "operation_actions"]);
 
 type Show = (type: "person" | "company", id: string) => void;
+
+/** The start of every query key of one record; two organizations never share an answer. */
+const keyOf = (open: OpenRecord) => ["records", open.type, open.id, open.org];
 
 /** One part of the panel. It loads, fails and is empty on its own, without the rest. */
 function Section<T>({
@@ -169,8 +173,8 @@ function When({ at }: { at?: string | null }) {
 function DuplicateNotice({ open, enabled, show }: { open: OpenRecord; enabled: boolean; show: Show }) {
   const found = useQuery(
     {
-      queryKey: ["records", open.type, open.id, "duplicates"],
-      queryFn: ({ signal }) => fetchDuplicates(open.type, open.id, signal),
+      queryKey: [...keyOf(open), "duplicates"],
+      queryFn: ({ signal }) => fetchDuplicates(open, signal),
       staleTime: 60_000,
       enabled,
     },
@@ -203,8 +207,8 @@ function History({ open, enabled, show }: { open: OpenRecord; enabled: boolean; 
   const client = useAppQueryClient();
   const history = useQuery<{ rows: Activity[]; limited: boolean }>(
     {
-      queryKey: ["records", open.type, open.id, "history", limit],
-      queryFn: ({ signal }) => fetchHistory(open.type, open.id, limit, signal),
+      queryKey: [...keyOf(open), "history", limit],
+      queryFn: ({ signal }) => fetchHistory(open, limit, signal),
       placeholderData: keepPreviousData,
       enabled,
     },
@@ -218,7 +222,8 @@ function History({ open, enabled, show }: { open: OpenRecord; enabled: boolean; 
       {rows.length ? (
         <ul className="divide-y divide-border">
           {rows.map((a) => {
-            const about = aboutRef(a);
+            // Tasks and workspaces open in the organization acted in, which is not where this one is.
+            const about = open.org ? null : aboutRef(a);
             return (
               <li key={a.id} className="space-y-0.5 py-2 text-sm">
                 <div className="flex items-baseline justify-between gap-2">
@@ -267,11 +272,11 @@ function History({ open, enabled, show }: { open: OpenRecord; enabled: boolean; 
 
 const MESSAGE_LIMIT = 100;
 
-function Messages({ personId, enabled }: { personId: string; enabled: boolean }) {
+function Messages({ open, enabled }: { open: OpenRecord; enabled: boolean }) {
   const messages = useQuery(
     {
-      queryKey: ["records", "person", personId, "messages"],
-      queryFn: ({ signal }) => fetchMessages(personId, MESSAGE_LIMIT, signal),
+      queryKey: [...keyOf(open), "messages"],
+      queryFn: ({ signal }) => fetchMessages(open, MESSAGE_LIMIT, signal),
       enabled,
     },
     useAppQueryClient(),
@@ -317,16 +322,16 @@ function TasksAndNotes({
   const client = useAppQueryClient();
   const tasks = useQuery(
     {
-      queryKey: ["records", open.type, open.id, "tasks"],
-      queryFn: ({ signal }) => fetchRecordTasks(open.type, open.id, signal),
+      queryKey: [...keyOf(open), "tasks"],
+      queryFn: ({ signal }) => fetchRecordTasks(open, signal),
       enabled,
     },
     client,
   );
   const notes = useQuery(
     {
-      queryKey: ["records", open.type, open.id, "notes"],
-      queryFn: ({ signal }) => fetchRecordNotes(open.type, open.id, signal),
+      queryKey: [...keyOf(open), "notes"],
+      queryFn: ({ signal }) => fetchRecordNotes(open, signal),
       enabled,
     },
     client,
@@ -343,7 +348,11 @@ function TasksAndNotes({
         {(rows) =>
           rows.map((t) => (
             <li key={t.id} className="flex items-baseline justify-between gap-2 py-1.5 text-sm">
-              <RefLink to={{ type: "task", id: t.id }}>{t.title}</RefLink>
+              {open.org ? (
+                <span className="font-medium [overflow-wrap:anywhere]">{t.title}</span>
+              ) : (
+                <RefLink to={{ type: "task", id: t.id }}>{t.title}</RefLink>
+              )}
               <span className="shrink-0 text-xs text-muted-foreground">
                 {TASK_STATUS[t.status] ?? t.status}
                 {t.due_at && t.status !== "DONE" ? `, due ${isoDate(t.due_at)}` : ""}
@@ -391,8 +400,8 @@ function PersonDetails({
   const [problem, setProblem] = useState<string | null>(null);
   const links = useQuery(
     {
-      queryKey: ["records", "person", open.id, "affiliations"],
-      queryFn: ({ signal }) => fetchAffiliations(open.id, signal),
+      queryKey: [...keyOf(open), "affiliations"],
+      queryFn: ({ signal }) => fetchAffiliations(open, signal),
       enabled,
     },
     client,
@@ -400,7 +409,7 @@ function PersonDetails({
   async function end(link: Affiliation) {
     setEnding(link.id);
     setProblem(null);
-    const outcome = await endCompanyLink(open.id, link.companyId, link.role);
+    const outcome = await endCompanyLink(open, link.companyId, link.role);
     setEnding(null);
     if (!outcome.ok) setProblem(outcome.message);
     await client.invalidateQueries({ queryKey: ["records"] });
@@ -477,13 +486,14 @@ function CompanyDetails({
   const { company, parent, children } = structure;
   const people = useQuery(
     {
-      queryKey: ["records", "company", open.id, "people"],
+      queryKey: [...keyOf(open), "people"],
       queryFn: ({ signal }) =>
         fetchPeoplePage(
           { ...defaultQuery("people"), company: { id: open.id, name: company.name }, sort: "name", direction: "asc" },
           0,
           signal,
           10,
+          { org: open.org },
         ),
       enabled,
     },
@@ -555,10 +565,13 @@ export function RecordPanel({
   onClose,
   show,
   onSeePeople,
+  organizations,
 }: {
   open: OpenRecord;
   enabled: boolean;
   canWrite: boolean;
+  /** Those the list covers; with more than one, the record says which is its own. */
+  organizations: Organization[];
   /** True while the panel stands in the list's place. */
   covering: boolean;
   onClose: () => void;
@@ -574,8 +587,8 @@ export function RecordPanel({
   const person = open.type === "person";
   const record = useQuery<PersonRecord | CompanyStructure>(
     {
-      queryKey: ["records", open.type, open.id, "record"],
-      queryFn: ({ signal }) => (person ? fetchPerson(open.id, signal) : fetchStructure(open.id, signal)),
+      queryKey: [...keyOf(open), "record"],
+      queryFn: ({ signal }) => (person ? fetchPerson(open, signal) : fetchStructure(open, signal)),
       enabled,
     },
     client,
@@ -586,12 +599,17 @@ export function RecordPanel({
       : (record.data as CompanyStructure).company
     : undefined;
   const name = loaded ? (person ? personName(loaded as PersonRecord) : (loaded as CompanyRecord).name) : "";
+  const organization =
+    record.data?.organization ??
+    organizations.find((o) => o.id === open.org) ??
+    (open.org ? { id: open.org, name: open.org, kind: "local" as const } : undefined);
+  const closed = open.org !== undefined && refusalOf(record.error)?.status === 403;
   const missing = [400, 404].includes(refusalOf(record.error)?.status ?? 0);
   const saved = () => {
     setDialog(null);
     void client.invalidateQueries({ queryKey: ["records"] });
   };
-  const target = { type: open.type, id: open.id, name };
+  const target = { ...open, name };
   const add = canWrite ? (what: "task" | "note") => setDialog(what) : undefined;
 
   return (
@@ -609,7 +627,11 @@ export function RecordPanel({
         )}
         <div className="min-w-0 flex-1 space-y-1">
           <h3 className="text-base font-semibold [overflow-wrap:anywhere]">{name}</h3>
+          {organization && (open.org || organizations.length > 1) && <OrganizationTag organization={organization} />}
           {person && (loaded as PersonRecord | undefined)?.doNotContact && <DoNotContact />}
+          {open.org && loaded && canWrite && (
+            <p className="text-xs text-muted-foreground">Changes you make here are saved in that organization.</p>
+          )}
         </div>
         {loaded && canWrite && (
           <Button size="sm" variant="outline" onClick={() => setDialog("edit")}>
@@ -630,6 +652,12 @@ export function RecordPanel({
             icon={FileQuestion}
             title="This record is not here"
             description="It may have been removed, merged into another, or belong to another organization."
+          />
+        ) : closed ? (
+          <EmptyState
+            icon={Lock}
+            title={`Records of ${organization?.name} cannot be opened from here`}
+            description="Switching into another organization is off on this server, or not allowed for you. The list still shows what it holds."
           />
         ) : !loaded ? (
           <ReadFailure what="this record" error={record.error} onRetry={() => void record.refetch()} />
@@ -669,7 +697,7 @@ export function RecordPanel({
               </TabsContent>
               {person && (
                 <TabsContent value="messages">
-                  <Messages personId={open.id} enabled={enabled} />
+                  <Messages open={open} enabled={enabled} />
                 </TabsContent>
               )}
             </Tabs>
@@ -678,7 +706,7 @@ export function RecordPanel({
       </div>
       {loaded && dialog === "edit" && (
         <EditRecordDialog
-          kind={person ? "people" : "companies"}
+          at={open}
           record={loaded}
           onSaved={saved}
           onClose={() => setDialog(null)}

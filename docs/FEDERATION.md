@@ -128,6 +128,12 @@ jetstream {
 | Bulk | Agent runs, tool calls, telemetry | When bandwidth allows |
 | Media | Images, audio, documents | Background |
 
+People and companies are in none of these: no capability offers them, no event
+carries them, and a CRM record has no field for the installation it came from.
+Records names the organization of every row as `{id, name, kind}`, where `kind`
+is `local`; `federated` is reserved for a record from a connected installation
+and nothing sends it yet.
+
 ### Hybrid Logical Clocks (HLC)
 
 Events are timestamped with HLC (wall time + counter + instance ID) for causal ordering across distributed instances. Format: `{wall_ms}:{counter}:{instance_id}`.

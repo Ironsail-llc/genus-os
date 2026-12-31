@@ -731,6 +731,41 @@ under that child, so the child's admins can see who looked.
 The endpoint is `GET /api/org/overview`
 ([configuration](../configuration.md#the-command-centre-over-the-api)).
 
+## Records of the organizations below
+
+**Records** (`?v=records`) lists the people and companies of the organization
+you act in and of every organization below it, in one order with one total.
+The search and every filter apply to all of them. Each row names the
+organization that keeps it, apart from the company a person works for, and the
+**Organization** filter narrows the list to one. With nothing below, the page
+is what it always was.
+
+| Who | Sees |
+|-----|------|
+| An `owner` or `admin` | The organization they act in and every one below it. Acting in a child, that child and what is below it. |
+| Any other role | The organization they act in, alone. |
+| A service token, so every agent | Its own tenant, alone. |
+
+Nothing is copied. Each organization is read inside its own scope, by the query
+its own page uses, and the pages are put in order afterwards. One that cannot be
+read is named above the list and left out of the total. A list over several
+organizations can be paged through its first 10,000 records; search or pick one
+organization to reach the rest.
+
+A record opens, and is changed, in its own organization, through the same
+switch as **Acting as** for that one request: the history, notes, tasks and
+audit rows are that organization's. So opening a child's record needs
+`GENUS_TENANT_SWITCH_MODE=enforce`. Without it the list still shows every
+record, and opening one says that it cannot be opened from here. A new person or
+company goes to the organization you act in unless you pick another in the form.
+
+Every page of a list writes one `records.list` row to `audit_log` for each other
+organization it read, filed under that organization, without the search text.
+
+A [view](../VIEWS.md) shows one organization's records: **Save as view** asks
+you to pick your own first. A connected installation's contacts are not in the
+list, because [federation](../FEDERATION.md#sync-protocol) carries none.
+
 ## Verification queries
 
 Run these as the non-superuser application role (see

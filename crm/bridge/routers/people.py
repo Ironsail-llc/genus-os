@@ -68,6 +68,8 @@ from robothor.crm.records import (
 )
 from robothor.crm.validation import validate_company_input, validate_person_input
 from robothor.sanitize import sanitize_log
+from robothor.tenancy import records as across
+from routers._audit import audited
 from routers._operator import OPERATOR_ROLES
 
 router = APIRouter(prefix="/api", tags=["people", "companies"])
@@ -122,6 +124,84 @@ def _history(request: Request, rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _operator_only() -> JSONResponse:
     return JSONResponse({"error": "only an owner or admin can read this"}, status_code=403)
+
+
+# ─── Which organizations a list covers ───────────────────────────────────
+#
+# A parent organization (tenant) holds few records itself. Its owner or admin may
+# ask a list for the organizations below it too; everything about ONE record is
+# still read and changed in that record's own organization, with a token acting
+# there (``POST /api/auth/switch-tenant``), so no route below takes a tenant.
+
+
+def _reach(request: Request, tenant_id: str) -> list[str]:
+    """The caller's acting tenant and, for a human owner or admin, those below it.
+
+    Rooted at the ACTING tenant: someone who switched into a child gets that
+    child's part of the tree and not the parent's. A service token gets its own
+    tenant, as everywhere. Raises when the tree cannot be read: a shorter list
+    would look complete."""
+    from robothor.engine.permissions import resolve_accessible_tenants
+
+    auth = getattr(request.state, "auth", None)
+    if auth is None or auth.is_service:
+        return [tenant_id]
+    return list(resolve_accessible_tenants(tenant_id, auth.role, strict=True))
+
+
+def _across(
+    request: Request,
+    tenant_id: str,
+    organization: str | None,
+    what: str,
+    read: Any,
+) -> Any:
+    """``read(tenants, only)`` for a caller who asked beyond their own tenant.
+
+    Every other organization read is audited, filed under that organization, as
+    the command centre's reads are."""
+    try:
+        tenants = _reach(request, tenant_id)
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the list would be incomplete
+        logger.warning("organizations below not read: %s", type(exc).__name__)
+        return JSONResponse(
+            {"error": "The organizations below yours could not be read. Try again."},
+            status_code=503,
+        )
+    if organization and organization not in tenants:
+        return JSONResponse({"error": "organization not found"}, status_code=404)
+    try:
+        result = read(tenants, organization or None)
+    except across.TooFarError:
+        return JSONResponse(
+            {"error": "This list cannot be paged that far. Search or filter to see the rest."},
+            status_code=422,
+        )
+    missing = {o["id"] for o in result["unreadable"]}
+    auth = getattr(request.state, "auth", None)
+    for target in [organization] if organization else tenants:
+        if target != tenant_id:
+            audited(
+                request,
+                "records.list",
+                action=target,
+                status="error" if target in missing else "ok",
+                audit_tenant_id=target,
+                user_id=getattr(auth, "user_id", None),
+                home_tenant_id=getattr(auth, "home_tenant_id", None),
+                target_tenant_id=target,
+                records=what,
+            )
+    return result
+
+
+def _with_organization(request: Request, record: dict[str, Any], tenant_id: str) -> dict[str, Any]:
+    """The record with the organization it belongs to, for a person who opened it.
+    Agents read one tenant and get the record as they always did."""
+    auth = getattr(request.state, "auth", None)
+    if auth is None or auth.is_service:
+        return record
+    return {**record, "organization": across.organizations([tenant_id])[0]}
 
 
 # ─── Edits ───────────────────────────────────────────────────────────────
@@ -184,36 +264,55 @@ def api_people_page(
     direction: Literal["asc", "desc"] | None = Query(None),
     limit: int = Query(50, ge=1, le=MAX_PAGE),
     offset: int = Query(0, ge=0),
+    includeBelow: bool = Query(False),  # noqa: N803
+    organization: str | None = Query(None, max_length=255),
     tenant_id: str = Depends(get_tenant_id),
 ):
     """One page of people with ``total`` and ``hasMore``; every filter is applied
     by the database. Declared before ``/people/{person_id}``, like the other
-    literal paths. ``GET /people`` stays as agents know it."""
+    literal paths. ``GET /people`` stays as agents know it.
+
+    ``includeBelow`` adds the organizations below the caller's, for an owner or
+    admin, and names each row's; ``organization`` picks one of them."""
     company_id = None
     if companyId:
         ids = _canonical_ids((companyId, "company"))
         if isinstance(ids, JSONResponse):
             return ids
         (company_id,) = ids
-    return list_people_page(
-        search,
-        role=role,
-        company_id=company_id,
-        unaffiliated=unaffiliated,
-        active_within_days=activeWithinDays,
-        do_not_contact=doNotContact,
-        sort=sort,
-        direction=direction,
-        limit=limit,
-        offset=offset,
-        contact_only=_limited(request),
-        tenant_id=tenant_id,
-    )
+    asked: dict[str, Any] = {
+        "role": role,
+        "company_id": company_id,
+        "unaffiliated": unaffiliated,
+        "active_within_days": activeWithinDays,
+        "do_not_contact": doNotContact,
+        "sort": sort,
+        "direction": direction,
+        "limit": limit,
+        "offset": offset,
+        "contact_only": _limited(request),
+    }
+    if includeBelow or organization:
+        return _across(
+            request,
+            tenant_id,
+            organization,
+            "people",
+            lambda tenants, only: across.people_page(tenants, search, only=only, **asked),
+        )
+    return list_people_page(search, **asked, tenant_id=tenant_id)
 
 
 @router.get("/affiliations/roles")
-def api_affiliation_roles(tenant_id: str = Depends(get_tenant_id)):
+def api_affiliation_roles(
+    request: Request,
+    includeBelow: bool = Query(False),  # noqa: N803 - camelCase like the rest of the API
+    organization: str | None = Query(None, max_length=255),
+    tenant_id: str = Depends(get_tenant_id),
+):
     """The roles people hold today, with how many hold each."""
+    if includeBelow or organization:
+        return _across(request, tenant_id, organization, "roles", across.affiliation_roles)
     return {"roles": list_affiliation_roles(tenant_id=tenant_id)}
 
 
@@ -256,6 +355,7 @@ def api_person_by_identifier(
 
 @router.get("/people/{person_id}")
 def api_get_person(
+    request: Request,
     person_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
@@ -266,7 +366,7 @@ def api_get_person(
     result = get_person(person_id, tenant_id=tenant_id)
     if not result:
         return JSONResponse({"error": "person not found"}, status_code=404)
-    return result
+    return _with_organization(request, result, tenant_id)
 
 
 @router.patch("/people/{person_id}")
@@ -573,24 +673,35 @@ def api_list_companies(
 
 @router.get("/companies/page")
 def api_companies_page(
+    request: Request,
     search: str | None = Query(None, max_length=200),
     withoutPeople: bool = Query(False),  # noqa: N803 - camelCase like the rest of the API
     sort: Literal["name", "people", "updated", "created"] = Query("updated"),
     direction: Literal["asc", "desc"] | None = Query(None),
     limit: int = Query(50, ge=1, le=MAX_PAGE),
     offset: int = Query(0, ge=0),
+    includeBelow: bool = Query(False),  # noqa: N803
+    organization: str | None = Query(None, max_length=255),
     tenant_id: str = Depends(get_tenant_id),
 ):
-    """One page of companies with ``total`` and ``hasMore``."""
-    return list_companies_page(
-        search,
-        without_people=withoutPeople,
-        sort=sort,
-        direction=direction,
-        limit=limit,
-        offset=offset,
-        tenant_id=tenant_id,
-    )
+    """One page of companies with ``total`` and ``hasMore``; ``includeBelow`` and
+    ``organization`` as on ``/people/page``."""
+    asked: dict[str, Any] = {
+        "without_people": withoutPeople,
+        "sort": sort,
+        "direction": direction,
+        "limit": limit,
+        "offset": offset,
+    }
+    if includeBelow or organization:
+        return _across(
+            request,
+            tenant_id,
+            organization,
+            "companies",
+            lambda tenants, only: across.companies_page(tenants, search, only=only, **asked),
+        )
+    return list_companies_page(search, **asked, tenant_id=tenant_id)
 
 
 @router.post("/companies", status_code=201)
@@ -630,6 +741,7 @@ def api_company_by_identifier(
 
 @router.get("/companies/{company_id}")
 def api_get_company(
+    request: Request,
     company_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
@@ -640,7 +752,7 @@ def api_get_company(
     result = get_company(company_id, tenant_id=tenant_id)
     if not result:
         return JSONResponse({"error": "company not found"}, status_code=404)
-    return result
+    return _with_organization(request, result, tenant_id)
 
 
 @router.get("/companies/{company_id}/children")
@@ -680,6 +792,7 @@ def api_company_affiliations(
 
 @router.get("/companies/{company_id}/structure")
 def api_company_structure(
+    request: Request,
     company_id: str,
     tenant_id: str = Depends(get_tenant_id),
 ):
@@ -690,7 +803,7 @@ def api_company_structure(
     result = get_company_view(ids[0], tenant_id=tenant_id)
     if result is None:
         return JSONResponse({"error": "company not found"}, status_code=404)
-    return result
+    return _with_organization(request, result, tenant_id)
 
 
 def _live_company(company_id: str, tenant_id: str) -> str | JSONResponse:

@@ -153,7 +153,8 @@ KNOWN_LARGE: dict[str, int] = {
     # 286 -> 261: re-measured after the catch-up fold (flag paths removed).
     # 261 -> 246: its SSE body left for chat_sse.py, which paid for the room
     # busy check and turn lock.
-    "chat.py::plan_approve": 246,
+    # Both plan execution modes share the same save and retirement path.
+    "chat.py::plan_approve": 233,
     # -7: rate-limit wait and the malformed-tool-call verdict extracted;
     # +4: review-requested comments on the malformed-tool-call branch (why the
     # re-roll spends `attempt`, and what skipping `_handle_model_error` costs)

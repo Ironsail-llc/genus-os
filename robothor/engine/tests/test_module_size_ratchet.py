@@ -693,7 +693,8 @@ CAPS = {
     # 1510 -> 1508: re-measured with main merged into the fold.
     # 1508 -> 1443: five copies of the SSE body left for chat_sse.py, which paid
     # for the room checks on every route (the rules are chat_rooms.py).
-    "robothor/engine/chat.py": 1443,
+    # Both plan execution modes share the same save and retirement path.
+    "robothor/engine/chat.py": 1429,
     # 1600 -> 1607 (2026-08-27): fleet admission finally has a caller here.
     # The 75-line implementation went to admission.py; what remains is five
     # irreducible call sites (admit / register / complete / import). The

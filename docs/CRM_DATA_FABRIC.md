@@ -419,6 +419,18 @@ with neither. A meeting still to come does not count as recent activity. Each ro
 the same full name for people, the same name for companies. The `/duplicates`
 routes name the look-alikes and why.
 
+With `includeBelow=true`, an owner or admin of an organization (tenant) with
+others below it gets one list over all of them, in one order. `organization=<id>`
+keeps one of them, and one the caller cannot reach is a 404. Both also work on
+`/affiliations/roles`. The two pages then add `organizations` (those covered),
+`unreadable` (those that could not be read, left out of `total`), an
+`organization` of `{id, name, kind}` on every row, and `depthLimit` when the
+pages stop before `total` (an offset past it answers 422). Any other caller,
+every service token included, gets their own tenant alone, and without the two
+parameters the replies are unchanged. A person who opens one record also gets
+its `organization`. See
+[Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#records-of-the-organizations-below).
+
 A `PATCH` with `expectedUpdatedAt` (the `updatedAt` the edit was made on)
 saves only if the record is still that version. Otherwise it answers 409 with
 `{error, current}` and changes nothing. A field that does not pass answers 422

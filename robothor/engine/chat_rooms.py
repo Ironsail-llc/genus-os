@@ -103,10 +103,16 @@ class ChatTarget:
         dashboard's outbox id, echoed back in history and used for nothing else)."""
         if self.room is None:
             return extras
-        out = {**(extras or {}), "author_user_id": str(auth.user_id), "author_display_name": name}
+        out = {**(extras or {}), **(self.display_author(auth, name) or {})}
         if self.client_id:
             out["client_id"] = self.client_id
         return out
+
+    def display_author(self, auth: Any, name: str) -> dict[str, str] | None:
+        """A room shows its human writer. A service has only a private sender."""
+        if self.room is None or getattr(auth, "is_service", False):
+            return None
+        return {"author_user_id": str(auth.user_id), "author_display_name": name}
 
     def for_model(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The history the model gets: each room user turn prefixed with its author."""
