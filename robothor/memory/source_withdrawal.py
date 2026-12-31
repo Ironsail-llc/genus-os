@@ -198,6 +198,21 @@ def withdraw_turns(cur: Any, tenant_id: str, turns: TurnEvidence) -> int:
         (tenant_id, ref, ids),
     )
     affected = cur.fetchall()
+    # Only text-identical surviving windows can reuse an old vector. The
+    # parent segment vector also described the removed text and must go.
+    known: dict[str, str] = {}
+    if affected:
+        cur.execute(
+            "SELECT w.text, w.embedding::text FROM memory_segment_windows w "
+            "JOIN memory_segments s ON s.id = w.segment_id "
+            "WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s "
+            "AND w.embedding IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(%s::bigint[]) r(id) "
+            "WHERE r.id BETWEEN s.start_ref AND s.end_ref) "
+            "AND NOT EXISTS (SELECT 1 FROM unnest(%s::bigint[]) r(id) "
+            "WHERE r.id BETWEEN w.start_ref AND w.end_ref)",
+            (tenant_id, ref, ids, ids),
+        )
+        known = dict(cur.fetchall())
     cur.execute(
         "UPDATE chat_messages SET memory_withdrawn_at = COALESCE(memory_withdrawn_at, NOW()), "
         "embedding = NULL WHERE session_id = %s AND id = ANY(%s::bigint[])",
@@ -217,7 +232,7 @@ def withdraw_turns(cur: Any, tenant_id: str, turns: TurnEvidence) -> int:
         "WHERE r.id BETWEEN s.start_ref AND s.end_ref)",
         (tenant_id, ref, ids),
     )
-    _repair_affected(cur, tenant_id, ref, session_id, affected, withheld)
+    _repair_affected(cur, tenant_id, ref, session_id, affected, withheld, known)
     return len(ids)
 
 
@@ -246,6 +261,7 @@ def _repair_affected(
     session_id: int,
     affected: list[Any],
     withheld: set[int],
+    known: dict[str, str],
 ) -> None:
     """Repair bounded pages under the same transaction and conversation lock."""
     if not affected:
@@ -290,7 +306,7 @@ def _repair_affected(
             rebuilt = segments.segment_turns(turns) or [segments.Segment(tuple(turns))]
             pieces.extend((segment, owner) for segment in rebuilt)
             windows.extend(turn_windows.turn_windows(turns))
-        sequence += _store_repair(cur, tenant_id, ref, session_id, pieces, windows, sequence)
+        sequence += _store_repair(cur, tenant_id, ref, session_id, pieces, windows, sequence, known)
 
 
 def _store_repair(
@@ -301,6 +317,7 @@ def _store_repair(
     pieces: list[tuple[Segment, tuple[Any, ...]]],
     windows: list[Window],
     sequence: int,
+    known: dict[str, str],
 ) -> int:
     """Attach windows to their exact new parent. Combined vectors are obsolete."""
     from psycopg2.extras import execute_values
@@ -356,6 +373,7 @@ def _store_repair(
                     list(w.speakers),
                     w.started_at,
                     w.ended_at,
+                    known.get(w.text),
                     w.text,
                 )
             )
@@ -364,7 +382,7 @@ def _store_repair(
             cur,
             "INSERT INTO memory_segment_windows (segment_id, conversation_seq, "
             "exchange_ref, exchange_part, start_ref, end_ref, start_char, end_char, "
-            "prefix_chars, speakers, started_at, ended_at, text) VALUES %s",
+            "prefix_chars, speakers, started_at, ended_at, embedding, text) VALUES %s",
             rows,
         )
     return len(rows)

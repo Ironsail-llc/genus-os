@@ -202,6 +202,7 @@ def test_withdrawal_repairs_retained_turns_without_withdrawn_echo(monkeypatch):
             [(2, {"role": "user", "content": "wrong claim"}, None)],
             (3, {"role": "assistant", "content": "wrong claim echoed"}, None),
             [(1, 4, None, "user", "user:alice")],
+            [],  # No surviving window had a usable embedding.
             (0,),
             [
                 (1, 1, {"role": "user", "content": "independent first"}, now, None),

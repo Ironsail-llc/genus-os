@@ -1032,8 +1032,12 @@ also withdraws the exact messages cited by the extractor from memory
 search. The stored conversation, message IDs and range must agree.
 A reply immediately after the cited user message can repeat it, so the
 index omits that reply too. The change rebuilds affected passages from
-the remaining messages. A delayed extraction or index refresh cannot
-add the withheld text back from those messages.
+the remaining messages. An unchanged window keeps its vector. Changed
+passages are searchable by keyword immediately. The nightly backfill
+embeds their remaining text and any retained window missing a vector.
+It only updates a row when its ID and text still match. A delayed
+extraction or index refresh cannot add the withheld text back from
+those messages.
 
 A single message can give a home city and a flight date. Changing the
 date keeps the city. Genus checks each automatic fact in the same scope
@@ -1046,8 +1050,7 @@ copies and summaries were marked inactive.
 
 The chat transcript is still available for display. Manual notes, an
 unrelated conversation, an unrecognized paraphrase or a record without
-precise source links can
-still repeat the old wording. This change applies to new edits and
+precise source links can still repeat the old wording. This change applies to new edits and
 forget requests. It does not rewrite past withdrawals. Apply migration
 209 before starting the new engines. If you roll back, keep the column
 and pause chat indexing until you restore a reader and writer that
