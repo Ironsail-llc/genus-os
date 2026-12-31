@@ -720,26 +720,23 @@ class CronScheduler:
         """Run agent, deliver output, update schedule state."""
         payload = self._build_payload(agent_config)
 
-        # Load prior session for persistent agents (like Telegram does)
         conversation_history = None
+        session_data = None
         if agent_config.session_target == "persistent":
             try:
                 from robothor.engine.chat_store import load_model_session
 
                 session_key = f"cron:{dedup_key}"
-                hist_limit = (
-                    agent_config.persistent_history_limit
-                    if agent_config.persistent_history_limit > 0
-                    else 20
-                )
+                limit = agent_config.persistent_history_limit
                 session_data = await asyncio.to_thread(
-                    load_model_session, session_key, limit=hist_limit
+                    load_model_session,
+                    session_key,
+                    limit=limit if limit > 0 else 20,
+                    tenant_id=self.config.tenant_id,
                 )
                 if session_data and session_data.get("history"):
                     raw_history = session_data["history"]
-                    # Drop any mid-thought assistant turns before they reach the
-                    # runner — defence against legacy poison persisted before
-                    # the save-gate existed.
+                    # Older sessions may contain incomplete assistant turns.
                     conversation_history = _filter_poisoned_history(raw_history, dedup_key)
                     logger.info(
                         "Loaded %d prior messages for persistent session %s",
@@ -777,6 +774,8 @@ class CronScheduler:
                         payload,
                         run.output_text,
                         channel="cron",
+                        tenant_id=self.config.tenant_id,
+                        source_read=session_data.get("read") if session_data else None,
                     )
                     logger.debug("Saved persistent session for %s", session_key)
                 except Exception as e:  # noqa: BLE001 - the run already happened; saving is best-effort

@@ -51,6 +51,14 @@ def _clean(entry: Any) -> Any:
     return redact_message(entry) if isinstance(entry, dict) else entry
 
 
+class StoredHistory(list[dict[str, Any]]):
+    """A display transcript and the session it belongs to, even before the first model read."""
+
+    def __init__(self, session_id: int, rows: list[dict[str, Any]]) -> None:
+        super().__init__(rows)
+        self.session_id = session_id
+
+
 class ChatHistory(list):  # type: ignore[type-arg]
     """A list of chat messages that redacts every row it is given.
 
@@ -63,6 +71,7 @@ class ChatHistory(list):  # type: ignore[type-arg]
 
     def __init__(self, rows: Any = ()) -> None:
         super().__init__(_clean(row) for row in rows)
+        self.session_id: int | None = rows.session_id if isinstance(rows, StoredHistory) else None
         self._pending_saves: list[asyncio.Task[Any]] = []
         self._local: tuple[HistoryRead, list[dict[str, Any]]] | None = None
 
@@ -86,6 +95,7 @@ class ChatHistory(list):  # type: ignore[type-arg]
 
     def clear(self) -> None:
         self._local = None
+        self.session_id = None
         super().clear()
 
     def track_save(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
@@ -145,6 +155,8 @@ def as_history(rows: Any) -> ChatHistory:
         return rows
     if rows is None:
         return ChatHistory()
+    if isinstance(rows, StoredHistory):
+        return ChatHistory(rows)
     # Materialised before wrapping: a generator handed here would be consumed
     # by the truthiness test and arrive empty, which is a silently emptied
     # history rather than a loud failure.
@@ -230,8 +242,18 @@ async def model_history(
 
     from robothor.engine.chat_store import load_model_history_if_withdrawn
 
-    async def checked() -> tuple[HistoryRead, list[dict[str, Any]] | None] | None:
+    async def checked(
+        *, refresh: bool = False
+    ) -> tuple[HistoryRead, list[dict[str, Any]] | None] | None:
         try:
+            if refresh:
+                return await asyncio.to_thread(
+                    load_model_history_if_withdrawn,
+                    session_key,
+                    limit=limit,
+                    tenant_id=tenant_id,
+                    refresh=True,
+                )
             return await asyncio.to_thread(
                 load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
             )
@@ -263,6 +285,17 @@ async def model_history(
     if safe is None:
         return []
     read, rows = safe
+    if isinstance(history, ChatHistory):
+        if history.session_id is not None and history.session_id != read.session_id:
+            # Another worker cleared and recreated this key. A new revision zero
+            # says nothing about rows still held by the previous session.
+            replacement = await checked(refresh=True)
+            if replacement is None:
+                return []
+            read, rows = replacement
+            history.clear()
+            history.extend(rows or [])
+        history.session_id = read.session_id
     _history_read.set(read)
     if rows is None:
         if isinstance(history, ChatHistory) and history._local and history._local[0] != read:

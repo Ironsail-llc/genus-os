@@ -851,7 +851,11 @@ class TestPersistentSessionSaveGate:
 
         save_calls: list[tuple] = []
 
-        def fake_save_exchange(session_key, user_msg, assistant_msg, channel="cron"):
+        def fake_save_exchange(
+            session_key, user_msg, assistant_msg, channel="cron", *, tenant_id, source_read
+        ):
+            assert tenant_id == config.tenant_id
+            assert source_read is None
             save_calls.append((session_key, user_msg, assistant_msg, channel))
 
         with (
@@ -863,7 +867,7 @@ class TestPersistentSessionSaveGate:
             patch("robothor.engine.scheduler.upsert_schedule"),
             patch("robothor.engine.tracking.get_schedule", return_value=None),
             patch("robothor.engine.warmup.build_warmth_preamble", return_value=""),
-            patch("robothor.engine.chat_store.load_session", return_value=None),
+            patch("robothor.engine.chat_store.load_model_session", return_value=None),
             patch("robothor.engine.chat_store.save_exchange", side_effect=fake_save_exchange),
         ):
             await scheduler._run_heartbeat("main")
@@ -1002,7 +1006,7 @@ class TestHeartbeatStatusPing:
                 patch("robothor.engine.scheduler.upsert_schedule"),
                 patch("robothor.engine.tracking.get_schedule", return_value=None),
                 patch("robothor.engine.warmup.build_warmth_preamble", return_value=""),
-                patch("robothor.engine.chat_store.load_session", return_value=None),
+                patch("robothor.engine.chat_store.load_model_session", return_value=None),
                 patch("robothor.engine.chat_store.save_exchange"),
             ):
                 await scheduler._run_heartbeat("main")

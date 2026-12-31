@@ -23,6 +23,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.chat_history import StoredHistory
 from robothor.engine.sanitize import sanitize_log
 from robothor.memory.vector_tuning import apply_hnsw_session
 
@@ -242,6 +243,8 @@ def save_exchange(
     user_extras: dict[str, Any] | None = None,
     assistant_extras: dict[str, Any] | None = None,
     user_at: datetime | None = None,
+    *,
+    source_read: HistoryRead | None = None,
 ) -> list[int]:
     """Upsert session + insert user and assistant messages in one transaction.
 
@@ -299,8 +302,12 @@ def save_exchange(
         )
         session = cur.fetchone()
         session_id = session["id"]
-        read = history_read(tenant_id, session_key)
-        if read is not None and read.session_id != session_id:
+        read = source_read or history_read(tenant_id, session_key)
+        if read is not None and (read.tenant_id, read.session_key, read.session_id) != (
+            tenant_id,
+            session_key,
+            session_id,
+        ):
             conn.rollback()
             return []
         stale = read is not None and read.revision != session["memory_revision"]
@@ -504,7 +511,7 @@ def load_session(
         messages = [row["message"] for row in reversed(rows)]
 
         return {
-            "history": messages,
+            "history": StoredHistory(session_row["id"], messages),
             "model_override": session_row["model_override"],
         }
 
@@ -616,7 +623,7 @@ def load_all_sessions(
             messages = [row["message"] for row in reversed(rows)]
 
             data: dict[str, Any] = {
-                "history": messages,
+                "history": StoredHistory(sess["id"], messages),
                 "model_override": sess["model_override"],
             }
             if sess.get("plan_state"):
@@ -631,6 +638,7 @@ def load_model_history_if_withdrawn(
     *,
     limit: int,
     tenant_id: str = DEFAULT_TENANT,
+    refresh: bool = False,
 ) -> tuple[HistoryRead, list[dict[str, Any]] | None] | None:
     """Return a version stamp and only current rows after a withdrawal."""
     from robothor.engine.chat_history import HistoryRead
@@ -646,7 +654,7 @@ def load_model_history_if_withdrawn(
         if not session:
             return None
         read = HistoryRead(tenant_id, session_key, session["id"], session["memory_revision"])
-        if not read.revision:
+        if not read.revision and not refresh:
             return read, None
         cur.execute(
             "SELECT m.message FROM chat_messages m WHERE m.session_id = "
@@ -664,13 +672,13 @@ def load_model_session(
     tenant_id: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """Load a model's persisted history without changing raw display reads."""
-    data = load_session(session_key, limit=limit, tenant_id=tenant_id)
-    if not data or not data.get("history"):
-        return data
-    safe = load_model_history_if_withdrawn(session_key, limit=limit, tenant_id=tenant_id)
+    safe = load_model_history_if_withdrawn(
+        session_key, limit=limit, tenant_id=tenant_id, refresh=True
+    )
     if safe is None:
-        return {**data, "history": []}
-    return {**data, "history": safe[1]} if safe[1] is not None else data
+        return {"history": []}
+    read, rows = safe
+    return {"history": rows or [], "read": read}
 
 
 def clear_session(
