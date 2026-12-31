@@ -1,3 +1,9 @@
+## [1.166.0](https://github.com/Ironsail-llc/genus-os/compare/v1.165.2...v1.166.0) (2026-12-31)
+
+### Features
+
+* **helm:** a webhook receiver for a tenant cell (GEN-1582) ([#1136](https://github.com/Ironsail-llc/genus-os/issues/1136)) ([f2f9613](https://github.com/Ironsail-llc/genus-os/commit/f2f9613af1f07f19bec94ba6473edc9fcdd7823c))
+
 ## [1.165.2](https://github.com/Ironsail-llc/genus-os/compare/v1.165.1...v1.165.2) (2026-12-31)
 
 ### Bug Fixes
