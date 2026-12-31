@@ -1045,6 +1045,23 @@ def _checkpoint_named_values(
             _checkpoint_named_values(item, depth + 1, found)
 
 
+def _replace_saved_echo(text: str, item: str) -> str:
+    """Keep a short or common word from masking part of an unrelated word."""
+    if len(item) >= MIN_KNOWN_VALUE_CHARS:
+        return text.replace(item, PLACEHOLDER)
+    chunks: list[str] = []
+    start = 0
+    at = text.find(item)
+    while at >= 0:
+        end = at + len(item)
+        if not (at and text[at - 1].isalnum()) and not text[end : end + 1].isalnum():
+            chunks.extend((text[start:at], PLACEHOLDER))
+            start = end
+        at = text.find(item, end)
+    chunks.append(text[start:])
+    return "".join(chunks)
+
+
 def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> Any:
     if depth > _MAX_RESULT_DEPTH:
         return PLACEHOLDER
@@ -1072,7 +1089,7 @@ def _redact_checkpoint_data(value: Any, depth: int, echoes: tuple[str, ...]) -> 
             if item in value:
                 # Substituted markers never become input to a shorter match.
                 value = PLACEHOLDER.join(
-                    part.replace(item, PLACEHOLDER) for part in value.split(PLACEHOLDER)
+                    _replace_saved_echo(part, item) for part in value.split(PLACEHOLDER)
                 )
         return redact_result_text(value)
     return value
@@ -1088,7 +1105,18 @@ def redact_checkpoint_data(value: Any, *, related: Any = None) -> Any:
     _checkpoint_named_values(value, 0, named)
     if related is not None:
         _checkpoint_named_values(related, 0, named)
-    return _redact_checkpoint_data(value, 0, tuple(sorted(named, key=len, reverse=True)))
+    # A step's output_text is often str(tool_result), while wrappers can
+    # serialize the same value as a JSON string. Match both saved forms.
+    echoes = (
+        named
+        | {repr(item)[1:-1] for item in named}
+        | {
+            json.dumps(item, ensure_ascii=ascii_only)[1:-1]
+            for item in named
+            for ascii_only in (False, True)
+        }
+    )
+    return _redact_checkpoint_data(value, 0, tuple(sorted(echoes, key=len, reverse=True)))
 
 
 #: An opaque run: 32 or more of the characters keys are made of (hex,

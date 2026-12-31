@@ -59,27 +59,6 @@ logger = logging.getLogger(__name__)
 _STEP_JSON_COLUMNS = frozenset({"tool_input", "tool_output"})
 
 
-def _display_run_detail(run: dict[str, Any]) -> dict[str, Any]:
-    """Bound a display copy. Never rewrite the stored context a worker needs."""
-    from robothor.engine.guardrails import redact_secrets
-    from robothor.engine.workflow import _capped_json
-    from robothor.secrets.redaction import redact_checkpoint_data
-
-    # Use one pass across payloads. A value named only in the original event
-    # can be repeated in an error message or an entirely different step.
-    run_fields = ("context", "trigger_detail", "error_message")
-    step_fields = ("tool_name", "tool_input", "tool_output", "output_text", "error_message")
-    payload = {key: run.get(key) for key in run_fields}
-    payload["steps"] = [{key: step.get(key) for key in step_fields} for step in run["steps"]]
-    safe = redact_secrets(redact_checkpoint_data(payload))
-    steps = [
-        {**original, **clean}
-        for original, clean in zip(run["steps"], safe.pop("steps"), strict=True)
-    ]
-    safe["context"] = _capped_json(safe["context"])
-    return {**run, **safe, "steps": steps}
-
-
 def _workflow_run_detail(run_id: str, tenant_id: str) -> tuple[int, dict[str, Any]]:
     """``(status, body)`` for ``GET /api/workflows/runs/{run_id}``.
 
@@ -133,7 +112,9 @@ def _workflow_run_detail(run_id: str, tenant_id: str) -> tuple[int, dict[str, An
                 }
                 for row in step_rows
             ]
-        return 200, _display_run_detail(run_data)
+        from robothor.engine.workflow_display import display_run_detail
+
+        return 200, display_run_detail(run_data)
     except Exception:
         logger.exception("Failed to get workflow run")
         return 500, {"error": "Internal server error"}
@@ -1604,7 +1585,7 @@ def create_health_app(
         """Workflow run detail with each step's tool name, input, output and error."""
         from fastapi.responses import JSONResponse
 
-        status, body = _workflow_run_detail(run_id, config.tenant_id)
+        status, body = await asyncio.to_thread(_workflow_run_detail, run_id, config.tenant_id)
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
     # ── v2 Enhancement endpoints ─────────────────────────────────────
