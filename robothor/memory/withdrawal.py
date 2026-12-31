@@ -289,7 +289,17 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     a, b = words(original), words(candidate)
     if min(len(a), len(b)) < 2:
         return False
-    if a == b or (len(a) == 2 and a == b[::-1]):
+    if a == b:
+        return True
+    # "Flight on Friday" can become "Friday flight". Arbitrary reversal
+    # can swap the people in a claim after the reporting words are gone.
+    if (
+        len(a) == 2
+        and a == b[::-1]
+        and any(
+            _ON_WEEKDAY.search(text.casefold().rstrip(" .!?")) for text in (original, candidate)
+        )
+    ):
         return True
     for first, second, left, right in (
         (original, candidate, a, b),
