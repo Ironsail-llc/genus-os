@@ -207,7 +207,9 @@ def archived_sibling_impact(
 # alone establishes that another row repeated the withdrawn claim.
 # Prepositions are meaningful evidence ("from" and "to" can reverse a trip).
 _ON_WEEKDAY = re.compile(r"\bon (monday|tuesday|wednesday|thursday|friday|saturday|sunday)$")
-_KEEP_REQUEST = re.compile(r"^(?:the )?assistant recommended (?:the )?user to (?=keep )")
+_PLACEMENT_REQUEST = re.compile(
+    r"^(?:the )?assistant recommended (?:the )?user to (?=keep |store )"
+)
 _REPORT_WORDS = frozenset(
     [
         "a",
@@ -273,7 +275,7 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
     def words(text: str) -> list[str]:
         # Accept reporting syntax, never an arbitrary subject or object
         # attached to the same predicate. Keep modifiers such as "daughter".
-        text = _KEEP_REQUEST.sub("", text.strip().casefold())
+        text = _PLACEMENT_REQUEST.sub("", text.strip().casefold())
         text = _ON_WEEKDAY.sub(r"\1", text.rstrip(" .!?"))
         text = re.sub(
             r"^(?:the )?assistant (?=(?:said|stated|reported|confirmed|recommended)\b)",
@@ -314,7 +316,7 @@ def _repeats_claim(original: str, candidate: str, owner: str | None) -> bool:
         # repeating the date. Only strip explicit placement verbs.
         if (
             re.match(r"^(?:the )?user (?:put|placed|stored|left) ", first.strip(), re.IGNORECASE)
-            and _KEEP_REQUEST.match(second.strip().casefold())
+            and _PLACEMENT_REQUEST.match(second.strip().casefold())
             and len(right) >= 5
         ):
             return words(_placement_without_day(first))[1:] == right[1:]
