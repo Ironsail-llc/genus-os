@@ -400,6 +400,33 @@ async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, pr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("question", "claim"),
+    [
+        (
+            "Which drink do I prefer during weekly review meetings?",
+            "The user prefers tea during weekly review meetings.",
+        ),
+        ("Do I prefer tea?", "The user prefers tea."),
+    ],
+)
+async def test_unrelated_statement_cannot_rescue_a_question_only_claim(question, claim) -> None:
+    store = Store(
+        [_turn(31, "user", f"I bought a mug. {question}")], scope=("user", f"person:{ALICE}")
+    )
+    output = json.dumps(
+        {"facts": [{"fact_text": claim, "turns": [1], "speaker": "user", "about_user": True}]}
+    )
+    parsed = parse_conversation_response(output, store.turns)
+    assert parsed and parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert not _written(write)
+    assert out is not None and out["facts_without_speaker"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("previous", "answer", "text"),
     [
         ("Do you live in Lakeside?", "Yes.", "The user lives in Lakeside."),
