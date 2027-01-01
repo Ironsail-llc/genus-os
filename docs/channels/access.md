@@ -232,3 +232,16 @@ answer.
 - **Slack and every plugin channel** resolve out of `user_channel_identities`
   through `_resolve_generic`. A channel earns resolution by having rows, not by
   shipping code.
+
+A **disabled account** is nobody here. Disabling somebody changes
+`user_accounts.status` and leaves their `tenant_users` row and their pairings in
+place, so both lookups read that status too: the account the pairing names, or
+the accounts of the person it belongs to. On Slack and a plugin channel the
+sender is then unknown, and the channel's mode decides as it does for any other
+unknown sender: `open` still gives them a run, with no identity attached.
+Approving a new pairing does not help; enabling the account does. The 60 s
+window above applies.
+
+Telegram's own message gate reads `tenant_users` through `lookup_user` and does
+not look at the account, so a disabled person's messages there still get a run
+until that row's `is_active` is false.

@@ -19,6 +19,7 @@ sender doesn't hit the database every time.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid as _uuid
 from typing import TYPE_CHECKING, Any
@@ -175,35 +176,53 @@ def _resolve_webchat(identifier: str, tenant_id: str) -> IdentityContext | None:
     )
 
 
+def _account_of(
+    user_id: str | None, person_id: str | None, tenant_id: str
+) -> dict[str, Any] | None:
+    """The dashboard account behind a ``tenant_users`` row, or None.
+
+    The one its ``user_id`` names (approving a pairing by email writes the
+    account's id there), else its person's: one in use before a disabled one.
+    """
+    wanted = [("person_id", person_id)] if person_id else []
+    if user_id and re.fullmatch(_UUID_TEXT, user_id):
+        wanted.insert(0, ("id", user_id))
+    for column, value in wanted:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "SELECT id, email, status FROM user_accounts "
+                f"WHERE {column} = %s AND tenant_id = %s "
+                "ORDER BY status = 'disabled', created_at LIMIT 1",
+                (value, tenant_id),
+            )
+            if row := cur.fetchone():
+                return dict(row)
+    return None
+
+
 def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None:
-    """telegram identifier = the sender's Telegram user id."""
+    """telegram identifier = the sender's Telegram user id.
+
+    Nobody, when every dashboard account of that person is disabled: disabling
+    one changes ``user_accounts`` alone and leaves their Telegram row.
+    """
     info = lookup_user(identifier, tenant_id=tenant_id)
     if info is None:
         return None
 
     person_id = info.get("person_id")
-    email: str | None = None
-    user_account_id: str | None = None
-    if person_id:
-        # Opportunistic single-query join — best-effort, never fails the
-        # overall resolution if user_accounts has no matching row.
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor(cursor_factory=RealDictCursor)
-                cur.execute(
-                    "SELECT id, email FROM user_accounts "
-                    "WHERE person_id = %s AND tenant_id = %s LIMIT 1",
-                    (person_id, tenant_id),
-                )
-                row = cur.fetchone()
-            if row:
-                user_account_id = str(row["id"])
-                email = row["email"]
-        except Exception:
-            logger.exception(
-                "_resolve_telegram: opportunistic user_accounts join failed for person_id %s",
-                person_id,
-            )
+    account: dict[str, Any] = {}
+    try:
+        account = _account_of(info.get("user_id"), person_id, tenant_id) or {}
+    except Exception:
+        # Best-effort: who they are is known without it.
+        logger.exception(
+            "_resolve_telegram: opportunistic user_accounts join failed for person_id %s",
+            person_id,
+        )
+    if account.get("status") == "disabled":
+        return None
 
     return IdentityContext(
         tenant_id=tenant_id,
@@ -214,8 +233,8 @@ def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None
         role=info.get("role") or "",
         tenant_user_id=info.get("user_id"),
         person_id=str(person_id) if person_id else None,
-        user_account_id=user_account_id,
-        email=email,
+        user_account_id=str(account["id"]) if account else None,
+        email=account.get("email"),
     )
 
 
@@ -289,6 +308,9 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
 
     ``verified`` is True: unlike a vision face match, a binding is a row an
     operator wrote on purpose.
+
+    Nobody, when the account behind the binding is disabled: the one it names,
+    or every account of the person whose ``tenant_users`` row it names.
     """
 
     def _resolve(identifier: str, tenant_id: str) -> IdentityContext | None:
@@ -306,7 +328,11 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
                     "         NULLIF(tu.display_name, ''), '') AS display_name, "
                     "ua.id::TEXT AS user_account_id, ua.email, "
                     "COALESCE(ua.person_id::TEXT, tu.person_id::TEXT) AS person_id, "
-                    "tu.user_id AS tenant_user_id "
+                    "tu.user_id AS tenant_user_id, "
+                    "COALESCE(ua.status = 'disabled', "
+                    "         (SELECT bool_and(a.status = 'disabled') FROM user_accounts a "
+                    "          WHERE a.tenant_id = tu.tenant_id "
+                    "            AND a.person_id = tu.person_id)) AS disabled "
                     "FROM user_channel_identities uci "
                     # The cast goes on the TEXT side, not on `ua.id`:
                     # `ua.id::TEXT = uci.user_id` casts an indexed UUID primary
@@ -341,7 +367,7 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
             )
             return None
 
-        if not match:
+        if not match or match["disabled"]:
             return None
         return IdentityContext(
             tenant_id=tenant_id,

@@ -1013,6 +1013,7 @@ identity shape instead of one per channel:
   permissions, and audit. A channel with no dedicated resolver is no longer a
   dead end: `_resolve_generic` answers out of `user_channel_identities`, so a
   channel earns resolution by having rows rather than by shipping code.
+  A disabled account resolves to nobody on every channel.
 - **The `--- CURRENT USER ---` prompt block** (`IdentityContext.prompt_block`)
   is injected on the first turn of every interactive run (and re-injected
   on later turns in a lightweight form) so the agent always knows who it's
