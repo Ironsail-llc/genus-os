@@ -221,7 +221,13 @@ async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, ret
     retained = session.messages[-1]["content"]
     if difference == "held":
         assert "task_hold" in retained
-        assert "Verify" in retained
+        if batch:
+            assert "completed: 1" in retained
+            assert "total: 1" in retained
+        else:
+            assert "agent_id: worker" in retained
+            assert "status: completed" in retained
+        assert "Verify pending work before resolving." in retained
     else:
         assert "task_hold" not in retained
 
