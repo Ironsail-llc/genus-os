@@ -29,6 +29,11 @@ def effect_db(private_database, monkeypatch):  # noqa: F811
         cur.execute(migration.read_text())
         cur.execute(migration.read_text())
         cur.execute(migration.with_name("142_goal_effect_lookup.sql").read_text())
+        # Resume admission checks the durable run associated with an action.
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS agent_runs(id UUID PRIMARY KEY, tenant_id TEXT, "
+            "status TEXT, runtime_context JSONB NOT NULL DEFAULT '{}', correlation_id UUID)"
+        )
         # Every later column on the effect table (targets, keyed writes), in order.
         for later in sorted(migration.parent.glob("*_runtime_effect_*.sql")):
             cur.execute(later.read_text())

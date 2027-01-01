@@ -1,10 +1,13 @@
 """Checkpoint continuation is still the same work, even under a new request ID."""
 
+import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from psycopg2.extras import Json
 
+from robothor.engine.checkpoint import CheckpointManager
 from robothor.engine.models import AgentRun, RunStatus, TriggerType
 from robothor.engine.runtime import effect_dispatch, effects
 from robothor.engine.runtime.current import active_context, run_identity, runtime_entrypoint
@@ -15,12 +18,21 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
 class Worker:
-    def __init__(self):
+    def __init__(self, connect):
         self.config = SimpleNamespace(tenant_id=str(uuid4()))
-        self.saved = {}
+        self.connect = connect
         self.writes = []
         self.answers = []
         self.requests = []
+
+    def save(self, run, identity):
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO agent_runs(id, tenant_id, runtime_context, correlation_id) "
+                "VALUES (%s, %s, %s, %s)",
+                (run.id, run.tenant_id, Json(identity), identity["request_id"]),
+            )
+        assert CheckpointManager(run_id=run.id).save(1, [{"role": "user", "content": "start"}])
 
     @runtime_entrypoint
     async def execute(
@@ -50,7 +62,7 @@ class Worker:
         )
         # The checkpoint predates this iteration's write. Do not include its
         # result in the saved messages: only the real journal can supply it.
-        self.saved[run.id] = {"messages": [], "runtime_context": run_identity(run)}
+        await asyncio.to_thread(self.save, run, run_identity(run))
         if delegates:
             await self.execute(
                 delegates[0],
@@ -87,15 +99,16 @@ class Worker:
 
 @pytest.fixture
 def worker(effect_db, monkeypatch):  # noqa: F811
-    worker = Worker()
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS agent_run_checkpoints("
+            "run_id UUID,step_number INTEGER,messages JSONB,scratchpad JSONB,plan JSONB,"
+            "schema_version INTEGER)"
+        )
     monkeypatch.setattr("robothor.engine.runtime.controls.stopped", lambda *args: False)
-    monkeypatch.setattr(
-        "robothor.engine.checkpoint.CheckpointManager.load_latest",
-        lambda run_id, *, tenant_id: (
-            worker.saved[run_id] if tenant_id == worker.config.tenant_id else None
-        ),
-    )
-    return worker
+    monkeypatch.setattr("robothor.db.connection.get_connection", effect_db)
+    monkeypatch.setattr("robothor.engine.checkpoint._stored_credentials", lambda tenant: ())
+    return Worker(effect_db)
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -155,3 +168,27 @@ async def test_new_delegated_job_and_new_arguments_still_run(worker):
     await worker.execute("parent", "two", delegates=("worker",), resume_from_run_id=first.id)
     await worker.execute("parent", "one", delegates=("worker",))
     assert len(worker.writes) == 3
+
+
+@pytest.mark.parametrize("delegate", [(), ("writer",)])
+async def test_resuming_the_same_checkpoint_twice_holds_the_first_continuations_write(
+    worker, delegate
+):
+    original = await worker.execute("reader", "one")
+    await worker.execute("reader", "two", delegates=delegate, resume_from_run_id=original.id)
+    assert len(worker.writes) == 2
+    await worker.execute("reader", "two", delegates=delegate, resume_from_run_id=original.id)
+    assert len(worker.writes) == 2
+    refusal = worker.answers[-1]
+    assert refusal["not_sent"] and "reconcil" in refusal["error"].lower()
+    assert "original-note" not in str(refusal)
+
+
+async def test_legacy_parent_correlation_still_identifies_its_childs_write(worker):
+    first = await worker.execute("reader", "one", delegates=("writer",))
+    with worker.connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE agent_runs SET runtime_context='{}' WHERE id=%s", (first.id,))
+    await worker.execute("reader", "one", delegates=("writer",), resume_from_run_id=first.id)
+    assert len(worker.writes) == 1
+    assert worker.answers[-1]["not_sent"]
+    assert "original-note" not in str(worker.answers[-1])
