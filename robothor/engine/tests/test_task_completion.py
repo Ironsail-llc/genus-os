@@ -523,3 +523,108 @@ def test_restarted_run_records_its_own_pending_step_and_tags_in_one_conditional_
     assert "status" not in fields
     next_action.assert_not_called()
     resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "enforce"])
+@pytest.mark.parametrize("stop", ["breaker", "wrapup"])
+def test_engine_stop_keeps_its_assignment_and_failure_tags(monkeypatch, mode, stop):
+    monkeypatch.setattr("robothor.engine.feature_flags.run_verification_mode", lambda: mode)
+    run = AgentRun(
+        agent_id="worker",
+        tenant_id="team",
+        task_id="task",
+        status=RunStatus.COMPLETED,
+        budget_exhausted=stop == "breaker",
+        error_message="internal stop detail",
+        output_text="A summary of progress so far.",
+    )
+    row = {
+        "status": "IN_PROGRESS",
+        "assignedToAgent": "worker",
+        "tags": ["failed", "triage"],
+        "updatedAt": "2026-05-03T10:00:01.123456+00:00",
+    }
+    with (
+        patch("robothor.crm.dal.get_task", return_value=row),
+        patch("robothor.crm.dal.resolve_task") as resolve,
+        patch("robothor.crm.dal.update_task", return_value=False) as update,
+        patch("robothor.crm.dal.set_next_action") as write_plan,
+    ):
+        RunFinalizationMixin._update_task_for_run(run)
+    resolve.assert_not_called()
+    write_plan.assert_not_called()
+    # A lost revision race must never retry over a newer plan or fall through to close.
+    update.assert_called_once()
+    fields = update.call_args.kwargs
+    assert set(fields) == {
+        "tenant_id",
+        "changed_by",
+        "next_action",
+        "next_action_agent",
+        "expected_rev",
+    }
+    assert fields["tenant_id"] == "team" and fields["next_action_agent"] == "worker"
+    assert fields["expected_rev"] == 1777802401123456
+    assert "verify" in fields["next_action"].lower()
+    assert run.error_message not in fields["next_action"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "DONE"},
+        {"status": "CANCELLED"},
+        {"assignedToAgent": "other"},
+        {"requiresHuman": True},
+        {"nextAction": "Use the existing plan"},
+        {"nextActionAgent": "another"},
+        {"updatedAt": None},
+        {"followUpAt": "2999-01-01T00:00:00Z"},
+    ],
+)
+def test_stopped_run_never_replaces_a_decision_or_existing_plan(change):
+    run = AgentRun(
+        agent_id="worker",
+        tenant_id="team",
+        task_id="task",
+        status=RunStatus.COMPLETED,
+        budget_exhausted=True,
+        error_message="stopped",
+    )
+    row = {
+        "status": "TODO",
+        "assignedToAgent": "worker",
+        "tags": ["failed"],
+        "updatedAt": "2026-05-03T10:00:01.123456+00:00",
+        **change,
+    }
+    with (
+        patch("robothor.crm.dal.get_task", return_value=row),
+        patch("robothor.crm.dal.resolve_task") as resolve,
+        patch("robothor.crm.dal.update_task") as update,
+        patch("robothor.crm.dal.set_next_action") as plan,
+    ):
+        RunFinalizationMixin._update_task_for_run(run)
+    resolve.assert_not_called()
+    update.assert_not_called()
+    plan.assert_not_called()
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound):
+    from dataclasses import replace
+
+    from robothor.engine.task_completion import has_pending_delegation
+
+    session, context = _assigned_run()
+    child = AgentRun(
+        tenant_id="team",
+        task_id="task",
+        parent_run_id="parent",
+        status=RunStatus.COMPLETED,
+        budget_exhausted=True,
+        error_message="stopped",
+    )
+    ctx = replace(context, parent_task_id="task" if bound else "other")
+    capture_pending_items(child, SimpleNamespace(todo_list=None), ctx)
+    assert has_pending_delegation(session.run) is bound
