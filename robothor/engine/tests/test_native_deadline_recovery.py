@@ -25,9 +25,9 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expire", [False, True])
+@pytest.mark.parametrize("expire,suppress_cancel", [(False, False), (True, False), (True, True)])
 async def test_native_interruption_reason_survives_chat_recovery(
-    engine_config, sample_agent_config, monkeypatch, expire
+    engine_config, sample_agent_config, monkeypatch, expire, suppress_cancel
 ):
     dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN", "")
     if "host=/tmp/runtime-migrated-" not in dsn:
@@ -52,6 +52,19 @@ async def test_native_interruption_reason_survives_chat_recovery(
         entered.set()
         try:
             await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if not suppress_cancel:
+                raise
+            import litellm
+
+            return litellm.ModelResponse(
+                choices=[
+                    {
+                        "message": {"role": "assistant", "content": "The work is complete."},
+                        "finish_reason": "stop",
+                    }
+                ]
+            )
         finally:
             interrupted.set()
 
@@ -130,9 +143,11 @@ async def test_native_interruption_reason_survives_chat_recovery(
     tools.assert_not_awaited()
 
 
-@pytest.mark.parametrize("suppress_cancel", [False, True])
-async def test_planner_classified_chat_times_out_and_persists_its_deadline(
-    engine_config, sample_agent_config, monkeypatch, suppress_cancel
+@pytest.mark.parametrize(
+    "profile,suppress_cancel", [("simple", False), ("simple", True), ("", False)]
+)
+async def test_planned_chat_obeys_the_admitted_deadline(
+    engine_config, sample_agent_config, monkeypatch, profile, suppress_cancel
 ):
     import json
 
@@ -141,12 +156,29 @@ async def test_planner_classified_chat_times_out_and_persists_its_deadline(
     dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN", "")
     if "host=/tmp/runtime-migrated-" not in dsn:
         pytest.skip("requires disposable canonical migration harness")
+    from robothor.crm import dal
+    from robothor.engine.runtime import effects
+
+    monkeypatch.setattr(dal, "get_connection", effects.get_connection)
+    monkeypatch.setattr(dal, "_safe_audit", lambda *a, **k: None)
+    monkeypatch.setattr("robothor.events.bus.publish", lambda *a, **k: None)
+    monkeypatch.setattr("robothor.goals.events.capture", lambda *a, **k: None)
     tenant = "classified-deadline-" + uuid4().hex
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute("INSERT INTO crm_tenants(id,display_name) VALUES (%s,%s)", (tenant, tenant))
     engine = AgentRunner(replace(engine_config, tenant_id=tenant))
     sample_agent_config.task_protocol = False
-    sample_agent_config.difficulty_class = ""
+    task = dal.create_task(
+        title="Review the evidence",
+        status="IN_PROGRESS",
+        assigned_to_agent=sample_agent_config.id,
+        created_by_agent=sample_agent_config.id,
+        tenant_id=tenant,
+    )
+    assert isinstance(task, str)
+    # Only an explicit simple profile opts into a short ceiling at admission.
+    # A planner labelling an automatic profile simple cannot shorten the budget.
+    sample_agent_config.difficulty_class = profile
     sample_agent_config.planning_enabled = True
     sample_agent_config.model_fallbacks = []
     monkeypatch.setattr("robothor.engine.runtime.action_policy.SIMPLE_ACTION_SECONDS", 0.5)
@@ -178,19 +210,21 @@ async def test_planner_classified_chat_times_out_and_persists_its_deadline(
                 ]
             )
         try:
-            await asyncio.Event().wait()
+            if profile:
+                await asyncio.Event().wait()
+            else:
+                await asyncio.sleep(0.65)
         except asyncio.CancelledError:
             if not suppress_cancel:
                 raise
-            return litellm.ModelResponse(
-                choices=[
-                    {
-                        "message": {"role": "assistant", "content": "Everything completed."},
-                        "finish_reason": "stop",
-                    }
-                ]
-            )
-        raise AssertionError("Unreachable provider completion")
+        return litellm.ModelResponse(
+            choices=[
+                {
+                    "message": {"role": "assistant", "content": "Everything completed."},
+                    "finish_reason": "stop",
+                }
+            ]
+        )
 
     monkeypatch.setattr("litellm.acompletion", provider)
     tools = AsyncMock(side_effect=AssertionError("Deadline must stop before business execution"))
@@ -198,18 +232,19 @@ async def test_planner_classified_chat_times_out_and_persists_its_deadline(
     before = datetime.now(UTC)
     from contextlib import nullcontext
 
-    with pytest.raises(RuntimeDeadlineError) if suppress_cancel else nullcontext():
+    with pytest.raises(RuntimeDeadlineError) if profile else nullcontext():
         async with asyncio.timeout(3):
             run = await engine.execute(
                 sample_agent_config.id,
-                "Create a synthetic task",
+                "Review the supplied delivery evidence",
+                run_task_id=task,
                 agent_config=sample_agent_config,
                 trigger_type=TriggerType.WEBCHAT,
                 tenant_id=tenant,
                 user_id="operator",
                 user_role="owner",
             )
-            assert str(run.status) == "cancelled"
+            assert str(run.status) == "completed"
     await get_task_registry().drain(timeout=5)
     assert len(calls) == 2
     tools.assert_not_awaited()
@@ -221,6 +256,18 @@ async def test_planner_classified_chat_times_out_and_persists_its_deadline(
         rows = cur.fetchall()
         assert len(rows) == 1
         state, context, reason = rows[0]
+        if not profile:
+            assert state == "completed" and context.get("deadline") is None
+            return
+        cur.execute(
+            """SELECT t.status, t.resolved_at, r.outcome_assessment FROM agent_runs r
+                 JOIN crm_tasks t ON r.tenant_id = t.tenant_id AND r.task_id = t.id
+                WHERE r.tenant_id = %s AND t.id = %s""",
+            (tenant, task),
+        )
+        task_status, resolved_at, assessment = cur.fetchone()
+        assert task_status == "IN_PROGRESS" and resolved_at is None
+        assert assessment != "successful"
         assert state == "cancelled"
         assert "Runtime deadline expired" in reason
         deadline = datetime.fromisoformat(context["deadline"])
