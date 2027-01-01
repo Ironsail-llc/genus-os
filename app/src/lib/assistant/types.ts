@@ -23,6 +23,8 @@ export interface SheetItem {
   kind: string;
   id: string;
   title: string;
+  /** How far it has got, for the kinds that wait for something. */
+  status?: string;
 }
 
 export interface Message {

@@ -26,6 +26,7 @@ const RESULT = {
   done: ["Done", "text-[color-mix(in_oklch,var(--success),var(--foreground)_35%)]"],
   failed: ["Look at this", "text-destructive"],
   skipped: ["Left out", "text-muted-foreground"],
+  making: ["Being made", "text-muted-foreground"],
 } as const;
 
 /** What the person is told before they approve. */
@@ -82,7 +83,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           </thead>
           <tbody className="block md:table-row-group">
             {set.items.map((change) => {
-              const [word, tone] = change.result ? RESULT[change.result] : [];
+              const [word, tone] = RESULT[change.result ?? "making"];
               const label = `change-${set.id}-${change.id}`;
               return (
                 <tr key={change.id} className="flex items-start gap-3.5 border-b border-border py-3.5 md:table-row md:py-0 [&>td]:md:h-[52px] [&>td]:md:px-3 [&>td]:md:py-2">
@@ -97,7 +98,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
                         onChange={() => flip(change.id)}
                         className="mt-1 size-5 accent-primary md:mt-0 md:size-[18px]"
                       />
-                    ) : word ? (
+                    ) : set.status === "running" || change.result ? (
                       <span className={cn("whitespace-nowrap text-[13px]", tone)}>{word}</span>
                     ) : null}
                   </td>

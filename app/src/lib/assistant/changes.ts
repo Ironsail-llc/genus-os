@@ -26,6 +26,7 @@ export interface ChangeSet extends SheetItem {
   verb: string;
   noun: { one: string; many: string };
   columns: string[];
+  /** `running`: decided, and some have no result yet. */
   status: "waiting" | "running" | "done" | "cancelled";
   items: Change[];
 }

@@ -4,18 +4,27 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { fetchChat, fetchChats, fetchProjects, patchChat, patchProject } from "./api";
-import type { Chat, ChatDetail, Project } from "./types";
+import type { Chat, ChatDetail, Project, SheetItem } from "./types";
 
 const CHATS = ["assistant", "chats"] as const;
 const PROJECTS = ["assistant", "projects"] as const;
 export const chatKey = (id: string) => ["assistant", "chat", id] as const;
+
+/** A set of changes once decided never waits again: a read that says so is older than the decision. */
+function decided(held: SheetItem[] | undefined, latest: SheetItem): SheetItem {
+  const was = held?.find((i) => i.id === latest.id);
+  return was?.status && was.status !== "waiting" && latest.status === "waiting" ? was : latest;
+}
 
 /** The latest page put onto what was already read of the chat, when the two meet. */
 function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
   const first = latest.messages[0]?.id;
   const meets = held?.messages.findIndex((m) => m.id === first) ?? -1;
   // What only the screen knows of an answer stays with it: its steps, and that it failed.
-  const messages = latest.messages.map((m) => ({ ...held?.messages.find((h) => h.id === m.id), ...m }));
+  const messages = latest.messages.map((m) => {
+    const was = held?.messages.find((h) => h.id === m.id);
+    return { ...was, ...m, ...(m.items && { items: m.items.map((i) => decided(was?.items, i)) }) };
+  });
   if (!held || meets < 1) return { ...latest, messages };
   return { ...latest, messages: [...held.messages.slice(0, meets), ...messages], hasMore: held.hasMore };
 }
