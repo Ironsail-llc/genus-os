@@ -139,11 +139,59 @@ class TestReading:
         assert len(model.images) == 1
         assert model.images[0].size[1] > 500
 
-    async def test_pictures_too_large_to_open_are_not_opened(self, model, monkeypatch) -> None:
-        monkeypatch.setattr(scans(), "MAX_PIXELS", 1_000)
-        out = await scans().read_scanned_pages(BY_ID["scan_one_page"].build(), "a.pdf", pages=[1])
-        assert "too large to open" in out.pages[0].error
+    async def test_pictures_too_large_to_open_are_not_opened(self, model) -> None:
+        out = io.BytesIO()
+        Image.new("1", (10_001, 10_001), 1).save(out, format="PDF")
+        read = await scans().read_scanned_pages(out.getvalue(), "a.pdf", pages=[1])
+        assert "too large to open" in read.pages[0].error
         assert model.images == []
+
+    async def test_pictures_are_never_opened_in_this_process(self, model, monkeypatch) -> None:
+        """One page can take over a gigabyte, and the engine serves everybody."""
+
+        def opened(*_a: Any, **_k: Any) -> Any:
+            raise AssertionError("decoded in the engine")
+
+        cases = (BY_ID["picture_png"].build(), "a.png"), (BY_ID["scan_one_page"].build(), "a.pdf")
+        monkeypatch.setattr(Image.Image, "convert", opened)
+        monkeypatch.setattr(Image.Image, "save", opened)
+        for raw, name in cases:
+            out = await scans().read_scanned_pages(raw, name, pages=[1])
+            assert out.pages[0].text == WORDS
+
+    async def test_a_picture_that_never_opens_is_stopped(self, model, monkeypatch) -> None:
+        monkeypatch.setattr(scans(), "PICTURE_SECONDS", 0.01)
+        with pytest.raises(DocumentError) as err:
+            await scans().read_scanned_pages(BY_ID["scan_one_page"].build(), "a.pdf", pages=[1])
+        assert err.value.code == "timeout"
+        assert model.images == []
+
+    @pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA"])
+    def test_a_picture_is_made_small_before_anything_else(self, monkeypatch, mode) -> None:
+        picture = Image.new("RGB", (6000, 4000), "black")
+        picture.paste("white", (0, 0, 3000, 4000))  # the left half
+        picture = picture.convert(mode)
+        if mode == "RGBA":
+            picture.putalpha(Image.new("L", picture.size, 0))  # its colours still count
+        picture.getexif()[0x0112] = 6  # lies on its side
+        largest = 0
+        convert, transpose = Image.Image.convert, Image.Image.transpose
+
+        def watched(real: Any) -> Any:
+            def call(image: Image.Image, *args: Any, **kwargs: Any) -> Image.Image:
+                nonlocal largest
+                largest = max(largest, image.width * image.height)
+                return real(image, *args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(Image.Image, "convert", watched(convert))
+        monkeypatch.setattr(Image.Image, "transpose", watched(transpose))
+        small = Image.open(io.BytesIO(scans()._jpeg(picture)))
+        assert small.size == (1045, 1568)
+        light, dark = (convert(small, "L").getpixel((500, y)) for y in (300, 1200))
+        assert light > 250 and dark < 5
+        assert largest < 6000 * 4000 / 4
 
     async def test_a_page_stored_in_strips_is_read_whole(self, model) -> None:
         from reportlab.lib.utils import ImageReader
