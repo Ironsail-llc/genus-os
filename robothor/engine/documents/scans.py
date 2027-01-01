@@ -85,7 +85,7 @@ def _is_own(url: str) -> bool:
         return Locality.COMMERCIAL not in declared
     return bool(host) and (
         is_local_network_url(url)
-        or not set(host) & set(".:")
+        or bool(re.fullmatch(r"[a-z][a-z0-9_-]*", host))  # a number would be an address
         or host.endswith((".svc", ".cluster.local", ".internal"))
     )
 
@@ -104,7 +104,7 @@ def own_vision_model() -> str:
             "scanned pages need a vision model on your own server; set ROBOTHOR_VISION_MODEL",
         )
     url, asked = endpoint[:2] if endpoint else (get_settings().ollama.base_url, model)
-    if re.search(r":(.*-)?cloud$", asked):
+    if re.search(r":(.*-)?cloud$", asked, re.IGNORECASE):
         raise DocumentError(
             "no_vision",
             f"Ollama runs {asked} on its own cloud servers, so the scanned pages were not "

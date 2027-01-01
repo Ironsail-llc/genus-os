@@ -20,6 +20,8 @@ from robothor.engine.documents.request import (
     Paragraph,
     Table,
     bad_request,
+    column_shares,
+    is_wide,
     shown,
 )
 
@@ -215,7 +217,7 @@ class _Layout:
         rows += [[self.text(t, s) for t, s in zip(r, styles, strict=True)] for r in texts]
         table = LongTable(
             rows,
-            colWidths=self._widths([head, *texts]),
+            colWidths=[self._width * s for s in column_shares([head, *texts])],
             repeatRows=1,
             splitInRow=1,
             style=[
@@ -228,13 +230,6 @@ class _Layout:
         table.spaceAfter = 12
         return [table]
 
-    def _widths(self, rows: list[list[str]]) -> list[float]:
-        """Shares of the page by what the columns hold, none too thin to read."""
-        longest = [max(min(len(t), 60) for t in column) + 3 for column in zip(*rows, strict=True)]
-        floor = sum(longest) / len(longest) * 0.4
-        shares = [max(n, floor) for n in longest]
-        return [self._width * s / sum(shares) for s in shares]
-
 
 def write_pdf(request: DocumentRequest) -> bytes:
     from reportlab.lib.pagesizes import A4, landscape
@@ -242,8 +237,7 @@ def write_pdf(request: DocumentRequest) -> bytes:
     from reportlab.platypus.doctemplate import LayoutError
 
     regular, bold = _fonts_for(_all_text(request))
-    widest = max((len(b.columns) for b in request.blocks if isinstance(b, Table)), default=0)
-    page = landscape(A4) if widest > 7 else A4
+    page = landscape(A4) if is_wide(request) else A4
     margin = 56
     layout = _Layout(regular, bold, page[0] - 2 * margin - 12)
     story = [layout.heading(request.title, 0)] if request.title else []
