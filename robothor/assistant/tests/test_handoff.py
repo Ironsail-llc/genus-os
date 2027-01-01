@@ -9,6 +9,7 @@ import json
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -162,6 +163,56 @@ def test_a_job_that_cannot_be_started_is_not_left_lying(ours, db_conn, chat, mon
     assert tasks(db_conn, ours.tenant) == [] and len(said(ours, chat)) == 1
     monkeypatch.setattr("robothor.events.bus.publish", lambda *a, **k: "1-0")
     assert send(ours.actor("member"), chat, handoff_id=name)["status"] == "sent"
+
+
+@pytest.mark.parametrize("broke", ["create_task", "publish_task_assigned"])
+def test_an_error_on_the_way_leaves_nothing_and_can_be_sent_again(
+    ours, db_conn, chat, monkeypatch, broke
+) -> None:
+    alice, name = ours.actor("member"), str(uuid.uuid4())
+    with monkeypatch.context() as patched:
+        patched.setattr(dal, broke, MagicMock(side_effect=RuntimeError("no")))
+        with pytest.raises(RuntimeError):
+            send(alice, chat, handoff_id=name)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM assistant_handoffs")
+        assert cur.fetchone()[0] == 0
+    assert tasks(db_conn, ours.tenant) == [] and len(said(ours, chat)) == 1
+    assert send(alice, chat, handoff_id=name)["status"] == "sent"
+
+
+@pytest.mark.parametrize("before", ["create_task", "publish_task_assigned"])
+def test_a_retry_after_the_sender_was_killed_sends_the_job(
+    ours, db_conn, told, chat, papers, monkeypatch, before
+) -> None:
+    """Nothing tidies up after a kill, so the row that says it was sent is there."""
+    alice, name = ours.actor("member"), str(uuid.uuid4())
+    with monkeypatch.context() as patched:
+        patched.setattr(dal, before, MagicMock(side_effect=SystemExit))
+        patched.setattr(handoff, "_forget", lambda _row: None)
+        with pytest.raises(SystemExit):
+            send(alice, chat, handoff_id=name, file_ids=[papers["a.txt"]])
+    sent = send(alice, chat, handoff_id=name, file_ids=[papers["a.txt"]])
+    assert [t[0] for t in tasks(db_conn, ours.tenant)] == [sent["taskId"]]
+    (start,) = [e for e in told if e["type"] == "task.assigned"]
+    assert start["payload"]["task_id"] == sent["taskId"]
+    assert copies(ours, sent) == [("a.txt", b"a.txt")]
+    assert send(alice, chat, handoff_id=name) == sent
+
+
+def test_one_hand_off_is_sent_by_one_request_at_a_time(ours, chat, monkeypatch) -> None:
+    """Or a second click would take the first one's job for one that was broken off."""
+    held = []
+
+    def start(row: dict[str, Any], _text: str) -> bool:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")
+            held.append(cur.fetchone()[0])
+        return True
+
+    monkeypatch.setattr(handoff, "_start", start)
+    send(ours.actor("member"), chat)
+    assert held == [1]
 
 
 def test_the_answer_comes_back_to_the_chat_once(ours, db_conn, chat) -> None:
