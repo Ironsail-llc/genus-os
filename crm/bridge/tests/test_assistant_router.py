@@ -6,6 +6,7 @@ middleware. The engine is a stand-in that says what it was sent.
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -24,7 +25,7 @@ from tests.rls_app_role import app_role  # noqa: E402, F401 - pytest fixture
 pytestmark = pytest.mark.integration
 
 API = "/api/assistant"
-SECRET = "the-word-only-alice-knows"
+WORD = "the-word-only-alice-knows"
 
 
 @pytest.fixture
@@ -44,6 +45,8 @@ def engine(monkeypatch) -> list[httpx.Request]:
 
     def answer(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if "/changes/" in request.url.path:
+            return httpx.Response(200, json={"kind": "changes", "status": "cancelled"})
         if request.url.path.endswith("/stop"):
             return httpx.Response(200, json={"stopped": True})
         if b"busy" in request.content:
@@ -88,16 +91,17 @@ def mine(as_role, firms) -> dict[str, str]:  # noqa: F811
     project = me.post(f"{API}/projects", json={"name": "Move"}).json()
     chat = me.post(f"{API}/chats", json={"projectId": project["id"]}).json()
     prompt = me.post(f"{API}/prompts", json={"title": "Weekly", "body": "Sum up"}).json()
-    file = added(me, "plan.txt", SECRET.encode()).json()
+    file = added(me, "plan.txt", WORD.encode()).json()
     with tenant_scope(firms.ours.tenant):
         chat_store.save_message(
-            assistant_session_key(chat["id"]), "user", SECRET, tenant_id=firms.ours.tenant
+            assistant_session_key(chat["id"]), "user", WORD, tenant_id=firms.ours.tenant
         )
     return {
         "chat": chat["id"],
         "project": project["id"],
         "prompt": prompt["id"],
         "file": file["id"],
+        "change": str(uuid.uuid4()),
     }
 
 
@@ -125,6 +129,7 @@ def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
         ("POST", f"{chat}/messages", {"content": "hi"}),
         ("GET", f"{chat}/stream", None),
         ("POST", f"{chat}/stop", None),
+        ("POST", f"{chat}/changes/{ids['change']}", {"decision": "cancel"}),
         ("DELETE", chat, None),
         ("GET", project, None),
         ("PATCH", project, {"name": "Mine now"}),
@@ -170,7 +175,7 @@ def test_nobody_else_can_tell_it_is_there(as_role, firms, engine, mine, who) -> 
     assert other.get(f"{API}/chats").json() == {"chats": [], "hasMore": False}
     assert other.get(f"{API}/projects").json() == {"projects": []}
     assert other.get(f"{API}/prompts").json() == {"prompts": []}
-    assert other.get(f"{API}/search", params={"q": SECRET}).json() == {"results": []}
+    assert other.get(f"{API}/search", params={"q": WORD}).json() == {"results": []}
     assert as_role("member").get(f"{API}/chats/{mine['chat']}").status_code == 200
 
 
@@ -214,12 +219,12 @@ def test_a_persons_own_chats(as_role, mine) -> None:
     me = as_role("member")
     chat = f"{API}/chats/{mine['chat']}"
     first = me.get(chat).json()
-    assert first["title"] == SECRET and first["projectId"] == mine["project"]
+    assert first["title"] == WORD and first["projectId"] == mine["project"]
     assert set(first) == {
         "id", "title", "projectId", "archived", "lastMessageAt", "createdAt", "updatedAt",
     }  # fmt: skip
     page = me.get(f"{chat}/messages").json()
-    assert [(m["role"], m["content"]) for m in page["messages"]] == [("user", SECRET)]
+    assert [(m["role"], m["content"]) for m in page["messages"]] == [("user", WORD)]
     assert page["hasMore"] is False
     assert me.get(f"{chat}/messages", params={"before": page["messages"][0]["id"]}).json() == {
         "messages": [],
@@ -239,6 +244,22 @@ def test_a_persons_own_chats(as_role, mine) -> None:
     assert me.get(f"{API}/search", params={"q": "only-alice"}).json() == {"results": []}
 
 
+def test_an_instance_may_have_a_line_under_the_message_box(as_role, monkeypatch) -> None:
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("GENUS_ASSISTANT_NOTE", "  Check what it says.\n Ask Bob if unsure. ")
+    reset_settings()
+    try:
+        me = as_role("member")
+        said = me.get(f"{API}/preferences").json()
+        assert said["note"] == "Check what it says. Ask Bob if unsure."
+        assert me.patch(f"{API}/preferences", json={"confirmChanges": True}).json() == said
+        assert me.patch(f"{API}/preferences", json={"note": "Mine"}).status_code == 422
+    finally:
+        monkeypatch.undo()
+        reset_settings()
+
+
 def test_projects_prompts_and_preferences(as_role, mine) -> None:
     me = as_role("member")
     project = f"{API}/projects/{mine['project']}"
@@ -255,10 +276,10 @@ def test_projects_prompts_and_preferences(as_role, mine) -> None:
     assert me.delete(f"{API}/prompts/{mine['prompt']}").status_code == 204
 
     preferences = f"{API}/preferences"
-    assert me.get(preferences).json() == {"instructions": "", "confirmChanges": True}
+    assert me.get(preferences).json() == {"instructions": "", "confirmChanges": True, "note": ""}
     said = me.patch(preferences, json={"instructions": "In French", "confirmChanges": False})
-    assert said.json() == {"instructions": "In French", "confirmChanges": False}
-    assert as_role("owner").get(preferences).json() == {"instructions": "", "confirmChanges": True}
+    assert said.json() == {"instructions": "In French", "confirmChanges": False, "note": ""}
+    assert as_role("owner").get(preferences).json()["instructions"] == ""
 
 
 def test_a_message_and_its_answer_go_through_as_the_person(as_role, engine, mine) -> None:
@@ -274,6 +295,34 @@ def test_a_message_and_its_answer_go_through_as_the_person(as_role, engine, mine
     assert b"Plan my week" in sent.content
     assert "event: done" in me.get(f"{chat}/stream").text
     assert me.post(f"{chat}/stop").json() == {"stopped": True}
+
+
+def test_a_decision_goes_through_as_the_person(as_role, engine, mine) -> None:
+    me = as_role("member")
+    path = f"{API}/chats/{mine['chat']}/changes/{mine['change']}"
+    body = {"decision": "approve", "itemIds": [str(uuid.uuid4())]}
+    assert me.post(path, json=body).json()["kind"] == "changes"
+    (sent,) = engine
+    assert sent.url.path == f"/chat/assistant/{mine['chat']}/changes/{mine['change']}"
+    assert sent.headers["authorization"] == me.headers["authorization"]
+    assert json.loads(sent.content) == body
+    assert me.post(path.replace(mine["change"], "nope"), json=body).status_code == 404
+
+
+def test_what_was_done_under_a_persons_name_is_read_by_them_alone(as_role, firms, mine) -> None:  # noqa: F811
+    from robothor.assistant import actions
+    from robothor.connections.service import Account
+
+    member = firms.ours.people["member"]
+    asked = actions.Asked(firms.ours.tenant, member, mine["chat"], "a-run")
+    account = Account("alice@example.com", None)
+    looked = actions.begin(asked, "notes", "Notes", account, "list_notes", "", {}, reads=True)
+    actions.finish(firms.ours.tenant, looked, "done", "")
+    (deed,) = as_role("member").get(f"{API}/activity").json()["activity"]
+    assert set(deed) == {"id", "at", "text"} and deed["text"] == "Looked something up in Notes"
+    for role in ("owner", "admin", "user", "viewer"):
+        assert as_role(role).get(f"{API}/activity").json() == {"activity": []}
+    assert as_role("owner", firms.theirs).get(f"{API}/activity").json() == {"activity": []}
 
 
 def test_what_the_engine_refuses_is_refused_the_same(as_role, mine) -> None:
@@ -311,13 +360,13 @@ def test_what_is_not_in_the_contract_is_422_in_the_one_shape(as_role, method, pa
 
 def test_the_audit_log_has_ids_and_no_words(as_role, audits, mine) -> None:
     me = as_role("member")
-    me.patch(f"{API}/chats/{mine['chat']}", json={"title": SECRET})
-    me.patch(f"{API}/preferences", json={"instructions": SECRET})
-    me.get(f"{API}/search", params={"q": SECRET})
+    me.patch(f"{API}/chats/{mine['chat']}", json={"title": WORD})
+    me.patch(f"{API}/preferences", json={"instructions": WORD})
+    me.get(f"{API}/search", params={"q": WORD})
     me.delete(f"{API}/chats/{mine['chat']}")
     assert mine["chat"] in str(audits)
     assert {"assistant.chat.update", "assistant.chat.delete"} <= {a["event"] for a in audits}
-    assert SECRET not in str(audits)
+    assert WORD not in str(audits)
 
 
 def test_an_admin_reads_that_a_private_run_happened_and_no_more(
@@ -333,18 +382,18 @@ def test_an_admin_reads_that_a_private_run_happened_and_no_more(
             "INSERT INTO agent_runs (id, tenant_id, agent_id, trigger_type, trigger_detail, "
             "status, task_text, output_text, error_message) "
             "VALUES (%s, %s, 'assistant', 'webchat', %s, 'failed', %s, %s, %s)",
-            (run, firms.ours.tenant, f"webchat:{key}", SECRET, SECRET, SECRET),
+            (run, firms.ours.tenant, f"webchat:{key}", WORD, WORD, WORD),
         )
         cur.execute(
             "INSERT INTO agent_run_steps (id, run_id, step_number, step_type, tool_name, "
             "tool_input, tool_output) VALUES (%s, %s, 1, 'tool_call', 'search_records', %s, %s)",
-            (str(uuid.uuid4()), run, f'{{"q": "{SECRET}"}}', f'{{"found": "{SECRET}"}}'),
+            (str(uuid.uuid4()), run, f'{{"q": "{WORD}"}}', f'{{"found": "{WORD}"}}'),
         )
     for role in ("admin", "owner"):
         listed = as_role(role).get("/api/runs", params={"agent": "assistant"})
         detail = as_role(role).get(f"/api/runs/{run}")
         assert listed.status_code == detail.status_code == 200
-        assert SECRET not in listed.text + detail.text
+        assert WORD not in listed.text + detail.text
         assert "search_records" in detail.text
         assert detail.json()["run"]["private"] is True
     assert as_role("member").get(f"/api/runs/{run}").status_code == 403
@@ -363,11 +412,11 @@ def test_the_access_log_does_not_say_what_was_searched_for(caplog) -> None:
     log.addHandler(caplog.handler)
     line = '%s - "%s %s HTTP/%s" %d'
     try:
-        log.info(line, "1.2.3.4", "GET", f"{API}/search?q={SECRET}", "1.1", 200)
+        log.info(line, "1.2.3.4", "GET", f"{API}/search?q={WORD}", "1.1", 200)
         log.info(line, "1.2.3.4", "GET", "/api/runs?status=failed", "1.1", 200)
     finally:
         log.removeHandler(caplog.handler)
-    assert SECRET not in caplog.text
+    assert WORD not in caplog.text
     assert f"{API}/search" in caplog.text and "/api/runs?status=failed" in caplog.text
 
 
@@ -407,7 +456,7 @@ def test_a_file_is_added_listed_opened_saved_and_deleted(as_role, mine, audits) 
 
 def test_a_file_shows_how_it_starts(as_role, mine) -> None:
     file = as_role("member").get(f"{API}/files/{mine['file']}").json()
-    assert file["preview"] == {"kind": "text", "text": SECRET, "more": False}
+    assert file["preview"] == {"kind": "text", "text": WORD, "more": False}
 
 
 def test_a_file_that_is_too_large_or_not_a_file_is_refused(as_role, monkeypatch) -> None:

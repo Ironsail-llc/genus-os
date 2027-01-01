@@ -69,6 +69,7 @@ present; do not treat an instance path as a shipped security control.
 | Backup / restore | `docs/runbooks/SNAPSHOT_RESTORE.md` + `genus snapshot --help` |
 | Shared workspaces (rooms): kinds, access, schedules, editions | `docs/WORKSPACES.md` + `robothor/rooms/` package |
 | Private Assistant chats: who can read one, what is kept | `docs/ASSISTANT.md` + `robothor/assistant/` package |
+| People's own sign-ins to other apps | `docs/CONNECTIONS.md` + `robothor/connections/` package |
 | Interactive views: sources, actions, saved views | `docs/VIEWS.md` + `robothor/views/` package |
 | Parent and child tenants, SSO domains, moving accounts | `docs/runbooks/TENANT_HIERARCHY.md` + `genus tenant --help` |
 | Entity authority / treasury | `docs/ENTITY_KERNEL_TREASURY.md` |

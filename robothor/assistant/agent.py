@@ -8,6 +8,7 @@ has no such agent. So the engine installs the shipped one at startup, as
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from robothor.assistant.keys import ASSISTANT_AGENT
@@ -17,15 +18,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ITS_ID = re.compile(rf"""^id:\s*["']?{ASSISTANT_AGENT}["']?\s*(#.*)?$""", re.MULTILINE)
+
 
 def ensure_assistant_agent(workspace: Path, manifest_dir: Path) -> bool:
     """Install the agent when it is missing. Whether it did; never raises. Blocking."""
     if (manifest_dir / f"{ASSISTANT_AGENT}.yaml").exists():
         return False
     try:
-        from robothor.engine.config import load_all_manifests
-
-        if any(m.get("id") == ASSISTANT_AGENT for m in load_all_manifests(manifest_dir)):
+        # Read as text: startup parses the manifests once, after this.
+        if any(_ITS_ID.search(f.read_text("utf-8")) for f in manifest_dir.glob("*.yaml")):
             return False
         if manifest_dir.resolve() != (workspace / "docs" / "agents").resolve():
             raise ValueError("the manifests are not in the workspace")

@@ -1226,6 +1226,17 @@ def _streamed_without_an_answer(model: str, shape: CompletionShape) -> EmptyComp
     return error
 
 
+async def _report_exhausted(models: list[str], last_error: BaseException | None) -> str:
+    """Page that no model answered, and return the last error as a log line may have it.
+
+    repr(), not str(): str(TimeoutError()) is "" and produced the infamous
+    blank "last error: " exhaustion log.
+    """
+    last = error_text(last_error, repr(last_error))
+    await asyncio.to_thread(notify_chain_exhausted, list(models), last)
+    return _sanitize(last)
+
+
 def _blame_model(breaker: Any, e: Exception, model: str, attempt_timeout: float) -> None:
     """Record the failure against the model, once per chain advancement.
 
@@ -3033,16 +3044,12 @@ class LLMClient:
                         self._active_watchdog.touch(f"model_fallback:{model}")
                     break  # advance to the next model in the chain
 
-        # repr(), not str(): str(TimeoutError()) is "" and produced the
-        # infamous blank "last error: " exhaustion log.
+        last = await _report_exhausted(models, last_error)
         logger.error(
             "All models failed. Models: %s, broken: %s, last error: %s",
             _sanitize(models),
             _sanitize(broken_models or set()),
-            _sanitize(error_text(last_error, repr(last_error))),
-        )
-        await asyncio.to_thread(
-            notify_chain_exhausted, list(models), error_text(last_error, repr(last_error))
+            last,
         )
         return None
 
@@ -3271,12 +3278,6 @@ class LLMClient:
                         self._active_watchdog.touch(f"stream_error_fallback:{model}")
                     break
 
-        # repr(): str(TimeoutError()) is "" — see _call_llm's exhaustion log.
-        logger.error(
-            "All models failed (streaming). Last error: %s",
-            _sanitize(error_text(last_error, repr(last_error))),
-        )
-        await asyncio.to_thread(
-            notify_chain_exhausted, list(models), error_text(last_error, repr(last_error))
-        )
+        last = await _report_exhausted(models, last_error)
+        logger.error("All models failed (streaming). Last error: %s", last)
         return None

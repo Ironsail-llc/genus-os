@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 from deps import get_tenant_id
@@ -32,7 +32,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from robothor.assistant import files, store
+from robothor.assistant import actions, files, store
 from robothor.assistant.errors import (
     AssistantError,
     AssistantInvalid,
@@ -40,6 +40,8 @@ from robothor.assistant.errors import (
     AssistantTooLarge,
 )
 from robothor.rooms.access import Actor
+from robothor.rooms.keys import canonical_uuid
+from robothor.settings import get_settings
 from routers._audit import audited
 from routers._engine_client import engine_passthrough
 
@@ -157,6 +159,11 @@ class MessageBody(_Body):
     fileIds: list[str] = []
 
 
+class DecisionBody(_Body):
+    decision: Literal["approve", "cancel"]
+    itemIds: list[str] | None = None
+
+
 # ─── chats ───────────────────────────────────────────────────────────────
 
 
@@ -252,6 +259,31 @@ async def follow_answer(chat_id: str, request: Request) -> Response:
 @router.post("/chats/{chat_id}/stop", response_class=Response)
 async def stop_answer(chat_id: str, request: Request) -> Response:
     return await _engine(request, "POST", await _own_chat(request, chat_id), "stop")
+
+
+@router.post("/chats/{chat_id}/changes/{set_id}", response_class=Response)
+async def decide_changes(
+    chat_id: str, set_id: str, request: Request, body: DecisionBody = Body(...)
+) -> Response:
+    """Approve or cancel changes the Assistant asked to make in the person's own app."""
+    own, wanted = await _own_chat(request, chat_id), canonical_uuid(set_id)
+    if wanted is None:
+        raise AssistantNotFound
+    answer = await _engine(
+        request, "POST", own, f"changes/{wanted}", body.model_dump(exclude_unset=True)
+    )
+    if answer.status_code == 200:
+        event = f"assistant.changes.{body.decision}"
+        await run_in_threadpool(audited, request, event, action=wanted)
+    return answer
+
+
+@router.get("/activity")
+def list_activity(
+    request: Request, limit: int = Query(50, ge=1, le=store.MAX_PAGE)
+) -> dict[str, Any]:
+    """What was done under this person's name in their own apps, the latest first."""
+    return {"activity": actions.activity(_person(request), limit=limit)}
 
 
 @router.get("/search")
@@ -416,9 +448,14 @@ def delete_prompt(prompt_id: str, request: Request) -> Response:
     return Response(status_code=204)
 
 
+def _with_note(preferences: dict[str, Any]) -> dict[str, Any]:
+    """The instance's own line for under the message box goes with them."""
+    return {**preferences, "note": " ".join(get_settings().channels.assistant_note.split())}
+
+
 @router.get("/preferences")
 def get_preferences(request: Request) -> dict[str, Any]:
-    return store.get_preferences(_person(request))
+    return _with_note(store.get_preferences(_person(request)))
 
 
 @router.patch("/preferences")
@@ -430,4 +467,4 @@ def update_preferences(request: Request, body: PreferenceChanges = Body(...)) ->
         confirm_changes=changes.get("confirmChanges"),
     )
     audited(request, "assistant.preferences.update", action="preferences", fields=sorted(changes))
-    return saved
+    return _with_note(saved)

@@ -17,7 +17,9 @@ Answers a signed-in person in chats only they can open. Acts only when asked.
 - Follows the person's own instructions, and a project's, when the chat has them.
 - Reads the files the person adds to a chat or a project, and makes Word, Excel
   and PDF files for them.
-- Changes no record and saves nothing to shared memory.
+- Uses the other apps the person connected, as that person, and asks them before
+  it changes anything there.
+- Changes nothing in Genus and saves nothing to shared memory.
 
 ## Variables
 

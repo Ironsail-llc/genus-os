@@ -9,6 +9,7 @@ import re
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from robothor.assistant.keys import ASSISTANT_AGENT
+from robothor.assistant.privacy import in_private_chat
 from robothor.engine.capability_tier import WIDENING_TIERS
 from robothor.engine.runtime.deadlines import RuntimeDeadlineError
 from robothor.engine.spawn_cancel import tool_deadline
@@ -19,6 +20,7 @@ from robothor.engine.tools.constants import (
     GOAL_TOOLS,
     OPERATOR_ACCESS_TOOLS,
     OPT_IN_TOOLS,
+    PERSONAL_APP_TOOLS,
     ROOM_TOOLS,
     SPAWN_TOOLS,
     TODO_TOOLS,
@@ -1205,6 +1207,10 @@ class ToolRegistry:
         if config.id != ASSISTANT_AGENT:
             names = [n for n in names if n not in CHAT_FILE_TOOLS]
 
+        names = [n for n in names if n not in PERSONAL_APP_TOOLS]
+        if config.id == ASSISTANT_AGENT and in_private_chat():
+            names.extend(n for n in sorted(PERSONAL_APP_TOOLS) if n in self._schemas)
+
         # A workspace run exists to publish: its tool is part of the toolset
         # for the agent the workspace uses (a manifest deny still wins).
         names.extend(
@@ -1423,6 +1429,10 @@ def _exec_timeout_guidance() -> str:
 
 
 _TIMEOUT_GUIDANCE["exec"] = _exec_timeout_guidance
+_TIMEOUT_GUIDANCE["use_my_app"] = lambda: (
+    "It is not known whether the app did this. Do not call it again: tell the person to "
+    "look in the app."
+)
 
 
 def timeout_guidance(tool_name: str) -> str:

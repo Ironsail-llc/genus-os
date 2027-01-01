@@ -672,6 +672,13 @@ TOOL_HINTS: dict[str, ToolHint] = {
     "restore_agent_instructions": ToolHint(
         keywords=("undo", "revert", "earlier"),
     ),
+    # ── A person's own connected apps ─────────────────────────────────
+    "list_my_apps": ToolHint(
+        keywords=("connected", "account", "app", "apps", "connection"),
+    ),
+    "use_my_app": ToolHint(
+        keywords=("connected", "account", "app", "external", "connection"),
+    ),
     # ── When a workflow runs, and what it does ────────────────────────
     "pause_workflow": ToolHint(
         keywords=("stop", "hold", "suspend", "disable", "halt", "workflow"),

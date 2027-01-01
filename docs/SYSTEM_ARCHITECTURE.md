@@ -743,6 +743,22 @@ token. Chats, projects, prompts and preferences are in `assistant_*` tables
 only the server writes. Every lookup names the person, so an admin gets the same
 404 as a stranger, and triggers keep the words out of run records.
 
+In a private chat the Assistant can use the apps the person connected
+(`robothor/engine/personal_apps.py`, `robothor/connections/tools.py`). Its two tools
+ask `personal_run.check` at every call. `assistant_actions` (migration 217) holds each
+change from the moment it is shown until it is made, and is the person's own list of
+what was done.
+
+### Connections: a person's own sign-ins to other apps
+
+`robothor/connections/` ([Connections](CONNECTIONS.md)) signs a person in to
+another app with OAuth and gives `service.usable_token(tenant, user, connector)`
+to whatever acts for them. The bridge serves the sign-in at `/api/connections`
+(`crm/bridge/routers/connections.py`). Migration 216 adds `connector_catalog`
+(the apps an admin offers, and a sealed client secret where one is needed), `user_connections` (sealed tokens) and
+`connection_sign_ins` (sign-ins under way), all under forced row-level security.
+A renewal is claimed in the row, so one process at a time uses a refresh token.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.
@@ -1035,6 +1051,9 @@ identity shape instead of one per channel:
   it is not that tenant's instance owner, so `config_get` / `config_set`, the
   masked `.env` read, host execution and owner-only writes in a descendant
   stay with the tenant's own owner.
+- **The identity on a run is attribution, not authority.** A tool that acts as the
+  person asks `personal_run.check(ctx)` first, which admits only their own
+  [private Assistant chat](ASSISTANT.md#for-code).
 - **The `--- ORGANISATION ---` block** (`robothor/engine/org_context.py`)
   travels with it on every interactive turn, first and follow-up, and is in
   the scheduled-run preamble: this tenant's id and display name, its parent,

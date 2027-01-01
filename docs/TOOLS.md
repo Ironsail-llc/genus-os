@@ -1929,6 +1929,18 @@ audit log has the same events as for the page.
 To change what a workflow does, use `edit_workflow`, below. See
 [Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
 
+### A person's own apps: `list_my_apps`, `use_my_app`
+
+The Assistant's, in a person's [private chat](ASSISTANT.md#the-persons-own-apps), and no
+other agent's whatever its manifest names. They use an app the person
+[connected](CONNECTIONS.md) themselves, as that person.
+
+- `list_my_apps(app, tool)`: the connected apps and whether each can be used now;
+  with `app`, the tools the person has in it, their arguments and whether each
+  waits for approval.
+- `use_my_app(app, tool, arguments)`: calls one of them. One that only reads answers
+  at once. Any other is stored, shown to the person, and made when they approve it.
+
 ### Changing a workflow: `read_workflow`, `edit_workflow`, `restore_workflow`
 
 **Edit**, **History** and **Restore** under **Automations**, for the same people
@@ -2800,6 +2812,7 @@ agent's own allow-set is the authoritative answer. The families:
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
+| A person's own apps | [`list_my_apps`, `use_my_app`](#a-persons-own-apps-list_my_apps-use_my_app) (the Assistant's, in a private chat) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Views | [`view_show`, `view_update`, `view_save`, `view_list`, `view_read`](#views-view_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |

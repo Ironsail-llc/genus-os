@@ -326,6 +326,7 @@ def builtin_handlers() -> dict[str, Any]:
     is the drift `hardcoded-names-drift` documents. It must not consult the
     plugin loader — that is what makes it safe for the loader to call.
     """
+    from robothor.engine import personal_apps
     from robothor.engine.tools.handlers import (  # noqa: E501
         a2a,
         approvals,
@@ -394,6 +395,7 @@ def builtin_handlers() -> dict[str, Any]:
     all_handlers: dict[str, Any] = {}
     for mod in [
         a2a,
+        personal_apps,
         memory,
         memory_vault,
         intents,
@@ -650,18 +652,6 @@ def _audit_tool_call(
         )
     except Exception:
         pass
-
-
-def _log_tool_exception(name: str, exc: Exception, message: str, *, crashed: bool) -> None:
-    """One log entry for a handler that raised. In a private chat, only what kind."""
-    if in_private_chat():
-        logger.warning("Tool %s failed in a private chat: %s", name, type(exc).__name__)
-    elif crashed:
-        logger.error("Tool %s raised unhandled exception", name, exc_info=exc)
-    else:
-        # A bad call, not a bug: one line, no traceback. Still audited as
-        # an error and still a failed call — only the message changes.
-        logger.warning("Tool %s: %s", name, message)
 
 
 def _audit_own_dry_run(
@@ -1093,7 +1083,14 @@ async def _dispatch_admitted(
         return tool_response_failure(name, {"error": err_msg, "retryable": True})
     except Exception as e:
         err_msg, crashed = _describe_exception(e)
-        _log_tool_exception(name, e, err_msg, crashed=crashed)
+        if in_private_chat():
+            logger.warning("Tool %s failed in a private chat: %s", name, type(e).__name__)
+        elif crashed:
+            logger.exception("Tool %s raised unhandled exception", name)
+        else:
+            # A bad call, not a bug: one line, no traceback. Still audited as
+            # an error and still a failed call — only the message changes.
+            logger.warning("Tool %s: %s", name, err_msg)
         _audit_tool_call(name, agent_id, tenant_id, user_id=user_id, status="error", error=err_msg)
         return {"error": err_msg, "tool_crashed": True} if crashed else {"error": err_msg}
     finally:

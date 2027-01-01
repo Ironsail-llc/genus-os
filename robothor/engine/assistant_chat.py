@@ -12,12 +12,17 @@ store``, 404 for everyone else), and the store is the only copy of its words.
 - It runs inside ``private_chat()``, which is what keeps its words out of the
   trace, the log, shared memory and everybody else's pages.
 
+Changes the Assistant asked to make in the person's own apps come with the answer
+(``items`` on ``done``) and are decided at ``POST .../changes/{set_id}``
+(:mod:`robothor.engine.personal_apps`).
+
 Every refusal is ``{"detail": {"error", "message", "field"}}``, as the bridge's.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,16 +32,17 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import StreamingResponse  # noqa: TC002 - FastAPI reads route annotations
 
-from robothor.assistant import files, store
+from robothor.assistant import actions, files, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
 from robothor.assistant.keys import ASSISTANT_AGENT, assistant_session_key
 from robothor.assistant.privacy import private_chat
 from robothor.db.connection import tenant_scope
-from robothor.engine import chat, chat_store
+from robothor.engine import assistant_steps, chat, chat_store, personal_apps
 from robothor.engine.chat_history import MAX_HISTORY
 from robothor.engine.chat_sse import outlive_stream, sse_response
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runtime.chat_control import start, stop
+from robothor.engine.untrusted import neutralise_boundary
 from robothor.rooms.access import Actor
 
 if TYPE_CHECKING:
@@ -102,9 +108,14 @@ async def _owned(auth: Any, chat_id: str) -> str:
 
 
 def _done(
-    text: str, status: str, message_id: int | None = None, run_id: str | None = None
+    text: str,
+    status: str,
+    message_id: int | None = None,
+    run_id: str | None = None,
+    items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return {"text": text, "status": status, "messageId": message_id, "runId": run_id}
+    done = {"text": text, "status": status, "messageId": message_id, "runId": run_id}
+    return {**done, "items": items} if items else done
 
 
 def _about_files(sent: list[dict[str, Any]], reach: list[dict[str, Any]]) -> list[str]:
@@ -124,7 +135,9 @@ def _about_files(sent: list[dict[str, Any]], reach: list[dict[str, Any]]) -> lis
     return parts
 
 
-def _for_model(context: dict[str, str], about_files: list[str], message: str) -> str:
+def _for_model(
+    context: dict[str, str], about_files: list[str], message: str, changes: str = ""
+) -> str:
     """The message with the instructions it is answered under. Stored nowhere."""
     parts = []
     if context["personal"]:
@@ -132,6 +145,12 @@ def _for_model(context: dict[str, str], about_files: list[str], message: str) ->
     if context["project"]:
         parts.append(
             f"[Instructions of the project {context['projectName']}]\n{context['project']}"
+        )
+    if changes:  # it quotes what the apps answered
+        parts.append(
+            "[Changes you asked to make earlier in this chat, and how each went]\n"
+            '<untrusted_content source="use_my_app">\n'
+            f"{neutralise_boundary(changes)}\n</untrusted_content>"
         )
     return "\n\n".join([*parts, *about_files, message])
 
@@ -181,6 +200,8 @@ async def _begin(
     context = await _off_loop(auth, store.turn_context, person, chat_id)
     sent = await _off_loop(auth, files.attach, person, chat_id, file_ids)
     reach = await _off_loop(auth, files.files_in_reach, person, chat_id)
+    await _off_loop(auth, actions.drop_unshown, person, chat_id)
+    changes = await _off_loop(auth, actions.told, person, chat_id)
     earlier = await _off_loop(
         auth, chat_store.load_session, key, limit=MAX_HISTORY, tenant_id=auth.tenant_id
     )
@@ -194,7 +215,7 @@ async def _begin(
         {"chatId": chat_id, "message": {**kept, "timestamp": datetime.now(UTC).isoformat()}},
     )
     asked = {
-        "message": _for_model(context, _about_files(sent, reach), message),
+        "message": _for_model(context, _about_files(sent, reach), message, changes),
         "typed_message": message,
         "conversation_history": earlier.get("history", []),
         "identity": identity,
@@ -245,8 +266,32 @@ async def _answer(
         if new:
             turn.tell("delta", {"text": new})
 
+    # Call id -> its step's id, tool and app. Models use a call id again in a later
+    # round, so a step has an id of its own.
+    under_way: dict[str, tuple[str, str, str]] = {}
+    begun = itertools.count(1)
+    #: Step id -> the step as it is now, in the order they began.
+    steps: dict[str, dict[str, str]] = {}
+
     async def on_event(event: dict[str, Any]) -> None:
         turn.tell(event["event"], event)
+
+    def tell_step(step: dict[str, str]) -> None:
+        steps[step["id"]] = step
+        turn.tell("step", step)
+
+    async def on_tool(event: dict[str, Any]) -> None:
+        await on_event(event)
+        call = str(event.get("call_id"))
+        if event["event"] == "tool_start":
+            tool, app = event["tool"], ""
+            if tool == "use_my_app":
+                wanted = event["args"].get("app")
+                app = await personal_apps.name_of(auth.tenant_id, auth.user_id, wanted)
+            under_way[call] = f"step-{next(begun)}", tool, app
+            tell_step(assistant_steps.step(*under_way[call]))
+        elif event["event"] == "tool_end" and call in under_way:
+            tell_step(assistant_steps.step(*under_way.pop(call), event))
 
     run_id = None
     try:
@@ -255,7 +300,7 @@ async def _answer(
             trigger_type=TriggerType.WEBCHAT,
             trigger_detail=f"webchat:{key}",
             on_content=on_content,
-            on_tool=on_event,
+            on_tool=on_tool,
             on_status=on_event,
             tenant_id=auth.tenant_id,
             user_id=auth.user_id,
@@ -274,14 +319,20 @@ async def _answer(
         logger.error("An answer in a private chat failed: %s", type(exc).__name__)
         status, text = "failed", NOT_FINISHED
     message_id = None
-    shown: dict[str, Any] = {}
+    items: list[dict[str, Any]] = []
     try:
-        made = await _off_loop(auth, files.files_made, Actor.from_auth(auth), chat_id, question)
-        shown = {"items": made} if made else {}
-        message_id = await _keep(auth, key, "assistant", text, shown)
+        person = Actor.from_auth(auth)
+        items = await _off_loop(auth, files.files_made, person, chat_id, question)
+        ended = [step for step in steps.values() if step["state"] != "running"]
+        extras = {"items": items, "steps": ended}
+        kept = {name: value for name, value in extras.items() if value}
+        message_id = await _keep(auth, key, "assistant", text, kept)
+        if message_id is not None:
+            asked_for = await _off_loop(auth, actions.show_under, person, chat_id, message_id)
+            items = [*items, *asked_for]
     except Exception as exc:  # noqa: BLE001 - the person still gets the answer
         logger.error("A private chat's answer could not be kept: %s", type(exc).__name__)
-    turn.tell("done", {**_done(text, status, message_id, run_id), **shown})
+    turn.tell("done", _done(text, status, message_id, run_id, items))
 
 
 @router.get("/{chat_id}/stream", response_model=None)
@@ -316,3 +367,33 @@ async def stop_answer(chat_id: str, request: Request) -> dict[str, bool] | JSONR
         return {"stopped": True}
     result = await stop(turn, auth, assistant_session_key(chat_id))
     return {"stopped": bool(result["aborted"])}
+
+
+@router.post("/{chat_id}/changes/{set_id}", response_model=None)
+async def decide(chat_id: str, set_id: str, request: Request) -> dict[str, Any] | JSONResponse:
+    """Approve or cancel changes the Assistant asked to make:
+    ``{"decision": "approve", "itemIds"}`` or ``{"decision": "cancel"}``."""
+    auth = chat._auth_context(request)
+    try:
+        chat_id = await _owned(auth, chat_id)
+        chosen = _chosen(await request.json())
+        return await personal_apps.decide(Actor.from_auth(auth), chat_id, set_id, chosen)
+    except AssistantNotFound as exc:
+        return _problem(404, exc.code, exc.message)
+    except AssistantInvalid as exc:
+        return _problem(422, exc.code, exc.message)
+    except personal_apps.SignInFirst as exc:
+        return _problem(409, exc.code, exc.message)
+    except ValueError:
+        return _problem(422, "invalid_request", "The request is not valid.")
+
+
+def _chosen(body: Any) -> list[str] | None:
+    """The ids to approve, or None to cancel. ``ValueError`` for anything else."""
+    decision = body.get("decision") if isinstance(body, dict) else None
+    if decision == "cancel":
+        return None
+    ids = body.get("itemIds") if decision == "approve" else None
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ValueError("not a decision")
+    return ids

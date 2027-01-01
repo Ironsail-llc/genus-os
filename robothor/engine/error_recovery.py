@@ -156,6 +156,9 @@ def get_recovery_action(
         error_msg: The original error message (for spawn context)
         helper_spawns_used: How many helper spawns already used this run
     """
+    if error_type == ErrorType.TIMEOUT and tool_name == "use_my_app":
+        # It may have been done in the person's own app, and nothing can look.
+        error_type = ErrorType.UNCERTAIN_OUTCOME
     if error_type == ErrorType.UNCERTAIN_OUTCOME:
         return RecoveryAction(
             action="inject",

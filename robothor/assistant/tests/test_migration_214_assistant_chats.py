@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[3]
 MIGRATION = "214_assistant_chats"
 SQL = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 TABLES = ("assistant_projects", "assistant_chats", "assistant_prompts", "assistant_preferences")
-SECRET = "the private words"
+WORD = "the private words"
 TENANT = "test-tenant"
 
 
@@ -42,23 +42,23 @@ def _run(cur, detail: str | None, parent: str | None = None) -> str:
     cur.execute(
         "INSERT INTO agent_runs (id, tenant_id, agent_id, trigger_type, trigger_detail, status, "
         "parent_run_id, task_text) VALUES (%s, %s, 'helper', 'webchat', %s, 'running', %s, %s)",
-        (run_id, TENANT, detail, parent, SECRET),
+        (run_id, TENANT, detail, parent, WORD),
     )
     return run_id
 
 
 def _fill(cur, run_id: str) -> str:
     """Every row a run leaves behind, each with the words in it. Returns them as stored."""
-    words = json.dumps({"q": SECRET})
+    words = json.dumps({"q": WORD})
     cur.execute(
         "UPDATE agent_runs SET output_text = %s, error_message = %s, error_traceback = %s, "
         "outcome_notes = %s, verification = %s WHERE id = %s",
-        (SECRET, f"ValueError: {SECRET}", SECRET, SECRET, words, run_id),
+        (WORD, f"ValueError: {WORD}", WORD, WORD, words, run_id),
     )
     cur.execute(
         "INSERT INTO agent_run_steps (run_id, step_number, step_type, tool_name, tool_input, "
         "tool_output, error_message) VALUES (%s, 1, 'tool_call', 'search_records', %s, %s, %s)",
-        (run_id, words, words, SECRET),
+        (run_id, words, words, WORD),
     )
     cur.execute(
         "INSERT INTO agent_run_checkpoints (run_id, step_number, messages) VALUES (%s, 1, %s)",
@@ -67,22 +67,22 @@ def _fill(cur, run_id: str) -> str:
     cur.execute(
         "INSERT INTO agent_run_evidence (run_id, kind, reference, detail) "
         "VALUES (%s, 'command', %s, %s)",
-        (run_id, SECRET, SECRET),
+        (run_id, WORD, WORD),
     )
     cur.execute(
         "INSERT INTO agent_tool_events (run_id, tool_name, duration_ms, success, error_message) "
         "VALUES (%s, 'search_records', 1, false, %s)",
-        (run_id, SECRET),
+        (run_id, WORD),
     )
     cur.execute(
         "INSERT INTO agent_guardrail_events (run_id, step_number, guardrail_name, action, reason) "
         "VALUES (%s, 1, 'example', 'allowed', %s)",
-        (run_id, SECRET),
+        (run_id, WORD),
     )
     cur.execute(
         "INSERT INTO run_interventions (tenant_id, run_id, agent_id, kind, detail) "
         "VALUES (%s, %s, 'helper', 'steer', %s)",
-        (TENANT, run_id, SECRET),
+        (TENANT, run_id, WORD),
     )
     kept = []
     for table, key in (
@@ -127,12 +127,12 @@ def test_a_chat_cannot_sit_in_another_persons_project(db) -> None:
 def test_a_private_run_and_its_children_store_no_words(db) -> None:
     run = _run(db, f"webchat:agent:assistant:chat:{uuid.uuid4()}")
     kept = _fill(db, run)
-    assert SECRET not in kept
+    assert WORD not in kept
     assert "search_records" in kept, "which tool ran, and how long, stays"
     assert "ValueError (private chat" in kept, "the kind of failure stays"
 
     child = _run(db, "spawned", parent=run)
-    assert SECRET not in _fill(db, child)
+    assert WORD not in _fill(db, child)
     db.execute("SELECT bool_and(private) FROM agent_runs WHERE id IN (%s, %s)", (run, child))
     assert db.fetchone() == (True,)
 
@@ -143,6 +143,6 @@ def test_a_private_run_and_its_children_store_no_words(db) -> None:
 )
 def test_an_ordinary_run_keeps_everything(db, detail) -> None:
     run = _run(db, detail)
-    assert _fill(db, run).count(SECRET) >= 13
+    assert _fill(db, run).count(WORD) >= 13
     db.execute("SELECT private FROM agent_runs WHERE id = %s", (run,))
     assert db.fetchone() == (False,)

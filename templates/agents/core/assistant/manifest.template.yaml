@@ -15,10 +15,11 @@ schedule:
 delivery:
   mode: none
 
-# Looking things up, and making files in the person's own chat. An empty list
-# would mean every tool. Ordinary members may run search_*, get_* and list_*
-# tools (role_permissions); one with another name needs a rule there too, as
-# create_chat_document has.
+# Looking things up in Genus, and making files in the person's own chat. An empty
+# list would mean every tool. In a private chat the engine adds list_my_apps and
+# use_my_app, for the person's own apps. Ordinary members may run search_*, get_*
+# and list_* tools (role_permissions); one with another name needs a rule there
+# too, as create_chat_document has.
 tools_allowed:
   - search_memory
   - search_records

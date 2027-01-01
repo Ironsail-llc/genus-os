@@ -225,4 +225,6 @@ crm/210_saved_views.sql
 crm/211_decision_owners.sql
 crm/212_chat_memory_withdrawal.sql
 crm/214_assistant_chats.sql
+crm/216_user_connections.sql
+crm/217_assistant_actions.sql
 crm/218_assistant_files.sql
