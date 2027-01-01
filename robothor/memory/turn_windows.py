@@ -14,6 +14,7 @@ scored is the text the agent reads.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -200,9 +201,9 @@ _OF_CONVERSATION = """
 def restore_window_order(cur: Any, tenant_id: str, session_key: str) -> None:
     """Reserve a gap where a removed turn used to separate two exchanges.
 
-    Repairs replace only affected spans. A later tail rewrite can again put
-    two unrelated windows next to each other. Restore chronological positions
-    under the conversation lock, skipping untouched chats and unchanged rows.
+    A repair can replace an earlier span without rewriting later segments.
+    Reorder the retained windows under the conversation lock. A later append
+    respects the same gaps without resequencing this entire conversation.
     """
     cur.execute(
         """
@@ -254,20 +255,38 @@ def write_windows(
             "AND w.exchange_ref >= %s",
             (tenant_id, session_key, exchange_start),
         )
+    # When rewriting a tail only the gaps after the retained prefix matter.
+    # Global message ids include other chats. Consult this session alone.
     cur.execute(
-        "SELECT COALESCE(MAX(w.conversation_seq) + 1, 0) FROM memory_segment_windows w "
-        "JOIN memory_segments s ON s.id = w.segment_id "
-        "WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s",
-        (tenant_id, session_key),
+        """
+        WITH prior AS (
+            SELECT COALESCE(MAX(w.conversation_seq) + 1, 0) AS seq, MAX(w.end_ref) AS last_ref
+            FROM memory_segment_windows w JOIN memory_segments s ON s.id = w.segment_id
+            WHERE s.tenant_id = %s AND s.source_kind = 'conversation' AND s.source_ref = %s
+        )
+        SELECT prior.seq, ARRAY(
+            SELECT m.id FROM chat_sessions c JOIN chat_messages m ON m.session_id = c.id
+            WHERE c.tenant_id = %s AND c.session_key = %s AND m.memory_withdrawn_at IS NOT NULL
+              AND m.id > COALESCE(prior.last_ref, %s) AND m.id < %s ORDER BY m.id
+        ) AS gaps FROM prior
+        """,
+        (
+            tenant_id,
+            session_key,
+            tenant_id,
+            session_key,
+            windows[0].exchange_ref if windows else 0,
+            windows[-1].exchange_ref if windows else 0,
+        ),
     )
     row = cur.fetchone()
-    seq = int(row[0] if not isinstance(row, dict) else next(iter(row.values())))
+    seq, gaps = (row["seq"], row["gaps"]) if isinstance(row, dict) else row
     stored = 0
     for w, vec in zip(windows, vectors, strict=True):
         cur.execute(
             _INSERT_WINDOW,
             (
-                seq,
+                seq + bisect_left(gaps, w.exchange_ref),
                 w.exchange_ref,
                 w.exchange_part,
                 w.start_ref,
@@ -288,8 +307,6 @@ def write_windows(
         if cur.rowcount:
             seq += 1
             stored += 1
-    if stored:
-        restore_window_order(cur, tenant_id, session_key)
     return stored
 
 
