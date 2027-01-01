@@ -200,6 +200,55 @@ def test_a_fact_only_from_context_turns_is_not_extracted_again() -> None:
     assert facts[0]["turn_refs"] == [101]
 
 
+def _desk_change(quote: object, **extra: Any) -> list[dict[str, Any]]:
+    prior = ConversationTurn(19, "user", "I work at desk 54.", AT)
+    current = ConversationTurn(24, "user", "Update. My desk number is now 87.", AT)
+    claim = _fact(
+        "The user changed their desk number from 54 to 87.",
+        [2],
+        kind="state",
+        category="personal",
+        quote=quote,
+    )
+    return parse_conversation_response(_answer({**claim, **extra}), [current], context=[prior])
+
+
+def test_a_correction_cannot_import_an_uncited_number_or_its_graph() -> None:
+    (change,) = _desk_change(
+        "My desk number is now 87.",
+        mentions=[{"surface_form": "Desk 54", "entity_type": "thing"}],
+        relations=[{"source": "Desk 54", "relation": "replaced by", "target": "Desk 87"}],
+    )
+    assert change["speaker_role"] == "user" and change["about_user"]
+    assert change["turn_refs"] == [24]
+    assert "desk" in change["fact_text"] and "87" in change["fact_text"]
+    assert "54" not in json.dumps(change)
+    assert "Update" not in change["fact_text"]
+
+
+@pytest.mark.parametrize("quote", [None, 87, "My desk number is now 92.", "number is now 87."])
+def test_no_unverified_fragment_can_replace_a_mixed_claim(quote: object) -> None:
+    assert not _desk_change(quote)
+
+
+def test_a_cited_value_can_be_stated_again_independently() -> None:
+    old = ConversationTurn(12, "user", "My desk number is 54.", AT)
+    repeated = ConversationTurn(13, "user", "I moved from desk 54 to desk 87.", AT)
+    text = "The user moved from desk 54 to desk 87."
+    (fact,) = parse_conversation_response(
+        _answer(_fact(text, [2], kind="state", quote=repeated.text)), [repeated], context=[old]
+    )
+    assert fact["fact_text"] == text
+    assert fact["speaker_role"] == "user" and fact["turn_refs"] == [13]
+
+
+def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
+    text = "The user's desk number is 87."
+    (current,) = _desk_change(None, fact_text=text)
+    assert current["fact_text"] == text
+    assert current["turn_refs"] == [24]
+
+
 def test_the_model_cannot_supply_an_identity_anchor() -> None:
     item = _fact("The user prefers dark roast coffee.", [1])
     item["mentions"] = [

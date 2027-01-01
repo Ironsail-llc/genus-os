@@ -781,3 +781,48 @@ async def test_corrected_chat_cannot_return_through_a_search_window(
         "SELECT id, memory_withdrawn_at IS NOT NULL FROM chat_messages WHERE id=ANY(%s) ORDER BY id",
         (ids,),
     ) == [(i, i in ids[:2]) for i in ids]
+
+
+@pytest.mark.asyncio
+async def test_a_later_statement_cannot_republish_a_value_from_an_edited_turn(world: World) -> None:
+    from robothor.memory import facts
+
+    owner = {"author_user_id": "member-1"}
+    old = ("user", "I work at desk 54.", owner)
+    new = ("user", "Update. My desk number is now 87.", owner)
+    world.model.on_turn("desk 54", turn_fact("The user works at desk 54.", about_user=True))
+    store_chat(world.db, wp.KEY, [old])
+    await _ingest(wp.KEY, [old], "webchat")
+    (first,) = world.db.facts()
+    world.model.on_turn(
+        "now 87",
+        turn_fact(
+            "The user changed their desk number from 54 to 87.",
+            about_user=True,
+            kind="state",
+            quote="My desk number is now 87.",
+        ),
+    )
+    new_ids = store_chat(world.db, wp.KEY, [new])
+    await _ingest(wp.KEY, [old, new], "webchat")
+    assert (
+        await facts.update_fact(
+            first["id"],
+            fact_text="The user previously worked in a shared office.",
+            tenant_id=TENANT,
+        )
+    )["ok"]
+
+    hits = await facts.search_facts(
+        "desk number",
+        tenant_id=TENANT,
+        reader_user_id="member-1",
+        reader_scope_id="user:member-1",
+        include_segments=False,
+        use_reranker=False,
+    )
+    assert any("87" in hit["fact_text"] for hit in hits)
+    assert all("54" not in hit["fact_text"] for hit in hits)
+    _, current = world.db.facts()
+    assert current["is_active"] and current["origin"] == Origin.USER_STATED
+    assert current["metadata"]["source"]["turn_refs"] == new_ids
