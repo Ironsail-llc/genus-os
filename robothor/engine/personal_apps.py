@@ -221,6 +221,9 @@ async def _make(actor: Actor, action: dict[str, Any]) -> tools.Answer:
         )  # fmt: skip
     except ConnectionsError as exc:  # raised only when nothing was done
         answer = tools.Answer("failed", _sentence(exc, action["app"]))
+    except asyncio.CancelledError:  # stopped while the app may be doing it
+        await asyncio.to_thread(actions.finish, actor.tenant_id, action["id"], "unknown", "")
+        raise
     await asyncio.to_thread(
         actions.finish, actor.tenant_id, action["id"], answer.state, answer.text
     )
