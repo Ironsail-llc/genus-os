@@ -55,6 +55,12 @@ describe("dashboard proxy authentication gate", () => {
     expect(location.searchParams.get("callbackUrl")).toBe("/tasks?view=mine");
   });
 
+  it("keeps the secrets of an app's sign-in out of the sign-in page's address", () => {
+    const response = authorizeDashboardRequest(request("/connections/callback?state=s1&code=c1"), null);
+    const location = new URL(response.headers.get("location")!);
+    expect(location.pathname + location.search).toBe("/signin?callbackUrl=%2Faccount%2Fconnections");
+  });
+
   it("rejects an opaque cookie that Auth.js did not verify", async () => {
     const req = request("/tasks");
     req.cookies.set("authjs.session-token", "opaque");

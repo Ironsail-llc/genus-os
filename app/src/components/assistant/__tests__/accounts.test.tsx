@@ -16,10 +16,11 @@ let server: ReturnType<typeof fakeServer>;
 let apps: Connection[];
 let preferences: { instructions: string; confirmChanges: boolean };
 const PATH = "/api/bridge/api/connections";
-const open = (search = "") => {
-  window.history.replaceState(null, "", `/account/connections${search}`);
+const open = (address = "/account/connections") => {
+  window.history.replaceState(null, "", address);
   return render(<AssistantPlace visible />);
 };
+const comeBack = (search: string) => open(`/connections/callback${search}`);
 const page = () => screen.findByRole("region", { name: "Your accounts" });
 const row = async (name: string) => within((await within(await page()).findByText(name)).closest("li")!);
 
@@ -97,14 +98,16 @@ describe("coming back from an app", () => {
   it("finishes the sign-in once, and takes its secrets out of the address first", async () => {
     let finish!: () => void;
     server.on(`GET ${PATH}/callback`, (_, url) => {
-      expect(window.location.search).toBe("");
+      expect(window.location.pathname + window.location.search).toBe("/account/connections");
       expect(Object.fromEntries(url.searchParams)).toEqual({ state: "s1", code: "c1" });
       return new Promise<void>((go) => (finish = go)).then(() => {
         apps = [app("talk", "Team talk", "connected", "alice")];
         return reply({ connection: apps[0] });
       });
     });
-    open("?state=s1&code=c1&extra=x");
+    const entries = window.history.length;
+    comeBack("?state=s1&code=c1&extra=x");
+    expect(window.history.length).toBe(entries);
     expect(await screen.findByText("Finishing the sign-in")).toBeVisible();
     await act(async () => finish());
     expect(await screen.findByText("Team talk is connected.")).toBeVisible();
@@ -114,8 +117,25 @@ describe("coming back from an app", () => {
 
   it("says why it did not work", async () => {
     server.on(`GET ${PATH}/callback`, () => refuse(400, "sign_in_refused", "That sign-in has expired. Start again."));
-    open("?state=s1&error=access_denied");
+    comeBack("?state=s1&error=access_denied");
     expect(await within(await page()).findByRole("alert")).toHaveTextContent("That sign-in has expired. Start again.");
+  });
+
+  it("shows what the server says about an app that is set up wrongly, as it is", async () => {
+    server.on(`GET ${PATH}/callback`, () => refuse(503, "app_setup_problem", "Talk is not set up correctly. Ask your administrator."));
+    comeBack("?state=s1&code=c1");
+    const alert = await within(await page()).findByRole("alert");
+    expect(alert).toHaveTextContent(/^Talk is not set up correctly\. Ask your administrator\.$/);
+  });
+
+  it("is an ordinary visit without anything to finish, and on any other page", async () => {
+    const view = comeBack("");
+    await page();
+    expect(window.location.pathname).toBe("/account/connections");
+    view.unmount();
+    open("/account/connections?state=s1&code=c1");
+    await row("Tracker");
+    expect(server.calls.filter((c) => c.path.includes("/callback"))).toHaveLength(0);
   });
 });
 
