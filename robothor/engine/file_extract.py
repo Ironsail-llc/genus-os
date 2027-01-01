@@ -220,7 +220,8 @@ def _pdf(raw: bytes, max_chars: int | None) -> str:
         nonlocal typed, damaged
         for section in open_pdf(raw).sections:
             for block in section.blocks():
-                typed = typed or block.kind == "text"
+                # A stamp or a fax header over a scan is text too: a third line in its block.
+                typed = typed or block.kind == "text" or block.text.count("\n") > 1
                 damaged = damaged or block.kind == "damaged"
                 yield block
 
