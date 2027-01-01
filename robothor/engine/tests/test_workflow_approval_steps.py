@@ -134,6 +134,89 @@ class TestSuspend:
 
 
 class TestResume:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("trigger", "detail", "role"),
+        [
+            ("manual", "user:operator", "service"),
+            ("manual", "api", "service"),
+            ("agent", "agent:reader", "service"),
+            ("cron", "fleet:test", "profile-reader"),
+        ],
+    )
+    async def test_approved_read_keeps_the_workflow_account(self, no_alerts, trigger, detail, role):
+        """Account-specific read grants still belong to the workflow after a restart."""
+        data = _wf()
+        data["steps"][2] = {"id": "check", "type": "tool", "tool_name": "list_tasks"}
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type=trigger,
+            trigger_detail=detail,
+            user_id=principal,
+            user_role=role,
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            assert decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            later = _engine(data)
+            call = later.runner.registry.execute = AsyncMock(return_value={"tasks": []})
+            resumed = await later.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            call.assert_awaited_once()
+            assert call.await_args.kwargs["user_id"] == principal
+            assert call.await_args.kwargs["user_role"] == role
+            assert await _engine(data).resume_run(run.id) is None
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("origin", ["older", "human", "unrelated"])
+    async def test_unverified_account_stops_before_dispatch(self, no_alerts, origin):
+        from psycopg2.extras import Json
+
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        data["steps"][2] = {"id": "check", "type": "tool", "tool_name": "list_tasks"}
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="manual",
+            user_id=principal if origin != "unrelated" else "operator",
+            user_role="owner" if origin == "human" else "service",
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            if origin == "older":
+                # Older manual checkpoints had no host record of the original account.
+                with get_connection() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE workflow_run_steps SET tool_output=NULL "
+                        "WHERE run_id=%s AND step_id='gate' AND status='waiting'",
+                        (run.id,),
+                    )
+                    assert cur.rowcount == 1
+                    cur.execute(
+                        "UPDATE workflow_runs SET context=jsonb_set(context, '{_resume}', %s::jsonb) "
+                        "WHERE id=%s",
+                        (Json({"service_role": "service"}), run.id),
+                    )
+            assert decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            later = _engine(data)
+            call = later.runner.registry.execute = AsyncMock(return_value={"tasks": []})
+            resumed = await later.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "role" in resumed.error_message.lower()
+            assert "check" not in resumed.context["steps"]
+            call.assert_not_called()
+        finally:
+            _cleanup(run.id)
+
     @pytest.mark.parametrize("trigger", ["hook", "cron"])
     @pytest.mark.asyncio
     async def test_schedule_keeps_the_same_principal_and_role_after_approval(
