@@ -390,6 +390,16 @@ async def test_a_turn_reads_and_writes_off_the_event_loop(as_role, chat_id, monk
     assert on_loop == []
 
 
+async def test_the_store_is_read_as_the_callers_own_tenant() -> None:
+    from robothor.db.connection import current_tenant_scope, tenant_scope
+
+    auth = SimpleNamespace(tenant_id="test-tenant")
+    assert await assistant_chat._off_loop(auth, current_tenant_scope) == "test-tenant"
+    with tenant_scope("another-tenant"):
+        assert await assistant_chat._off_loop(auth, current_tenant_scope) == "test-tenant"
+        assert current_tenant_scope() == "another-tenant"
+
+
 def test_the_engine_serves_it(engine_config) -> None:
     from unittest.mock import MagicMock
 

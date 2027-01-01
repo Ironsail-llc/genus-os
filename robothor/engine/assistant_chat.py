@@ -183,7 +183,7 @@ async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.
             turn.tell("done", _done(STOPPED, "stopped"))
         turn.end()
 
-    with private_chat(), tenant_scope(auth.tenant_id):  # the turn's task copies both
+    with private_chat():  # the turn's task copies it
         task = start(turn, answer, auth, key)
     task.add_done_callback(over)  # however it ends, a task cancelled unstarted included
     outlive_stream(task)
