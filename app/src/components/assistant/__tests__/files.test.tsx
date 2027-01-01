@@ -146,13 +146,13 @@ describe("a file an answer made", () => {
 describe("what a project always knows", () => {
   const section = async () => within(await screen.findByRole("region", { name: "It always knows" }));
 
-  it("lists its files and how far each has been read", async () => {
-    kept = [file("f1", "Policy.pdf", { projectId: P }), file("f2", "Scan.pdf", { state: "reading", detail: "Reading page 2 of 6" })];
+  it("lists its files, and says why one cannot be read", async () => {
+    kept = [file("f1", "Policy.pdf", { projectId: P }), file("f2", "Scan.pdf", { state: "failed", detail: "Password-protected" })];
     open(`?v=assistant&project=${P}`);
     const files = await section();
     expect(await files.findByText("Policy.pdf")).toBeVisible();
     expect(files.getByText("12 pages")).toBeVisible();
-    expect(files.getByText("Reading page 2 of 6")).toBeVisible();
+    expect(files.getByText("Password-protected")).toBeVisible();
     expect(server.calls.some((c) => c.path === `/files?projectId=${P}`)).toBe(true);
   });
 
@@ -163,7 +163,7 @@ describe("what a project always knows", () => {
     });
     server.on("DELETE /files/f1", () => {
       kept = [];
-      return reply({ ok: true });
+      return new Response(null, { status: 204 });
     });
     open(`?v=assistant&project=${P}`);
     const files = await section();

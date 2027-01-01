@@ -6,7 +6,7 @@ import type { Chat } from "../types";
 const now = new Date(2030, 4, 15, 12, 0); // a Wednesday
 const at = (day: number, hour = 9) => new Date(2030, 4, day, hour).toISOString();
 const chat = (id: string, last: string, extra: Partial<Chat> = {}): Chat => ({
-  id, title: id, projectId: null, archived: false, lastMessageAt: last, ...extra,
+  id, title: id, projectId: null, archived: false, lastMessageAt: last, createdAt: last, ...extra,
 });
 
 describe("when", () => {
@@ -36,6 +36,11 @@ describe("groupChats", () => {
       ["Today", ["late", "early"]],
       ["Earlier", ["old"]],
     ]);
+  });
+
+  it("places a chat nothing was said in by when it was made", () => {
+    const groups = groupChats([chat("said", at(15, 8)), chat("new", at(15, 11), { lastMessageAt: null })], now);
+    expect(groups.map((g) => g.chats.map((c) => c.id))).toEqual([["new", "said"]]);
   });
 
   it("leaves out a group with nothing in it", () => {

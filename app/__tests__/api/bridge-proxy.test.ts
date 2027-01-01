@@ -43,6 +43,13 @@ describe("Bridge Proxy", () => {
     expect(body).toEqual({ status: "ok" });
   });
 
+  it("passes on a delete that answers with nothing", async () => {
+    mockFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    const res = await DELETE(makeRequest("DELETE", "api/things/1"), makeContext(["api", "things", "1"]));
+    expect(res.status).toBe(204);
+    expect(await res.text()).toBe("");
+  });
+
   it("GET proxies query params", async () => {
     mockFetch.mockResolvedValue({
       ok: true,

@@ -8,7 +8,7 @@ export const NEW = "cccccccc-1111-4111-8111-111111111111";
 export const P = "dddddddd-1111-4111-8111-111111111111";
 
 export const chat = (id: string, title: string, extra: Partial<Chat> = {}): Chat => ({
-  id, title, projectId: null, archived: false, lastMessageAt: new Date().toISOString(), ...extra,
+  id, title, projectId: null, archived: false, lastMessageAt: new Date().toISOString(), createdAt: new Date().toISOString(), ...extra,
 });
 export const said = (id: Message["id"], role: Message["role"], content: string, extra: Partial<Message> = {}): Message => ({
   id, role, content, ...extra,
@@ -100,7 +100,7 @@ export function fakeServer() {
       });
     }
     if (kind === "chats" && !id) {
-      const made = chat(NEW, "", { projectId: (body.projectId as string) ?? null });
+      const made = chat(NEW, "", { projectId: (body.projectId as string) ?? null, lastMessageAt: null });
       state.chats = [made, ...state.chats];
       return reply(made, 201);
     }
