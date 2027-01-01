@@ -2007,7 +2007,9 @@ user" anywhere else is dropped, since it would read as the owner's. The prompt's
 ("The user prefers dark roast coffee") is dropped unless a cited turn says it.
 
 **Relayed spans** (`relayed_spans`) mark someone else's words inside an
-owner turn, and fail closed:
+owner turn. The scanner splits the turn into lines once. It keeps the line
+endings so quoted replies and code blocks use offsets in the original text,
+even when a transcript mixes line endings. If the boundary is uncertain, the scanner fails closed:
 
 - a `>` line, even with invisible spaces, a full-width `＞` or `&gt;` before
   it. The line after it is not part of the span: "> question" followed by the
