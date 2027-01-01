@@ -6,6 +6,7 @@ import io
 import logging
 import unicodedata
 from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -164,7 +165,6 @@ class _Layout:
             leading=size * 1.25,
             spaceBefore=0 if level == 0 else 10,
             spaceAfter=10 if level == 0 else 5,
-            keepWithNext=True,
         )
         return self.text(text, style)
 
@@ -247,8 +247,11 @@ def write_pdf(request: DocumentRequest) -> bytes:
     margin = 56
     layout = _Layout(regular, bold, page[0] - 2 * margin - 12)
     story = [layout.heading(request.title, 0)] if request.title else []
-    for block in request.blocks:
+    for block, under in zip_longest(request.blocks, request.blocks[1:]):
         story += layout.block(block)
+        # Only a heading with something under it: reportlab waits for ever otherwise.
+        if isinstance(block, Heading) and under and not isinstance(under, PageBreak):
+            story[-1].keepWithNext = 1
 
     def number(canvas: Any, document: Any) -> None:
         canvas.saveState()
