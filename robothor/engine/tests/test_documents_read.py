@@ -483,6 +483,24 @@ def test_a_page_in_arabic_letters_says_that_columns_may_be_lost() -> None:
     assert pdf._page_text(Page()) == Page.text
 
 
+@pytest.mark.parametrize("kind", ["statements", "forms"])
+def test_nothing_is_wrong_in_generated_files(generated, kind) -> None:
+    """No amount under another heading, no tick given to another option, no answer lost."""
+    counts, wrong = generated[kind]
+    assert wrong == []
+    # Giving up on tabs or labels altogether would be no answer either.
+    enough = {"statements": ("right", "plain", 3), "forms": ("with label", "no label", 1)}[kind]
+    good, bare, times = enough
+    assert counts[good] > times * counts[bare]
+
+
+@pytest.fixture(scope="module")
+def generated() -> Any:
+    from bench.documents.generated import run
+
+    return run(range(40))
+
+
 class TestOneBadPart:
     """Whatever a part raises, the rest of the file is read and the part is named."""
 

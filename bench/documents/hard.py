@@ -1242,6 +1242,47 @@ def pdf_one_line_between_facts_and_table() -> bytes:
 
 
 @case(
+    "once-per-day.pdf",
+    row("Date", "Details", "Money out", "Money in", "Balance"),
+    row("2 Oct", "Card payment", "62.18", "", "3,148.26"),
+    row("3 Oct", "Refund", "", "20.00", "3,168.26"),
+)
+def pdf_statement_with_the_date_once_per_day() -> bytes:
+    def draw(c: Any) -> None:
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["1 Oct", "Opening balance", "", "", "2,310.44"],
+            ["", "Salary", "", "900.00", "3,210.44"],
+            ["2 Oct", "Card payment", "62.18", "", "3,148.26"],
+            ["3 Oct", "Refund", "", "20.00", "3,168.26"],
+        ]
+        _grid(c, 740, [72, 135, -400, -480, -560], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "agree.pdf",
+    has("☑ Yes (first: Yes)", "☐ No (second: Off)"),
+    absent("☑ No"),
+    has("☑ unsure: Yes"),
+)
+def pdf_tick_boxes_after_their_words() -> bytes:
+    """The words of a box are the nearer ones; between two it has none."""
+
+    def draw(c: Any) -> None:
+        c.drawString(60, 704, "Yes")
+        c.drawString(110, 704, "No")
+        c.acroForm.checkbox(name="first", checked=True, x=84, y=702, size=10)
+        c.acroForm.checkbox(name="second", x=130, y=702, size=10)
+        c.drawString(60, 604, "Yes")
+        c.acroForm.checkbox(name="unsure", checked=True, x=90, y=602, size=10)
+        c.drawString(108, 604, "No")
+
+    return _canvas(draw)
+
+
+@case(
     "notes-and-works.pdf",
     row("Roof", "", "900.00"),
     row("Gate", "New hinges and a lock", ""),
