@@ -663,7 +663,12 @@ def _unused_status_import_guard() -> None:  # pragma: no cover
 @pytest.mark.parametrize(
     "change", ["same", "corrected", "forgotten", "lost source", "partial", "rejected"]
 )
-async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, change, wrapped):
+@pytest.mark.parametrize(
+    ("trigger", "detail"), [("cron", ""), ("manual", ""), ("api", ""), ("cron", "fleet:test")]
+)
+async def test_approval_rechecks_completed_memory_before_a_new_step(
+    no_alerts, change, wrapped, trigger, detail
+):
     """The operator approved the old plan, not using its evidence after withdrawal."""
     from psycopg2.extras import RealDictCursor
 
@@ -685,6 +690,9 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
                 "arguments": '{"query":"preferred delivery shelf"}',
             },
         )
+    scheduled = trigger == "cron" and not detail
+    if not scheduled:
+        data["steps"][-1]["expression"] = "{{ steps.prepare.tool_output.results[0].fact }}"
     engine = _engine(data)
     with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
@@ -702,7 +710,7 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
     engine.runner.registry.execute = AsyncMock(return_value=output)
     run = None
     try:
-        run = await _run(engine, data["id"])
+        run = await engine.execute(data["id"], trigger_type=trigger, trigger_detail=detail)
         assert run.status == RunStatus.AWAITING_APPROVAL
         engine.runner.registry.execute.assert_awaited_once()
         with get_connection() as conn, conn.cursor() as cur:
@@ -730,7 +738,8 @@ async def test_approval_rechecks_completed_memory_before_a_new_step(no_alerts, c
             notify.assert_not_called()
         elif change == "same":
             assert resumed.status == RunStatus.COMPLETED
-            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+            expected = "sent" if scheduled else fact["fact_text"]
+            assert resumed.context["steps"]["send"]["output_text"] == expected
         else:
             assert resumed.status == RunStatus.FAILED
             assert "send" not in resumed.context["steps"]

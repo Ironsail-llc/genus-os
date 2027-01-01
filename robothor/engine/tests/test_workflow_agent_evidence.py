@@ -67,8 +67,11 @@ def cleanup(run_id, fact_id=None):
         ("prompt", "restored", "failed"),
     ],
 )
+@pytest.mark.parametrize(
+    ("trigger", "detail"), [("cron", ""), ("manual", ""), ("api", ""), ("cron", "fleet:test")]
+)
 async def test_actual_agent_step_then_approval_rechecks_observed_source(
-    tmp_path, monkeypatch, kind, change, expected
+    tmp_path, monkeypatch, kind, change, expected, trigger, detail
 ):
     from robothor.engine.config import build_system_prompt, operator_fragment_path
     from robothor.engine.tools.handlers.skills import _skill_view
@@ -144,13 +147,18 @@ async def test_actual_agent_step_then_approval_rechecks_observed_source(
             agent_id=AGENT,
             tenant_id=TENANT,
             status=RunStatus.COMPLETED,
-            output_text="Prepared.",
+            output_text=(
+                fact_output["results"][0]["fact"] if kind == "fact" else "Use the cedar shelf."
+            ),
             steps=steps,
         )
 
     runner = MagicMock()
     runner.execute = AsyncMock(side_effect=scripted_agent)
     data = workflow_data()
+    scheduled = trigger == "cron" and not detail
+    if not scheduled:
+        data["steps"][-1]["expression"] = "{{ steps.observe.output_text }}"
     run = None
     with (
         patch("robothor.engine.config.load_agent_config_or_reason", return_value=(agent, "")),
@@ -162,20 +170,10 @@ async def test_actual_agent_step_then_approval_rechecks_observed_source(
     ):
         try:
             run = await engine_for(data, tmp_path, runner=runner).execute(
-                data["id"], trigger_type="cron"
+                data["id"], trigger_type=trigger, trigger_detail=detail
             )
             assert run.status == RunStatus.AWAITING_APPROVAL, run.error_message
             assert run.context["steps"]["observe"]["status"] == "completed"
-            marker = run.context["_resume"]
-            assert marker["standing"]["observe"]
-            assert isinstance(marker["agent_memory"]["observe"], list)
-            with get_connection() as conn, conn.cursor() as cur:
-                cur.execute("SELECT context->'_resume' FROM workflow_runs WHERE id=%s", (run.id,))
-                assert cur.fetchone()[0] == marker
-            if kind == "fact":
-                assert marker["agent_memory"]["observe"][0]["id"] == fact_id
-            if kind == "skill":
-                assert marker["skills"]["observe"]
             if change == "corrected":
                 with get_connection() as conn, conn.cursor() as cur:
                     cur.execute(
@@ -211,6 +209,20 @@ async def test_actual_agent_step_then_approval_rechecks_observed_source(
             assert resumed.status.value == expected, resumed.error_message
             assert ("after" in resumed.context["steps"]) is (expected == "completed")
             later_runner.execute.assert_not_called()
+            if not scheduled and expected == "completed":
+                assert resumed.context["steps"]["after"]["output_text"] == "Use the cedar shelf."
+            marker = run.context["_resume"]
+            assert marker["standing"]["observe"]
+            assert isinstance(marker["agent_memory"]["observe"], list)
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT context->'_resume' FROM workflow_runs WHERE id=%s", (run.id,))
+                assert cur.fetchone()[0] == marker
+            if kind == "fact":
+                assert marker["agent_memory"]["observe"][0]["id"] == fact_id
+            if kind == "skill":
+                assert marker["skills"]["observe"]
+            if not scheduled:
+                assert "service_role" not in marker
         finally:
             if run:
                 cleanup(run.id, fact_id)
