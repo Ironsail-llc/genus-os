@@ -2001,19 +2001,20 @@ and written about "Another person in the chat". One that still says "the
 user" anywhere else is dropped, since it would read as the owner's. The prompt's own example fact
 ("The user prefers dark roast coffee") is dropped unless a cited turn says it.
 
-**Numbers in corrections.** A new fact can cite a correction alone while
-repeating a number from a different turn. When that happens, the parser
-can keep a complete sentence quoted from the current turn if it already
-trusts the speaker and the sentence establishes the current value. It
-drops the combined statement's links and date. A direct possessive such
-as "My age is now 42" still goes through the usual conflict checks. If
-the parser cannot isolate the supported statement, the writer skips the
-mixed claim. It also removes mentions and relations that would carry an
-uncited number from another turn.
+**Values in corrections.** Sometimes a new fact cites only the correction
+but repeats a number from an earlier message. The parser can keep the
+current sentence when it trusts the speaker and the message contains
+that exact sentence. A statement such as "My age is now 42" still goes
+through the usual conflict checks. If the parser cannot isolate the
+supported sentence, the writer skips the mixed claim. When it keeps a
+shorter statement, it drops the combined claim's links and keeps an
+event date only if the quote names it.
 
-This check compares numbers in the turns supplied for extraction. The
-separate date checks below still apply. A later message that states an older
-value again provides independent evidence. Existing facts are unchanged.
+The parser compares numbers, ISO dates and clock times in the turns
+supplied for extraction. It checks mentions, relations and event times
+even when the sentence contains only the new value. A later message
+can independently confirm an earlier value. The date checks below
+still apply. Existing facts are unchanged.
 
 **Relayed spans** (`relayed_spans`) mark someone else's words inside an
 owner turn, and fail closed:
