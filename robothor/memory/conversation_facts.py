@@ -2197,10 +2197,16 @@ def _cited_values(
     clauses = _clauses(quote)
     if len(clauses) != 1 or clauses[0].question or clauses[0].reported or clauses[0].irrealis:
         return False
+    # Preserve an owner's possessive so the normal conflict check can
+    # compare e.g. "My age is ..." with the previous value. Reported
+    # speech is deliberately ineligible for that check.
+    current = f'The user said, "{quote}"'
+    if fact["about_user"] and quote[:3].lower() == "my ":
+        current = f"The user's {quote[3:]}"
     # Neither graph edges nor a model date for the combined claim are proven
     # by the narrower statement.
     fact.update(
-        fact_text=f'The user said, "{quote}"',
+        fact_text=current,
         entities=[],
         mentions=[],
         relations=[],
