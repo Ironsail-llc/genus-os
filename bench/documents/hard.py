@@ -140,6 +140,7 @@ def excel_custom_formats() -> bytes:
     row("Alice", "~~Early~~ Late"),
     row("Bob", "~~Late~~"),
     row("Carol", "Off"),
+    row("Cells", "10⁶"),
 )
 def excel_struck_text() -> bytes:
     import xlsxwriter
@@ -153,6 +154,8 @@ def excel_struck_text() -> bytes:
     ws.write(1, 0, "Bob")
     ws.write(1, 1, "Late", struck)
     ws.write_row(2, 0, ["Carol", "Off"])
+    ws.write(3, 0, "Cells")
+    ws.write_rich_string(3, 1, "10", wb.add_format({"font_script": 1}), "6")
     wb.close()
     return out.getvalue()
 
