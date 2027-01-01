@@ -286,6 +286,27 @@ def test_the_graph_cannot_retain_an_uncited_value_either() -> None:
     assert [r["source"] for r in current["relations"]] == ["The user"]
 
 
+def test_an_uncited_number_cannot_stand_in_for_a_pending_assignment() -> None:
+    old = ConversationTurn(31, "user", "I work in studio 630.", AT)
+    state = ConversationTurn(32, "user", "My studio number is undecided.", AT)
+    proposed = _fact("The user is assigned studio number 630.", [2], quote=state.text)
+    supported = _fact("The user's studio number is undecided.", [2], quote=state.text)
+
+    (current,) = parse_conversation_response(_answer(proposed, supported), [state], context=[old])
+    assert current["fact_text"] == supported["fact_text"]
+    assert current["turn_refs"] == [32]
+
+
+def test_an_explicitly_cited_antecedent_still_supplies_the_number() -> None:
+    first = ConversationTurn(31, "user", "I work in studio 630.", AT)
+    next_turn = ConversationTurn(32, "user", "I work there on Fridays.", AT)
+    wording = "The user works in studio 630 on Fridays."
+    proposal = _fact(wording, [1, 2], quote=next_turn.text)
+    (result,) = parse_conversation_response(_answer(proposal), [first, next_turn])
+    assert result["fact_text"] == wording
+    assert result["turn_refs"] == [31, 32]
+
+
 def test_the_model_cannot_supply_an_identity_anchor() -> None:
     item = _fact("The user prefers dark roast coffee.", [1])
     item["mentions"] = [
