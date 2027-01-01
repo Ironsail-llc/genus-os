@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import sys
 import threading
 from dataclasses import replace
@@ -333,7 +334,7 @@ async def test_signed_out_meanwhile_it_still_waits_and_says_where_to_sign_in(liv
 
 
 async def test_a_person_can_turn_the_question_off(live):
-    store.set_preferences(live.actor("alice"), confirm_changes=False)
+    store.update_preferences(live.actor("alice"), confirm_changes=False)
     done = await live.say("alice", "ALPHA", new("Now"))
     assert live.app.calls == [("alice", "create_note", {"title": "Now"})]
     assert [i["result"] for i in done["items"][0]["items"]] == ["done"]
@@ -342,7 +343,7 @@ async def test_a_person_can_turn_the_question_off(live):
 
 
 async def test_stopping_an_answer_half_way_through_a_change_says_so_at_once(live):
-    store.set_preferences(live.actor("alice"), confirm_changes=False)
+    store.update_preferences(live.actor("alice"), confirm_changes=False)
     live.app.trouble = "hold"
     live.app.may_answer.clear()
     live.script["ALPHA"] = [[new("Half")]]
@@ -409,12 +410,23 @@ async def test_deleting_the_chat_deletes_the_words_and_keeps_the_record(live):
     assert [d["text"] for d in actions.activity(live.actor("alice"))] == ["Created 1 note in Notes"]
 
 
-async def test_nothing_of_it_is_in_the_records_others_read(live):
-    (made,) = (await live.say("alice", "ALPHA", LOOK, new("Secret")))["items"]
+async def test_nothing_of_it_is_in_any_other_table_or_in_the_log(live, caplog):
+    """Every table and every log line, for what was sent and what came back."""
+    caplog.set_level(logging.DEBUG)
+    live.app.notes["alice"] = ["zanzibarite"]
+    (made,) = (await live.say("alice", "ALPHA", LOOK, new("zanzibarite")))["items"]
     await live.approve("alice", made)
-    for table in ("agent_runs", "agent_run_steps", "agent_runtime_effects", "audit_log"):
-        text = str(live.world.sql(f"SELECT to_jsonb(t)::text FROM {table} t"))
-        assert "Secret" not in text and "Alice's plan" not in text, table
+    live.app.trouble = "hang up"
+    (made,) = (await live.say("alice", "BRAVO", new("zanzibarite")))["items"]
+    await live.approve("alice", made)
+    assert "zanzibarite" not in caplog.text
+    tables = live.world.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+    found = {
+        table
+        for (table,) in tables
+        if live.world.sql(f"SELECT 1 FROM {table} t WHERE t::text LIKE '%%zanzibarite%%' LIMIT 1")
+    }
+    assert found == {"assistant_actions"}
 
 
 # ─── Nobody else has these tools ─────────────────────────────────────
