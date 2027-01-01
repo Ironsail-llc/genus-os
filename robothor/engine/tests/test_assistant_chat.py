@@ -195,7 +195,10 @@ async def test_a_messages_files_go_with_it(as_role, model, ours, chat_id) -> Non
 
 async def test_files_that_are_not_there_stop_the_message(as_role, model, ours, chat_id) -> None:  # noqa: F811
     theirs = files.add_file(ours.actor("admin"), name="a.txt", data=b"1")["id"]
-    for ids in ([theirs], [str(uuid.uuid4())], "abc", [str(uuid.uuid4())] * 1 + ["x"]):
+    alice = ours.actor("member")
+    project = store.create_project(alice, name="Move")["id"]
+    projects = files.add_file(alice, name="b.txt", data=b"1", project_id=project)["id"]
+    for ids in ([theirs], [projects], [str(uuid.uuid4())], "abc", [str(uuid.uuid4())] * 1 + ["x"]):
         refused = await as_role().post(
             f"/chat/assistant/{chat_id}/messages", json={"content": "hi", "fileIds": ids}
         )

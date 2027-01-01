@@ -440,3 +440,44 @@ def test_a_message_takes_its_files_along(as_role, engine, mine) -> None:
     body = {"content": "Sum this up", "fileIds": [mine["file"]]}
     assert as_role("member").post(chat, json=body).status_code == 200
     assert json.loads(engine[-1].content) == body
+
+
+def test_an_upload_never_touches_the_disk(as_role, mine, monkeypatch) -> None:
+    import tempfile
+
+    def spilled(_self: Any) -> None:
+        raise AssertionError("written to a temporary file")
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "rollover", spilled)
+    assert added(as_role("member"), "big.txt", b"x" * (3 * 1024 * 1024)).status_code == 201
+
+
+async def test_two_uploads_are_kept_at_a_time(as_role, monkeypatch) -> None:
+    """Keeping one takes ten times its size in memory."""
+    import asyncio
+    import threading
+    import time
+
+    from bridge_service import app
+
+    from robothor.assistant import files
+
+    now, most, lock = 0, 0, threading.Lock()
+
+    def slowly(_person: Any, **_kept: Any) -> dict[str, Any]:
+        nonlocal now, most
+        with lock:
+            now += 1
+            most = max(most, now)
+        time.sleep(0.2)
+        with lock:
+            now -= 1
+        return {"id": "x"}
+
+    monkeypatch.setattr(files, "add_file", slowly)
+    headers = {"Authorization": as_role("member").headers["Authorization"]}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t", headers=headers) as me:
+        sent = [me.post(f"{API}/files", files={"file": ("a.txt", b"1")}) for _ in range(5)]
+        assert [r.status_code for r in await asyncio.gather(*sent)] == [201] * 5
+    assert most == 2
