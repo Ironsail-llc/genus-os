@@ -17,9 +17,10 @@ function renderBar(overrides: Partial<React.ComponentProps<typeof MobileTabBar>>
 const buttons = () => [...screen.getByTestId("mobile-tab-bar").querySelectorAll("button")];
 
 describe("MobileTabBar", () => {
-  it("shows the same places as the sidebar, chat first", () => {
+  it("shows the same places as the sidebar, the Assistant first", () => {
     renderBar();
     expect(buttons().map((t) => t.getAttribute("data-testid"))).toEqual([
+      "mobile-tab-assistant",
       "mobile-tab-chat",
       "mobile-tab-inbox",
       "mobile-tab-work",
@@ -31,7 +32,7 @@ describe("MobileTabBar", () => {
 
   it("shows a member only what they may open", () => {
     renderBar({ role: "member" });
-    expect(buttons().map((t) => t.textContent)).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
+    expect(buttons().map((t) => t.textContent)).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents"]);
   });
 
   it("is a labelled nav landmark that clears a phone's home indicator", () => {

@@ -166,7 +166,7 @@ describe("AppShell", () => {
 
   it("header shows current view title", () => {
     render(<AppShell />);
-    expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Agent chat");
   });
 
   it("header names the place, whichever of its tabs is open", async () => {
@@ -223,7 +223,7 @@ describe("AppShell", () => {
 
   it("opens on chat with Today beside it, and mounts no other place", () => {
     render(<AppShell />);
-    expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Agent chat");
     expect(screen.getByTestId("canvas-panel")).toBeVisible();
     expect(screen.getByTestId("today-panel")).toBeVisible();
     // The generated canvas costs a model call, so nothing mounts it on load.
@@ -468,7 +468,7 @@ describe("AppShell", () => {
   it("offers no collapse or reopen control on the chat home", () => {
     window.localStorage.setItem("genus.chatDockOpen", "false");
     render(<AppShell />);
-    expect(screen.getByTestId("header-title")).toHaveTextContent("Chat");
+    expect(screen.getByTestId("header-title")).toHaveTextContent("Agent chat");
     expect(screen.getByTestId("chat-panel")).toBeInTheDocument();
     expect(screen.queryByTestId("chat-panel-toggle")).not.toBeInTheDocument();
     expect(screen.queryByTestId("chat-dock-close")).not.toBeInTheDocument();

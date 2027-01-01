@@ -129,7 +129,7 @@ describe("AppShell — URL-synced views", () => {
 
   it("defaults to chat on desktop", async () => {
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe("Chat");
+    expect(screen.getByTestId("header-title").textContent).toBe("Agent chat");
     expect(screen.getByTestId("nav-chat")).toHaveAttribute("aria-current", "page");
   });
 
@@ -154,7 +154,7 @@ describe("AppShell — URL-synced views", () => {
   it("falls back to chat for an unknown view", async () => {
     window.history.replaceState(null, "", "/?v=bogus");
     await renderShell();
-    expect(screen.getByTestId("header-title").textContent).toBe("Chat");
+    expect(screen.getByTestId("header-title").textContent).toBe("Agent chat");
   });
 
   it("follows real back navigation, across places and tabs", async () => {

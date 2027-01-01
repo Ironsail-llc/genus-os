@@ -99,7 +99,7 @@ test.describe("places by role", () => {
       await signIn(page, role);
       await page.goto("/", { waitUntil: "networkidle" });
       await expect(page.getByTestId("nav-admin")).toBeVisible();
-      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
+      expect(plain(await offered(page))).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
 
       await page.getByTestId("nav-admin").click();
       await expect(page.getByTestId("tab-settings")).toBeVisible();
@@ -126,7 +126,7 @@ test.describe("places by role", () => {
       await signIn(page, role);
       await page.goto("/", { waitUntil: "networkidle" });
       await expect(page.getByTestId("nav-records")).toBeVisible();
-      expect(plain(await offered(page))).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
+      expect(plain(await offered(page))).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents"]);
       for (const place of ["inbox", "work", "records", "agents"]) await page.getByTestId(`nav-${place}`).click();
       await expect(page.getByTestId("agents-view")).toBeVisible();
       // Only an owner or admin can approve a task, so nobody else is told to.
@@ -184,14 +184,14 @@ test.describe("places by role", () => {
 
 test.describe("addresses", () => {
   for (const [old, address, name] of [
-    ["?v=dashboard", "?v=chat", "Chat"],
+    ["?v=dashboard", "?v=chat", "Agent chat"],
     ["?v=tasks", "?v=work&tab=tasks", "Work"],
     ["?v=knowledge", "?v=records&tab=knowledge", "Records"],
     ["?v=workflows", "?v=agents&tab=automations", "Agents"],
     ["?v=fleet", "?v=admin&tab=fleet", "Admin"],
     ["?v=settings&s=flags", "?v=admin&s=flags&tab=settings", "Admin"],
     [`?v=chat&room=${ROOM}`, `?v=work&room=${ROOM}`, "Work"],
-    ["?v=no-such-place", "", "Chat"],
+    ["?v=no-such-place", "", "Agent chat"],
   ]) {
     test(`${old} lands on ${name}`, async ({ page }) => {
       await signIn(page, "owner");
@@ -213,7 +213,7 @@ test.describe("addresses", () => {
     await page.goBack();
     await expect(page.getByTestId("tab-workspaces")).toHaveAttribute("aria-current", "page");
     await page.goBack();
-    await expect(title(page)).toHaveText("Chat");
+    await expect(title(page)).toHaveText("Agent chat");
     await page.goForward();
     await page.goForward();
     await expect(page.getByTestId("tab-tasks")).toHaveAttribute("aria-current", "page");

@@ -261,7 +261,7 @@ test.describe("Navigation", () => {
     await setupMocks(page);
     await page.goto(BASE_URL, { waitUntil: "networkidle" });
 
-    await expect(headerTitle(page)).toHaveText("Chat");
+    await expect(headerTitle(page)).toHaveText("Agent chat");
     await expect(page.locator('[data-testid="nav-chat"]')).toHaveAttribute("aria-current", "page");
     await expect(page.locator('[data-testid="chat-panel"]')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('[data-testid="today-greeting"]')).toHaveText(/^Good (morning|afternoon|evening)/);
