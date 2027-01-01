@@ -9,10 +9,12 @@ import type { ChatDetail, SheetItem } from "./types";
 export interface Change {
   id: string;
   title: string;
+  /** One argument a line; a further line of the same one starts with a bar. */
   detail: string;
   /** One per column. */
   values: string[];
-  result?: "done" | "failed" | "skipped";
+  /** Absent until it is decided and over. `unknown`: the app's answer was lost. */
+  outcome?: "done" | "failed" | "unknown" | "skipped";
   /** Why it failed, or that nobody knows whether it did, in words for the person. */
   error?: string;
 }
@@ -22,17 +24,28 @@ export interface ChangeSet extends SheetItem {
   kind: "changes";
   /** The app they would be made in. */
   app: string;
+  /** Whose account there, as the app names it; empty when it does not. */
+  account: string;
   /** "Create" three "tasks". */
   verb: string;
   noun: { one: string; many: string };
   columns: string[];
-  /** `running`: decided, and some have no result yet. */
+  /** `running`: decided, and some have no outcome yet. */
   status: "waiting" | "running" | "done" | "cancelled";
   items: Change[];
 }
 
-/** Nobody knows whether it was done. The server has no field for it: its sentence says so. */
-export const isUnknown = ({ result, error }: Change) => result === "failed" && Boolean(error?.startsWith("It is not known"));
+const FURTHER = "│ ";
+
+/** What `detail` holds, each argument with its further lines. */
+export function argumentsIn(detail: string): string[][] {
+  const found: string[][] = [];
+  for (const line of detail.split("\n")) {
+    if (found.length && line.startsWith(FURTHER)) found[found.length - 1].push(line.slice(FURTHER.length));
+    else if (line) found.push([line]);
+  }
+  return found;
+}
 
 /** Whether approving makes something new. */
 export const makesNew = ({ verb }: ChangeSet) => ["Create", "Add"].includes(verb);

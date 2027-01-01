@@ -158,6 +158,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
           <div className={`${COLUMN} space-y-2`}>
             {(problem ?? attachments.problem) && <Notice>{problem ?? attachments.problem}</Notice>}
             <Composer
+              active={active}
               rows={1}
               text={text}
               onText={setText}

@@ -57,6 +57,7 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
         </h1>
         <div className="space-y-2">
           <Composer
+            active={active}
             large
             rows={3}
             text={text}

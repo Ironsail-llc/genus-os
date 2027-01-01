@@ -17,17 +17,20 @@ export class AssistantError extends FetchRefused {
     endpoint: string,
     status: number,
     readonly said: string | null = null,
+    /** The server's own name for it, such as `not_connected`. */
+    readonly code: string | null = null,
   ) {
     super(endpoint, status);
   }
 }
 
-async function wordsOf(res: Response): Promise<string | null> {
-  const body = (await res.json().catch(() => null)) as { detail?: { message?: unknown } } | null;
+async function refusalOf(res: Response): Promise<[said: string | null, code: string | null]> {
+  const body = (await res.json().catch(() => null)) as { detail?: { message?: unknown; error?: unknown } } | null;
   const words = body?.detail?.message;
-  if (typeof words === "string" && words.trim()) return words.trim();
+  const code = typeof body?.detail?.error === "string" ? body.detail.error : null;
+  if (typeof words === "string" && words.trim()) return [words.trim(), code];
   // Refused for the role before it reached a route: that reply has no words for a person.
-  return res.status === 403 ? "Your role does not allow this. An administrator can change that." : null;
+  return [res.status === 403 ? "Your role does not allow this. An administrator can change that." : null, code];
 }
 
 export async function ask(endpoint: string, init?: RequestInit): Promise<Response> {
@@ -38,7 +41,7 @@ export async function ask(endpoint: string, init?: RequestInit): Promise<Respons
     if (init?.signal?.aborted) throw err;
     throw new AssistantError(endpoint, 0);
   }
-  if (!res.ok) throw new AssistantError(endpoint, res.status, await wordsOf(res));
+  if (!res.ok) throw new AssistantError(endpoint, res.status, ...(await refusalOf(res)));
   return res;
 }
 

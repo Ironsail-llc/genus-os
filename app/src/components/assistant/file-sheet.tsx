@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
+import { ChatMarkdown } from "@/components/chat/chat-markdown";
 import { Button } from "@/components/ui/button";
 import { downloadUrl, fetchFile, type Preview } from "@/lib/assistant/files";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -47,6 +48,9 @@ export function FileSheet({ item }: SheetProps) {
 }
 
 function Shown({ preview }: { preview: Preview }) {
+  if (preview.kind === "text" && preview.format === "markdown") {
+    return <div className="max-w-[70ch] pb-4 [&_.prose]:text-foreground"><ChatMarkdown content={preview.text} /></div>;
+  }
   if (preview.kind === "text") return <div className="max-w-[70ch] whitespace-pre-wrap break-words pb-4">{preview.text}</div>;
   return (
     <table className="w-full border-collapse">

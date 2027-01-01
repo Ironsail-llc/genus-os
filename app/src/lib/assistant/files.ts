@@ -9,7 +9,7 @@ import type { Draft, Drafts } from "./drafts";
 /** What a file's start looks like, when it can be shown. `more`: there is more in the file. */
 export type Preview =
   | { kind: "table"; columns: string[]; rows: string[][]; more: boolean }
-  | { kind: "text"; text: string; more: boolean };
+  | { kind: "text"; text: string; more: boolean; /** Plain text when it is not said. */ format?: "markdown" | "text" };
 
 export interface StoredFile {
   id: string;

@@ -3,7 +3,9 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AssistantError } from "@/lib/assistant/api";
-import { decide, isUnknown, makesNew, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
+import { argumentsIn, decide, makesNew, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
+import { signInPage } from "@/lib/assistant/connections";
+import { leaveInNewTab } from "@/lib/assistant/leave";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { Notice } from "./notice";
@@ -14,9 +16,10 @@ const count = (set: ChangeSet, n: number) => `${n} ${n === 1 ? set.noun.one : se
 
 function outcome(set: ChangeSet): string {
   if (set.status === "cancelled") return "Cancelled. Nothing was done.";
-  const of = (result: Change["result"]) => set.items.filter((i) => i.result === result).length;
-  const [done, failed] = [of("done"), of("failed")];
-  if (!done && failed && !set.items.some(isUnknown)) {
+  const of = (outcome: Change["outcome"]) => set.items.filter((i) => i.outcome === outcome).length;
+  const [done, unknown] = [of("done"), of("unknown")];
+  const failed = of("failed") + unknown;
+  if (!done && failed && !unknown) {
     const all = failed === 1 ? `the ${set.noun.one}` : `all ${count(set, failed)}`;
     return `${set.app} refused ${all}. Nothing was ${makesNew(set) ? "made" : "changed"}.`;
   }
@@ -47,6 +50,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
   const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
   const [deciding, setDeciding] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [signIn, setSignIn] = useState<"no" | "needed" | "begun">("no");
   const waiting = set.status === "waiting";
   const ticked = set.items.filter((i) => !left.has(i.id));
 
@@ -60,10 +64,13 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
     if (deciding) return;
     setDeciding(true);
     setProblem(null);
+    setSignIn("no");
     try {
       await decide(client, chatId, set, decision);
     } catch (error) {
-      const { status = 0, said = null } = error instanceof AssistantError ? error : {};
+      const { status = 0, said = null, code = null } = error instanceof AssistantError ? error : {};
+      // It goes on waiting: once signed in, the same press works.
+      if (code === "not_connected") setSignIn("needed");
       setProblem(
         status === 0 || status >= 500
           ? `There was no answer, and nothing shows as done. Look in ${set.app} before you try again.`
@@ -74,9 +81,21 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
     }
   };
 
+  const signInAgain = async () => {
+    const tab = leaveInNewTab();
+    try {
+      tab.go(await signInPage(set.app));
+      setProblem(null);
+      setSignIn("begun");
+    } catch (error) {
+      tab.close();
+      setProblem((error instanceof AssistantError && error.said) || `The sign-in to ${set.app} could not be started.`);
+    }
+  };
+
   return (
     <>
-      <SheetHead title={set.title} sub={`For ${set.app}`} />
+      <SheetHead title={set.title} sub={`For ${set.app}${set.account ? `, as ${set.account}` : ""}`} />
       <SheetBody className="md:px-2.5">
         <table className="block w-full border-collapse md:table">
           <thead className="hidden md:table-header-group">
@@ -88,7 +107,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           </thead>
           <tbody className="block md:table-row-group">
             {set.items.map((change) => {
-              const [word, tone] = RESULT[isUnknown(change) ? "unknown" : (change.result ?? "making")];
+              const [word, tone] = RESULT[change.outcome ?? "making"];
               const label = `change-${set.id}-${change.id}`;
               return (
                 <tr key={change.id} className="flex items-start gap-3.5 border-b border-border py-3.5 md:table-row md:py-0 [&>td]:md:h-[52px] [&>td]:md:px-3 [&>td]:md:py-2">
@@ -97,20 +116,29 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
                       <input
                         id={label}
                         type="checkbox"
-                        aria-label={[change.title, change.detail, ...valuesOf(set.columns, change)].filter(Boolean).join(", ")}
+                        aria-label={[change.title, ...argumentsIn(change.detail).map((lines) => lines.join(" ")), ...valuesOf(set.columns, change)].join(", ")}
                         checked={!left.has(change.id)}
                         disabled={deciding}
                         onChange={() => flip(change.id)}
                         className="mt-1 size-5 accent-primary md:mt-0 md:size-[18px]"
                       />
-                    ) : set.status === "running" || change.result ? (
+                    ) : set.status === "running" || change.outcome ? (
                       <span className={cn("whitespace-nowrap text-[13px]", tone)}>{word}</span>
                     ) : null}
                   </td>
                   <td className="min-w-0 flex-1">
                     <label htmlFor={label} className="block break-words font-medium">{change.title}</label>
-                    <div className="whitespace-pre-line break-words text-xs leading-[17px] text-muted-foreground">
-                      {change.detail}
+                    <div className="break-words text-xs leading-[17px] text-muted-foreground">
+                      {argumentsIn(change.detail).map(([first, ...further], n) => (
+                        <div key={n}>
+                          <div>{first}</div>
+                          {further.length > 0 && (
+                            <div data-further className="ml-1 border-l-2 border-border pl-2">
+                              {further.map((line, m) => <div key={m} className="min-h-[17px]">{line}</div>)}
+                            </div>
+                          )}
+                        </div>
+                      ))}
                       {valuesOf(set.columns, change).map((value, n) => <div key={n} className="md:hidden">{value}</div>)}
                     </div>
                     {change.error && <div className="text-xs leading-[17px] text-destructive">{change.error}</div>}
@@ -127,7 +155,10 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           <>
             <div className="min-w-0 md:flex-1">
               {before(set)}
-              {problem && <Notice className="mt-1">{problem}</Notice>}
+              {problem && (
+                <Notice className="mt-1" retry="Sign in again" onRetry={signIn === "needed" ? () => void signInAgain() : undefined}>{problem}</Notice>
+              )}
+              {signIn === "begun" && <p role="status" className="mt-1">Sign in on the page that opened, then come back and approve.</p>}
             </div>
             <Button variant="ghost" disabled={deciding} onClick={() => void send({ decision: "cancel" })} className="order-3 h-11 rounded-[9px] md:order-none">
               Cancel

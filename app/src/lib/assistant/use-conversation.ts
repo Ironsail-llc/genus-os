@@ -182,11 +182,9 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
         if (event === "turn" && data.message) await amend(client, chatId, adding(data.message as Message));
         else if (event === "delta") answer = { ...answer, text: answer.text + String(data.text ?? "") };
         else if (event === "step") {
-          // Told once when it begins and once when it ends, when its words say how it went.
-          const [id, label] = [String(data.id), String(data.label ?? "")];
-          const ended = answer.steps.some((s) => s.id === id);
-          const step: Step = { id, label, state: !ended ? "running" : label.startsWith("Could not") ? "failed" : "done" };
-          answer = { ...answer, steps: ended ? answer.steps.map((s) => (s.id === id ? step : s)) : [...answer.steps, step] };
+          const step = data as unknown as Step;
+          const begun = answer.steps.some((s) => s.id === step.id);
+          answer = { ...answer, steps: begun ? answer.steps.map((s) => (s.id === step.id ? step : s)) : [...answer.steps, step] };
         }
         if (signal.aborted) return true;
         setLive(answer);

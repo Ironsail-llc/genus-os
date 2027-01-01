@@ -64,6 +64,7 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
         <h1 className="break-words text-[28px] font-medium leading-[34px] tracking-[-0.02em]">{project?.name ?? "\u00a0"}</h1>
         <div className="space-y-2">
           <Composer
+            active={active}
             rows={2}
             text={text}
             onText={setText}

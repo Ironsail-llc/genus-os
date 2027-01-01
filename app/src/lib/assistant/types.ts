@@ -11,7 +11,7 @@ export interface Chat {
   createdAt: string;
 }
 
-/** Something the Assistant did on the way to an answer: "Looked at 214 orders". */
+/** Something the Assistant did on the way to an answer: "Looked at tasks". Told when it begins and when it ends, with the same id. */
 export interface Step {
   id: string;
   label: string;
@@ -33,6 +33,7 @@ export interface Message {
   role: "user" | "assistant";
   /** Markdown, for an answer. */
   content: string;
+  /** The ones that ended, kept with the answer. */
   steps?: Step[];
   items?: SheetItem[];
   /** What sort of message, where it is not plain talk: how a handed-over job ended. */

@@ -116,6 +116,7 @@ function Apps({ active }: { active: boolean }) {
             <li key={app.connector} className="flex flex-wrap items-center gap-x-5 gap-y-3 border-t border-border py-[18px]">
               <div className="min-w-0 flex-[1_1_220px]">
                 <div className="text-base font-semibold">{app.name}</div>
+                {app.description && <p className="max-w-[62ch] break-words text-[13px]">{app.description}</p>}
                 <Standing app={app} />
               </div>
               <AppButton app={app} busy={busy !== null} onSignIn={() => void signIn(app)} onEnd={() => void end(app)} />

@@ -146,7 +146,7 @@ describe("the instance's own line", () => {
     },
   );
 
-  it("is not there when the instance has none, nor lost when a choice is saved", async () => {
+  it("is not there when the instance has none", async () => {
     let note = "";
     server.on("GET /preferences", () => reply({ ...REAL.PREFERENCES, note }));
     const view = open("/?v=assistant");
