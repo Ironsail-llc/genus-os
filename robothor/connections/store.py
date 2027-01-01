@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg2.extras import RealDictCursor
 
 from robothor.autonomy.store import AutonomyStore
-from robothor.connections.errors import AccountInactive, CannotOpen, NotConnected
+from robothor.connections.errors import AccountInactive, CannotOpen, NotConnected, NotSetUp
 from robothor.connections.seal import Keyring, connection_record, seal, unseal
 from robothor.db import connection
 
@@ -117,7 +117,11 @@ def _cursor(tenant_id: str) -> Iterator[Any]:
 
 
 def _keyring() -> Keyring:
-    return AutonomyStore().resource_keyring()
+    try:
+        return AutonomyStore().resource_keyring()
+    except (FileNotFoundError, PermissionError) as exc:
+        logger.error("connections: the vault key cannot be read: %s", exc)
+    raise NotSetUp
 
 
 def _row(found: dict[str, Any]) -> Row:
