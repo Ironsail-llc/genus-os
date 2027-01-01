@@ -2159,16 +2159,28 @@ def _source_keys(text: str) -> frozenset[str]:
     }
 
 
-def _value_evidence(turn: ConversationTurn, quote: Any, dates: bool) -> set[str]:
+def _value_evidence(
+    turn: ConversationTurn, quote: Any = None, dates: set[str] | None = None
+) -> set[str]:
     """A date on another event in the same message cannot confirm this one."""
     text = turn.text
     if isinstance(quote, str) and quote.strip():
-        matches = [c.text for c in _clauses(text) if quote.strip() in c.text]
+        matches = [m[0] for m in _SENTENCE.finditer(text) if quote.strip() in m[0]]
         if len(matches) == 1:
             text = matches[0]
     values = {key for key in _source_keys(text) if key[:1].isdigit()}
     if dates:
         values.update(day.isoformat() for day in relative_days(text, turn.at))
+        # A written month and day match only with the explicitly stated year.
+        for stamp in dates - values:
+            if stamp[:4] not in values:
+                continue
+            try:
+                day = date.fromisoformat(stamp)
+            except ValueError:
+                continue
+            if states_day(text, day):
+                values.add(stamp)
     return values
 
 
@@ -2184,7 +2196,7 @@ def _cited_values(
     other = {k for ref, keys in numbers.items() if ref not in fact["turn_refs"] for k in keys}
     if not other:
         return True
-    dates = any("-" in key for key in other)
+    dates = {key for key in other if "-" in key}
     anchor = quote if len(cited) == 1 else None
     cited_keys = {k for t in cited for k in _value_evidence(t, anchor, dates)}
     uncited = other - cited_keys
@@ -2266,7 +2278,7 @@ def parse_conversation_response(
     offset = len(context)
     turns = [*context, *window]
     read = _read_turns(turns)
-    numbers = {turn.ref: _value_evidence(turn, None, dates=False) for turn in turns}
+    numbers = {turn.ref: _value_evidence(turn) for turn in turns}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
