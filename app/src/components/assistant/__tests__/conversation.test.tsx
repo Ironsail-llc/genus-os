@@ -95,6 +95,17 @@ describe("the opening screen", () => {
     expect(box()).toHaveValue("Hello");
   });
 
+  it("says why to somebody whose role only reads", async () => {
+    server.on("POST /chats", () => reply({ error: "insufficient scope" }, 403));
+    open();
+    write("Hello");
+    fireEvent.click(sendButton());
+    expect(await within(main()).findByRole("alert")).toHaveTextContent(
+      "Your message was not sent. Your role does not allow this. An administrator can change that.",
+    );
+    expect(box()).toHaveValue("Hello");
+  });
+
   it("does not pull back somebody who has moved on while it started", async () => {
     let start!: () => void;
     server.on("POST /chats", () => {

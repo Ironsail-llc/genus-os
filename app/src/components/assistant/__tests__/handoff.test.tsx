@@ -106,6 +106,21 @@ describe("a hand-off", () => {
     expect(jobs()).toEqual([{ handoffId: expect.stringMatching(UUID), agentId: "shipping", text: "Chase these", fileIds: ["f9"] }]);
   });
 
+  it("starts from a list with every value on it", async () => {
+    const list = {
+      kind: "changes", id: "s1", title: "New tasks", app: "Tracker", verb: "Create", noun: { one: "task", many: "tasks" }, columns: ["for", "due"], status: "waiting",
+      items: [{ id: "i1", title: "Print label", detail: "Order 1042", values: ["Alice", "Tomorrow"] }, { id: "i2", title: "Call carrier", detail: "", values: ["", "Today"] }],
+    };
+    server.state.messages[A] = [said(1, "user", "Make them"), said(2, "assistant", "Here.", { items: [list] })];
+    openChat();
+    fireEvent.click(await screen.findByRole("button", { name: /New tasks/ }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send to an agent" })));
+    const sheet = within(await screen.findByRole("complementary", { name: "For an agent" }));
+    expect(sheet.getByRole("textbox", { name: "Job" })).toHaveValue(
+      "New tasks\n- Print label: Order 1042, for: Alice, due: Tomorrow\n- Call carrier: due: Today",
+    );
+  });
+
   it("is the same job when it is sent again after a lost answer", async () => {
     server.state.messages[A] = [said(1, "user", "List"), said(2, "assistant", "Here.", { items: [{ kind: "file", id: "f9", title: "Late.xlsx" }] })];
     server.on(ROUTE, () => Promise.reject(new TypeError("offline")));

@@ -61,15 +61,24 @@ describe("proposed changes", () => {
     const sheet = await openSheet();
     expect(sheet.getByText("For Tracker")).toBeVisible();
     expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(3);
-    expect(sheet.getByRole("checkbox", { name: "Print label, Order 1042" })).toBeVisible();
+    expect(sheet.getByRole("checkbox", { name: "Print label, Order 1042, For: Alice Example, Due: Tomorrow" })).toBeVisible();
     expect(sheet.getByRole("columnheader", { name: "Due" })).toBeVisible();
     expect(sheet.getByText(/Nothing is saved yet\. These will show in Tracker as created by you\./)).toBeVisible();
+  });
+
+  it("says which value is which where there is no room for columns", async () => {
+    hold({ ...CHANGES, columns: ["field", "was", "now"], items: [{ id: "i1", title: "Savings", detail: "", values: ["Current", "", "no"] }] });
+    const sheet = await openSheet();
+    expect(sheet.getByText("field: Current")).toBeInTheDocument();
+    expect(sheet.getByText("now: no")).toBeInTheDocument();
+    expect(sheet.queryByText(/^was:/)).toBeNull();
+    expect(sheet.getByRole("checkbox", { name: "Savings, field: Current, now: no" })).toBeVisible();
   });
 
   it("does only the ticked ones, and shows how each went", async () => {
     server.on(ROUTE, (body) => reply(done(body.itemIds)));
     const sheet = await openSheet();
-    fireEvent.click(sheet.getByRole("checkbox", { name: "Call carrier, Order 1063" }));
+    fireEvent.click(sheet.getByRole("checkbox", { name: /^Call carrier, Order 1063/ }));
     fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
     expect(await sheet.findByText("2 tasks done in Tracker.")).toBeVisible();
     expect(decisions()).toEqual([{ decision: "approve", itemIds: ["i1", "i2"] }]);

@@ -50,10 +50,18 @@ describe("places", () => {
     expect(tabs("agents", "member", { rootAtHome: true })).toEqual(["team"]);
   });
 
+  it("offers the Assistant to everyone who may write in it", () => {
+    for (const role of ["owner", "admin", "member", "user", undefined]) expect(ids(role)).toContain("assistant");
+    for (const role of ["viewer", "auditor"]) {
+      expect(ids(role)).not.toContain("assistant");
+      expect(navCommands(role).map((c) => c.id)).not.toContain("assistant");
+    }
+  });
+
   it("gives a member, a viewer and an unknown role the shared screens and no operator one", () => {
     for (const role of ["member", "viewer", undefined]) {
       // The bridge refuses them every system screen, so the place is not there at all.
-      expect(ids(role, { rootAtHome: true })).toEqual(["assistant", "chat", "inbox", "work", "records", "agents"]);
+      expect(ids(role, { rootAtHome: true }).filter((id) => id !== "assistant")).toEqual(["chat", "inbox", "work", "records", "agents"]);
       expect(tabs("work", role)).toEqual(["workspaces", "tasks", "views"]);
       expect(tabs("records", role)).toEqual(["people", "companies"]);
       expect(tabs("agents", role)).toEqual(["team"]);

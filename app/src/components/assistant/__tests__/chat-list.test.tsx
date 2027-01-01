@@ -119,6 +119,16 @@ describe("renaming", () => {
   });
 });
 
+describe("a role that only reads", () => {
+  it("is told why nothing changed", async () => {
+    server.on(`PATCH /chats/${A}`, () => reply({ error: "insufficient scope" }, 403));
+    open();
+    await row("Late orders");
+    await choose("Late orders", "Archive");
+    expect(await within(list()).findByRole("alert")).toHaveTextContent("The chat was not archived. Your role does not allow this.");
+  });
+});
+
 describe("archiving", () => {
   it("takes the chat off the list, with a way back", async () => {
     open(`?v=assistant&chat=${A}`);

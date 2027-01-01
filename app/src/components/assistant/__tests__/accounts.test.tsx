@@ -83,6 +83,25 @@ describe("your accounts", () => {
     expect((await row("Tracker")).getByText("Not connected")).toBeVisible();
   });
 
+  it("lets somebody whose sign-in has ended disconnect as well as sign in again", async () => {
+    server.on(`DELETE ${PATH}/office`, () => {
+      apps = [app("office", "Office", "not_connected")];
+      return reply({ ok: true, revoked: true });
+    });
+    open();
+    expect((await row("Office")).getByRole("button", { name: "Sign in to Office again" })).toBeVisible();
+    fireEvent.click((await row("Office")).getByRole("button", { name: "Disconnect Office" }));
+    expect(await screen.findByText("Office is disconnected.")).toBeVisible();
+  });
+
+  it("says why to somebody whose role only reads", async () => {
+    // What the bridge answers a viewer, before any route of its own.
+    server.on(`POST ${PATH}/talk/start`, () => reply({ error: "insufficient scope" }, 403));
+    open();
+    fireEvent.click((await row("Team talk")).getByRole("button", { name: "Connect Team talk" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent("Your role does not allow this. An administrator can change that.");
+  });
+
   it("says when there is nothing to connect, and when the apps could not be read", async () => {
     apps = [];
     const view = open();
