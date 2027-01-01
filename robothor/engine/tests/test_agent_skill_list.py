@@ -251,6 +251,19 @@ class TestSkillTools:
     def test_an_empty_list_lists_nothing(self, workspace):
         assert _call("list_skills", {}, ())["skills"] == []
 
+    def test_skill_view_accepts_the_name_copied_from_the_catalog(self, workspace):
+        catalog = build_skill_catalog(granted_tools={"skill_view"}, allowed_skills=("alpha",))
+        line = next(line for line in catalog.splitlines() if line.startswith("- /alpha "))
+        displayed = line.split()[1]
+        result = _call("skill_view", {"name": displayed}, ("alpha",))
+        assert result.get("name") == "alpha"
+        assert "Do alpha." in result["content"]
+
+    @pytest.mark.parametrize("name", ["/beta", "//alpha", "/../alpha", "/"])
+    def test_catalog_spelling_keeps_the_same_skill_scope(self, workspace, name):
+        result = _call("skill_view", {"name": name}, ("alpha",))
+        assert "error" in result and "content" not in result
+
     def test_skill_view_refuses_an_unlisted_skill(self, workspace):
         assert _call("skill_view", {"name": "beta"}, ("alpha",)) == {
             "error": "Skill 'beta' not found"
@@ -396,6 +409,7 @@ class TestPublishedPerRun:
             assert _call("skill_view", {"name": "restricted"}, None) == {
                 "error": "Skill 'restricted' not found"
             }
+            assert "error" in _call("skill_view", {"name": "/restricted"}, None)
             invoked = _call("invoke_skill", {"name": "restricted"}, None)
             assert invoked["error"] == "Skill 'restricted' not found"
             assert "restricted" not in invoked["available_skills"]

@@ -41,7 +41,9 @@ import json
 import logging
 import math
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -415,6 +417,7 @@ class _Conversation:
     #: Vectors of the windows already stored from ``exchange_start`` on, by
     #: text, so a rebuilt window whose text is unchanged is not embedded again.
     known_windows: dict[str, list[float]] = field(default_factory=dict)
+    withdrawn: list[int] = field(default_factory=list)
 
 
 #: The session key of the operator's main conversation when no engine config
@@ -585,8 +588,9 @@ def _load_conversation(
             cur, tenant_id, session_key, int(session["id"]), resume_from, retention_days
         )
 
-    turns = _turns_of(rows)
-    lead = _turns_of(lead_rows)
+        turns = _turns_of(rows)
+        lead = _turns_of(lead_rows)
+        withdrawn = _withdrawn_between(cur, int(session["id"]), [*lead, *turns])
     person_id = str(session["person_id"]) if session["person_id"] else None
     scope_kind, scope_id = session_scope(tenant_id, session_key, person_id)
     return _Conversation(
@@ -602,6 +606,7 @@ def _load_conversation(
         exchange_start=exchange_start,
         lead=lead,
         known_windows=known,
+        withdrawn=withdrawn,
     )
 
 
@@ -658,6 +663,23 @@ def _window_context(
     )
     known = {r["text"]: v for r in cur.fetchall() if (v := _parse_vector(r["embedding"]))}
     return start, lead, known
+
+
+def _withdrawn_between(cur: Any, session_id: int, turns: Sequence[Turn]) -> list[int]:
+    """Find breaks without reading the hidden text. Other sessions share the id sequence."""
+    if len(turns) < 2 or turns[-1].ref - turns[0].ref == len(turns) - 1:
+        return []
+    cur.execute(
+        "SELECT id FROM chat_messages WHERE session_id=%s AND id>%s AND id<%s "
+        "AND memory_withdrawn_at IS NOT NULL ORDER BY id",
+        (session_id, turns[0].ref, turns[-1].ref),
+    )
+    return [int(row["id"]) for row in cur.fetchall()]
+
+
+def _retained_runs(turns: Sequence[Turn], withdrawn: Sequence[int]) -> list[list[Turn]]:
+    """A reply after a withdrawal must not attach to the preceding question."""
+    return [list(group) for _, group in groupby(turns, key=lambda t: bisect_left(withdrawn, t.ref))]
 
 
 def _turns_of(rows: Iterable[Any]) -> list[Turn]:
@@ -886,7 +908,13 @@ async def _index_conversation(
         for i, vec in zip(missing, vectors, strict=True):
             turns[i] = Turn(turns[i].ref, turns[i].role, turns[i].text, turns[i].at, vec)
 
-    segs = segment_turns(turns)
+    runs = _retained_runs(turns, conversation.withdrawn)
+    # A surviving fragment has no neighbour to join across a withdrawal.
+    segs = [
+        seg
+        for run in runs
+        for seg in (segment_turns(run) or ([Segment(tuple(run))] if len(runs) > 1 else []))
+    ]
     if not segs:
         return 0
     seg_vectors = await embed([s.text for s in segs])
@@ -895,7 +923,10 @@ async def _index_conversation(
     # Windows of the exchanges from the rebuild's start; only the turns the
     # segments cover, and a window whose text is already stored keeps its vector.
     windows = [
-        w for w in turn_windows([*conversation.lead, *turns]) if w.end_ref <= segs[-1].end_ref
+        w
+        for run in _retained_runs([*conversation.lead, *turns], conversation.withdrawn)
+        for w in turn_windows(run)
+        if w.end_ref <= segs[-1].end_ref
     ]
     known = conversation.known_windows
     fresh = list(dict.fromkeys(w.text for w in windows if w.text not in known))

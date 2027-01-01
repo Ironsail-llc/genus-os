@@ -178,6 +178,7 @@ def _plan(tenant_id: str, session_key: str, retention_days: int) -> _Plan | None
             (row["session_id"], row["covered"], retention_days),
         )
         turns = segments._turns_of(cur.fetchall())
+        withdrawn = segments._withdrawn_between(cur, int(row["session_id"]), turns)
         cur.execute(
             """
             SELECT w.text, w.embedding::text AS embedding
@@ -192,9 +193,8 @@ def _plan(tenant_id: str, session_key: str, retention_days: int) -> _Plan | None
             r["text"]: v for r in cur.fetchall() if (v := segments._parse_vector(r["embedding"]))
         }
         conn.commit()
-    return _Plan(
-        session_key, int(row["covered"]), turn_windows(turns), known, [t.ref for t in turns]
-    )
+    windows = [w for run in segments._retained_runs(turns, withdrawn) for w in turn_windows(run)]
+    return _Plan(session_key, int(row["covered"]), windows, known, [t.ref for t in turns])
 
 
 def _write(tenant_id: str, plan: _Plan, vectors: list[list[float] | None]) -> bool:
