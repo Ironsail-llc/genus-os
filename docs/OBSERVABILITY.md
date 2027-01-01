@@ -133,6 +133,15 @@ Missing usage limits what a total can tell you. For example, if one
 planning call lacks cache details, the other calls keep their measured
 cache reads and the run's cache hit ratio remains unknown.
 
+### Late replies and confirmed actions
+
+If a model returns after the runtime deadline, look up the run by its
+`run_id`. A late answer cannot finish a task or turn cancellation into a
+successful outcome. An action that already reached its destination can still
+have succeeded. Check the action receipt and the destination before retrying.
+For example, if a chat created a task before the reply timed out, continue
+from the recorded task. Leave any unconfirmed steps open.
+
 ### Failures over a window
 
 ```bash
