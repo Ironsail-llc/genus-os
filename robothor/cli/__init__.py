@@ -1301,9 +1301,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     remove_parser = agent_sub.add_parser(
         "remove",
-        help="Remove an installed agent",
-        description="Remove an installed agent. The engine installs `assistant` again at its "
-        "next start; docs/ASSISTANT.md says how to retire it.",
+        help="Remove an installed agent (assistant comes back at the next start: docs/ASSISTANT.md)",
     )
     remove_parser.add_argument("agent_id", help="Agent ID to remove")
     remove_parser.add_argument("--archive", action="store_true", help="Archive instead of delete")
