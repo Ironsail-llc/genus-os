@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -69,47 +70,54 @@ class ScanReading:
         return "\n\n".join(out)
 
 
-def _on_own_network(url: str) -> bool:
-    """An address that cannot be a provider on the internet."""
-    from robothor.engine.endpoints import is_local_network_url
+def _is_own(url: str) -> bool:
+    """Whether an address is the operator's: declared so, or unable to be a provider."""
+    from robothor.engine.endpoints import Locality, get_endpoints, is_local_network_url
 
-    host = (urlparse(url).hostname or "").lower()
+    address = urlparse(url)
+    host = (address.hostname or "").lower()
+    declared = {
+        e.locality
+        for e in get_endpoints().values()
+        if e.locality_declared and urlparse(e.base_url).netloc == address.netloc
+    }
+    if declared:
+        return Locality.COMMERCIAL not in declared
     return bool(host) and (
         is_local_network_url(url)
-        or "." not in host
+        or not set(host) & set(".:")
         or host.endswith((".svc", ".cluster.local", ".internal"))
     )
 
 
 def own_vision_model() -> str:
     """The configured vision model, once it is known to run on the operator's side."""
-    from robothor.engine.endpoints import Locality, get_endpoints, vision_endpoint_config
+    from robothor.engine.endpoints import vision_endpoint_config
     from robothor.engine.vision_fallback import configured_local_model
+    from robothor.settings import get_settings
 
     model = configured_local_model()
     endpoint = vision_endpoint_config(model)
-    if endpoint is None:
-        if not model:
-            raise DocumentError(
-                "no_vision",
-                "scanned pages need a vision model on your own server; set ROBOTHOR_VISION_MODEL",
-            )
-        return model
-    url = endpoint[0].rstrip("/")
-    declared = next((e for e in get_endpoints().values() if e.base_url.rstrip("/") == url), None)
-    own = (
-        declared.locality is not Locality.COMMERCIAL
-        if declared is not None
-        else _on_own_network(url)
-    )
-    if not own:
+    if endpoint is None and not model:
         raise DocumentError(
             "no_vision",
-            "the configured vision model is not on your own servers, so the scanned pages "
-            "were not sent to it; if it is yours, declare its endpoint with the locality "
-            "self_hosted_cloud",
+            "scanned pages need a vision model on your own server; set ROBOTHOR_VISION_MODEL",
         )
-    return model or endpoint[1]
+    url, asked = endpoint[:2] if endpoint else (get_settings().ollama.base_url, model)
+    if re.search(r":(.*-)?cloud$", asked):
+        raise DocumentError(
+            "no_vision",
+            f"Ollama runs {asked} on its own cloud servers, so the scanned pages were not "
+            "sent to it; set ROBOTHOR_VISION_MODEL to a model that runs on yours",
+        )
+    if not _is_own(url):
+        raise DocumentError(
+            "no_vision",
+            "the configured vision model is not known to be on your own servers, so the "
+            "scanned pages were not sent to it; if it is yours, declare its endpoint with the "
+            "locality self_hosted_cloud",
+        )
+    return model or asked
 
 
 # ── Pictures out of the file ─────────────────────────────────────────
