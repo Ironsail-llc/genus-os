@@ -6,6 +6,7 @@ A completed turn is not always completed task work. The task stays open when:
 - the task row is already DONE or CANCELLED: the agent closed it itself, and
   its own resolution stands; nothing more is written onto it;
 - the run is a sub-agent's: the task it carries is its parent's;
+- the engine stopped the run early, even if it returned a closing summary;
 - the worker's checklist still has pending items (the next one becomes the
   task's next action);
 - a worker reported unfinished work for this exact task and parent run;
@@ -23,14 +24,14 @@ Closing goes through :func:`close_run_task`, which moves a ``TODO`` task to
 tasks, so an assigned or re-opened task the run never touched used to stay
 ``TODO`` with its resolve refused. A task that requires a human is not moved.
 
-A completed run also takes off the failure tags an earlier failed run left on
+An uninterrupted run takes off the failure tags an earlier failed run left on
 the task. Every other tag stays.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.sanitize import sanitize_log
@@ -50,6 +51,13 @@ FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "cancelled", "age
 _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
 
 
+def _stopped(run: AgentRun) -> bool:
+    """An engine stop can still produce a completed turn with a final summary."""
+    from robothor.engine.models import RunStatus
+
+    return run.status == RunStatus.COMPLETED and bool(run.budget_exhausted or run.error_message)
+
+
 def capture_pending_items(
     run: AgentRun, session: AgentSession | None, spawn_context: SpawnContext | None = None
 ) -> None:
@@ -63,7 +71,7 @@ def capture_pending_items(
     ]
     # Publish before returning to the parent. Writing the task's next action
     # happens asynchronously and may race the parent's own finalization.
-    if run.pending_task_items and spawn_context is not None:
+    if spawn_context is not None and (run.pending_task_items or _stopped(run)):
         owner = worker_delegation(run, spawn_context)
         if owner is not None:
             owner.pending = True
@@ -226,10 +234,13 @@ def keep_completed_task_open(
 ) -> bool:
     """True when the completed run must not close ``task`` (see the module doc).
 
-    Clears the failure tags first. When the task could not be read, it is
-    closed as before and its tags are left alone.
+    A stopped turn neither resolves work nor clears failure tags. Without a
+    current row, it can only leave the task alone.
     """
     if run.parent_run_id:
+        return True
+    if _stopped(run):
+        _note_interrupted_work(run, task, expected_rev)
         return True
     if task is not None:
         if str(task.get("status") or "").upper() in _CLOSED_STATUSES:
@@ -279,6 +290,42 @@ def _tenant(run: AgentRun) -> str:
     from robothor.constants import DEFAULT_TENANT
 
     return run.tenant_id or DEFAULT_TENANT
+
+
+def _note_interrupted_work(
+    run: AgentRun, task: dict[str, Any] | None, expected_rev: int | None
+) -> None:
+    """Leave the owner a verification step, without overwriting a plan or retrying an action."""
+    if (
+        not run.task_id
+        or not task
+        or task.get("status") not in {"TODO", "IN_PROGRESS", "REVIEW"}
+        or task.get("assignedToAgent") != run.agent_id
+        or task.get("requiresHuman")
+        or task.get("nextAction")
+        or task.get("nextActionAgent")
+        or _follow_up_pending(task.get("followUpAt"))
+    ):
+        return
+    if expected_rev is None:
+        # Match the DAL's exact microsecond revision. A concurrent edit wins.
+        stamp = task.get("updatedAt")
+        if not stamp:
+            return
+        written = datetime.fromisoformat(stamp)
+        if written.tzinfo is None:
+            return
+        expected_rev = (written - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+    from robothor.crm import dal
+
+    dal.update_task(
+        run.task_id,
+        changed_by="engine",
+        tenant_id=_tenant(run),
+        expected_rev=expected_rev,
+        next_action="Verify the interrupted run's actions before continuing this task.",
+        next_action_agent=run.agent_id,
+    )
 
 
 def _record_progress(run: AgentRun, task: dict[str, Any], expected_rev: int | None) -> None:

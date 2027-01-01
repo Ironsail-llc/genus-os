@@ -74,6 +74,8 @@ Mark each item complete only after verifying the result. An assigned task stays 
 
 When a worker result includes `task_hold`, the lead's turn can finish while the task stays open. Check the current task and verify the outstanding item against the underlying record. If authorized, call `resolve_task` once the work is complete. Otherwise record the next step and arrange follow-up. The hold itself does not schedule a run.
 
+If a run stops at a limit, verify the last action against the system that owns the result before continuing. A closing summary can describe partial progress. Check the current task before repeating any action or reporting success.
+
 With the default escalation setting, a worker given `parent_task_id` also writes its first unfinished item to the task's `next_action` and adds the `thread` tag. When the main heartbeat sees an eligible thread, it can use `get_task` with that ID to check the current owner, status and next step. Check the recorded result of earlier actions before continuing. Completion of a parent run does not schedule another assignment.
 
 **4. (Opt-in) Promote leftover items to real CRM subtasks.**
