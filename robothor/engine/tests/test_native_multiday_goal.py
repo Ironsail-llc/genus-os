@@ -120,7 +120,12 @@ async def test_native_multiday_parent_child_and_everyday_requests(
                         "finish_reason": "stop",
                     }
                 ],
-                usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                usage={
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                    "cost": 0.01 * sum(planning_calls.values()),
+                },
             )
         counts[key] += 1
         text = None
@@ -175,10 +180,19 @@ async def test_native_multiday_parent_child_and_everyday_requests(
         return litellm.ModelResponse(
             model=agent.model_primary,
             choices=[{"message": message, "finish_reason": "stop" if text else "tool_calls"}],
-            usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            usage={
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "cost": 0.005,
+            },
         )
 
     monkeypatch.setattr("litellm.acompletion", provider)
+    # Keep the answer model's local pricing consistent with the synthetic bill.
+    monkeypatch.setattr(
+        "litellm.completion_cost", lambda completion_response, **_: completion_response.usage.cost
+    )
 
     async def ordinary(runner, number):
         token = everyday.set(number)
@@ -230,6 +244,7 @@ async def test_native_multiday_parent_child_and_everyday_requests(
     assert (counts, planning_calls) == before, "Waiting goals consumed model calls"
     await ordinary(runner, 2)
     assert store.get(tenant, parent["id"])["tokens_used"] == 600
+    assert store.get(tenant, parent["id"])["cost_usd"] == pytest.approx(0.04)
 
     # Simulated day change and fresh persisted provider evidence; no real calendar.
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
@@ -256,6 +271,7 @@ async def test_native_multiday_parent_child_and_everyday_requests(
     assert result["status"] == "complete", result
     assert result["children"][0]["status"] == "complete"
     assert result["tokens_used"] == 1500
+    assert result["cost_usd"] == pytest.approx(0.13)
     assert planning_calls == {child["id"]: 2, parent["id"]: 2}
     assert counts == {
         child["id"]: 3,
@@ -288,13 +304,17 @@ async def test_native_multiday_parent_child_and_everyday_requests(
         )
         assert cur.fetchall() == [("completed", 7)]
         cur.execute(
-            """SELECT a.tokens, r.input_tokens, r.output_tokens
+            """SELECT a.tokens, r.input_tokens, r.output_tokens, a.cost_usd, r.total_cost_usd
                  FROM pursuit_goal_attempts a JOIN agent_runs r
                    ON r.id=a.run_id AND r.tenant_id=a.tenant_id
-                WHERE a.tenant_id=%s ORDER BY a.tokens""",
+                WHERE a.tenant_id=%s ORDER BY a.tokens, a.cost_usd""",
             (tenant,),
         )
-        assert cur.fetchall() == [(300, 200, 100)] * 2 + [(450, 300, 150)] * 2
+        rows = cur.fetchall()
+        assert [row[:3] for row in rows] == [(300, 200, 100)] * 2 + [(450, 300, 150)] * 2
+        expected = [0.015, 0.025, 0.04, 0.05]
+        assert [row[3] for row in rows] == pytest.approx(expected)
+        assert [float(row[4]) for row in rows] == pytest.approx(expected)
     artifact = os.environ.get("ROBOTHOR_RUNTIME_MULTIDAY_ARTIFACT")
     if artifact:
         with Path(artifact).open("x") as stream:

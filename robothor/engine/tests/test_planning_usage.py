@@ -102,13 +102,18 @@ async def test_invalid_planning_reply_still_consumed_tokens_before_fallback():
     session.record_llm_call("answer-model", 7, 2)
     first = _reply("invalid plan")
     first.usage.usage_estimated = True
+    first.usage.cost = 0.01
     second = _reply(PLAN, 0)
     second.model = "served-planner"
+    second.usage.cost = 0.03
     second.usage.cache_creation_input_tokens = 9
     await _revise(session, [first, second])
 
     run = session.run
     assert (run.input_tokens, run.output_tokens, run.cache_creation_tokens) == (207, 102, 9)
+    assert run.total_cost_usd == pytest.approx(0.04)
+    assert session.check_budget(max_cost_usd=0.035) == "exhausted"
+    assert session.project_next_call_cost() == pytest.approx(0.02)
     assert run.model_used == "answer-model" and run.models_attempted == ["answer-model"]
     _, discarded, accepted = run.steps
     assert discarded.model == "planning-model" and accepted.model == "served-planner"
