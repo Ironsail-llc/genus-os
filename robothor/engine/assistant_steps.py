@@ -29,6 +29,13 @@ _PLACES = {
     "list_messages": "messages",
     "list_contact_messages": "messages",
     "list_my_apps": "your apps",
+    "list_chat_files": "your files",
+}
+#: What happens to a file, rather than where it looks: now, afterwards, and
+#: after "Could not".
+_FILES = {
+    "get_chat_file": ("Reading", "Read", "read"),
+    "create_chat_document": ("Making", "Made", "make"),
 }
 
 
@@ -42,14 +49,20 @@ def _label(tool: str, app: str, end: dict[str, Any] | None) -> str:
     """The step's words. ``app`` is the app's own name, for a call that uses one;
     ``end`` is the engine's ``tool_end`` event, once there is one."""
     uses_app = tool == "use_my_app"
-    place = app if uses_app else _PLACES.get(tool, "what is there")
+    if uses_app:
+        (now, done, fails), place = ("Using", "Used", "use"), app
+    elif tool in _FILES:
+        (now, done, fails), place = _FILES[tool], "a file"
+    else:
+        now, done, fails = "Looking at", "Looked at", "look at"
+        place = _PLACES.get(tool, "what is there")
     if end is None:
-        return f"{'Using' if uses_app else 'Looking at'} {place}"
+        return f"{now} {place}"
     if end.get("error"):
-        return f"Could not {'use' if uses_app else 'look at'} {place}"
+        return f"Could not {fails} {place}"
     if uses_app and _waits(end):
         return f"Prepared a change in {place}"
-    return f"{'Used' if uses_app else 'Looked at'} {place}"
+    return f"{done} {place}"
 
 
 def _waits(end: dict[str, Any]) -> bool:
