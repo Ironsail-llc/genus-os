@@ -485,6 +485,13 @@ class TestOneBadPart:
 
         monkeypatch.setattr(owner, name, broken)
 
+    def test_a_form_field_keeps_its_value_when_the_page_has_no_layout(self, monkeypatch) -> None:
+        from robothor.engine.documents import pdf
+
+        monkeypatch.setattr(pdf, "_lines", lambda shown: 1 / 0)
+        text = docs().read_document(BY_ID["pdf_form_fields_by_their_labels"].build()).text
+        assert "Text1: Alice Example" in text
+
     @pytest.mark.parametrize(
         ("name", "word"),
         [

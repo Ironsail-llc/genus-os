@@ -1207,6 +1207,47 @@ def pdf_two_pairs_of_phrases_and_a_table() -> bytes:
 
 
 @case(
+    "one-line-between.pdf",
+    has("Account 7714-2209", "Branch: Example", "Date"),
+    row("2 Oct", "Card payment", "62.18", "", "2,248.26"),
+)
+def pdf_one_line_between_facts_and_table() -> bytes:
+    def draw(c: Any) -> None:
+        c.drawString(68, 740, "Account 7714-2209")
+        c.drawString(185, 740, "Period 1 October 2026")
+        c.drawString(68, 724, "Branch: Example")
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["2 Oct", "Card payment", "62.18", "", "2,248.26"],
+            ["5 Oct", "Transfer", "", "400.00", "2,648.26"],
+        ]
+        _grid(c, 706, [72, 135, -400, -480, -560], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "notes-and-works.pdf",
+    row("Roof", "", "900.00"),
+    row("Gate", "New hinges and a lock", ""),
+)
+def pdf_short_notes_above_wrapped_cells() -> bytes:
+    """Sentences on the left and, further down, sentences on the right are no newspaper."""
+
+    def draw(c: Any) -> None:
+        for n in range(4):
+            c.drawString(72, 740 - 14 * n, "Ask us if it is late")
+        rows = [["Work", "Details", "Price"], ["Roof", "", "900.00"]]
+        y = _grid(c, 660, [72, 250, -520], rows)
+        rows = [["Gate", "New hinges and a lock", ""]]
+        y = _grid(c, y, [72, 250, -520], rows)
+        for n in range(4):
+            c.drawString(250, y - 14 * n, "and all that goes with it")
+
+    return _canvas(draw)
+
+
+@case(
     "permit.pdf",
     has("Account holder (Text1): Alice Example", "Daily limit (Text2): 300"),
     has("☐ Send paper statements", "☑ Allow overdraft"),
@@ -1238,6 +1279,7 @@ def pdf_raised_footnote_number() -> bytes:
         c.drawString(at, 704, "3")
         c.setFont("Helvetica", 12)
         c.drawString(at + 5, 700, " at the latest")
+        c.drawString(72, 670, "3 Measured at the gate.")
 
     return _canvas(draw)
 
@@ -1281,6 +1323,6 @@ def excel_comments() -> bytes:
     from openpyxl.comments import Comment
 
     wb = _book({"First": [["Rent", 900]], "Second": [["Heat", 40]]})
-    wb["First"]["B1"].comment = Comment("until\\nMay", "Alice")
+    wb["First"]["B1"].comment = Comment("until\nMay", "Alice")
     wb["Second"]["A1"].comment = Comment("ask again", "Bob")
     return _save(wb)
