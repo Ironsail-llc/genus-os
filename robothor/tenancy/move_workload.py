@@ -189,6 +189,7 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "agent_messages": "inter-agent mail between two agents, one of which may stay behind",
     "agent_runtime_request_stops": "a short-lived stop flag for one chat request, not a run",
     "assistant_chats": _ASSISTANT,
+    "assistant_files": _ASSISTANT,
     "assistant_preferences": _ASSISTANT,
     "assistant_projects": _ASSISTANT,
     "assistant_prompts": _ASSISTANT,

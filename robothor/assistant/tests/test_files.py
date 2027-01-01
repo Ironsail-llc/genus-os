@@ -13,6 +13,7 @@ from PIL import Image
 
 from robothor.assistant import files, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound, AssistantTooLarge
+from robothor.db.connection import tenant_scope
 from robothor.engine.documents import create_document
 
 pytestmark = pytest.mark.integration
@@ -32,9 +33,9 @@ def office(kind: str, rows: int = 2) -> bytes:
     return create_document(request, kind).data
 
 
-def scan() -> bytes:
+def scan(kind: str = "PDF") -> bytes:
     out = io.BytesIO()
-    Image.new("RGB", (400, 500), "white").save(out, format="PDF")
+    Image.new("RGB", (1240, 1754), "white").save(out, format=kind)
     return out.getvalue()
 
 
@@ -61,7 +62,7 @@ def stored(db_conn):
 
 def test_a_file_comes_back_as_it_went_in(alice) -> None:
     data = office("docx")
-    kept = files.add_file(alice, name="Plan été.docx", data=data, type="application/x-test")
+    kept = files.add_file(alice, name="Plan été.docx", data=data, mime="application/x-test")
     assert set(kept) == {
         "id", "name", "type", "size", "state", "detail", "projectId", "preview", "createdAt",
     }  # fmt: skip
@@ -74,12 +75,13 @@ def test_a_file_comes_back_as_it_went_in(alice) -> None:
     ("name", "make", "detail", "preview"),
     [
         ("late.xlsx", lambda: office("xlsx"), "2 sheets", ("table", ["Order", "Cost"])),
-        ("late.csv", lambda: b"Order;Cost\nA-1;3,50\n", "21 bytes", ("table", ["Order", "Cost"])),
+        ("late.csv", lambda: b"Order;Cost\nA-1;3,50\n", "20 B", ("table", ["Order", "Cost"])),
         ("plan.docx", lambda: office("docx"), None, ("text", "Paragraph 0.")),
         ("plan.pdf", lambda: office("pdf"), "1 page", ("text", "Paragraph 0.")),
-        ("notes.md", lambda: "# Café\nplain words".encode(), "19 bytes", ("text", "# Café")),
-        ("notes.txt", lambda: "Café".encode("utf-16"), "10 bytes", ("text", "Café")),
+        ("notes.md", lambda: "# Café\nplain words".encode(), "19 B", ("text", "# Café")),
+        ("notes.txt", lambda: "Café".encode("utf-16"), "10 B", ("text", "Café")),
         ("scan.pdf", scan, "1 page, scanned", None),
+        ("photo.png", lambda: scan("PNG"), "Picture", None),
     ],
 )
 def test_the_person_sees_how_it_starts(alice, name, make, detail, preview) -> None:
@@ -137,8 +139,9 @@ def test_nobody_else_has_it(alice, ours, firms, who) -> None:
     project = store.create_project(alice, name="Move")["id"]
     chat = store.create_chat(alice)["id"]
     mine = files.add_file(alice, name="a.txt", data=b"words", project_id=project)["id"]
-    other = firms.theirs.actor("owner") if "company" in who else ours.actor(who)
-    for call in (
+    firm = firms.theirs if "company" in who else ours
+    other = firm.actor("owner" if "company" in who else who)
+    calls = (
         lambda: files.get_file(other, mine),
         lambda: files.download(other, mine),
         lambda: files.delete_file(other, mine),
@@ -146,14 +149,16 @@ def test_nobody_else_has_it(alice, ours, firms, who) -> None:
         lambda: files.list_files(other, chat_id=chat),
         lambda: files.add_file(other, name="b.txt", data=b"b", project_id=project),
         lambda: files.attach(other, chat, [mine]),
-        lambda: files.add_made_file(other, chat, name="b.txt", type="", data=b"b"),
+        lambda: files.add_made_file(other, chat, name="b.txt", mime="", data=b"b"),
         lambda: files.open_file(other, chat, mine),
-    ):
-        with pytest.raises(AssistantNotFound):
-            call()
-    other_chat = store.create_chat(other)["id"]
-    with pytest.raises(AssistantInvalid):
-        files.attach(other, other_chat, [mine])
+    )
+    with tenant_scope(firm.tenant):
+        for call in calls:
+            with pytest.raises(AssistantNotFound):
+                call()
+        other_chat = store.create_chat(other)["id"]
+        with pytest.raises(AssistantInvalid):
+            files.attach(other, other_chat, [mine])
     assert files.get_file(alice, mine)["id"] == mine
 
 
@@ -192,7 +197,7 @@ def test_deleting_a_chat_a_project_or_a_file_deletes_the_bytes(alice, stored) ->
     sent = files.add_file(alice, name="b.txt", data=b"22")["id"]
     always = files.add_file(alice, name="c.txt", data=b"333", project_id=project)["id"]
     files.attach(alice, chat, [sent])
-    made = files.add_made_file(alice, chat, name="d.txt", type="text/plain", data=b"4444")["id"]
+    made = files.add_made_file(alice, chat, name="d.txt", mime="text/plain", data=b"4444")["id"]
     assert stored(loose, sent, always, made) == 10
     files.delete_file(alice, loose)
     assert stored(loose, sent, always, made) == 9
@@ -201,7 +206,7 @@ def test_deleting_a_chat_a_project_or_a_file_deletes_the_bytes(alice, stored) ->
     store.delete_chat(alice, chat)
     assert stored(loose, sent, always, made) == 0
     with pytest.raises(AssistantNotFound):
-        files.add_made_file(alice, chat, name="late.txt", type="", data=b"5")
+        files.add_made_file(alice, chat, name="late.txt", mime="", data=b"5")
 
 
 def test_a_file_never_sent_goes_after_a_day(alice, stored, db_conn) -> None:

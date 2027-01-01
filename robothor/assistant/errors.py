@@ -26,3 +26,9 @@ class AssistantInvalid(AssistantError, ValueError):  # noqa: N818 - reads as the
     """Something outside the contract (422)."""
 
     code = "invalid_request"
+
+
+class AssistantTooLarge(AssistantInvalid):
+    """A file over the size limit (413)."""
+
+    code = "too_large"
