@@ -99,6 +99,7 @@ import asyncio
 import functools
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
@@ -1842,12 +1843,14 @@ _DAY_WORD = re.compile(
 )
 
 
+_SHORT_WEEKDAY = r"mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun"
+
 #: Another time in the same sentence, or a correction: a weekday, a month, a
 #: day word, a count, a "last/next/this" span, an anchor ("from", "since",
 #: "until"), "or", or "- no," / "no,".
 _OTHER_TIME = re.compile(
-    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur"
-    r"|thurs|fri|sat|sun|january|february|march|april|june|july|august|september|october"
+    rf"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|{_SHORT_WEEKDAY}"
+    r"|january|february|march|april|june|july|august|september|october"
     r"|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|yesterday|today"
     r"|tomorrow|tonight|ago|from|since|until|till|or)\b"
     r"|\b(last|next|this)\s+(week|month|year|weekend|night|morning|afternoon|evening|time)\b"
@@ -2163,6 +2166,19 @@ def _numbers(text: str) -> set[str]:
     return {k for k in _source_keys(text) if k[:1].isdigit()}
 
 
+def _calendar_statement(sentence: re.Match[str]) -> str:
+    """Keep the date in "Fri., May 7" without importing the next sentence."""
+    text = sentence[0]
+    if not re.search(rf"\b(?:{_SHORT_WEEKDAY})\.$", text, re.IGNORECASE):
+        return text
+    tail = sentence.string[sentence.end() :].lstrip(" ,\t")
+    written = _WRITTEN_DATE.match(tail)
+    if not written:
+        return text
+    year = re.match(r",?[ \t]+\d{4}\b", tail[written.end() :])
+    return f"{text} {written[0]}" + (year[0] if year else "")
+
+
 def _value_evidence(
     turn: ConversationTurn,
     quote: Any,
@@ -2172,14 +2188,23 @@ def _value_evidence(
 ) -> set[str]:
     """A short quote anchors one statement. A later echo cannot shorten it."""
     text = turn.text
+    calendar_text = text
     if isinstance(quote, str) and quote.strip():
-        matches = [m[0] for m in _SENTENCE.finditer(text) if quote.strip() in m[0]]
+        matches = [m for m in _SENTENCE.finditer(text) if quote.strip() in m[0]]
         if len(matches) == 1:
-            text = matches[0]
+            text = matches[0][0]
+            calendar_text = _calendar_statement(matches[0]) if dates else text
     values = _numbers(text)
     if dates:
+        calendar_numbers = values if calendar_text == text else _numbers(calendar_text)
         values.update(day.isoformat() for day in relative_days(text, turn.at))
-        years = {k for k in values if len(k) == 4 and k.isdigit()}
+        # An amount such as $2500 in the same sentence is not a stated year.
+        years = {
+            m[0]
+            for m in re.finditer(r"\b\d{4}\b", calendar_text)
+            if m[0] in calendar_numbers
+            and not (m.start() and unicodedata.category(calendar_text[m.start() - 1]) == "Sc")
+        }
         for stamp in dates - values:
             # A later reply may spell out an omitted year. An earlier
             # event cannot supply one, or override the stated year.
@@ -2191,11 +2216,11 @@ def _value_evidence(
                 continue
             # A later echo can expand a named weekday. It cannot
             # override a day written out in the cited statement.
-            if states_day(text, day) or (
+            if states_day(calendar_text, day) or (
                 stamp not in earlier
-                and not _WRITTEN_DATE.search(text)
-                and day.strftime("%A").casefold()
-                in {m[0].casefold() for m in _OTHER_TIME.finditer(text)}
+                and not _WRITTEN_DATE.search(calendar_text)
+                and day.strftime("%a").casefold()
+                in {m[0][:3].casefold() for m in _OTHER_TIME.finditer(text)}
             ):
                 values.add(stamp)
     if text != turn.text:
@@ -2247,9 +2272,9 @@ def _cited_values(
     if fact["kind"] == "recommendation" and len(cited) == 1 and cited[0].role == "assistant":
         # The prompt asks for a count even when the reply only lists the items.
         items = [
-            line.strip()[2:]
+            item[1]
             for line in cited[0].text.splitlines()
-            if line.strip().startswith(("- ", "* ", "• "))
+            if (item := re.fullmatch(r"(?:[-*•]|\d+[.)])\s+(.+)", line.strip()))
         ]
         if claim & uncited == {str(len(items))} and items and all(_keys(i) & claim for i in items):
             return True
