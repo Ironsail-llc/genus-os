@@ -299,7 +299,6 @@ async def _handle_spawn_agent(
             else spawn_ctx.allowed_agents & child_targets
         )
 
-    # Build child SpawnContext
     child_spawn_ctx = SpawnContext(
         parent_run_id=spawn_ctx.parent_run_id,
         parent_agent_id=agent_id,
@@ -310,6 +309,7 @@ async def _handle_spawn_agent(
         allowed_agents=child_targets,
         fleet_release_id=spawn_ctx.fleet_release_id,
         spawn_limits=child_limits,
+        delegation=spawn_ctx.delegation,
         remaining_token_budget=spawn_ctx.remaining_token_budget,
         remaining_cost_budget_usd=spawn_ctx.remaining_cost_budget_usd,
         parent_trace_id=spawn_ctx.parent_trace_id,

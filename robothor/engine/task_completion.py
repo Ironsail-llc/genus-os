@@ -8,6 +8,7 @@ A completed turn is not always completed task work. The task stays open when:
 - the run is a sub-agent's: the task it carries is its parent's;
 - the worker's checklist still has pending items (the next one becomes the
   task's next action);
+- a worker reported unfinished work for this exact task and parent run;
 - the task row has a follow-up time in the future at finalize time: the agent
   is waiting and the follow-up brings the task back.
 
@@ -35,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from robothor.engine.models import AgentRun
+    from robothor.engine.models import AgentRun, SpawnContext
     from robothor.engine.session import AgentSession
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,9 @@ FAILURE_TAGS: frozenset[str] = frozenset({"failed", "timeout", "cancelled", "age
 _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
 
 
-def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
+def capture_pending_items(
+    run: AgentRun, session: AgentSession | None, spawn_context: SpawnContext | None = None
+) -> None:
     if session is None:
         return
     todos = getattr(session, "todo_list", None)
@@ -58,6 +61,17 @@ def capture_pending_items(run: AgentRun, session: AgentSession | None) -> None:
         for item in (getattr(todos, "items", None) or [])
         if item.status in {"pending", "in_progress"}
     ]
+    # Publish before returning to the parent. Writing the task's next action
+    # happens asynchronously and may race the parent's own finalization.
+    if run.pending_task_items and spawn_context is not None:
+        owner = spawn_context.delegation
+        if (
+            owner is not None
+            and run.parent_run_id == spawn_context.parent_run_id == owner.run_id
+            and run.tenant_id == owner.tenant_id
+            and run.task_id == spawn_context.parent_task_id == owner.task_id
+        ):
+            owner.pending = True
 
 
 def handed_off(run: AgentRun) -> bool:
@@ -119,6 +133,13 @@ def keep_completed_task_open(run: AgentRun, task: dict[str, Any] | None) -> bool
             return True
         _clear_failure_tags(run, task)
     if keep_pending_task_open(run):
+        return True
+    owner = run.delegation
+    if (
+        owner is not None
+        and owner.pending
+        and (run.id, run.tenant_id, run.task_id) == (owner.run_id, owner.tenant_id, owner.task_id)
+    ):
         return True
     return task is not None and _follow_up_pending(task.get("followUpAt"))
 

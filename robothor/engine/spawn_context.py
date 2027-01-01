@@ -3,12 +3,19 @@
 import uuid
 from typing import Any
 
-from robothor.engine.models import SpawnContext
+from robothor.engine.models import SpawnContext, TaskDelegation
 from robothor.engine.spawn_limits import extend_limits
 
 
 def make_spawn_context(agent_config: Any, session: Any, trace: Any) -> SpawnContext:
+    run = session.run
+    delegation = None
+    if getattr(run, "task_id", None) and not run.tracking_disabled:
+        if run.delegation is None:
+            run.delegation = TaskDelegation(run.id, run.tenant_id, run.task_id)
+        delegation = run.delegation
     return SpawnContext(
+        delegation=delegation,
         # An untracked run (tracking_disabled) has no agent_runs row —
         # advertising its id would make every child's insert fail the
         # parent_run_id FK. Empty string → children record NULL parent.

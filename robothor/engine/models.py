@@ -664,6 +664,16 @@ class RunStep:
 
 
 @dataclass
+class TaskDelegation:
+    """One task on one run. Workers may report pending work but never clear it."""
+
+    run_id: str
+    tenant_id: str
+    task_id: str
+    pending: bool = False
+
+
+@dataclass
 class AgentRun:
     """Represents a single agent execution attempt."""
 
@@ -759,6 +769,7 @@ class AgentRun:
     # checkpoint. Durable todo steps/checkpoints and the task's next_action
     # retain the evidence.
     pending_task_items: list[str] = field(default_factory=list)
+    delegation: TaskDelegation | None = field(default=None, repr=False)
 
     # Set when the agent_runs INSERT was rejected deterministically (CHECK/FK/
     # unique violation). The run itself keeps executing — tracking must never
@@ -821,6 +832,7 @@ class SpawnContext:
     # Child manifests and knowledge must resolve from this same reviewed artifact.
     fleet_release_id: str | None = None
     spawn_limits: tuple[SpawnAllowance, ...] = field(default_factory=tuple, repr=False)
+    delegation: TaskDelegation | None = field(default=None, repr=False)
 
 
 @dataclass

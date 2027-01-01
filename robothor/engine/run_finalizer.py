@@ -359,7 +359,7 @@ class RunFinalizationMixin:
         log_run_end(run, trace)
         sync_final_run_cost(run)
 
-        capture_pending_items(run, session)
+        capture_pending_items(run, session, spawn_context)
         # ── [GUARDRAIL] Post-run checks (require finished run + config) ──
         if agent_config is not None:
             try:
