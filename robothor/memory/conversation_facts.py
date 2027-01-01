@@ -2189,7 +2189,14 @@ def _value_evidence(
                 day = date.fromisoformat(stamp)
             except ValueError:
                 continue
-            if states_day(text, day):
+            # A later echo can expand a named weekday. It cannot
+            # override a day written out in the cited statement.
+            if states_day(text, day) or (
+                stamp not in earlier
+                and not _WRITTEN_DATE.search(text)
+                and day.strftime("%A").casefold()
+                in {m[0].casefold() for m in _OTHER_TIME.finditer(text)}
+            ):
                 values.add(stamp)
     if text != turn.text:
         # A seat can be given in a second sentence. If a number also
@@ -2198,7 +2205,7 @@ def _value_evidence(
         for sentence in _SENTENCE.findall(turn.text):
             if sentence != text:
                 keys = _source_keys(sentence)
-                related = not details.isdisjoint(keys)
+                related = keys <= claim and not details.isdisjoint(keys)
                 values.update(k for k in keys if k[0].isdigit() and (related or k not in earlier))
     return values
 
