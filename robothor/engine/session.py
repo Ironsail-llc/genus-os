@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from robothor.assistant.privacy import in_private_chat
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.deliverable_contract import task_text_for_column
 from robothor.engine.memory_delivery import compact_memory_results
@@ -188,6 +189,7 @@ EXTERNAL_DATA_TOOLS: frozenset[str] = frozenset(
         "web_render",
         "web_search",
         "search_memory",
+        "get_chat_file",
         "get_entity",
         "get_conversation",
         "list_messages",
@@ -289,7 +291,8 @@ class AgentSession:
         self.typed_message: str = ""
         self._step_counter = 0
         self._start_time: float | None = None
-        self._tool_offload_threshold = tool_offload_threshold
+        # Never in a private chat: a file on the disk is there for every agent.
+        self._tool_offload_threshold = 0 if in_private_chat() else tool_offload_threshold
         self._last_offload_path: str | None = None  # set by _offload_tool_result
         # Every path this session has offloaded. read_file of one of these must
         # NEVER be re-offloaded: the stub tells the agent to read it back, and

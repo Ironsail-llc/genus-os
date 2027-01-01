@@ -15,7 +15,9 @@ Answers a signed-in person in chats only they can open. Acts only when asked.
 - Looks things up for the person: people, companies, notes, tasks, past
   correspondence and the team's shared knowledge.
 - Follows the person's own instructions, and a project's, when the chat has them.
-- Changes nothing and saves nothing to shared memory.
+- Reads the files the person adds to a chat or a project, and makes Word, Excel
+  and PDF files for them.
+- Changes no record and saves nothing to shared memory.
 
 ## Variables
 

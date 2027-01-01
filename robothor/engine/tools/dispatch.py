@@ -333,6 +333,7 @@ def builtin_handlers() -> dict[str, Any]:
         attachments,
         benchmark,
         browser,
+        chat_files,
         claude_code,
         code_exec,
         config_tools,
@@ -453,6 +454,7 @@ def builtin_handlers() -> dict[str, Any]:
         room_runs,
         room_tasks,
         views,
+        chat_files,
     ]:
         all_handlers.update(mod.HANDLERS)
 

@@ -8,11 +8,13 @@ import math
 import re
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
+from robothor.assistant.keys import ASSISTANT_AGENT
 from robothor.engine.capability_tier import WIDENING_TIERS
 from robothor.engine.runtime.deadlines import RuntimeDeadlineError
 from robothor.engine.spawn_cancel import tool_deadline
 from robothor.engine.tool_call_log import logged as _logged_tool_call
 from robothor.engine.tools.constants import (
+    CHAT_FILE_TOOLS,
     CORE_TOOLS,
     GOAL_TOOLS,
     OPERATOR_ACCESS_TOOLS,
@@ -1200,6 +1202,8 @@ class ToolRegistry:
             )
         else:
             names = [n for n in names if n not in OPERATOR_ACCESS_TOOLS]
+        if config.id != ASSISTANT_AGENT:
+            names = [n for n in names if n not in CHAT_FILE_TOOLS]
 
         # A workspace run exists to publish: its tool is part of the toolset
         # for the agent the workspace uses (a manifest deny still wins).

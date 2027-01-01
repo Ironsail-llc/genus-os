@@ -329,6 +329,11 @@ ROOM_TOOLS = frozenset(
 # act on a record: that is a signed-in person's request to the bridge.
 VIEW_TOOLS = frozenset({"view_list", "view_read", "view_show", "view_update", "view_save"})
 
+# The files of a private Assistant chat (robothor/engine/tools/handlers/chat_files.py).
+# The assistant agent's and no other's: naming one in another manifest adds nothing
+# (registry._get_filtered_names), and the handlers answer in a private chat only.
+CHAT_FILE_TOOLS = frozenset({"list_chat_files", "get_chat_file", "create_chat_document"})
+
 # Tools that change how an agent or a workflow behaves, for an owner or admin who
 # asks in the chat (robothor/engine/operator_access.py; each handler asks that
 # rule first).
@@ -594,6 +599,9 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "deep_reason",
         # PDF
         "analyze_pdf",
+        # The files of a private chat (handlers/chat_files.py).
+        "list_chat_files",
+        "get_chat_file",
         # Federation read-only tools
         "federation_query",
         "federation_sync_status",
@@ -729,6 +737,9 @@ WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({"run_workflow"})
 # The view tools (`view_*`) follow the workspace tools: the main agent's, with
 # their RBAC half in migration 210 (a viewer is shown views but keeps none).
 #
+# The chat file tools are the assistant agent's alone. Members already run get_*
+# and list_*; migration 218 gives them create_chat_document.
+#
 # Spelled out rather than imported from robothor.sales so this module stays
 # import-light; test_opt_in_tools_are_not_default pins the two together.
 OPT_IN_TOOLS: frozenset[str] = frozenset(
@@ -752,6 +763,7 @@ OPT_IN_TOOLS: frozenset[str] = frozenset(
         *A2A_OPT_IN_TOOLS,
         *ROOM_TOOLS,
         *VIEW_TOOLS,
+        *CHAT_FILE_TOOLS,
         *DATADOG_TOOLS,
     }
 )

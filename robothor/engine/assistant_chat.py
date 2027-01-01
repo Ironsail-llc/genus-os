@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import StreamingResponse  # noqa: TC002 - FastAPI reads route annotations
 
-from robothor.assistant import store
+from robothor.assistant import files, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
 from robothor.assistant.keys import ASSISTANT_AGENT, assistant_session_key
 from robothor.assistant.privacy import private_chat
@@ -107,7 +107,24 @@ def _done(
     return {"text": text, "status": status, "messageId": message_id, "runId": run_id}
 
 
-def _for_model(context: dict[str, str], message: str) -> str:
+def _about_files(sent: list[dict[str, Any]], reach: list[dict[str, Any]]) -> list[str]:
+    """Which files there are to read. What they say is read with ``get_chat_file``."""
+    parts = []
+    if sent:
+        lines = [
+            f"- {f['name']} (file_id {f['id']}, "
+            f"{'cannot be read: ' if f['state'] == 'failed' else ''}{f['detail']})"
+            for f in sent
+        ]
+        parts.append("\n".join(["[Files with this message, for get_chat_file]", *lines]))
+    if others := len(reach) - len(sent):
+        files_here = "1 file" if others == 1 else f"{others} files"
+        also = " more" if sent else ""
+        parts.append(f"[{files_here}{also} in this chat and its project: see list_chat_files]")
+    return parts
+
+
+def _for_model(context: dict[str, str], about_files: list[str], message: str) -> str:
     """The message with the instructions it is answered under. Stored nowhere."""
     parts = []
     if context["personal"]:
@@ -116,19 +133,20 @@ def _for_model(context: dict[str, str], message: str) -> str:
         parts.append(
             f"[Instructions of the project {context['projectName']}]\n{context['project']}"
         )
-    return "\n\n".join([*parts, message])
+    return "\n\n".join([*parts, *about_files, message])
 
 
 @router.post("/{chat_id}/messages", response_model=None)
 async def send(chat_id: str, request: Request) -> StreamingResponse | JSONResponse:
-    """Keep the person's message and stream the answer: ``{"content"}``."""
+    """Keep the person's message and stream the answer: ``{"content", "fileIds"?}``."""
     if chat._runner is None:
         return _problem(503, "unavailable", "The assistant is not ready yet. Try again.")
     auth = chat._auth_context(request)
     try:
         chat_id = await _owned(auth, chat_id)
         body = await request.json()
-        message = store.message_text(body.get("content") if isinstance(body, dict) else None)
+        body = body if isinstance(body, dict) else {}
+        message = store.message_text(body.get("content"))
     except AssistantNotFound as exc:
         return _problem(404, exc.code, exc.message)
     except AssistantInvalid as exc:
@@ -139,9 +157,11 @@ async def send(chat_id: str, request: Request) -> StreamingResponse | JSONRespon
         return _problem(409, "busy", "The assistant is still answering in this chat.")
     turn = _turns[chat_id] = _Turn()  # claimed before the next await
     try:
-        task = await _begin(turn, auth, chat_id, message)
+        task = await _begin(turn, auth, chat_id, message, body.get("fileIds", []))
     except AssistantNotFound as exc:  # deleted meanwhile
         return _problem(404, exc.code, exc.message)
+    except AssistantInvalid as exc:
+        return _problem(422, exc.code, exc.message)
     except Exception as exc:  # noqa: BLE001 - answered generically; the log has the kind
         logger.error("A private chat's message could not be kept: %s", type(exc).__name__)
         return _problem(500, "internal_error", "Your message could not be saved. Try again.")
@@ -151,31 +171,37 @@ async def send(chat_id: str, request: Request) -> StreamingResponse | JSONRespon
     return turn.follow(task)
 
 
-async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.Task[Any]:
+async def _begin(
+    turn: _Turn, auth: Any, chat_id: str, message: str, file_ids: Any
+) -> asyncio.Task[Any]:
     """Keep the message and start its answer. Nothing is running if this raises."""
     key = assistant_session_key(chat_id)
     identity = await _off_loop(auth, chat._resolve_webchat_identity, auth)
-    context = await _off_loop(auth, store.turn_context, Actor.from_auth(auth), chat_id)
+    person = Actor.from_auth(auth)
+    context = await _off_loop(auth, store.turn_context, person, chat_id)
+    sent = await _off_loop(auth, files.attach, person, chat_id, file_ids)
+    reach = await _off_loop(auth, files.files_in_reach, person, chat_id)
     earlier = await _off_loop(
         auth, chat_store.load_session, key, limit=MAX_HISTORY, tenant_id=auth.tenant_id
     )
-    message_id = await _keep(auth, key, "user", message)
+    extras = {"files": [{"id": f["id"], "name": f["name"]} for f in sent]} if sent else {}
+    message_id = await _keep(auth, key, "user", message, extras)
     if message_id is None:
         raise AssistantNotFound
-    kept = {"id": message_id, "role": "user", "content": message}
+    kept = {"id": message_id, "role": "user", "content": message, **extras}
     turn.tell(
         "turn",
         {"chatId": chat_id, "message": {**kept, "timestamp": datetime.now(UTC).isoformat()}},
     )
     asked = {
-        "message": _for_model(context, message),
+        "message": _for_model(context, _about_files(sent, reach), message),
         "typed_message": message,
         "conversation_history": earlier.get("history", []),
         "identity": identity,
     }
 
     async def answer() -> None:
-        await _answer(turn, auth, key, asked)
+        await _answer(turn, auth, chat_id, message_id, asked)
 
     def over(_task: asyncio.Task[Any]) -> None:
         _turns.pop(chat_id, None)
@@ -190,15 +216,28 @@ async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.
     return task
 
 
-async def _keep(auth: Any, key: str, role: str, text: str) -> int | None:
+async def _keep(
+    auth: Any, key: str, role: str, text: str, extras: dict[str, Any] | None = None
+) -> int | None:
     """Save one message. None when the chat was deleted meanwhile."""
     found = await _off_loop(
-        auth, chat_store.save_message, key, role, text, channel="webchat", tenant_id=auth.tenant_id
+        auth,
+        chat_store.save_message,
+        key,
+        role,
+        text,
+        channel="webchat",
+        tenant_id=auth.tenant_id,
+        extras=extras or None,
     )
     return None if found is None else int(found)
 
 
-async def _answer(turn: _Turn, auth: Any, key: str, asked: dict[str, Any]) -> None:
+async def _answer(
+    turn: _Turn, auth: Any, chat_id: str, question: int, asked: dict[str, Any]
+) -> None:
+    key = assistant_session_key(chat_id)
+
     async def on_content(cumulative: str) -> None:
         # A later model call in the same turn starts its text over.
         new = cumulative.removeprefix(turn.said)
@@ -235,11 +274,14 @@ async def _answer(turn: _Turn, auth: Any, key: str, asked: dict[str, Any]) -> No
         logger.error("An answer in a private chat failed: %s", type(exc).__name__)
         status, text = "failed", NOT_FINISHED
     message_id = None
+    shown: dict[str, Any] = {}
     try:
-        message_id = await _keep(auth, key, "assistant", text)
+        made = await _off_loop(auth, files.files_made, Actor.from_auth(auth), chat_id, question)
+        shown = {"items": made} if made else {}
+        message_id = await _keep(auth, key, "assistant", text, shown)
     except Exception as exc:  # noqa: BLE001 - the person still gets the answer
         logger.error("A private chat's answer could not be kept: %s", type(exc).__name__)
-    turn.tell("done", _done(text, status, message_id, run_id))
+    turn.tell("done", {**_done(text, status, message_id, run_id), **shown})
 
 
 @router.get("/{chat_id}/stream", response_model=None)

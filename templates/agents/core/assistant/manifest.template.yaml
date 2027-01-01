@@ -15,9 +15,10 @@ schedule:
 delivery:
   mode: none
 
-# Looking things up, and nothing else. An empty list would mean every tool.
-# Ordinary members may run search_*, get_* and list_* tools only
-# (role_permissions), so a tool with another name needs a rule there too.
+# Looking things up, and making files in the person's own chat. An empty list
+# would mean every tool. Ordinary members may run search_*, get_* and list_*
+# tools (role_permissions); one with another name needs a rule there too, as
+# create_chat_document has.
 tools_allowed:
   - search_memory
   - search_records
@@ -36,6 +37,9 @@ tools_allowed:
   - get_conversation
   - list_messages
   - list_contact_messages
+  - list_chat_files
+  - get_chat_file
+  - create_chat_document
 
 # The engine adds the goal tools to every agent that lists its tools.
 tools_denied:
