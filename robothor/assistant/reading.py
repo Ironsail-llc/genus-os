@@ -32,6 +32,9 @@ _SHEET_NOTE = re.compile(
     r"\((merged cells: the value is repeated in each cell|hidden columns: [A-Z0-9:, -]+)\)"
 )
 
+#: A sum in a spreadsheet no program has opened yet: the reader gives the formula.
+_NOT_WORKED_OUT = re.compile(r"=.* \(not calculated\)", re.DOTALL)
+
 #: A file's own line in a list has room for a few words.
 _FAILED = {
     "encrypted": "Password-protected",
@@ -117,7 +120,13 @@ def _preview(part: DocumentPart) -> dict[str, Any] | None:
         if not text.strip():
             return None
         shown = text[:_PREVIEW_CHARS]
-        return {"kind": "text", "text": shown, "more": more or len(shown) < len(text)}
+        return {
+            "kind": "text",
+            # The reader marks headings, lists and tables; a plain file is as it is.
+            "format": "text" if part.format == "text" else "markdown",
+            "text": shown,
+            "more": more or len(shown) < len(text),
+        }
     lines = text.split("\n")
     if part.format == "xlsx":
         # The first sheet, without the reader's own lines about it.
@@ -125,7 +134,14 @@ def _preview(part: DocumentPart) -> dict[str, Any] | None:
         more = more or len(heads) > 1
         lines = lines[1 : heads[1]] if len(heads) > 1 else lines[1:]
         lines = [line for line in lines if not _SHEET_NOTE.fullmatch(line)]
-    return _table([line.split("\t") for line in lines if line], more)
+    rows = [line.split("\t") for line in lines if line]
+    if part.format == "xlsx":
+        rows = [[_worked_out(cell) for cell in row] for row in rows]
+    return _table(rows, more)
+
+
+def _worked_out(cell: str) -> str:
+    return "worked out when you open it" if _NOT_WORKED_OUT.fullmatch(cell) else cell
 
 
 def _table(rows: Iterable[list[str]], more: bool) -> dict[str, Any] | None:

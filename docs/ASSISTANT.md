@@ -180,7 +180,12 @@ replaces what the deltas built up.
 A file is `{id, name, type, size, state, detail, projectId, preview, createdAt}`.
 `state` is `ready` or `failed`, and `detail` is a few words, such as `12 pages`,
 `2 sheets` or why it cannot be read. `preview` is how it starts: `{kind: "text",
-text, more}`, `{kind: "table", columns, rows, more}` or null. A kept message has
+format, text, more}`, `{kind: "table", columns, rows, more}` or null. `format` is
+`markdown` for a document, whose headings, lists and tables are marked, and `text` for
+a plain text file, to be shown letter for letter. Either way the text is the file's,
+which somebody else may have written: show it without raw HTML and load no picture it
+names. In a spreadsheet no program has opened yet, such as one the Assistant made, a
+cell with a formula says `worked out when you open it`. A kept message has
 `files` (`[{id, name}]`).
 
 A step's `state` is `running`, `done` or `failed`. The steps that ended are kept with
