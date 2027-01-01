@@ -803,3 +803,151 @@ def pdf_two_tables_with_only_space_between() -> bytes:
         _grid(c, y - 15, [72, 350, -430, -500], items)
 
     return _canvas(draw)
+
+
+# ── First cells, charts and ticks ────────────────────────────────────
+
+
+def _months(c: Any) -> None:
+    rows = [["", "Jan", "Feb"], ["North", "10", "12"], ["South", "7", "9"]]
+    _grid(c, 740, [72, 200, 300], rows)
+
+
+@case("months.pdf", row("", "Jan", "Feb"), row("North", "10", "12"), row("South", "7", "9"))
+def pdf_page_begins_with_an_empty_cell() -> bytes:
+    """The first heading stands over the second column, also at the top of a page."""
+    return _canvas(_months)
+
+
+@case(
+    "months-note.pdf",
+    row("", "Jan", "Feb"),
+    row("North", "10", "12"),
+    has("Ask Bob about May"),
+)
+def pdf_page_with_a_note_begins_with_an_empty_cell() -> bytes:
+    def draw(c: Any) -> None:
+        _months(c)
+        c.textAnnotation("Ask Bob about May", Rect=[400, 600, 420, 620])
+
+    return _canvas(draw)
+
+
+@case("months.docx", row("", "Jan", "Feb"), row("North", "10", "12"))
+def word_line_begins_with_a_tab() -> bytes:
+    """A table made with tabs: its first line has nothing in the first column."""
+    return _doc_lines("\tJan\tFeb", "North\t10\t12")
+
+
+def _doc_lines(*lines: str) -> bytes:
+    d = _doc()
+    for text in lines:
+        d.add_paragraph(text)
+    return _save(d)
+
+
+@case("ticks.docx", line("☑ Agreed", "☐ Refused", "× 2 ≤ 5"))
+def word_ticks_set_in_their_own_font() -> bytes:
+    """Word names the font twice: on the symbol and on the run around it."""
+
+    def sign(font: str, code: str) -> str:
+        fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+        return f'<w:r><w:rPr>{fonts}</w:rPr><w:sym w:font="{font}" w:char="{code}"/></w:r>'
+
+    return _word(
+        _par(sign("Wingdings", "F0FE"), _run(" Agreed"))
+        + _par(sign("Wingdings", "F0A8"), _run(" Refused"))
+        + _par(sign("Symbol", "F0B4"), _run(" 2 "), sign("Symbol", "F0A3"), _run(" 5"))
+    )
+
+
+def _charts(*charts: tuple[str, Any, tuple[str, str] | None]) -> bytes:
+    """A slide per chart; the pair renames the kind, for those the library cannot make."""
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    p = _deck()
+    for kind, data, rename in charts:
+        s = p.slides.add_slide(p.slide_layouts[5])
+        s.shapes.title.text = "Sales"
+        size = (Inches(1), Inches(2), Inches(5), Inches(4))
+        chart = s.shapes.add_chart(XL_CHART_TYPE[kind], *size, data).chart
+        for plot in chart._chartSpace.iter():
+            if rename and str(plot.tag).endswith("}" + rename[0]):
+                plot.tag = plot.tag.replace(*rename)
+    return _save(p)
+
+
+@case(
+    "kinds.pptx",
+    line("[Slide 1]", "[Slide 2]", "[Slide 3]", "[Slide 4]"),
+    *(row(f"North {n}", str(n)) for n in range(1, 5)),
+)
+def slides_every_kind_of_chart() -> bytes:
+    """Three-dimensional, stock and surface charts hold the same numbers as any other."""
+    from pptx.chart.data import CategoryChartData
+
+    kinds = [
+        ("PIE", ("pieChart", "pie3DChart")),
+        ("PIE", ("pieChart", "ofPieChart")),
+        ("LINE", ("lineChart", "stockChart")),
+        ("COLUMN_CLUSTERED", ("barChart", "surfaceChart")),
+    ]
+    charts = []
+    for n, (kind, rename) in enumerate(kinds, 1):
+        data: Any = CategoryChartData()  # type: ignore[no-untyped-call]
+        data.categories = [f"North {n}", "South"]
+        data.add_series("May", (n, 9))
+        charts.append((kind, data, rename))
+    return _charts(*charts)
+
+
+@case(
+    "scatter.pptx",
+    row("X", "Run"),
+    row("0.5", "10"),
+    row("2.5", "40"),
+    row("X", "Walk"),
+    row("1.5", "7"),
+    row("X", "Site", "Size"),
+    row("7", "20", "9"),
+)
+def slides_scatter_and_bubble() -> bytes:
+    """Each point has a place of its own on both axes."""
+    from pptx.chart.data import BubbleChartData, XyChartData
+
+    points: Any = XyChartData()  # type: ignore[no-untyped-call]
+    run = points.add_series("Run")
+    run.add_data_point(0.5, 10)
+    run.add_data_point(2.5, 40)
+    points.add_series("Walk").add_data_point(1.5, 7)
+    bubbles: Any = BubbleChartData()  # type: ignore[no-untyped-call]
+    bubbles.add_series("Site").add_data_point(7, 20, 9)
+    return _charts(("XY_SCATTER", points, None), ("BUBBLE", bubbles, None))
+
+
+@case(
+    "broken-parts.pptx",
+    line("[Slide 1]", "Before", "[Not read: Chart 3]", "After"),
+    line("[Not read: Diagram 4]"),
+)
+def slides_with_parts_that_cannot_be_read() -> bytes:
+    """One damaged drawing costs its own words, not the deck."""
+
+    def frame(n: int, name: str, kind: str, inner: str) -> str:
+        space = "http://schemas.openxmlformats.org/drawingml/2006/"
+        return (
+            f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{n}" name="{name}"/>'
+            "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+            '<p:xfrm><a:off x="0" y="0"/><a:ext cx="9" cy="9"/></p:xfrm>'
+            f'<a:graphic><a:graphicData uri="{space}{kind}"><k:{inner} xmlns:k="{space}{kind}" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'r:id="rId77" r:dm="rId78"/></a:graphicData></a:graphic></p:graphicFrame>'
+        )
+
+    return _slide(
+        _box(2, _said("Before")),
+        frame(3, "Chart 3", "chart", "chart"),
+        frame(4, "Diagram 4", "diagram", "relIds"),
+        _box(5, _said("After")),
+    )
