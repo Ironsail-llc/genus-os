@@ -15,6 +15,13 @@ export interface Step {
   label: string;
 }
 
+/** Something an answer made that opens on the sheet beside the chat. Each kind adds its own fields. */
+export interface SheetItem {
+  kind: string;
+  id: string;
+  title: string;
+}
+
 export interface Message {
   /** The server's number for it; a string for one that is not stored yet. */
   id: number | string;
@@ -22,6 +29,7 @@ export interface Message {
   /** Markdown, for an answer. */
   content: string;
   steps?: Step[];
+  items?: SheetItem[];
   /** An answer that did not finish. Known while the chat is open, not stored. */
   failed?: boolean;
 }

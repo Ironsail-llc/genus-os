@@ -6,9 +6,10 @@ import { ChatMarkdown } from "@/components/chat/chat-markdown";
 import { MessageActions } from "@/components/chat/message-actions";
 import { TypingDots } from "@/components/chat/typing-dots";
 import { useThrottle } from "@/hooks/use-throttle";
-import type { Message, Step } from "@/lib/assistant/types";
+import type { Message, SheetItem, Step } from "@/lib/assistant/types";
 import type { LiveAnswer } from "@/lib/assistant/use-conversation";
 import { Notice } from "./notice";
+import { ItemCards } from "./sheet";
 
 /** What was done on the way to an answer, said before the answer is. */
 function Steps({ steps }: { steps?: Step[] }) {
@@ -26,8 +27,11 @@ function Steps({ steps }: { steps?: Step[] }) {
 }
 
 /** One message as stored. Memoised: an answer being written below it draws it only once. */
-export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
+export const MessageRow = memo(function MessageRow({ message, openId, onOpen, onAskAgain }: {
   message: Message;
+  /** The sheet that is open beside the chat, when this message made it. */
+  openId: string | null;
+  onOpen: (item: SheetItem) => void;
   /** Offered under an answer that did not finish. */
   onAskAgain?: () => void;
 }) {
@@ -50,6 +54,7 @@ export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
       ) : (
         <ChatMarkdown content={message.content} />
       )}
+      <ItemCards items={message.items} openId={openId} onOpen={onOpen} />
       {!message.failed && (
         <div className="mt-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
           <MessageActions role="assistant" content={message.content} busy={false} />

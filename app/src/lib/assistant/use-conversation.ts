@@ -15,7 +15,7 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
 import type { Drafts } from "./drafts";
 import { chatKey, chatQuery, refreshChats } from "./queries";
-import type { ChatDetail, Message, Step } from "./types";
+import type { ChatDetail, Message, SheetItem, Step } from "./types";
 import { notSent } from "./words";
 
 export interface LiveAnswer {
@@ -86,7 +86,7 @@ export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: st
   }
 }
 
-export function useConversation(chatId: string, active: boolean) {
+export function useConversation(chatId: string, active: boolean, onAnswer?: (message: Message) => void) {
   const client = useAppQueryClient();
   const query = useQuery(chatQuery(chatId, active), client);
   const loaded = query.data !== undefined;
@@ -101,9 +101,11 @@ export function useConversation(chatId: string, active: boolean) {
       role: "assistant",
       content: String(data.text ?? ""),
       ...(live?.steps.length && { steps: live.steps }),
+      ...(Array.isArray(data.items) && { items: data.items as SheetItem[] }),
       ...(data.status === "failed" && { failed: true }),
     };
     await amend(client, chatId, adding(message));
+    onAnswer?.(message);
     void refreshChats(client);
   });
   /** No answer is being written. One that ended since the chat was read is read now. */
