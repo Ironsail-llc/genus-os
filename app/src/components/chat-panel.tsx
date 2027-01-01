@@ -29,6 +29,8 @@ import { usePinnedScroll } from "@/components/chat/use-pinned-scroll";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { readChatStream, type ChatStreamData } from "@/lib/chat/read-chat-stream";
 import { ChatAskCard, type ApprovalKind } from "@/components/chat-ask-card";
+import { ComposerTextarea, fileDropProps } from "@/components/chat/composer-textarea";
+import { TypingDots } from "@/components/chat/typing-dots";
 import { ChatLanding } from "@/components/chat/chat-landing";
 import { ToolsPopover } from "@/components/chat/tools-popover";
 import { AttachButton, NOT_IN_PLAN_OR_DEEP, NOT_WHILE_RUNNING, PendingAttachments, useChatAttachments } from "@/components/chat/chat-attachments";
@@ -1570,13 +1572,6 @@ export function ChatPanel({
     },
   });
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      sendMessage();
-    }
-  };
-
   const handleAbort = async () => {
     if (isStopping) return;
     discardFollowups();
@@ -1913,11 +1908,7 @@ export function ChatPanel({
                         <span>{activeToolName.replace(/_/g, " ")}</span>
                       </div>
                     ) : (
-                      <div className="flex items-center gap-1.5 py-1">
-                        <span className="typing-dot" />
-                        <span className="typing-dot" />
-                        <span className="typing-dot" />
-                      </div>
+                      <TypingDots />
                     )}
                   </div>
                 )}
@@ -1930,8 +1921,7 @@ export function ChatPanel({
       {/* Input area — files can be dropped anywhere on it */}
       <div
         className="p-3 border-t border-border space-y-2"
-        onDragOver={(e) => { if (e.dataTransfer?.types?.includes?.("Files")) e.preventDefault(); }}
-        onDrop={(e) => { if (e.dataTransfer?.files?.length) { e.preventDefault(); void attachments.add(e.dataTransfer.files); } }}
+        {...fileDropProps((files) => void attachments.add(files))}
         data-testid="chat-composer"
       >
         <PendingAttachments files={attachments.files} refusal={attachments.refusal} onRemove={attachments.remove} />
@@ -2075,13 +2065,12 @@ export function ChatPanel({
             onFiles={(files) => void attachments.add(files)}
             disabled={attachBlocked !== null || roomReadOnly}
           />
-          <textarea
+          <ComposerTextarea
             ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            // Files only when the paste carries no text: Word, Excel and OneNote put a picture beside it.
-            onPaste={(e) => { const c = e.clipboardData; if (c?.files?.length && !Array.from(c.types ?? []).includes("text/plain")) { e.preventDefault(); void attachments.add(c.files); } }}
+            onSend={() => void sendMessage()}
+            onFiles={(files) => void attachments.add(files)}
             placeholder={deepMode ? "Ask a deep reasoning question..." : planMode ? "Describe what you want planned..." : isStreaming ? STEER_PLACEHOLDER : "Ask me anything..."}
             className={`flex-1 resize-none rounded-lg border bg-background px-3 py-2 text-sm min-h-[44px] max-h-[120px] focus:outline-none focus:ring-1 ${deepMode ? "border-primary/30 focus:ring-primary/50" : planMode ? "border-warning/30 focus:ring-warning/50" : "border-border focus:ring-ring"}`}
             rows={1}
