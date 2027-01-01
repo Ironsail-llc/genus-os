@@ -16,14 +16,13 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
-from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 import psycopg2
 
 from robothor.assistant.errors import AssistantInvalid, AssistantTooLarge
 from robothor.assistant.keys import assistant_session_key
-from robothor.assistant.reading import read_start
+from robothor.assistant.reading import read_start, storable
 from robothor.assistant.store import _cursor, _id, _one, _own_project, _person, _when
 from robothor.rooms.keys import canonical_uuid
 
@@ -41,6 +40,8 @@ MAX_FILES = 100
 MAX_STORED_BYTES = 1024 * 1024 * 1024
 MAX_NAME = 200
 
+#: What a name may end in: a dot and a few letters, without a space.
+_ENDING = re.compile(r"\.[^.\s]{1,19}$")
 _TYPE = re.compile(r"[\w.+-]{1,100}/[\w.+-]{1,100}")
 _FILE = "f.id::text AS id, f.name, f.type, f.size, f.state, f.detail, f.created_at, " + (
     "f.project_id::text AS project_id"
@@ -60,9 +61,9 @@ def clean_name(given: str) -> str:
     name = re.split(r"[/\\]", given)[-1]
     name = re.sub(r"\s+", " ", name)
     name = "".join(c for c in name if not unicodedata.category(c).startswith("C")).strip()
-    suffix = PurePath(name).suffix[:20]
-    stem = name[: len(name) - len(suffix)] if suffix else name
-    return stem[: MAX_NAME - len(suffix)] + suffix or "file"
+    found = _ENDING.search(name)
+    ending = found[0] if found else ""
+    return name.removesuffix(ending)[: MAX_NAME - len(ending)] + ending or "file"
 
 
 def _file_json(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -77,6 +78,13 @@ def _file_json(row: Mapping[str, Any]) -> dict[str, Any]:
         "preview": row.get("preview"),
         "createdAt": _when(row["created_at"]),
     }
+
+
+def _one_at_a_time(cur: Any, mine: tuple[str, str]) -> None:
+    """Hold the person's other uploads until this one is counted."""
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"assistant_files:{mine}",)
+    )
 
 
 def _room_for(cur: Any, mine: tuple[str, str], new: int, **place: str | None) -> None:
@@ -147,6 +155,7 @@ def add_file(
             _own_project(cur, *mine, project_id)
     values = _check(name, mime, data)
     with _cursor() as cur:
+        _one_at_a_time(cur, mine)
         cur.execute(
             "DELETE FROM assistant_files WHERE tenant_id = %s AND chat_id IS NULL "
             "AND project_id IS NULL AND created_at < now() - interval '1 day'",
@@ -174,11 +183,12 @@ def add_made_file(
         _own_chat(cur, mine, chat_id)
     values = _check(name, mime, data)
     with _cursor() as cur:
+        _one_at_a_time(cur, mine)
         chat = _own_chat(cur, mine, chat_id, "FOR KEY SHARE")["id"]
         cur.execute(
             "SELECT coalesce(max(m.id), 0) AS id FROM chat_messages m "
             "JOIN chat_sessions s ON s.id = m.session_id "
-            "WHERE s.tenant_id = %s AND s.session_key = %s",
+            "WHERE s.tenant_id = %s AND s.session_key = %s AND m.message->>'role' = 'user'",
             (mine[0], assistant_session_key(chat)),
         )
         values |= {"chat_id": chat, "answers": cur.fetchone()["id"]}
@@ -205,6 +215,7 @@ def attach(actor: Actor, chat_id: Any, file_ids: Any) -> list[dict[str, Any]]:
     if len(wanted) > MAX_MESSAGE_FILES:
         raise AssistantInvalid(f"A message can carry {MAX_MESSAGE_FILES} files at most.")
     with _cursor() as cur:
+        _one_at_a_time(cur, mine)
         chat = _own_chat(cur, mine, chat_id, "FOR KEY SHARE")["id"]
         cur.execute(
             f"SELECT {_FILE}, f.chat_id::text AS chat_id FROM assistant_files f "
@@ -320,7 +331,7 @@ def open_file(actor: Actor, chat_id: Any, file_id: Any) -> OpenFile:
 
 def keep_scans(actor: Actor, file_id: str, pages: dict[int, str]) -> None:
     """Remember what scanned pages say, so that a page is read once."""
-    kept = {str(page): text.replace("\x00", "") for page, text in pages.items()}
+    kept = {str(page): storable(text) for page, text in pages.items()}
     with _cursor() as cur:
         cur.execute(
             "UPDATE assistant_files SET scans = scans || %s::jsonb "

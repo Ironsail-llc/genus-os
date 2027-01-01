@@ -16,6 +16,7 @@ in no audit row and no log line.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -264,6 +265,9 @@ def search(
 
 #: What a form adds around the file it carries.
 _FORM_BYTES = 64 * 1024
+#: Keeping a file takes about ten times its size in memory for a moment, so only
+#: two are kept at a time and the others wait.
+_KEEPING = asyncio.Semaphore(2)
 
 
 async def _upload(request: Request) -> tuple[UploadFile, str | None]:
@@ -299,14 +303,15 @@ async def add_file(request: Request) -> dict[str, Any]:
     """Keep a file: a form with ``file``, and ``projectId`` for one a project keeps."""
     person = _person(request)
     upload, project = await _upload(request)
-    kept = await run_in_threadpool(
-        files.add_file,
-        person,
-        name=upload.filename or "",
-        data=await upload.read(),
-        mime=upload.content_type or "",
-        project_id=project,
-    )
+    async with _KEEPING:
+        kept = await run_in_threadpool(
+            files.add_file,
+            person,
+            name=upload.filename or "",
+            data=await upload.read(),
+            mime=upload.content_type or "",
+            project_id=project,
+        )
     await run_in_threadpool(audited, request, "assistant.file.add", action=kept["id"])
     return kept
 
