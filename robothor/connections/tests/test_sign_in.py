@@ -219,6 +219,17 @@ def test_without_the_vault_key_nobody_is_sent_away(world, notes, monkeypatch):
     assert "/some/path" not in str(refused.value)
 
 
+def test_without_the_vault_key_a_person_can_still_disconnect(world, notes, monkeypatch):
+    connect(world, notes, left=3600)
+
+    def missing() -> bytes:
+        raise FileNotFoundError("Vault master key not found")
+
+    monkeypatch.setattr("robothor.vault.crypto.get_master_key", missing)
+    assert asyncio.run(service.disconnect(world.ours, world.alice, "notes")) is False
+    assert store.for_person(world.ours, world.alice) == []
+
+
 def test_an_app_that_is_not_offered_cannot_be_started(world, notes):
     catalog.remove(world.ours, "notes")
     with pytest.raises(UnknownConnector):

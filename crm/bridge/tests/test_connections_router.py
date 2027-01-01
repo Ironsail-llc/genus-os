@@ -252,3 +252,19 @@ def test_a_viewer_sees_the_list_and_changes_nothing(signed_in, notes, audits):
     (listed,) = viewer.get("/api/connections").json()["connections"]
     assert listed["state"] == "connected"
     assert (notes.revoked, audits) == ([], [])
+
+
+def test_disconnecting_without_the_vault_key_is_answered_and_audited(
+    signed_in, notes, audits, monkeypatch
+):
+    alice = signed_in()
+    connect(alice, notes)
+    audits.clear()
+
+    def missing() -> bytes:
+        raise FileNotFoundError("Vault master key not found")
+
+    monkeypatch.setattr("robothor.vault.crypto.get_master_key", missing)
+    gone = alice.delete("/api/connections/notes")
+    assert (gone.status_code, gone.json()) == (200, {"ok": True, "revoked": False})
+    assert audits == [{"event": "connection.disconnected", "action": "notes", "revoked": False}]
