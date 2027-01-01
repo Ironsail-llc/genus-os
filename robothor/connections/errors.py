@@ -26,6 +26,16 @@ class UnknownConnector(ConnectionsError):  # noqa: N818 - says what is so
     message = "That app is not offered here."
 
 
+class Blocked(ConnectionsError):  # noqa: N818 - says what is so
+    code = "blocked"
+    message = "An administrator has blocked this."
+
+
+class UnknownTool(ConnectionsError):  # noqa: N818 - says what is so
+    code = "unknown_tool"
+    message = "The app has no tool of that name for this person."
+
+
 class NotConnected(ConnectionsError):  # noqa: N818 - says what is so
     code = "not_connected"
     message = "You have not connected this app."

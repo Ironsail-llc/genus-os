@@ -161,18 +161,21 @@ def load(owner: Owner) -> Row | None:
     return _row(found) if found else None
 
 
-def require_active(tenant_id: str, user_id: str) -> None:
+def active_role(tenant_id: str, user_id: str) -> str:
+    """The role this person has now. Raises :class:`AccountInactive`."""
     with _cursor(tenant_id) as cur:
-        _require_active(cur, tenant_id, user_id)
+        return _require_active(cur, tenant_id, user_id)
 
 
-def _require_active(cur: Any, tenant_id: str, user_id: str) -> None:
+def _require_active(cur: Any, tenant_id: str, user_id: str) -> str:
     cur.execute(
-        "SELECT 1 FROM user_accounts WHERE tenant_id = %s AND id = %s::uuid AND status = 'active'",
+        "SELECT role FROM user_accounts WHERE tenant_id = %s AND id = %s::uuid AND status = 'active'",
         (tenant_id, user_id),
     )
-    if cur.fetchone() is None:
+    found = cur.fetchone()
+    if found is None:
         raise AccountInactive
+    return str(found["role"])
 
 
 def current(owner: Owner) -> Row:

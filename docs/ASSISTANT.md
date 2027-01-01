@@ -1,7 +1,8 @@
 # Private Assistant chats
 
 The Assistant answers one signed-in person in chats only they can open. It acts
-when asked, as that person, and today it looks things up; it changes nothing.
+when asked, as that person. It looks things up in Genus, and it can use the other
+apps that person [connected](CONNECTIONS.md) their own account to.
 
 ## Who can read a chat
 
@@ -52,6 +53,41 @@ installs it again. To retire it, remove it and leave an empty file in its place
 (`docs/agents/assistant.yaml`) before the restart. People then keep their chats
 and can read and delete them, but get no new answers.
 
+## The person's own apps
+
+Two tools, `list_my_apps` and `use_my_app`, are offered to this agent in a private
+chat. No manifest can give them to another agent, and a call from any other agent,
+chat, scheduled run or sub-agent is refused. Each call signs in with that person's own
+connection and opens a session of its own. Without a working connection the person
+is told what to do; no other account is ever used.
+
+**Looking something up runs at once.** That is a tool the app marks as read-only
+(the MCP `readOnlyHint`). Every other tool is a change, one without the mark
+included. An app that puts reading and writing behind one tool therefore asks for
+each lookup too.
+
+**A change waits for the person.** It is stored with its exact arguments and shown
+under the answer. What is shown is made from those arguments, not from the model's
+words, and nothing in them is left out. When the person approves, the stored
+arguments are sent, once:
+
+- Approving twice, or from two pages, makes the change once.
+- If the app's answer is lost, the change is never sent again. The person is told
+  that it is not known whether it was done, and to look in the app.
+- If the engine stops half way, the change it was making reads as not known and the
+  rest as not done, five minutes after the last one. None of them is made later.
+- Blocking a tool, disabling the account or taking the app from a role also counts
+  for a change that is already waiting.
+- The next answer is told how the earlier changes in the chat went.
+
+With "confirm changes" off in the person's preferences, changes run at once. They are
+shown and recorded in the same way.
+
+**What was done under their name** is listed for that person alone. It is in
+`assistant_actions` (migration 217), and not in the operators' effect ledger.
+Deleting the chat deletes the arguments and answers, and keeps the line that says
+what was done, when and in which app.
+
 ## The API
 
 Under `/api/assistant` on the bridge, for a signed-in person. A viewer can read
@@ -66,6 +102,8 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `POST /chats/{id}/messages` `{content}` | Keeps the message and streams the answer |
 | `GET /chats/{id}/stream` | The running answer from its start, or one `idle` event |
 | `POST /chats/{id}/stop` | `{stopped}`. What was said so far stays |
+| `POST /chats/{id}/changes/{set}` `{decision, itemIds?}` | `approve` the items named and skip the rest, or `cancel` all. Answers the set as it then is |
+| `GET /activity?limit=` | `{activity: [{id, at, text}]}`, what was done in the person's own apps, the latest first |
 | `GET /search?q=&limit=` | `{results: [{chat, snippet}]}` over titles and words |
 | `/projects`, `/projects/{id}` | `{name, instructions}`. Deleting one keeps its chats |
 | `/prompts`, `/prompts/{id}` | `{title, body}` |
@@ -76,6 +114,14 @@ An answer is a stream of server-sent events: `turn` first (`chatId` and the kept
 other chats, and `done` last (`text`, `status`, `messageId`, `runId`). `status` is
 `completed`, `stopped` or `failed`. `text` in `done` is the whole answer and
 replaces what the deltas built up.
+
+An answer that asks to change something has `items`, on `done` and on the message in
+`/messages`. Each is one set, the calls of one tool: `{kind: "changes", id, title, app,
+verb, noun: {one, many}, columns, status, items: [{id, title, detail, values, result?,
+error?}]}`. `status` is `waiting`, `done` or `cancelled`, and stays `waiting` while
+approved changes are being made; a decision waits up to 25 seconds for them. `result`
+is `done`, `failed` or `skipped`, and `error` is a sentence for the person. Approving
+while the app is not connected is 409 `not_connected`, and the set goes on waiting.
 
 The answer belongs to the chat, not to the page: closing the page does not stop
 it, and `stream` picks it up. A second message while one is being answered is

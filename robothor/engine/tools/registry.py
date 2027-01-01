@@ -8,6 +8,8 @@ import math
 import re
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
+from robothor.assistant.keys import ASSISTANT_AGENT
+from robothor.assistant.privacy import in_private_chat
 from robothor.engine.capability_tier import WIDENING_TIERS
 from robothor.engine.runtime.deadlines import RuntimeDeadlineError
 from robothor.engine.spawn_cancel import tool_deadline
@@ -17,6 +19,7 @@ from robothor.engine.tools.constants import (
     GOAL_TOOLS,
     OPERATOR_ACCESS_TOOLS,
     OPT_IN_TOOLS,
+    PERSONAL_APP_TOOLS,
     ROOM_TOOLS,
     SPAWN_TOOLS,
     TODO_TOOLS,
@@ -1200,6 +1203,10 @@ class ToolRegistry:
             )
         else:
             names = [n for n in names if n not in OPERATOR_ACCESS_TOOLS]
+
+        names = [n for n in names if n not in PERSONAL_APP_TOOLS]
+        if config.id == ASSISTANT_AGENT and in_private_chat():
+            names.extend(n for n in sorted(PERSONAL_APP_TOOLS) if n in self._schemas)
 
         # A workspace run exists to publish: its tool is part of the toolset
         # for the agent the workspace uses (a manifest deny still wins).

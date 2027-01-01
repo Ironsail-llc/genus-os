@@ -743,6 +743,12 @@ token. Chats, projects, prompts and preferences are in `assistant_*` tables
 only the server writes. Every lookup names the person, so an admin gets the same
 404 as a stranger, and triggers keep the words out of run records.
 
+In a private chat the Assistant can use the apps the person connected
+(`robothor/engine/personal_apps.py`, `robothor/connections/tools.py`). Its two tools
+ask `personal_run.check` at every call. `assistant_actions` (migration 217) holds each
+change from the moment it is shown until it is made, and is the person's own list of
+what was done.
+
 ### Connections: a person's own sign-ins to other apps
 
 `robothor/connections/` ([Connections](CONNECTIONS.md)) signs a person in to

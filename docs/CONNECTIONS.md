@@ -30,6 +30,10 @@ registered there for Genus.
     authorization_servers: [https://login.example.com]
     # Only when the sign-in server uses another host, for its token address say:
     # other_origins: [https://tokens.example.com]
+    # Who may use it. Leave it out for everybody.
+    roles: [owner, admin, member]
+    # What nobody may do in it through Genus.
+    blocked_tools: [delete_*]
     ```
 
 4. Offer it: `genus connector set notes.yaml --tenant acme`.
@@ -42,8 +46,8 @@ registered there for Genus.
     genus connector secret notes --tenant acme --from-env NOTES_CLIENT_SECRET
     ```
 
-`genus connector list` shows what is offered and whether each app has a client
-secret, never the secret. `genus connector remove notes`
+`genus connector list` shows what is offered, to which roles, how many tools are
+blocked and whether each app has a client secret, never the secret. `genus connector remove notes`
 stops everyone's use of it at once; people can still disconnect.
 
 The file holds no secret, and one that has a field for a secret is refused. Genus
@@ -54,6 +58,32 @@ another.
 
 The bridge and every engine read the list from the database, so they need no
 shared file. They do need the same vault key (`GENUS_VAULT_KEY_FILE`).
+
+### Who may use an app, and what is blocked
+
+`roles` takes `owner`, `admin`, `member`, `user` and `viewer`. Anyone else does not
+see the app, and a connection they already have cannot be used; they can still
+disconnect it. The role is read at every use.
+
+`blocked_tools` takes the names of the app's tools. `*` stands for any text, and
+capitals make no difference. A blocked tool is not listed and not called, also when
+somebody had already been asked to approve it.
+
+Some apps have one tool that runs many actions, and take the action's name as an
+argument. Block those by that argument:
+
+```yaml
+blocked_tools:
+  - tool: run_action
+    argument: action
+    values: [invoice_send, payment_*]
+```
+
+A call to that tool that does not give the argument as text is refused too. List
+every action that must not run: one that is not listed is let through.
+
+Both take effect at the next use, with no restart. Setting a file replaces the whole
+description, so keep these lines in it.
 
 ### The client secret
 
@@ -109,7 +139,8 @@ acting in another company, gets 403.
 | `GET /api/connections/callback` | `{"connection": {...}}`, one entry of the list |
 | `DELETE /api/connections/{connector}` | `{"ok": true, "revoked": true}`. `revoked` is whether the app confirmed it. |
 
-`state` is `connected`, `needs_sign_in`, `not_connected` or `not_offered`.
+An app the person's role may not use is left out, or `not_offered` if they had
+connected it. `state` is `connected`, `needs_sign_in`, `not_connected` or `not_offered`.
 
 The registered address is the dashboard page `/connections/callback`. It passes the
 query it was opened with (`state`, `code`, `iss`, `error`) to the callback route with

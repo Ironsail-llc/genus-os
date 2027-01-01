@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-from typing import Annotated
+from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
 from psycopg2.extras import Json, RealDictCursor
@@ -23,6 +24,10 @@ from robothor.connections.errors import AppSetupProblem, UnknownConnector
 from robothor.connections.seal import client_secret_record, seal, unseal
 from robothor.connections.store import keyring
 from robothor.db import connection
+from robothor.views.sources import HUMAN_ROLES
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +72,38 @@ Address = Annotated[str, StringConstraints(max_length=500), AfterValidator(_addr
 Scope = Annotated[str, StringConstraints(pattern=r"^[\x21\x23-\x5B\x5D-\x7E]{1,200}$")]
 
 
+def _role(role: str) -> str:
+    if role not in HUMAN_ROLES:
+        raise ValueError(f"must be one of {', '.join(sorted(HUMAN_ROLES))}")
+    return role
+
+
+Role = Annotated[str, AfterValidator(_role)]
+#: A name, or a pattern with ``*``. Capitals and outer spaces make no difference.
+Names = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+def _names(pattern: str, name: str) -> bool:
+    return fnmatchcase(name.strip().casefold(), pattern.casefold())
+
+
+class BlockedAction(BaseModel):
+    """For a tool that runs the action named in one of its arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool: Names
+    argument: str = Field(min_length=1, max_length=200)
+    values: list[Names] = Field(min_length=1, max_length=500)
+
+    def blocks(self, tool: str, arguments: Mapping[str, Any]) -> bool:
+        if not _names(self.tool, tool):
+            return False
+        action = arguments.get(self.argument)
+        # A call that does not plainly say which action it runs is not let through.
+        return not isinstance(action, str) or any(_names(v, action) for v in self.values)
+
+
 class Connector(BaseModel):
     # A refused declaration may hold a secret someone pasted: never print it.
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -80,6 +117,22 @@ class Connector(BaseModel):
     authorization_servers: list[Address] = Field(min_length=1, max_length=5)
     #: Further addresses those servers use, e.g. a token endpoint on another host.
     other_origins: list[Address] = Field(default_factory=list, max_length=10)
+    #: Who may use the app. None: everybody.
+    roles: list[Role] | None = Field(default=None, min_length=1)
+    #: What nobody may do in it through Genus.
+    blocked_tools: list[Names | BlockedAction] = Field(default_factory=list, max_length=200)
+
+    def is_for(self, role: str) -> bool:
+        return self.roles is None or role in self.roles
+
+    def blocks(self, tool: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether this call is blocked; without ``arguments``, the whole tool."""
+        return any(
+            _names(rule, tool)
+            if isinstance(rule, str)
+            else arguments is not None and rule.blocks(tool, arguments)
+            for rule in self.blocked_tools
+        )
 
     def may_call(self, url: str) -> bool:
         wanted = origin(url)

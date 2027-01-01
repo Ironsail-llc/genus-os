@@ -20,7 +20,11 @@ def cmd_connector(args: argparse.Namespace) -> int:
         confidential = catalog.confidential(tenant)
         for connector in catalog.offered(tenant):
             kind = "client secret set" if connector.id in confidential else "no client secret"
-            print(f"{connector.id}  {connector.name}  {connector.mcp_url}  {kind}")
+            roles = ", ".join(connector.roles or ["everyone"])
+            print(
+                f"{connector.id}  {connector.name}  {connector.mcp_url}  {kind}  "
+                f"roles: {roles}  blocked tools: {len(connector.blocked_tools)}"
+            )
         return 0
     if command == "remove":
         if not catalog.remove(tenant, args.id):

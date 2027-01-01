@@ -15,7 +15,9 @@ Answers a signed-in person in chats only they can open. Acts only when asked.
 - Looks things up for the person: people, companies, notes, tasks, past
   correspondence and the team's shared knowledge.
 - Follows the person's own instructions, and a project's, when the chat has them.
-- Changes nothing and saves nothing to shared memory.
+- Uses the other apps the person connected, as that person, and asks them before
+  it changes anything there.
+- Changes nothing in Genus and saves nothing to shared memory.
 
 ## Variables
 

@@ -45,6 +45,7 @@ from robothor.connections.errors import (
     SignInRefused,
     SignInRequired,
     TemporarilyUnavailable,
+    UnknownConnector,
 )
 from robothor.connections.store import Owner, Pending, Tokens
 from robothor.rooms.keys import canonical_uuid
@@ -81,7 +82,7 @@ class Listed:
     connector: str
     name: str
     #: connected, needs_sign_in, not_connected, or not_offered (an admin removed
-    #: the app; the person can still disconnect).
+    #: the app or took it from their role; the person can still disconnect).
     state: str
     label: str = ""
     scopes: list[str] = field(default_factory=list)
@@ -101,10 +102,23 @@ def _owner(tenant_id: str, user_id: str, connector_id: str) -> Owner:
     return Owner(tenant_id, person, connector_id)
 
 
+def _offered_to(owner: Owner) -> Connector:
+    """The app, if this person's role may use it now."""
+    role = store.active_role(owner.tenant_id, owner.user_id)
+    connector = catalog.get(owner.tenant_id, owner.connector)
+    if not connector.is_for(role):
+        raise UnknownConnector
+    return connector
+
+
+async def offered_to(tenant_id: str, user_id: str, connector_id: str) -> Connector:
+    return await asyncio.to_thread(_offered_to, _owner(tenant_id, user_id, connector_id))
+
+
 def _look(owner: Owner) -> tuple[Connector, store.Row, Tokens]:
     """The connection if it may be used at all, right now."""
+    connector = _offered_to(owner)
     row = store.current(owner)
-    connector = catalog.get(owner.tenant_id, owner.connector)
     if row.state != "connected":
         raise SignInRequired
     held = store.open_tokens(owner, row)
@@ -240,7 +254,8 @@ def listing(tenant_id: str, user_id: str) -> list[Listed]:
     """Every app offered to this person, and their own connection to it. Blocking."""
     person = _owner(tenant_id, user_id, "").user_id
     mine = {row.connector: row for row in store.for_person(tenant_id, person)}
-    offered = {c.id: c.name for c in catalog.offered(tenant_id)}
+    role = store.active_role(tenant_id, person)
+    offered = {c.id: c.name for c in catalog.offered(tenant_id) if c.is_for(role)}
     found = []
     for connector_id in sorted({*offered, *mine}):
         row = mine.get(connector_id)
@@ -272,8 +287,7 @@ def _redirect_url() -> str:
 async def start(tenant_id: str, user_id: str, connector_id: str) -> Started:
     """Begin a sign-in. The person's browser goes to ``authorization_url``."""
     owner = _owner(tenant_id, user_id, connector_id)
-    await asyncio.to_thread(store.require_active, owner.tenant_id, owner.user_id)
-    connector = await asyncio.to_thread(catalog.get, tenant_id, connector_id)
+    connector = await asyncio.to_thread(_offered_to, owner)
     secret = await asyncio.to_thread(catalog.client_secret, tenant_id, connector_id)
     redirect = _redirect_url()
     try:
@@ -329,7 +343,7 @@ async def finish(
     """Take the answer the browser brought back. Only the person who started the
     sign-in can finish it, once."""
     person = _owner(tenant_id, user_id, "").user_id
-    await asyncio.to_thread(store.require_active, tenant_id, person)
+    await asyncio.to_thread(store.active_role, tenant_id, person)
     taken = await asyncio.to_thread(store.take, tenant_id, person, state)
     if taken is None:
         raise SignInRefused("This sign-in has ended or is not yours. Start it again.")
@@ -340,7 +354,7 @@ async def finish(
         raise SignInRefused
     if error or not code:
         raise SignInRefused("The other app did not allow this sign-in.")
-    connector = await asyncio.to_thread(catalog.get, tenant_id, owner.connector)
+    connector = await asyncio.to_thread(_offered_to, owner)
     if (connector.mcp_url, connector.client_id) != (pending.mcp_url, pending.client_id):
         raise SignInRefused
     secret = await asyncio.to_thread(catalog.client_secret, tenant_id, owner.connector)

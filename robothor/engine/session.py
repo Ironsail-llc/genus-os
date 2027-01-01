@@ -212,6 +212,9 @@ EXTERNAL_DATA_TOOLS: frozenset[str] = frozenset(
         "org_tools",
         "org_tool_read",
         "org_tool_write",
+        # A person's own apps: descriptions and answers are the app's.
+        "list_my_apps",
+        "use_my_app",
         # Remote GitHub repository contents and search snippets: controlled by
         # repository authors and treated as untrusted external content.
         "github_search_code",
