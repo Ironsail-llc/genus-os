@@ -369,14 +369,25 @@ bring the person here, first delete the account here, only if nobody has ever
 used it, as the application role:
 
 ```sql
-DELETE FROM user_accounts
-WHERE tenant_id = 'acme-child-a' AND email = 'alice@example.com'
-  AND idp_issuer IS NULL AND password_hash IS NULL AND last_login_at IS NULL;
+DELETE FROM user_accounts a
+WHERE a.tenant_id = 'acme-child-a' AND a.email = 'alice@example.com'
+  AND a.idp_issuer IS NULL AND a.password_hash IS NULL AND a.last_login_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM tenant_users t
+    WHERE t.tenant_id = a.tenant_id AND t.telegram_user_id IS NOT NULL
+      AND (t.user_id = a.id::text OR t.person_id = a.person_id))
+  AND NOT EXISTS (
+    SELECT 1 FROM user_channel_identities c
+    WHERE c.tenant_id = a.tenant_id AND c.revoked_at IS NULL
+      AND (c.user_id = a.id::text OR c.user_id IN (
+        SELECT t.user_id FROM tenant_users t
+        WHERE t.tenant_id = a.tenant_id AND t.person_id = a.person_id)));
 ```
 
-`DELETE 1` means it was unused and is gone: run `move-account`. `DELETE 0`
-means somebody has used it, so find out which account the person needs before
-changing either.
+`DELETE 1` means the account had no password, no dashboard sign-in, no Telegram
+link and no live channel pairing, and is gone: run `move-account`. `DELETE 0`
+means it has at least one of those, or no account matched, so find out which
+account the person needs before changing either.
 
 ## SSO domains: where a new user lands
 

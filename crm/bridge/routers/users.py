@@ -407,6 +407,13 @@ GRANT_WILL_BE_REFUSED = (
 )
 
 
+#: Said when the grant is armed but the check on it failed.
+GRANT_NOT_CHECKED = (
+    "The invitation was made, but we could not check whether it will work. Choose "
+    '"Arm an SSO grant" for this person to make it again and check.'
+)
+
+
 def _is_root_grant(creator: str) -> bool:
     return creator.startswith(accounts.ROOT_GRANT_PREFIX)
 
@@ -414,10 +421,7 @@ def _is_root_grant(creator: str) -> bool:
 def _root_obstacle(email: str, tenant_id: str) -> accounts.InvitationObstacle | None:
     """What would stop a ROOT invitation here. Root operators only: the answer
     names another tenant."""
-    try:
-        return accounts.root_invitation_obstacle(email, tenant_id, _issuer_pin())
-    except (psycopg2.Error, OSError) as exc:
-        raise _unavailable(exc) from exc
+    return accounts.root_invitation_obstacle(email, tenant_id, _issuer_pin())
 
 
 def _grant_warning(creator: str, email: str, tenant_id: str) -> str | None:
@@ -455,7 +459,10 @@ def _refuse_an_invitation_that_needs_a_move(
     """
     if not _is_root_grant(creator):
         return
-    obstacle = _root_obstacle(email, tenant_id)
+    try:
+        obstacle = _root_obstacle(email, tenant_id)
+    except (psycopg2.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
     if obstacle is None or obstacle.kind != "account" or obstacle.account_here:
         return
     audited(
@@ -508,7 +515,17 @@ def _arm_grant(email: str, tenant_id: str, creator: str) -> dict[str, Any]:
     except (psycopg2.Error, OSError) as exc:
         raise _unavailable(exc) from exc
     armed: dict[str, Any] = {"grant": _grant_payload(grant)}
-    warning = _grant_warning(creator, email, tenant_id)
+    # The grant is committed. A failed check must not turn it into a 503: the
+    # caller would leave it unaudited, and a retry would answer "duplicate".
+    try:
+        warning = _grant_warning(creator, email, tenant_id)
+    except (psycopg2.Error, OSError) as exc:
+        logger.warning(
+            "could not check whether a binding grant in %s will work: %s",
+            tenant_id,
+            type(exc).__name__,
+        )
+        warning = GRANT_NOT_CHECKED
     if warning:
         armed["warning"] = warning
     return armed

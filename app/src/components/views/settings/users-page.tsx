@@ -508,7 +508,7 @@ export function UsersPage({ visible = true, role }: UsersPageProps) {
         >
           <p className="text-sm font-medium text-foreground">
             {created.grant.warning
-              ? `${created.account.email} has an account but cannot sign in yet`
+              ? `${created.account.email} has an account, but read this before you tell them`
               : `${created.account.email} can sign in once, and only once, with this grant`}
           </p>
           {/* No instructions beside a warning: following them would be refused. */}
