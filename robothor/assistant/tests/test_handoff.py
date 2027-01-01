@@ -194,7 +194,7 @@ def test_the_answer_is_the_whole_of_what_the_agent_said(ours, db_conn, chat) -> 
 
 def test_a_job_that_failed_and_one_that_was_deleted_are_said_too(ours, db_conn, chat) -> None:
     sent = send(ours.actor("member"), chat)
-    handoff.could_not_finish(ours.tenant, sent["taskId"])
+    handoff.could_not_finish(ours.tenant, sent["taskId"], "shipping")
     assert "could not finish" in said(ours, chat)[-1]["content"]
     assert dal.delete_task(sent["taskId"], tenant_id=ours.tenant)
     assert "was deleted" in said(ours, chat)[-1]["content"]

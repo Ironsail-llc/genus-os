@@ -3074,14 +3074,16 @@ def publish_task_assigned(
     person_id: str | None,
     company_id: str | None,
     created_by_agent: str | None,
+    handed_over: bool = False,
 ) -> bool:
     """Publish ``crm:task.assigned``: the task now belongs to ``assigned_to_agent``.
 
     An agent whose manifest hooks this event with ``match:
     {assigned_to_agent: <its id>}`` is started with the task id
     (robothor.engine.hooks). ``actor`` is who assigned it, so an agent that
-    assigns a task to itself does not start itself. False when it could not be
-    published, which starts nobody.
+    assigns a task to itself does not start itself. ``handed_over`` marks a job
+    from a private chat, which the engine starts whatever the manifest hooks.
+    False when it could not be published, which starts nobody.
     """
     try:
         from robothor.events.bus import publish as publish_event
@@ -3099,6 +3101,7 @@ def publish_task_assigned(
                 "person_id": person_id,
                 "company_id": company_id,
                 "created_by_agent": created_by_agent,
+                **({"handed_over": True} if handed_over else {}),
             },
             source="crm_dal",
             actor=actor,

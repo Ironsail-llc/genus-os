@@ -21,10 +21,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def is_job(payload: Any) -> bool:
+    """Whether an assignment is of a task a person handed over: its event says so,
+    so that any other one is started without asking the database."""
+    return isinstance(payload, dict) and payload.get("handed_over") is True
+
+
 async def trigger_for(
     tenant_id: str, task_id: str, agent_id: str, workspace: Path
 ) -> dict[str, Any] | None:
-    """The trigger of a handed-over job; None when the task is not one. Raises
+    """The trigger of a handed-over job; None when it is gone. Raises
     when that cannot be read, or its files cannot be kept."""
     from robothor.assistant.handoff import job_for
 
@@ -63,12 +69,12 @@ async def _put_in_inbox(
     return noted
 
 
-async def given_up(tenant_id: str, task_id: str) -> None:
-    """No more attempts: the person is told, when a person asked for it."""
+async def given_up(tenant_id: str, task_id: str, agent_id: str) -> None:
+    """No more attempts: the person is told."""
     from robothor.assistant.handoff import could_not_finish
 
     try:
-        await asyncio.to_thread(could_not_finish, tenant_id, task_id)
+        await asyncio.to_thread(could_not_finish, tenant_id, task_id, agent_id)
     except Exception as exc:  # noqa: BLE001 - the event is dead-lettered all the same
         logger.warning("Could not tell a person their job failed: %s", type(exc).__name__)
 

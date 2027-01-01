@@ -1076,18 +1076,10 @@ class EventHooks:
             and payload_matches(trigger.get("match"), decoded)
         ]
         if _is_task_assigned(bare_stream, event_type):
-            task_id, assignee = _assignment(decoded)
-            if not addressed or assignee in retry_agents:
-                others = [t for t in matched if t["agent_id"] != assignee]
-                try:
-                    handed = await handed_over.trigger_for(
-                        self.config.tenant_id, task_id, assignee, self.config.workspace
-                    )
-                    matched = [*others, handed] if handed else matched
-                except Exception as e:
-                    logger.warning("Could not read who assigned a task: %s", type(e).__name__)
-                    matched = others
-                    failed_agents.append(assignee)
+            if handed_over.is_job(_event_payload(decoded)) and (
+                not addressed or _assignment(decoded)[1] in retry_agents
+            ):
+                matched = await self._with_the_job(matched, decoded, busy_agents)
             matched = await self._task_assigned_runs(
                 matched, decoded, redis_client, msg_id, addressed
             )
@@ -1154,9 +1146,31 @@ class EventHooks:
     async def _given_up(
         self, stream: str, event_type: str, decoded: dict[str, Any], agents: list[str]
     ) -> None:
+        if not _is_task_assigned(stream, event_type):
+            return
         task_id, assignee = _assignment(decoded)
-        if _is_task_assigned(stream, event_type) and assignee in agents:
-            await handed_over.given_up(self.config.tenant_id, task_id)
+        if assignee in agents and handed_over.is_job(_event_payload(decoded)):
+            await handed_over.given_up(self.config.tenant_id, task_id, assignee)
+
+    async def _with_the_job(
+        self, matched: list[dict[str, Any]], decoded: dict[str, Any], busy_agents: list[str]
+    ) -> list[dict[str, Any]]:
+        """``matched``, where the agent of a handed-over job is started with the job.
+
+        One that cannot be read now waits like one whose agent is busy: retries
+        without a pause would all meet the same failure.
+        """
+        task_id, assignee = _assignment(decoded)
+        others = [t for t in matched if t["agent_id"] != assignee]
+        try:
+            job = await handed_over.trigger_for(
+                self.config.tenant_id, task_id, assignee, self.config.workspace
+            )
+        except Exception as e:
+            logger.warning("Could not read a handed-over job: %s", type(e).__name__)
+            busy_agents.append(assignee)
+            return others
+        return [*others, job] if job else others
 
     async def _task_assigned_runs(
         self,

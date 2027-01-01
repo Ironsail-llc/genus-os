@@ -12,7 +12,8 @@ where it finds every file it is sent, and both copies go when the job ends.
 
 The engine starts the agent from the same ``crm:task.assigned`` event as every
 assignment (``robothor/engine/hooks.py``), whether or not its manifest asks for
-that event: :func:`job_for` says which tasks a person handed over.
+that event. The event of a job says ``handed_over``; every other task is started
+as it always was, without a question to this module.
 """
 
 from __future__ import annotations
@@ -191,6 +192,7 @@ def _start(row: dict[str, Any], text: str) -> bool:
         person_id=None,
         company_id=None,
         created_by_agent=row["user_id"],
+        handed_over=True,
     )
 
 
@@ -352,16 +354,17 @@ def task_changed(tenant_id: str, task_id: str) -> None:
     _drop_copies(task)
 
 
-def could_not_finish(tenant_id: str, task_id: str) -> None:
-    """Tell the chat that the agent was tried and failed. The job stays open in Work."""
+def could_not_finish(tenant_id: str, task_id: str, agent_id: str) -> None:
+    """Tell the chat that its agent was tried and failed. The job stays open in Work."""
     task = canonical_uuid(task_id)
     if task is None:
         return
     with tenant_scope(tenant_id), _cursor(read_only=True) as cur:
         cur.execute(
             f"SELECT {_ROW} FROM assistant_handoffs h "
-            "WHERE h.tenant_id = %s AND h.task_id = %s::uuid AND h.answered_at IS NULL",
-            (tenant_id, task),
+            "WHERE h.tenant_id = %s AND h.task_id = %s::uuid AND h.agent_id = %s "
+            "AND h.answered_at IS NULL",
+            (tenant_id, task, agent_id),
         )
         row = cur.fetchone()
     if row:
