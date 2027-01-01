@@ -177,3 +177,22 @@ def excel_formula_that_gives_nothing() -> bytes:
         out.getvalue(),
         {"xl/worksheets/sheet1.xml": lambda b: b.replace(b'r="B1"', b'r="B1" t="str"')},
     )
+
+
+# ── CSV ──────────────────────────────────────────────────────────────
+
+
+@case("bank.csv", row("02.01.2027", "-12,50"), row("05.01.2027", "-900,00"))
+def csv_semicolons_and_decimal_commas() -> bytes:
+    """Both marks split every line in two. Only one of them is the separator."""
+    return b"02.01.2027;-12,50\n03.01.2027;250,00\n05.01.2027;-900,00\n"
+
+
+@case("stock.csv", row("Nut", "0,08"), absent("sep="))
+def csv_that_names_its_separator() -> bytes:
+    return b"sep=;\r\nPart;Price\r\nNut;0,08\r\n"
+
+
+@case("names.csv", row("Alice; Bob", "3"), row("Carol; Dan", "4"))
+def csv_semicolons_inside_the_cells() -> bytes:
+    return b"Team,Count\nAlice; Bob,3\nCarol; Dan,4\n"
