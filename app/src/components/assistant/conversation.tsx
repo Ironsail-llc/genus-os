@@ -46,7 +46,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     const room = root.current?.clientWidth ?? 0;
     return titled || (room > 0 && room < ROOM_FOR_BOTH);
   };
-  const { query, messages, live, answering, finished, reconnecting, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
+  const { query, messages, live, answering, finished, reconnecting, refused, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
     const made = answer.items?.findLast((item) => SHEETS[item.kind]?.opensItself);
     // One that would hide the answer waits to be opened.
     if (made && !sheetCovers()) setOpen({ id: made.id, byPerson: false });
@@ -144,6 +144,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
               />
             ))}
             {live && <LiveRow answer={live} reconnecting={reconnecting} />}
+            {refused && <Notice onRetry={follow}>You are signed out. Sign in again to see the answer.</Notice>}
             <p role="status" className="sr-only">{finished && "Answer finished"}</p>
           </div>
         </div>

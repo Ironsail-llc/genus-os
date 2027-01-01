@@ -14,7 +14,7 @@ import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
 import { redraft, type Drafts } from "./drafts";
-import { look, nextTry, noAnswer } from "./look-again";
+import { look, nextTry, noAnswer, signedOut } from "./look-again";
 import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, SheetItem, Step } from "./types";
 import { notSent } from "./words";
@@ -134,6 +134,8 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
   const [lost, setLost] = useState<{ to: Message["id"]; answer: Message } | null>(null);
   const [finished, setFinished] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  /** The sign-in has ended: asking again would be refused again. */
+  const [refused, setRefused] = useState(false);
   const [reads, setReads] = useState(0);
 
   const settle = useStableCallback(async (data: Record<string, unknown>, heard: LiveAnswer) => {
@@ -205,11 +207,18 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
           const done = await follow(() => {
             drops = 0;
             setReconnecting(false);
+            setRefused(false);
           });
           if (done) return;
         } catch (error) {
           // The chat's own read says what is wrong with it.
           if (error instanceof AssistantError && error.status === 404) return void query.refetch();
+          if (signedOut(error) && !signal.aborted) {
+            setLive(null);
+            setReconnecting(false);
+            setRefused(true);
+            return;
+          }
         }
         if (signal.aborted) return;
         if (drops > 0) setReconnecting(true);
@@ -235,6 +244,7 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
     /** The last answer came to its end here. */
     finished: finished && !live,
     reconnecting,
+    refused,
     /** Look for an answer being written: a message was refused, perhaps because one is. */
     follow: () => setReads((n) => n + 1),
     stop: () => stopAnswer(chatId),

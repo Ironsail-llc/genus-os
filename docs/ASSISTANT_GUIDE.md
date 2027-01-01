@@ -20,6 +20,8 @@ which takes its name from your first message. Shift+Enter starts a new line.
 - **Stop** ends an answer and keeps what was said so far.
 - If an answer breaks off, or never comes, the chat says so and offers **Ask
   again**. What was already written stays.
+- If your sign-in ends while an answer is being written, the chat says so. Sign in
+  again and choose **Try again**: the answer went on without you.
 - A picture in an answer is shown as a link and is not loaded until you open it.
 - If a message could not be sent, your words are put back in the message box. If
   nobody can say yet whether it arrived, the chat says that, looks again, and only
