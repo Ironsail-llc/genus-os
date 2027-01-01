@@ -1132,9 +1132,8 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
-        if _scheduled_for_resume(run):
-            # A caller's event cannot supply source receipts or a service role.
-            run.context.pop("_resume", None)
+        # Source receipts and service roles can only be issued by the host.
+        run.context.pop("_resume", None)
         recorded = self._persist_run_start(run, wf)
         if require_receipt and recorded is False:
             # The queued event has not been claimed. Leave it for a later
@@ -2236,14 +2235,13 @@ class WorkflowEngine:
                 "Sensitive data was redacted from the checkpoint. "
                 "Review completed actions before starting a replacement."
             )
-        if scheduled:
-            from robothor.engine.workflow_resume import saved_memory_current
+        from robothor.engine.workflow_resume import saved_memory_current
 
-            if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
-                raise ValueError(
-                    "Saved workflow evidence changed or could not be verified. "
-                    "Check completed actions and current guidance before restarting."
-                )
+        if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
+            raise ValueError(
+                "Saved workflow evidence changed or could not be verified. "
+                "Check completed actions and current guidance before restarting."
+            )
 
     async def _continue_approval(
         self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
@@ -3346,17 +3344,17 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
 
 def _begin_approval_evidence(run: WorkflowRun, wf: WorkflowDef) -> None:
     """Use the definition selected on admission, which can change in the queue."""
-    if _scheduled_for_resume(run) and any(s.type == WorkflowStepType.APPROVAL for s in wf.steps):
+    if any(s.type == WorkflowStepType.APPROVAL for s in wf.steps):
         run.context["_resume"] = (
             {"service_role": run.user_role}
-            if run.user_id == f"service:workflow:{run.workflow_id}"
+            if _scheduled_for_resume(run) and run.user_id == f"service:workflow:{run.workflow_id}"
             else {"resumable": False}
         )
 
 
 def _evidence_marker(run: WorkflowRun) -> dict[str, Any] | None:
-    """Only scheduled steps have host-issued approval receipts."""
-    return run.context.get("_resume") if _scheduled_for_resume(run) else None
+    """All approval workflows record sources. Only local schedules regain a service role."""
+    return run.context.get("_resume")
 
 
 def _saved_service_role(run: WorkflowRun) -> str:
