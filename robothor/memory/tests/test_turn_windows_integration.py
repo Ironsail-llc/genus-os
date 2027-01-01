@@ -408,3 +408,66 @@ async def test_search_keeps_a_gap_when_a_middle_exchange_is_withdrawn(pg, append
     assert retained[0] in {r["text"] for r in packed}
     assert not set(retained).intersection(pg.seen)
     assert _windows(pg.cur, B) == untouched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backfill", [False, True])
+async def test_notice_after_withdrawal_does_not_answer_an_earlier_question(pg, backfill) -> None:
+    from robothor.memory.source_withdrawal import TurnEvidence, withdraw_turns
+    from robothor.memory.window_backfill import backfill_windows
+
+    start = _recent()
+    sid = _session(pg.cur, A, MAIN)
+    ids = _say(
+        pg.cur,
+        sid,
+        [
+            ("user", "Where is the draft?"),
+            ("assistant", "On the shelf."),
+            ("user", "Where is the copy?"),
+            ("assistant", "In the drawer."),
+        ],
+        start,
+    )
+    await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+    with pg.connect() as conn, conn.cursor() as cur:
+        withdraw_turns(cur, A, TurnEvidence(MAIN, sid, ids[2:], {}))
+        conn.commit()
+
+    # An independent channel message has no preceding question of its own.
+    notice, later, _ = _say(
+        pg.cur,
+        sid,
+        [
+            ("assistant", "Pickup confirmed."),
+            ("user", "When is pickup?"),
+            ("assistant", "Friday."),
+        ],
+        start + timedelta(minutes=5),
+    )
+    pg.cur.execute(
+        "UPDATE chat_messages SET message=message||%s::jsonb WHERE id=%s",
+        (json.dumps({"origin": "channel_bus", "author_agent_id": "helper"}), notice),
+    )
+    pg.seen.clear()
+    await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+    if backfill:
+        pg.cur.execute(
+            "DELETE FROM memory_segment_windows WHERE segment_id IN "
+            "(SELECT id FROM memory_segments WHERE tenant_id=%s)",
+            (A,),
+        )
+        pg.seen.clear()
+        result = await backfill_windows(A, apply=True, embed_batch=pg.embed)
+        assert result["windows"] > 0
+
+    windows = _windows(pg.cur)
+    assert [w["exchange_ref"] for w in windows] == [ids[0], notice, later]
+    assert windows[1]["conversation_seq"] > windows[0]["conversation_seq"] + 1
+    assert "Pickup confirmed." in windows[1]["text"]
+    assert not any("drawer" in text or ("shelf" in text and "Pickup" in text) for text in pg.seen)
+    pg.cur.execute(
+        "SELECT 1 FROM memory_segments WHERE tenant_id=%s AND start_ref<%s AND end_ref>%s",
+        (A, ids[2], ids[2]),
+    )
+    assert not pg.cur.fetchone()
