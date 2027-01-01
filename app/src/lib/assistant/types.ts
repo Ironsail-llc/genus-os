@@ -30,6 +30,8 @@ export interface Message {
   content: string;
   steps?: Step[];
   items?: SheetItem[];
+  /** Files that came with a person's message. */
+  files?: Array<{ id: string; name: string }>;
   /** An answer that did not finish. Known while the chat is open, not stored. */
   failed?: boolean;
 }

@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef } from "react";
 import { useSession } from "next-auth/react";
 import { ArrowUp, Square } from "lucide-react";
-import { ComposerTextarea } from "@/components/chat/composer-textarea";
+import { ComposerTextarea, fileDropProps } from "@/components/chat/composer-textarea";
 import { Button } from "@/components/ui/button";
+import type { Attachments } from "@/lib/assistant/files";
 import { cn } from "@/lib/utils";
+import { AttachButton, AttachedFiles } from "./attach";
 
 interface ComposerProps {
   text: string;
@@ -22,24 +24,26 @@ interface ComposerProps {
   onStop?: () => void;
   /** Each new non-zero number puts the focus here. */
   focus?: number;
-  /** Anything that goes with the message, beside the person's name. */
-  children?: ReactNode;
+  attachments: Attachments;
 }
 
 /** Where a message to the Assistant is written, and whose name it works under. */
-export function Composer({ text, onText, onSend, placeholder, rows, large, waiting, onStop, focus = 0, children }: ComposerProps) {
+export function Composer({ text, onText, onSend, placeholder, rows, large, waiting, onStop, focus = 0, attachments }: ComposerProps) {
   const box = useRef<HTMLTextAreaElement>(null);
   const name = useSession().data?.user?.name?.trim();
   useEffect(() => {
     if (focus) box.current?.focus();
   }, [focus]);
-  const ready = text.trim() !== "" && !waiting;
+  const ready = text.trim() !== "" && !waiting && attachments.adding.length === 0;
+  const addFiles = (files: FileList) => void attachments.add(files);
   const send = () => {
     if (ready) onSend(text.trim());
   };
 
   return (
     <div
+      data-testid="composer"
+      {...fileDropProps(addFiles)}
       className={cn(
         "rounded-2xl border border-foreground/15 bg-card transition-shadow focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/40",
         large ? "pb-2.5 pl-5 pr-3 pt-[18px]" : "pb-1.5 pl-4 pr-2 pt-3",
@@ -55,6 +59,7 @@ export function Composer({ text, onText, onSend, placeholder, rows, large, waiti
         value={text}
         onChange={(e) => onText(e.target.value)}
         onSend={send}
+        onFiles={addFiles}
         placeholder={placeholder}
         rows={rows}
         className={cn(
@@ -64,8 +69,9 @@ export function Composer({ text, onText, onSend, placeholder, rows, large, waiti
           !large && rows > 1 && "min-h-12",
         )}
       />
+      <AttachedFiles attachments={attachments} />
       <div className="flex min-h-11 items-center gap-0.5">
-        {children}
+        <AttachButton attachments={attachments} />
         <span className="min-w-0 truncate text-[13px] text-muted-foreground">{name && `Working as ${name}`}</span>
         {waiting && <span className="sr-only" role="status">{waiting}</span>}
         {onStop ? (

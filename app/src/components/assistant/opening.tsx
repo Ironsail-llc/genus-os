@@ -7,6 +7,7 @@ import { Lock } from "lucide-react";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { fetchPrompts } from "@/lib/assistant/api";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
+import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import type { Prompt } from "@/lib/assistant/types";
 import { Composer } from "./composer";
 import { Notice } from "./notice";
@@ -21,7 +22,7 @@ const STARTERS: Array<Prompt & { hint: string }> = [
 export const OPENING = "opening";
 
 /** Start a chat; the reason when that failed. */
-export type Start = (text: string) => Promise<string | null>;
+export type Start = (text: string, files: AttachedFile[]) => Promise<string | null>;
 
 /** What the Assistant shows before a chat is open. */
 export function Opening({ active, drafts, focus, onFocus, onStart }: {
@@ -32,6 +33,7 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
   onStart: Start;
 }) {
   const [text, setText] = useDraftText(drafts, OPENING);
+  const attachments = useAttachments(drafts, OPENING);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const firstName = useSession().data?.user?.name?.trim().split(/\s+/)[0];
@@ -46,7 +48,7 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
     if (starting) return;
     setStarting(true);
     setProblem(null);
-    const failure = await onStart(words);
+    const failure = await onStart(words, attachments.files);
     setStarting(false);
     setProblem(failure);
   };
@@ -64,11 +66,12 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
             text={text}
             onText={setText}
             onSend={(words) => void start(words)}
-            placeholder="Ask a question or hand over a job"
+            attachments={attachments}
+            placeholder="Ask a question, hand over a job, or drop in a file"
             waiting={starting ? "Starting the chat" : null}
             focus={focus}
           />
-          {problem && <Notice>{problem}</Notice>}
+          {(problem ?? attachments.problem) && <Notice>{problem ?? attachments.problem}</Notice>}
         </div>
         <ul className="min-h-[157px] border-b border-border">
           {prompts.map((prompt) => (

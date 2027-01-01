@@ -9,17 +9,27 @@ import { bridgeAuthHeaders } from "@/lib/bridge-auth";
 import { isRoomId } from "@/lib/rooms/room-id";
 import { getServiceUrl } from "@/lib/services/registry";
 
-const refuse = (status: number, error: string) => Response.json({ error }, { status });
+/** A path on the bridge. */
+export const bridgeUrl = (path: string) => (getServiceUrl("bridge") || "http://localhost:9100").replace(/\/$/, "") + path;
+
+export const refuse = (status: number, error: string) => Response.json({ error }, { status });
+
+/** Passes on a refusal written for the person; anything else is for the log. */
+export async function refusal(res: Response, otherwise: string): Promise<Response> {
+  const said = (await res.json().catch(() => null)) as { detail?: { error?: unknown; message?: unknown } } | null;
+  const { error, message } = said?.detail ?? {};
+  if (typeof message !== "string") return refuse(res.status, otherwise);
+  return Response.json({ detail: { error, message, field: null } }, { status: res.status });
+}
 
 export async function relayChatStream(req: Request, id: string, rest: "stream" | "messages"): Promise<Response> {
   // A chat's id is a UUID, as a room's is.
   if (!isRoomId(id)) return refuse(404, "Not found");
-  const bridge = (getServiceUrl("bridge") || "http://localhost:9100").replace(/\/$/, "");
   const sending = req.method === "POST";
 
   let res: Response;
   try {
-    res = await fetch(`${bridge}/api/assistant/chats/${id}/${rest}`, {
+    res = await fetch(bridgeUrl(`/api/assistant/chats/${id}/${rest}`), {
       method: req.method,
       headers: {
         Accept: "text/event-stream",
@@ -33,13 +43,7 @@ export async function relayChatStream(req: Request, id: string, rest: "stream" |
   } catch {
     return refuse(502, "Bridge service unavailable");
   }
-  if (!res.ok) {
-    // Only a refusal written for the person goes on; anything else is for the log.
-    const said = (await res.json().catch(() => null)) as { detail?: { error?: unknown; message?: unknown } } | null;
-    const { error, message } = said?.detail ?? {};
-    if (typeof message !== "string") return refuse(res.status, "The answer could not be read");
-    return Response.json({ detail: { error, message, field: null } }, { status: res.status });
-  }
+  if (!res.ok) return refusal(res, "The answer could not be read");
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {
     return refuse(502, "The answer could not be read");
   }

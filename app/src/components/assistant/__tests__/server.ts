@@ -140,6 +140,7 @@ export function fakeServer() {
       state.projects = state.projects.map((p) => (p.id === id ? { ...p, ...body } : p));
       return reply(state.projects.find((p) => p.id === id));
     }
+    if (kind === "files" && !id && method === "GET") return reply({ files: [] });
     if (kind === "prompts") return reply({ prompts: state.prompts });
     if (kind === "search") return reply({ results: state.results });
     return refuse(404, "not_found", "That is not here, or you don't have access to it.");

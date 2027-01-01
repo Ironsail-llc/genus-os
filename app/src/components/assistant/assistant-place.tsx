@@ -7,6 +7,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useViewRoute } from "@/hooks/use-view-route";
 import { createChat } from "@/lib/assistant/api";
 import type { Drafts } from "@/lib/assistant/drafts";
+import type { AttachedFile } from "@/lib/assistant/files";
 import { refreshChats, useOpenTitle } from "@/lib/assistant/queries";
 import { sendOrKeep } from "@/lib/assistant/use-conversation";
 import { notSent } from "@/lib/assistant/words";
@@ -71,7 +72,7 @@ function Assistant({ visible }: { visible: boolean }) {
   };
 
   /** Starts a chat with its first message. Somebody who has moved on by then stays where they are. */
-  const start = (from: Target) => async (text: string): Promise<string | null> => {
+  const start = (from: Target) => async (text: string, files: AttachedFile[]): Promise<string | null> => {
     const origin = keyOf(from);
     let id: string;
     try {
@@ -81,7 +82,7 @@ function Assistant({ visible }: { visible: boolean }) {
     }
     drafts.delete(origin);
     // Refused or not, the chat exists and holds the words: it is where to go on.
-    await sendOrKeep(client, drafts, id, text);
+    await sendOrKeep(client, drafts, id, text, files);
     void refreshChats(client);
     if (showing.current === origin) {
       go({ chat: id });

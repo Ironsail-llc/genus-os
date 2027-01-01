@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
+import { useAttachments } from "@/lib/assistant/files";
 import { changeProject, useChats, useProjects } from "@/lib/assistant/queries";
 import type { Project } from "@/lib/assistant/types";
 import { when } from "@/lib/assistant/when";
@@ -11,6 +12,7 @@ import { Composer } from "./composer";
 import { linkTo, type Go } from "./go";
 import { CHAT_NAME } from "./names";
 import { Notice } from "./notice";
+import { ProjectFiles } from "./project-files";
 import type { Start } from "./opening";
 
 interface ProjectPageProps {
@@ -27,6 +29,7 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
   const projects = useProjects(active);
   const project = projects.data?.find((p) => p.id === projectId);
   const [text, setText] = useDraftText(drafts, projectId);
+  const attachments = useAttachments(drafts, projectId);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -34,7 +37,7 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
     if (starting) return;
     setStarting(true);
     setProblem(null);
-    const failure = await onStart(words);
+    const failure = await onStart(words, attachments.files);
     setStarting(false);
     setProblem(failure);
   };
@@ -61,15 +64,17 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
             text={text}
             onText={setText}
             onSend={(words) => void start(words)}
+            attachments={attachments}
             placeholder="Start a chat in this project"
             waiting={starting ? "Starting the chat" : null}
             focus={focus}
           />
-          {problem && <Notice>{problem}</Notice>}
+          {(problem ?? attachments.problem) && <Notice>{problem ?? attachments.problem}</Notice>}
         </div>
         <div className="flex flex-wrap gap-x-14 gap-y-8">
           <ProjectChats projectId={projectId} active={active} go={go} />
-          <div className="min-w-0 flex-[1_1_320px] pt-2.5">
+          <div className="min-w-0 flex-[1_1_320px]">
+            <ProjectFiles projectId={projectId} active={active} />
             {project && <Instructions key={project.id} project={project} />}
           </div>
         </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import { memo } from "react";
-import { Check } from "lucide-react";
+import { Check, Paperclip } from "lucide-react";
 import { ChatMarkdown } from "@/components/chat/chat-markdown";
 import { MessageActions } from "@/components/chat/message-actions";
 import { TypingDots } from "@/components/chat/typing-dots";
@@ -41,6 +41,12 @@ export const MessageRow = memo(function MessageRow({ message, openId, onOpen, on
         <div className="max-w-[78%] whitespace-pre-wrap break-words rounded-[14px] bg-sidebar-accent px-4 py-[11px]">
           <span className="sr-only">You: </span>
           <span>{message.content}</span>
+          {message.files?.map((file) => (
+            <span key={file.id} className="mt-1 flex items-center gap-1.5 text-[13px] text-muted-foreground">
+              <Paperclip aria-hidden className="size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{file.name}</span>
+            </span>
+          ))}
         </div>
       </div>
     );

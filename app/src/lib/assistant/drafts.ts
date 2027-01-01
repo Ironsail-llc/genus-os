@@ -5,6 +5,7 @@ import { useState } from "react";
 /** What is typed and not sent, by the screen it was typed on. Lives as long as the Assistant is open. */
 export interface Draft {
   text: string;
+  files?: Array<{ id: string; name: string }>;
   problem?: string;
 }
 export type Drafts = Map<string, Draft>;

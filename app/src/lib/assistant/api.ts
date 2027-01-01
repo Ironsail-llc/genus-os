@@ -28,7 +28,7 @@ async function wordsOf(res: Response): Promise<string | null> {
   return typeof words === "string" && words.trim() ? words.trim() : null;
 }
 
-async function ask(endpoint: string, init?: RequestInit): Promise<Response> {
+export async function ask(endpoint: string, init?: RequestInit): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(endpoint, { cache: "no-store", ...init });
@@ -129,14 +129,14 @@ const streamUrl = (id: string, rest: string) => `/api/assistant/chats/${encodeUR
  * stored. The answer then goes on by itself and `readAnswer` follows it, so
  * there is one way to read an answer however it was come by.
  */
-export async function sendMessage(chatId: string, content: string): Promise<Message> {
+export async function sendMessage(chatId: string, content: string, fileIds: string[] = []): Promise<Message> {
   const endpoint = streamUrl(chatId, "messages");
   const enough = new AbortController();
   try {
     const res = await ask(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, ...(fileIds.length && { fileIds }) }),
       signal: enough.signal,
     });
     for await (const { event, data } of readChatStream(res)) {

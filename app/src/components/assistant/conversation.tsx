@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
+import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import { sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
 import type { Message, SheetItem } from "@/lib/assistant/types";
 import { Composer } from "./composer";
@@ -51,6 +52,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     if (made && !sheetCovers()) setOpen({ id: made.id, byPerson: false });
   });
   const [text, setText] = useDraftText(drafts, chatId);
+  const attachments = useAttachments(drafts, chatId);
   const [problem, setProblem] = useState(() => drafts.get(chatId)?.problem ?? null);
   const [sending, setSending] = useState(false);
   const [sentCount, setSentCount] = useState(0);
@@ -59,20 +61,24 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   const [earlier, setEarlier] = useState<"idle" | "loading" | "failed">("idle");
   const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([messages, live], sentCount, true);
 
-  const send = async (words: string) => {
+  const send = async (words: string, files: AttachedFile[]) => {
     if (sending || live) return;
     setSending(true);
     setProblem(null);
     const typed = text;
     setSentCount((n) => n + 1);
-    const delivery = sendOrKeep(client, drafts, chatId, words);
+    const delivery = sendOrKeep(client, drafts, chatId, words, files);
     // Asked again from an answer, what is in the box stays there.
     setText(typed.trim() === words ? "" : typed);
+    attachments.reread();
     const failure = await delivery;
     setSending(false);
     setProblem(failure);
     follow();
-    if (failure) setText(drafts.get(chatId)?.text ?? "");
+    if (failure) {
+      setText(drafts.get(chatId)?.text ?? "");
+      attachments.reread();
+    }
   };
   const showEarlier = async () => {
     setEarlier("loading");
@@ -94,7 +100,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   const openItem = useStableCallback((made: SheetItem) => setOpen({ id: made.id, byPerson: true }));
   const askAgain = useStableCallback(() => {
     const last = messages.findLast((m) => m.role === "user");
-    if (last) void send(last.content);
+    if (last) void send(last.content, last.files ?? []);
   });
 
   if (query.isError && !query.data) {
@@ -155,12 +161,13 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
         </div>
         <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">
           <div className={`${COLUMN} space-y-2`}>
-            {problem && <Notice>{problem}</Notice>}
+            {(problem ?? attachments.problem) && <Notice>{problem ?? attachments.problem}</Notice>}
             <Composer
               rows={1}
               text={text}
               onText={setText}
-              onSend={(words) => void send(words)}
+              onSend={(words) => void send(words, attachments.files)}
+              attachments={attachments}
               placeholder={item ? "Ask for a change" : "Ask anything"}
               onStop={live ? () => void halt() : undefined}
               waiting={live ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}

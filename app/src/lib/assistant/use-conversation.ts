@@ -24,6 +24,8 @@ export interface LiveAnswer {
 }
 const NOTHING_YET: LiveAnswer = { text: "", steps: [] };
 
+type Files = NonNullable<Message["files"]>;
+
 /** How long to wait before the nth try to read an answer again. */
 const WAITS_MS = [0, 1_000, 2_000, 5_000, 10_000];
 
@@ -48,13 +50,13 @@ async function arrived(chatId: string, content: string, known: ReadonlySet<Messa
 }
 
 /** Puts a message into a chat and waits for the server to keep it. Any failure is the caller's. */
-async function deliver(client: QueryClient, chatId: string, content: string) {
+async function deliver(client: QueryClient, chatId: string, content: string, files: Files) {
   const local = `local-${crypto.randomUUID()}`;
   const before = client.getQueryData<ChatDetail>(chatKey(chatId))?.messages ?? [];
-  await amend(client, chatId, adding({ id: local, role: "user", content }));
+  await amend(client, chatId, adding({ id: local, role: "user", content, files }));
   let kept: Message | null = null;
   try {
-    kept = await sendMessage(chatId, content);
+    kept = await sendMessage(chatId, content, files.map((f) => f.id));
   } catch (error) {
     if (error instanceof AssistantError && error.status === 0) {
       kept = await arrived(chatId, content, new Set(before.map((m) => m.id)));
@@ -70,15 +72,15 @@ async function deliver(client: QueryClient, chatId: string, content: string) {
 }
 
 /** Sends, and on failure leaves the words and the reason in the chat's draft. */
-export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string): Promise<string | null> {
+export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
   drafts.set(chatId, { text: "" });
   try {
-    await deliver(client, chatId, text);
+    await deliver(client, chatId, text, files);
     return null;
   } catch (error) {
     const problem = notSent(error);
     // Something typed since is not overwritten.
-    drafts.set(chatId, { text: drafts.get(chatId)?.text || text, problem });
+    drafts.set(chatId, { text: drafts.get(chatId)?.text || text, files, problem });
     if (error instanceof AssistantError && error.status === 404) {
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
     }
