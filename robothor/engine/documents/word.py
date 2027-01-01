@@ -153,6 +153,14 @@ class _Styles:
             self._heading[style_id] = self._find_heading(style_id)
         return self._heading[style_id]
 
+    def list_depth(self, style_id: str | None) -> int:
+        """Word's styles List Bullet 2 to 5 are deeper levels, each a list of its own."""
+        for style in self.chain(style_id):
+            name = (value_of(child_of(style, "name")) or "").lower()
+            if name.startswith("list ") and name[-1:].isdigit():
+                return int(name[-1]) - 1
+        return 0
+
     def _find_heading(self, style_id: str | None) -> int:
         for style in self.chain(style_id):
             name = (value_of(child_of(style, "name")) or "").lower()
@@ -295,7 +303,8 @@ class _Reader:
                 break
         if num_id in {None, "0"}:
             return None, 0
-        return self._numbering.label(num_id or "", int_of(depth)), int_of(depth)
+        label = self._numbering.label(num_id or "", int_of(depth))
+        return label, int_of(depth) or self._styles.list_depth(style_id)
 
     # ── Tables ───────────────────────────────────────────────────────
 

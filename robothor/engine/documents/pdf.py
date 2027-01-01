@@ -10,8 +10,9 @@ from __future__ import annotations
 import io
 import logging
 import re
+import unicodedata
 from collections import Counter
-from functools import partial
+from functools import cache, partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -26,9 +27,10 @@ from robothor.engine.documents.blocks import (
 )
 from robothor.engine.documents.package import DocumentError
 from robothor.engine.documents.pictures import scan_block
+from robothor.engine.documents.symbols import raised
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ _PROSE_WORDS = 3.5
 
 #: A bullet or clause number standing in a hanging indent.
 _LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
+_RIGHT_TO_LEFT = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
 #: Text up to a run of blanks, which some programs draw in place of a column.
 _GAP = re.compile(r"\s?(\S(?:\s?\S)*)\s?")
 #: Space between two pieces of text, in heights of the letters: a new word, a new cell.
@@ -63,6 +66,7 @@ class _Line:
         self.spans: Spans = []
         self.texts: list[str] = []
         self._pieces: list[_Piece] = []
+        self.raised: list[tuple[str, str]] = []  # words as drawn, and with a raised number
 
     @property
     def text(self) -> str:
@@ -94,8 +98,12 @@ class _Line:
         for piece in sorted(self._pieces, key=lambda p: p.start):
             last = self._words[-1] if self._words else None
             if last and piece.start - last.end <= _WORD_GAP * piece.height:
-                end = max(last.end, piece.end)
-                self._words[-1] = last._replace(text=last.text + piece.text, end=end)
+                end, text = max(last.end, piece.end), piece.text
+                higher = piece.y - last.y > 0.2 * last.height > 0
+                if higher and piece.height < 0.9 * last.height and text.strip().isdigit():
+                    text = raised(text)  # a footnote's number, not one more digit
+                    self.raised.append((last.text + piece.text, last.text + text))
+                self._words[-1] = last._replace(text=last.text + text, end=end)
             else:
                 self._words.append(piece)
         self.split(set())
@@ -152,8 +160,8 @@ class _Piece(NamedTuple):
     height: float
 
 
-def _lines(page: Any) -> list[_Line]:
-    """The page's upright text by position, from the top down."""
+def _shown(page: Any) -> list[Any]:
+    """Every piece of text the page draws, with its place and size."""
     from pypdf._text_extraction._layout_mode import _fixed_width_page as layout
     from pypdf._text_extraction._layout_mode._text_state_manager import TextStateManager
     from pypdf.generic import ContentStream
@@ -161,7 +169,11 @@ def _lines(page: Any) -> list[_Line]:
     content = ContentStream(page["/Contents"].get_object(), page.pdf, "bytes")
     operations = chain(content.operations, [([], b"Q")])
     fonts = page._layout_mode_fonts()
-    _, shown = layout.recurse_to_target_op(operations, TextStateManager(), b"Q", fonts)
+    return list(layout.recurse_to_target_op(operations, TextStateManager(), b"Q", fonts)[1])
+
+
+def _lines(shown: list[Any]) -> list[_Line]:
+    """The upright text by position, from the top down."""
     pieces = []
     for op in shown:
         if op.rotated or not op.font.interpretable:
@@ -178,9 +190,13 @@ def _lines(page: Any) -> list[_Line]:
     for line in lines:
         line.close()
     tabular = [line for line in lines if len(line.spans) > 1]
-    starts = {round(start * 2) for line in tabular for start, _ in line.spans[1:]}
+    # Lines with fewer cells cannot say where this one runs two together.
+    starts: dict[int, set[int]] = {}
     for line in tabular:
-        line.split(starts)
+        found = starts.setdefault(len(line.spans), set())
+        found.update(round(start * 2) for start, _ in line.spans[1:])
+    for line in tabular:
+        line.split(set().union(*(s for n, s in starts.items() if n >= len(line.spans))))
     return lines
 
 
@@ -215,6 +231,23 @@ class _Table:
         #: Single lines after the last row: nothing says yet that they belong to it.
         self.left_over: list[_Line] = []
 
+    def lead(self, line: _Line) -> _Table | None:
+        """Lines of a few facts that stand above the table ``line`` is in, parted from it."""
+        apart = [
+            n
+            for n, above in enumerate(self._full[:3])
+            if len(above.spans) < len(line.spans)
+            and above.cells(line.spans, across=False) is None
+            and not all(above.row(line.spans) or [""])
+        ]
+        if not apart or len(self._full) > 3:
+            return None
+        lead = _Table(self._full[0])
+        lead._full, self._full = self._full[: apart[-1] + 1], self._full[apart[-1] + 1 :]
+        cut = self.lines.index(lead._full[-1]) + 1
+        lead.lines, self.lines = self.lines[:cut], self.lines[cut:]
+        return lead
+
     def _after_a_space(self, line: _Line) -> bool:
         if len(self.lines) < 2:
             return False
@@ -222,6 +255,8 @@ class _Table:
         return last.y - line.y > 1.4 * (above.y - last.y)
 
     def _fits(self, line: _Line) -> bool:
+        if not self._full:
+            return False
         near = [self._full[0], *self._full[1:][-20:]]  # enough to know the columns
         return line.cells(_columns(near) or near[0].spans, across=False) is not None
 
@@ -250,6 +285,8 @@ class _Table:
         if all(len(r) == 2 and _LABEL.fullmatch(r[0]) for r in rows):
             return None  # a numbered list
         if _is_prose(rows):
+            if len(rows) < 3:
+                return None  # two lines that happen to meet say nothing about the page
             raise _NewspaperError
         return [table_row(line.row(columns) or [line.text]) for line in self.lines]
 
@@ -263,7 +300,25 @@ def _is_prose(rows: list[list[str]]) -> bool:
     words = [[len(c.split()) for c in column if c] for column in zip(*rows, strict=True)]
     every = [n for column in words for n in column]
     shortest = min(sum(column) / len(column) for column in words if column)
-    return len(rows) >= 3 and sum(every) / len(every) > _PROSE_WORDS and shortest > 2
+    return sum(every) / len(every) > _PROSE_WORDS and shortest > 2
+
+
+def _side_by_side(lines: list[_Line]) -> bool:
+    """Columns of prose out of step: sentences at the margin, others beside them."""
+    alone = [x for x in lines if len(x.spans) == 1 and x.text.count(" ") >= 4]
+    margin = min((span[0] for x in lines for span in x.spans), default=0)
+    left = [x for x in alone if x.spans[0][0] < margin + 6]
+    starts = Counter(round(x.spans[0][0]) for x in alone)
+    for start in (start for start, times in starts.items() if times >= 3):
+        right = [x.y for x in alone if round(x.spans[0][0]) == start]
+        beside = (x for x in left if x.spans[0][1] < start and right[-1] < x.y < right[0])
+        if sum(1 for _ in beside) >= 3:
+            return True
+    return False
+
+
+def _letters(text: str) -> Counter[str]:
+    return Counter("".join(unicodedata.normalize("NFKC", text).split()))
 
 
 def _with_tables(plain: str, lines: list[_Line]) -> str | None:
@@ -272,14 +327,15 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
     None when there is no table, when the page is set in columns of prose, or
     when the lines lost characters that the plain text has.
     """
-    found_text = "".join("".join(line.text.split()) for line in lines)
-    if Counter("".join(plain.split())) - Counter(found_text):
+    if _letters(plain) - _letters(" ".join(line.text for line in lines)):
+        return None
+    if _side_by_side(lines):
         return None
     out: list[str] = []
     table: _Table | None = None
     found = False
 
-    def close() -> None:
+    def close(table: _Table | None) -> None:
         nonlocal found
         if table is not None:
             rows = table.rows()
@@ -289,13 +345,15 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
 
     try:
         for line in lines:
-            if table is not None and table.add(line):
-                continue
-            close()
+            if table is not None:
+                close(table.lead(line))
+                if table.add(line):
+                    continue
+            close(table)
             table = _Table(line) if len(line.spans) > 1 else None
             if table is None:
                 out.append(one_line(line.text))
-        close()
+        close(table)
     except _NewspaperError:
         return None
     return "\n".join(out) if found else None
@@ -305,11 +363,21 @@ def _page_text(page: Any) -> str:
     plain = str(page.extract_text() or "")
     if plain.count("\n") < 1:
         return plain
+    turned = False
     try:
-        return _with_tables(plain, _lines(page)) or plain
+        shown = _shown(page)
+        turned = any(op.rotated for op in shown)
+        lines = _lines(shown)
+        for line in lines:
+            for drawn, meant in line.raised:
+                plain = plain.replace(drawn, meant, 1)
+        text = _with_tables(plain, lines) or plain
     except Exception as exc:  # noqa: BLE001 - the plain text is already in hand
         logger.debug("no layout for this pdf page: %s", type(exc).__name__)
-        return plain
+        text = plain
+    if turned or _RIGHT_TO_LEFT.search(plain):
+        text += "\n(text on this page is set sideways or right to left; columns may be lost)"
+    return text
 
 
 # ── Forms, comments and pictures ─────────────────────────────────────
@@ -333,16 +401,48 @@ def _lineage(field: Any) -> Iterator[Any]:
 def _annotations(page: Any) -> Iterator[str]:
     """What people typed into form fields or wrote on top of the page."""
     seen: set[str] = set()
+
+    @cache  # once for all the fields of a page, and only when it has any
+    def lines() -> list[_Line]:
+        try:
+            return _lines(_shown(page))
+        except Exception:  # noqa: BLE001 - a field without its label is still read
+            return []
+
     for reference in page.get("/Annots") or ():
-        yield from or_else(_annotation(reference, seen), "[Not read: a form field or comment]")
+        read = _annotation(reference.get_object(), seen, lines)
+        yield from or_else(read, "[Not read: a form field or comment]")
 
 
-def _annotation(reference: Any, seen: set[str]) -> Iterator[str]:
-    item = reference.get_object()
+def _label(field: Any, lines: Callable[[], list[_Line]]) -> str:
+    """What the form calls a field: its own description, or the words beside it."""
+    described = _inherited(field, "/TU")
+    if described:
+        return one_line(str(described))
+    if "/Rect" not in field:
+        return ""
+    left, bottom, right, top = (float(n) for n in field["/Rect"])
+    row = [
+        (span, text)
+        for line in lines()
+        if bottom - 3 <= line.y <= top
+        for span, text in zip(line.spans, line.texts, strict=True)
+    ]
+    before = [(left - b, text) for (_, b), text in row if -2 <= left - b < 250]
+    after = [(a - right, text) for (a, _), text in row if -2 <= a - right < 40]
+    box = _inherited(field, "/FT") == "/Btn"
+    return min((box and after) or before, default=(0, ""))[1].rstrip(" :")
+
+
+def _annotation(item: Any, seen: set[str], lines: Callable[[], list[_Line]]) -> Iterator[str]:
     if item.get("/Subtype") == "/Widget":
         # Rows of a form repeat the short names: only the whole one is unique.
         name = ".".join(reversed([one_line(str(f["/T"])) for f in _lineage(item) if "/T" in f]))
         value = _inherited(item, "/V")
+        if "/AS" in item and (label := _label(item, lines)):
+            tick = "☐" if item["/AS"] == "/Off" else "☑"
+            yield f"{tick} {label}" + (f" ({name})" if name else "")
+            return
         if hasattr(value, "get_object"):
             value = value.get_object()
         if not name or value is None or hasattr(value, "get_data") or name in seen:
@@ -356,7 +456,8 @@ def _annotation(reference: Any, seen: set[str]) -> Iterator[str]:
         values = value if isinstance(value, list) else [value]
         shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
         if shown:
-            yield f"{name}: {shown}"
+            label = _label(item, lines)
+            yield f"{label} ({name}): {shown}" if label not in {"", name} else f"{name}: {shown}"
     elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
         yield f"[Comment] {one_line(str(item['/Contents']))}"
 

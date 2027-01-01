@@ -2989,17 +2989,20 @@ Word `.docx` and macro-enabled `.docm` (headings, clause and list numbers,
 tables, notes, comments, page headers and footers, as they stand with tracked
 changes accepted; macros are never run), Excel `.xlsx` / `.xlsm` (every sheet,
 rows tab-separated, capped per sheet; percentages, currencies and dates as the
-sheet shows them, a formula with no stored result as the formula) and
+sheet shows them, a formula with no stored result as the formula, comments under
+their sheet) and
 PowerPoint `.pptx` / `.pptm` (titles, bullets, tables and chart numbers per
 slide, including grouped shapes, with speaker notes). The value of a merged
 table cell is repeated in each cell it covers, struck-out text stands between
 `~~` marks, ticked and unticked boxes differ, and hidden sheets, rows and
 columns are marked. A PDF page whose words line up in columns comes back as
 tab-separated rows; the second line of a wrapped cell is a row of its own, under
-its column. Filled-in form fields are listed by their full name. A page that is
+its column. Filled-in form fields are listed by their label on the page, with the
+field's own name in brackets, and ticked boxes as `☑`. Text set sideways or right to
+left is read, and a line says that its columns may be lost. A page that is
 scanned, damaged or without text is named instead of left out. A damaged part
 (a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is
-still read. What was not read (pictures, cell comments) is said in a `[Note: ...]` at the end. A
+still read. What was not read (pictures, macros) is said in a `[Note: ...]` at the end. A
 password-protected file, or one that unpacks to an unreasonable size, is an
 error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an
