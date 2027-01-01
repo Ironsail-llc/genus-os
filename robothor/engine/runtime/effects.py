@@ -327,7 +327,7 @@ def begin(
             if context.resumed_run_ids or context.resumed_request_ids:
                 from robothor.engine.runtime.resume_effects import previous_receipt
 
-                previous = previous_receipt(cur, context, agent_id, digest, refresh)
+                previous = previous_receipt(cur, context, run_id, agent_id, digest, refresh)
                 if previous is not None:
                     return previous
             cur.execute(

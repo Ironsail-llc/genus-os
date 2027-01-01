@@ -41,7 +41,7 @@ def continuation(
 
 
 def previous_receipt(
-    cur: Any, context: ExecutionContext, agent_id: str, digest: str, refresh: bool
+    cur: Any, context: ExecutionContext, run_id: str, agent_id: str, digest: str, refresh: bool
 ) -> dict[str, Any] | None:
     """Check an identical call in the resumed runs under the admission lock."""
     # A delegated action has the old request ID but a distinct run. A
@@ -50,13 +50,20 @@ def previous_receipt(
     # Hold a pending row through the ordinary fence below. A verifier can
     # otherwise settle it between this read and the in-flight check.
     direct = list(context.resumed_run_ids)
+    requests = list(context.resumed_request_ids)
+    # A second continuation can start from the same old checkpoint as the
+    # first. Its sibling's work is visible only in the persisted run records.
     cur.execute(
         """SELECT id, state,
                   run_id=ANY(%s) AND principal_id=%s AND agent_id=%s
                      AND goal_id IS NOT DISTINCT FROM %s
                      AND budget_id IS NOT DISTINCT FROM %s AS same_owner
-           FROM agent_runtime_effects
-           WHERE tenant_id=%s AND (run_id=ANY(%s) OR request_id=ANY(%s)) AND fingerprint=%s
+           FROM agent_runtime_effects e
+           WHERE tenant_id=%s AND fingerprint=%s
+             AND (run_id=ANY(%s) OR request_id=ANY(%s) OR (run_id<>%s AND EXISTS (
+                 SELECT 1 FROM agent_runs r WHERE r.tenant_id=e.tenant_id AND r.id::text=e.run_id
+                   AND (r.runtime_context->>'resume_from_run_id'=ANY(%s)
+                        OR r.runtime_context->'resumed_request_ids' ?| %s))))
              AND (state IN ('confirmed', 'prepared', 'dispatching', 'uncertain')
                   OR (state='finished' AND (resolution->>'source'='operator'
                     OR (NOT %s AND resolution->>'source'='tool_response'))))
@@ -68,9 +75,12 @@ def previous_receipt(
             context.goal_id,
             context.budget_id,
             context.tenant_id,
-            direct,
-            list(context.resumed_request_ids),
             digest,
+            direct,
+            requests,
+            run_id,
+            direct,
+            requests,
             refresh,
         ),
     )
