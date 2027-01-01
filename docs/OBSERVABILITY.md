@@ -296,6 +296,12 @@ idle. A heartbeat diagnostic or saved note cannot replace the warning.
 A failed run save also prevents automatic closure of the assigned task.
 Interactive replies keep their usual delivery timing.
 
+A persistent schedule reads and saves its history under the tenant that runs
+the job. Two tenants may use the same schedule name. A different active tenant
+scope stops the job before it reads history or builds the request. Isolated
+jobs still start without history. If a history write fails, the run record
+remains available in **Runs**. The next run may lack that exchange.
+
 If you see **Could not confirm the saved result**, open **Runs** and check
 the run ID, the action receipts and the current state of the destination.
 The database might have committed a change even if the lookup failed.
