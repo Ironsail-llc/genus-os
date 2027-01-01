@@ -367,6 +367,19 @@ def list_projects(actor: Actor) -> list[dict[str, Any]]:
         return [_project_json(r) for r in cur.fetchall()]
 
 
+def get_project(actor: Actor, project_id: Any) -> dict[str, Any]:
+    tenant, user = _person(actor)
+    with _cursor(read_only=True) as cur:
+        return _project_json(
+            _one(
+                cur,
+                f"SELECT {_PROJECT} FROM assistant_projects "
+                "WHERE tenant_id = %s AND user_id = %s::uuid AND id = %s::uuid",
+                (tenant, user, _id(project_id)),
+            )
+        )
+
+
 def create_project(actor: Actor, *, name: Any, instructions: Any = "") -> dict[str, Any]:
     tenant, user = _person(actor)
     values = (

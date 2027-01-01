@@ -32,11 +32,13 @@ _MAX_SINCE_HOURS = 24 * 366
 #: verification verdict that would have said so was a column nobody read.
 #: "Ran" and "delivered" and "verified" are three different facts and the
 #: listing now carries all three.
+#: ``private`` is a run that answered a private chat. The database keeps none of
+#: its words (migration 214), so an empty detail is by design, not missing.
 _RUN_COLUMNS = (
     "id, tenant_id, agent_id, trigger_type, status, started_at, completed_at, "
     "duration_ms, model_used, input_tokens, output_tokens, total_cost_usd, "
     "error_message, delivery_status, delivered_at, delivery_channel, "
-    "delivery_mode, verified_status, outcome_assessment"
+    "delivery_mode, verified_status, outcome_assessment, private"
 )
 
 

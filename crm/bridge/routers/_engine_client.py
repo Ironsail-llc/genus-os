@@ -23,15 +23,19 @@ import asyncio
 import logging
 import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from robothor.engine_control import TOKEN_TTL_SECONDS as TOKEN_TTL_SECONDS
 from robothor.engine_control import control_token
 from robothor.engine_control import engine_base_url as _shared_base_url
 from robothor.sanitize import sanitize_log
 from routers import _operator
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +67,8 @@ def _worth_one_retry(method: str, error: httpx.HTTPError) -> bool:
 #: ``/api/admin`` scope gate — neither of which is a thing a proxy should be
 #: able to be talked into. One check at the sink, so no caller has to remember.
 _SAFE_ENGINE_PATH = re.compile(
-    r"/(?:api/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?|a2a/v1/[A-Za-z0-9._~:-]+(?:/[A-Za-z0-9._~:-]+)*)"
+    r"/(?:api/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?|a2a/v1/[A-Za-z0-9._~:-]+(?:/[A-Za-z0-9._~:-]+)*"
+    r"|chat/assistant/[0-9a-f-]{36}/(?:messages|stream|stop))"
 )
 
 
@@ -82,7 +87,7 @@ def _checked_path(path: str) -> str:
     if not _SAFE_ENGINE_PATH.fullmatch(path) or any(
         segment in {".", ".."} for segment in path.split("/")
     ):
-        raise ValueError("engine path must be a literal /api/... or /a2a/v1/... path")
+        raise ValueError("engine path must be a literal /api/..., /a2a/v1/... or private chat path")
     return path
 
 
@@ -167,6 +172,76 @@ def _engine_token(
         scopes=scopes,
         ttl_seconds=TOKEN_TTL_SECONDS,
     )
+
+
+#: Longer than the engine's keepalive (15 s), so silence past it is a dead engine.
+STREAM_READ_TIMEOUT_SECONDS = 60.0
+
+
+def _unreachable() -> JSONResponse:
+    message = "The assistant cannot be reached. Try again."
+    detail = {"error": "engine_unavailable", "message": message, "field": None}
+    return JSONResponse({"detail": detail}, status_code=502)
+
+
+async def engine_passthrough(
+    method: str,
+    path: str,
+    *,
+    authorization: str,
+    tenant: str | None = None,
+    json: dict[str, Any] | None = None,
+) -> Response:
+    """Send the PERSON's own request on, and stream the answer back as it comes.
+
+    The only call here that does not mint a token: the engine has to decide as
+    the person asking, and the bridge's own credential would say it is a
+    service. A browser that leaves closes this connection, not the answer.
+    Nothing of the body is logged.
+    """
+    url = f"{engine_base_url(tenant)}{_checked_path(path)}"
+    timeout = httpx.Timeout(DEFAULT_TIMEOUT_SECONDS, read=STREAM_READ_TIMEOUT_SECONDS)
+    shared = _shared_client()
+    client = shared if shared is not None else httpx.AsyncClient()
+
+    async def close(response: httpx.Response | None = None) -> None:
+        if response is not None:
+            await response.aclose()
+        if client is not shared:
+            await client.aclose()
+
+    request = client.build_request(
+        method, url, json=json, headers={"Authorization": authorization}, timeout=timeout
+    )
+    try:
+        upstream = await client.send(request, stream=True)
+    except httpx.HTTPError as exc:
+        await close()
+        logger.warning("Engine call %s failed: %s", method, type(exc).__name__)
+        return _unreachable()
+
+    kind = upstream.headers.get("content-type", "application/json")
+    if not kind.startswith("text/event-stream"):  # a refusal, or a short answer
+        try:
+            content = await upstream.aread()
+        except httpx.HTTPError as exc:
+            logger.warning("Engine call %s failed: %s", method, type(exc).__name__)
+            return _unreachable()
+        finally:
+            await close(upstream)
+        return Response(content, status_code=upstream.status_code, media_type=kind)
+
+    async def body() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        except httpx.HTTPError as exc:
+            # The headers are out. The browser picks the answer up again.
+            logger.warning("Engine stream ended early: %s", type(exc).__name__)
+        finally:
+            await close(upstream)
+
+    return StreamingResponse(body(), status_code=upstream.status_code, media_type=kind)
 
 
 async def engine_request(

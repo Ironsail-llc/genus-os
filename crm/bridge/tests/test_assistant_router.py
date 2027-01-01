@@ -171,7 +171,10 @@ def test_a_service_finds_nothing_whatever_it_may_do(firms, as_role, mine, monkey
 
     monkeypatch.setattr("middleware.check_endpoint_access", lambda *a, **k: True)
     token = tokens.issue_service_token(
-        "main", firms.ours.tenant, scopes=("bridge:read", "bridge:write")
+        "email-classifier",
+        firms.ours.tenant,
+        agent_id="email-classifier",  # one the middleware knows, so the route itself answers
+        scopes=("bridge:read", "bridge:write"),
     )
     agent = as_role("member")
     agent.headers["Authorization"] = f"Bearer {token}"

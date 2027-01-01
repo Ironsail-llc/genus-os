@@ -47,6 +47,7 @@ from routers.agent_skills import router as agent_skills_router
 from routers.agent_tools import router as agent_tools_router
 from routers.agents import router as agents_router
 from routers.approvals import router as approvals_router
+from routers.assistant import router as assistant_router
 from routers.audit import router as audit_router
 from routers.auth import router as auth_router
 from routers.auth import sso_secret_present
@@ -320,6 +321,9 @@ app.include_router(rooms_router)
 # Views: live lists, the actions a signed-in person may take on a record, and
 # saved views. Decided in robothor.views; a service token is refused.
 app.include_router(views_router)
+# A person's private chats with the Assistant. robothor.assistant.store answers
+# 404 to everyone but that person, admins and service tokens included.
+app.include_router(assistant_router)
 
 # A 422 on the provider/vault routes must not reflect the request body:
 # on those routes the body is a credential.
