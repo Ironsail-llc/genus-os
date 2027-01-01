@@ -249,6 +249,43 @@ def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
     assert current["turn_refs"] == [24]
 
 
+@pytest.mark.parametrize(
+    "context",
+    [
+        ConversationTurn(17, "assistant", "You work in studio 630.", AT),
+        ConversationTurn(17, "user", "I work in studio 630.", AT, author_is_owner=False),
+        ConversationTurn(17, "user", "Forwarded message:\n> I work in studio 630.", AT),
+    ],
+)
+def test_a_lower_trust_label_cannot_keep_an_uncited_value(context: ConversationTurn) -> None:
+    current = ConversationTurn(18, "user", "My studio number is now 882.", AT)
+    mixed = _fact("The user changed their studio number from 630 to 882.", [2], quote=current.text)
+    supported = _fact("The user's studio number is 882.", [2], quote=current.text)
+    result = parse_conversation_response(_answer(mixed, supported), [current], context=[context])
+    assert result and all("630" not in f["fact_text"] for f in result)
+    assert any(f["fact_text"] == supported["fact_text"] for f in result)
+
+
+def test_the_graph_cannot_retain_an_uncited_value_either() -> None:
+    claim = "The user's desk number is 87."
+    (current,) = _desk_change(
+        None,
+        fact_text=claim,
+        mentions=[
+            {"surface_form": "Desk 54", "entity_type": "thing"},
+            {"surface_form": "Desk 87", "entity_type": "thing"},
+        ],
+        relations=[
+            {"source": "Desk 54", "relation": "replaced by", "target": "Desk 87"},
+            {"source": "The user", "relation": "uses", "target": "Desk 87"},
+        ],
+    )
+    assert current["fact_text"] == claim
+    assert current["entities"] == ["Desk 87"]
+    assert [m["surface_form"] for m in current["mentions"]] == ["Desk 87"]
+    assert [r["source"] for r in current["relations"]] == ["The user"]
+
+
 def test_the_model_cannot_supply_an_identity_anchor() -> None:
     item = _fact("The user prefers dark roast coffee.", [1])
     item["mentions"] = [
