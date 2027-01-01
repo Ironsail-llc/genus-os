@@ -47,6 +47,33 @@ def test_what_stays_is_counted_and_comes_back_with_the_person(world, alice) -> N
     assert len(store.list_chats(alice)["chats"]) == 2
 
 
+def test_connected_apps_and_what_was_done_in_them_stay_too(world, alice) -> None:  # noqa: F811
+    cur, mine = world["cur"], (alice.tenant_id, alice.user_id)
+    tables = ("user_connections", "assistant_actions")
+    cur.execute(
+        "INSERT INTO user_connections (tenant_id, user_id, connector, state) "
+        "VALUES (%s, %s, 'notes', 'needs_sign_in')",
+        mine,
+    )
+    cur.execute(
+        "INSERT INTO assistant_actions "
+        "(tenant_id, user_id, set_id, connector, app, tool, reads, state) "
+        "VALUES (%s, %s, gen_random_uuid(), 'notes', 'Notes', 'list_notes', TRUE, 'done')",
+        mine,
+    )
+    try:
+        moved = accounts.move_account(alice.user_id, world["child"], actor="cli:test")
+        assert [moved.left_behind.get(table) for table in tables] == [1, 1]
+        for table in tables:
+            cur.execute(f"SELECT tenant_id FROM {table} WHERE user_id = %s", mine[1:])  # noqa: S608
+            assert [
+                tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in cur.fetchall()
+            ] == [(alice.tenant_id,)]
+    finally:
+        for table in tables:
+            cur.execute(f"DELETE FROM {table} WHERE user_id = %s", mine[1:])  # noqa: S608
+
+
 def test_the_command_says_it(world, alice, capsys) -> None:  # noqa: F811
     args = SimpleNamespace(
         email="alice@example.com",
