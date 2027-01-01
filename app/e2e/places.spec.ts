@@ -126,7 +126,9 @@ test.describe("places by role", () => {
       await signIn(page, role);
       await page.goto("/", { waitUntil: "networkidle" });
       await expect(page.getByTestId("nav-records")).toBeVisible();
-      expect(plain(await offered(page))).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents"]);
+      // A viewer may write nothing, so the Assistant is not theirs to use.
+      const own = role === "viewer" ? [] : ["Assistant"];
+      expect(plain(await offered(page))).toEqual([...own, "Agent chat", "Inbox", "Work", "Records", "Agents"]);
       for (const place of ["inbox", "work", "records", "agents"]) await page.getByTestId(`nav-${place}`).click();
       await expect(page.getByTestId("agents-view")).toBeVisible();
       // Only an owner or admin can approve a task, so nobody else is told to.
