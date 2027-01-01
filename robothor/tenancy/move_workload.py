@@ -170,6 +170,7 @@ _PURSUIT = (
     "goal-pursuit state; a pursuit spans runs and CRM tasks, and a pursuit with an "
     "attempt on a workload run refuses the move (pursuit_goal_attempts)"
 )
+_ASSISTANT = "a person's own private chats with the Assistant; they stay with the person"
 _OPERATIONS = "the tenant's durable-operations ledger, keyed by job, not by agent or workflow"
 _SALES = "the tenant's sales pipeline, keyed by prospect and request, not by agent"
 _A2A = (
@@ -186,6 +187,10 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "agent_memory_blocks": _MEMORY,
     "agent_messages": "inter-agent mail between two agents, one of which may stay behind",
     "agent_runtime_request_stops": "a short-lived stop flag for one chat request, not a run",
+    "assistant_chats": _ASSISTANT,
+    "assistant_preferences": _ASSISTANT,
+    "assistant_projects": _ASSISTANT,
+    "assistant_prompts": _ASSISTANT,
     "autonomy_enrollments": _AUTONOMY,
     "autonomy_events": _AUTONOMY,
     "autonomy_grants": _AUTONOMY,
