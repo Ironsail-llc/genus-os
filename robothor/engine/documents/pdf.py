@@ -12,7 +12,8 @@ import logging
 import re
 from collections import Counter
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from itertools import chain
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from robothor.engine.documents.blocks import Block, Section, Source, count, one_line, table_row
 from robothor.engine.documents.package import DocumentError
@@ -34,21 +35,74 @@ _PROSE_WORDS = 3.5
 
 #: A bullet or clause number standing in a hanging indent.
 _LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
-_GAP = re.compile(r"\S(?: ?\S)*")
+#: Text up to a run of blanks, which some programs draw in place of a column.
+_GAP = re.compile(r"\s?(\S(?:\s?\S)*)\s?")
+#: Space between two pieces of text, in heights of the letters: a new word, a new cell.
+_WORD_GAP = 0.12
+_CELL_GAP = 0.7
 
 
 # ── Tables ───────────────────────────────────────────────────────────
 
 
-Spans = list[tuple[int, int]]
+Spans = list[tuple[float, float]]
 
 
 class _Line:
-    """A line of the layout and where its cells are: runs of text two blanks apart."""
+    """A line of the page: its cells and where each begins and ends, in points."""
 
-    def __init__(self, text: str) -> None:
-        self.text = text
-        self.spans: Spans = [m.span() for m in _GAP.finditer(text)]
+    def __init__(self) -> None:
+        self.spans: Spans = []
+        self.texts: list[str] = []
+        self._pieces: list[_Piece] = []
+
+    @property
+    def text(self) -> str:
+        return " ".join(self.texts)
+
+    @property
+    def y(self) -> float:
+        return self._pieces[0].y
+
+    def takes(self, piece: _Piece) -> bool:
+        """On this line: as high, or less than a line lower and beside what is there."""
+        drop = self.y - piece.y
+        height = min(self._pieces[0].height, piece.height)
+        return drop < 0.1 * height or (
+            drop < 0.8 * height
+            and len(self._pieces) < 500  # no line of a real page: each is compared below
+            and not any(
+                min(p.end, piece.end) - max(p.start, piece.start) > 0.3 * height
+                for p in self._pieces
+            )
+        )
+
+    def add(self, piece: _Piece) -> None:
+        self._pieces.append(piece)
+
+    def close(self) -> None:
+        """Join the pieces into words, and the words into cells where a wide space is."""
+        self._words: list[_Piece] = []
+        for piece in sorted(self._pieces, key=lambda p: p.start):
+            last = self._words[-1] if self._words else None
+            if last and piece.start - last.end <= _WORD_GAP * piece.height:
+                end = max(last.end, piece.end)
+                self._words[-1] = last._replace(text=last.text + piece.text, end=end)
+            else:
+                self._words.append(piece)
+        self.split(set())
+
+    def split(self, starts: set[int]) -> None:
+        """A narrow space is between cells too when the next word begins where others do."""
+        self.spans, self.texts = [], []
+        for word in self._words:
+            gap = word.start - self.spans[-1][1] if self.spans else None
+            if gap is None or gap > _CELL_GAP * word.height or round(word.start * 2) in starts:
+                self.spans.append((word.start, word.end))
+                self.texts.append(one_line(word.text))
+            else:
+                self.spans[-1] = self.spans[-1][0], word.end
+                self.texts[-1] += " " + one_line(word.text)
 
     def cells(self, columns: Spans, *, across: bool = True) -> list[str] | None:
         """The cells, each in the column it overlaps most or is nearest to.
@@ -58,13 +112,68 @@ class _Line:
         """
         cells = [""] * len(columns)
         at = -1
-        for start, end in self.spans:
+        for (start, end), text in zip(self.spans, self.texts, strict=True):
             shared = [min(end, b) - max(start, a) for a, b in columns]
-            best = max(range(len(columns)), key=shared.__getitem__)
+            best = shared.index(max(shared))
             if best <= at or (not across and sum(n > 0 for n in shared) > 1):
                 return None
-            cells[best], at = self.text[start:end], best
+            cells[best], at = text, best
         return cells
+
+    def row(self, columns: Spans) -> list[str] | None:
+        """The cells by column; words one by one where that fills every column,
+        as in headings centred close together.
+        """
+        if len(self.spans) < len(columns) and self.cells(columns, across=False) is None:
+            cells: list[list[str]] = [[] for _ in columns]
+            for word in self._words:
+                shared = [min(word.end, b) - max(word.start, a) for a, b in columns]
+                cells[shared.index(max(shared))].append(one_line(word.text))
+            if all(cells):
+                return [" ".join(c) for c in cells]
+        return self.cells(columns)
+
+
+class _Piece(NamedTuple):
+    """Text drawn in one go. ``start`` and ``end`` leave out the blanks around it."""
+
+    text: str
+    start: float
+    end: float
+    y: float
+    height: float
+
+
+def _lines(page: Any) -> list[_Line]:
+    """The page's upright text by position, from the top down."""
+    from pypdf._text_extraction._layout_mode import _fixed_width_page as layout
+    from pypdf._text_extraction._layout_mode._text_state_manager import TextStateManager
+    from pypdf.generic import ContentStream
+
+    content = ContentStream(page["/Contents"].get_object(), page.pdf, "bytes")
+    operations = chain(content.operations, [([], b"Q")])
+    fonts = page._layout_mode_fonts()
+    _, shown = layout.recurse_to_target_op(operations, TextStateManager(), b"Q", fonts)
+    pieces = []
+    for op in shown:
+        if op.rotated or not op.font.interpretable:
+            continue
+        width = (op.displaced_tx - op.tx) / max(len(op.text), 1)
+        for m in _GAP.finditer(op.text):
+            start, end = op.tx + width * m.start(1), op.tx + width * m.end(1)
+            pieces.append(_Piece(m.group(), start, end, op.ty, op.font_height))
+    lines: list[_Line] = []
+    for piece in sorted(pieces, key=lambda p: (-p.y, p.start)):
+        if not lines or not lines[-1].takes(piece):
+            lines.append(_Line())
+        lines[-1].add(piece)
+    for line in lines:
+        line.close()
+    tabular = [line for line in lines if len(line.spans) > 1]
+    starts = {round(start * 2) for line in tabular for start, _ in line.spans[1:]}
+    for line in tabular:
+        line.split(starts)
+    return lines
 
 
 def _columns(lines: list[_Line]) -> Spans | None:
@@ -98,6 +207,12 @@ class _Table:
         #: Single lines after the last row: nothing says yet that they belong to it.
         self.left_over: list[_Line] = []
 
+    def _after_a_space(self, line: _Line) -> bool:
+        if len(self.lines) < 2:
+            return False
+        above, last = self.lines[-2:]
+        return last.y - line.y > 1.4 * (above.y - last.y)
+
     def _fits(self, line: _Line) -> bool:
         near = [self._full[0], *self._full[1:][-20:]]  # enough to know the columns
         return line.cells(_columns(near) or near[0].spans, across=False) is not None
@@ -109,7 +224,7 @@ class _Table:
                 return False
             self.left_over.append(line)
             return True
-        if self.left_over and not self._fits(line):
+        if (self.left_over or self._after_a_space(line)) and not self._fits(line):
             return False
         self.lines += [*self.left_over, line]
         self._full.append(line)
@@ -121,14 +236,14 @@ class _Table:
         columns = _columns(self._full)
         if columns is None:
             return None
-        rows = [r for r in (line.cells(columns) for line in self._full) if r]
+        rows = [r for r in (line.row(columns) for line in self._full) if r]
         if len(rows) * 2 <= len(self._full):
             return None
         if all(len(r) == 2 and _LABEL.fullmatch(r[0]) for r in rows):
             return None  # a numbered list
         if _is_prose(rows):
             raise _NewspaperError
-        return [table_row(line.cells(columns) or [line.text]) for line in self.lines]
+        return [table_row(line.row(columns) or [line.text]) for line in self.lines]
 
 
 class _NewspaperError(Exception):
@@ -143,14 +258,14 @@ def _is_prose(rows: list[list[str]]) -> bool:
     return len(rows) >= 3 and sum(every) / len(every) > _PROSE_WORDS and shortest > 2
 
 
-def tables_from_layout(plain: str, layout: str) -> str | None:
-    """``layout`` with its aligned lines as tab-separated rows.
+def _with_tables(plain: str, lines: list[_Line]) -> str | None:
+    """``lines`` with the aligned ones as tab-separated rows.
 
     None when there is no table, when the page is set in columns of prose, or
-    when the layout lost characters that the plain text has.
+    when the lines lost characters that the plain text has.
     """
-    missing = Counter("".join(plain.split())) - Counter("".join(layout.split()))
-    if missing:
+    found_text = "".join("".join(line.text.split()) for line in lines)
+    if Counter("".join(plain.split())) - Counter(found_text):
         return None
     out: list[str] = []
     table: _Table | None = None
@@ -165,7 +280,7 @@ def tables_from_layout(plain: str, layout: str) -> str | None:
             out.extend(one_line(line.text) for line in table.left_over)
 
     try:
-        for line in map(_Line, filter(str.strip, layout.split("\n"))):
+        for line in lines:
             if table is not None and table.add(line):
                 continue
             close()
@@ -183,13 +298,10 @@ def _page_text(page: Any) -> str:
     if plain.count("\n") < 1:
         return plain
     try:
-        layout = str(
-            page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
-        )
+        return _with_tables(plain, _lines(page)) or plain
     except Exception as exc:  # noqa: BLE001 - the plain text is already in hand
         logger.debug("no layout for this pdf page: %s", type(exc).__name__)
         return plain
-    return tables_from_layout(plain, layout) or plain
 
 
 # ── Forms, comments and pictures ─────────────────────────────────────
