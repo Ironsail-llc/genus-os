@@ -54,6 +54,7 @@ async function open(page: Page, path: string) {
   );
   await page.route("**/api/events/stream*", (route) => events(route, ["ping", {}]));
   await page.route("**/api/health", (route) => json(route, { status: "ok", services: [] }));
+  const projects = [{ id: PROJECT, name: "Handbook", instructions: "Be brief." }];
   await page.route("**/api/bridge/**", (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -66,7 +67,11 @@ async function open(page: Page, path: string) {
     }
     if (url.pathname.endsWith("/api/connections")) return json(route, { connections: [tracker()] });
     if (!url.pathname.includes("/api/assistant/")) return json(route, {}, 404);
-    if (kind === "projects") return json(route, { projects: [{ id: PROJECT, name: "Handbook", instructions: "Be brief." }] });
+    if (kind === "projects" && request.method() === "POST") {
+      projects.push({ id: "cccccccc-3333-4333-8333-333333333333", name: (request.postDataJSON() as { name: string }).name, instructions: "" });
+      return json(route, projects.at(-1), 201);
+    }
+    if (kind === "projects") return json(route, { projects });
     if (kind === "prompts" && request.method() === "POST") {
       const made = { id: "p1", ...(request.postDataJSON() as { title: string; body: string }) };
       prompts.push(made);
@@ -199,6 +204,18 @@ for (const width of [1440, 390]) {
       if (width < 500) await page.getByRole("button", { name: "Your chats" }).click();
       await expect(page.getByRole("link", { name: "Price sheet" })).toBeVisible();
       await expect(page.getByRole("link", { name: "Late orders" })).toHaveCount(0);
+    });
+
+    test("a project made with Enter opens, and asks for no second name", async ({ page }) => {
+      await open(page, "/?v=assistant");
+      if (width < 500) await page.getByRole("button", { name: "Your chats" }).click();
+      await page.getByRole("button", { name: "New project" }).click();
+      await page.getByRole("textbox", { name: "Project name" }).fill("Stock take");
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("heading", { level: 1, name: "Stock take" })).toBeVisible();
+      if (width < 500) await page.getByRole("button", { name: "Your chats" }).click();
+      await expect(page.getByRole("link", { name: "Stock take" })).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Project name" })).toHaveCount(0);
     });
 
     test("a prompt is saved, offered, and put in the message box", async ({ page }) => {

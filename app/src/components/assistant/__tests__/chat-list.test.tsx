@@ -93,6 +93,19 @@ describe("renaming", () => {
     expect(server.calls.find((c) => c.method === "PATCH")).toMatchObject({ path: `/chats/${A}`, body: { title: "Overdue orders" } });
   });
 
+  it("leaves the focus with somebody who clicked elsewhere", async () => {
+    open();
+    await row("Late orders");
+    await choose("Late orders", "Rename");
+    const box = await screen.findByRole("textbox", { name: "New name" });
+    await waitFor(() => expect(box).toHaveFocus());
+    fireEvent.change(box, { target: { value: "Overdue orders" } });
+    const message = screen.getByRole("textbox", { name: "Message" });
+    act(() => message.focus());
+    expect(await row("Overdue orders")).toBeInTheDocument();
+    expect(message).toHaveFocus();
+  });
+
   it("changes nothing on Escape, or for an empty name", async () => {
     open();
     await row("Late orders");

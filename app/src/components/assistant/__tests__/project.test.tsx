@@ -93,6 +93,25 @@ describe("making a project", () => {
     expect(await within(page()).findByRole("heading", { level: 1, name: "Stock take" })).toBeVisible();
   });
 
+  // The focus moves to the button while the key is still down: a browser would press it.
+  it.each(["Enter", "Escape"])("uses %s up, so it does not open a second box", async (key) => {
+    open("?v=assistant");
+    fireEvent.click(await within(list()).findByRole("button", { name: "New project" }));
+    const box = within(list()).getByRole("textbox", { name: "Project name" });
+    fireEvent.change(box, { target: { value: "Stock take" } });
+    expect(fireEvent.keyDown(box, { key })).toBe(false);
+    await act(async () => {});
+  });
+
+  it("leaves the focus with somebody who clicked elsewhere", async () => {
+    open("?v=assistant");
+    fireEvent.click(await within(list()).findByRole("button", { name: "New project" }));
+    const message = screen.getByRole("textbox", { name: "Message" });
+    act(() => message.focus());
+    expect(within(list()).queryByRole("textbox", { name: "Project name" })).toBeNull();
+    expect(message).toHaveFocus();
+  });
+
   it("makes nothing on Escape, and says when it did not work", async () => {
     server.on("POST /projects", () => reply({}, 500));
     open("?v=assistant");
