@@ -197,6 +197,35 @@ _OF_CONVERSATION = """
 """
 
 
+def restore_window_order(cur: Any, tenant_id: str, session_key: str) -> None:
+    """Reserve a gap where a removed turn used to separate two exchanges.
+
+    Repairs replace only affected spans. A later tail rewrite can again put
+    two unrelated windows next to each other. Restore chronological positions
+    under the conversation lock, skipping untouched chats and unchanged rows.
+    """
+    cur.execute(
+        """
+        WITH gaps AS MATERIALIZED (
+            SELECT m.id FROM chat_sessions c JOIN chat_messages m ON m.session_id=c.id
+            WHERE c.tenant_id=%s AND c.session_key=%s AND m.memory_withdrawn_at IS NOT NULL
+        ), timeline AS (
+            SELECT w.id, w.exchange_ref, w.exchange_part
+            FROM memory_segment_windows w JOIN memory_segments s ON w.segment_id=s.id
+            WHERE EXISTS (SELECT FROM gaps) AND s.tenant_id=%s
+              AND s.source_kind='conversation' AND s.source_ref=%s
+            UNION ALL SELECT NULL, id, -1 FROM gaps
+        ), positions AS (
+            SELECT id, row_number() OVER (ORDER BY exchange_ref, exchange_part, id) - 1 AS seq
+            FROM timeline
+        )
+        UPDATE memory_segment_windows w SET conversation_seq=p.seq
+        FROM positions p WHERE w.id=p.id AND w.conversation_seq<>p.seq
+        """,
+        (tenant_id, session_key, tenant_id, session_key),
+    )
+
+
 def write_windows(
     cur: Any,
     tenant_id: str,
@@ -259,6 +288,8 @@ def write_windows(
         if cur.rowcount:
             seq += 1
             stored += 1
+    if stored:
+        restore_window_order(cur, tenant_id, session_key)
     return stored
 
 
