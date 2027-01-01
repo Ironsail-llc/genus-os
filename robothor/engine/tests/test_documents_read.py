@@ -460,6 +460,19 @@ class TestSharedExtractor:
         assert "Received 3 May" in text
         assert "scanned" in text
 
+    @pytest.mark.timeout(60)
+    def test_a_pile_of_dots_does_not_hold_up_the_reader(self) -> None:
+        from reportlab.pdfgen.canvas import Canvas
+
+        out = io.BytesIO()
+        canvas = Canvas(out)
+        for i in range(20_000):
+            canvas.drawString(72 + i * 0.0001, 700 - i % 7, ".")
+        canvas.save()
+        started = time.monotonic()
+        file_extract.extract_bytes(out.getvalue(), "pdf", max_chars=1000)
+        assert time.monotonic() - started < 30
+
     def test_a_password_is_asked_for_not_called_damage(self) -> None:
         raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
         for kind in ("docx", "xlsx", "pptx"):

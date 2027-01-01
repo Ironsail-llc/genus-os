@@ -751,9 +751,55 @@ def pdf_headings_centred_over_narrow_columns() -> bytes:
     """Headings that nearly touch and line up with nothing below them."""
 
     def draw(c: Any) -> None:
-        for at, text in ((75, "Item"), (119, "Qty"), (147, "Unit"), (185, "Total")):
+        for at, text in ((75, "Item"), (120, "Qty"), (145.3, "Unit"), (185, "Total")):
             c.drawCentredString(at, 740, text)
         rows = [["Paper", "12", "4.50", "54.00"], ["Toner", "2", "61.25", "122.50"]]
         _grid(c, 720, [58, 109, 134, 166], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "payments-words.pdf",
+    row("Date", "Details", "Amount"),
+    row("4 May", "Card payment", "62.40"),
+    row("5 May", "Card payment", "8.10"),
+    row("19 May", "Bank transfer", "250.00"),
+)
+def pdf_table_placed_word_by_word() -> bytes:
+    """Words of one cell, placed one by one, stay in it."""
+
+    def draw(c: Any) -> None:
+        rows = [["Date", "Details", "Amount"], ["4 May", "Card payment", "62.40"]]
+        rows += [["5 May", "Card payment", "8.10"], ["19 May", "Bank transfer", "250.00"]]
+        for n, cells in enumerate(rows):
+            for at, text in zip((72, 130, 260), cells, strict=True):
+                x = float(at)
+                for word in text.split():
+                    c.drawString(x, 740 - 18 * n, word)
+                    x += c.stringWidth(word + " ", "Helvetica", 12)
+
+    return _canvas(draw)
+
+
+@case(
+    "two-tables.pdf",
+    row("Bill to", "Invoice no"),
+    row("Alice Example", "88"),
+    row("Leeds", "Due 3 May"),
+    row("Item", "Qty", "Unit", "Total"),
+    row("Cleaning of all windows on the ground floor", "2", "50.00", "100.00"),
+    row("Ladder", "", "", "15.00"),
+)
+def pdf_two_tables_with_only_space_between() -> bytes:
+    """A wider space and other columns begin another table."""
+
+    def draw(c: Any) -> None:
+        rows = [["Bill to", "Invoice no"], ["Alice Example", "88"], ["Leeds", "Due 3 May"]]
+        y = _grid(c, 740, [72, 240], rows)
+        items = [["Item", "Qty", "Unit", "Total"]]
+        items.append(["Cleaning of all windows on the ground floor", "2", "50.00", "100.00"])
+        items.append(["Ladder", "", "", "15.00"])
+        _grid(c, y - 15, [72, 350, -430, -500], items)
 
     return _canvas(draw)
