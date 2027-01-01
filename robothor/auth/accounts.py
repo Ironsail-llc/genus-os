@@ -1071,8 +1071,8 @@ def _left_behind(cur: Any, source: str, user_id: str) -> dict[str, int]:
     """
     found = {}
     for table in LEFT_BEHIND_TABLES:
-        cur.execute("SELECT to_regclass(%s) AS present", (table,))
-        if not cur.fetchone()["present"]:
+        cur.execute("SELECT 1 AS present WHERE to_regclass(%s) IS NOT NULL", (table,))
+        if not cur.fetchone():
             continue
         cur.execute(
             f"SELECT COUNT(*) AS n FROM {table} "  # noqa: S608
