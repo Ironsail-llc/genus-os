@@ -196,17 +196,31 @@ def _annotations(page: Any) -> Iterator[str]:
             yield f"[Comment] {one_line(str(item['/Contents']))}"
 
 
-def _picture_pixels(resources: Any, depth: int = 0) -> int:
-    """Pixels of all the pictures a page draws, without decoding any."""
-    objects = resources.get_object().get("/XObject") if resources is not None else None
-    total = 0
-    for reference in (objects.get_object() if objects is not None else {}).values():
-        item = reference.get_object()
-        if item.get("/Subtype") == "/Image":
-            total += int(item.get("/Width", 0)) * int(item.get("/Height", 0))
-        elif item.get("/Subtype") == "/Form" and depth < 3:
-            total += _picture_pixels(item.get("/Resources"), depth + 1)
-    return total
+def page_pictures(resources: Any) -> Iterator[Any]:
+    """Every picture a page can draw, once, without decoding any."""
+    waiting = [resources]
+    seen: dict[int, Any] = {}  # forms may share one list, or point at each other
+    while waiting:
+        found = waiting.pop()
+        found = found.get_object() if found is not None else {}
+        objects = found.get("/XObject", {})
+        objects = objects.get_object() if hasattr(objects, "get_object") else objects
+        if id(objects) in seen:
+            continue
+        seen[id(objects)] = objects
+        for reference in objects.values():
+            item = reference.get_object()
+            if id(item) in seen:
+                continue
+            seen[id(item)] = item
+            if item.get("/Subtype") == "/Image":
+                yield item
+            elif item.get("/Subtype") == "/Form":
+                waiting.append(item.get("/Resources"))
+
+
+def picture_pixels(resources: Any) -> int:
+    return sum(int(p.get("/Width", 0)) * int(p.get("/Height", 0)) for p in page_pictures(resources))
 
 
 def _page_block(page: Any, number: int) -> Block:
@@ -221,7 +235,7 @@ def _page_block(page: Any, number: int) -> Block:
     if hasattr(page, "get"):
         try:
             extra = "\n".join(_annotations(page))
-            pixels = _picture_pixels(page.get("/Resources"))
+            pixels = picture_pixels(page.get("/Resources"))
         except LimitReachedError as exc:
             raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
         except Exception as exc:  # noqa: BLE001 - a broken annotation must not cost the page text

@@ -140,11 +140,13 @@ def _jpeg(image: Any, rotation: int = 0) -> bytes:
 
 def _pdf_page(page: Any) -> list[bytes]:
     """The page's scan: its largest picture, and others of a like size (strips)."""
-    from robothor.engine.documents.pdf import _picture_pixels
+    from robothor.engine.documents.pdf import page_pictures, picture_pixels
 
-    if _picture_pixels(page.get("/Resources")) > MAX_PIXELS:
+    resources = page.get("/Resources")
+    if picture_pixels(resources) > MAX_PIXELS:
         raise ValueError("the pictures on this page are too large to open")
-    found = [x.image for x in page.images if x.image is not None]
+    opened = (p.decode_as_image() for p in page_pictures(resources))
+    found = [image for image in opened if image is not None]
     if not found:
         raise ValueError("no picture on this page")
     largest = max(i.width * i.height for i in found)

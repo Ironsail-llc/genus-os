@@ -337,7 +337,7 @@ class TestRefusals:
         picture[NameObject("/Subtype")] = NameObject("/Image")
         picture[NameObject("/Width")] = picture[NameObject("/Height")] = NumberObject(100)
         objects[NameObject("/Im")] = writer._add_object(picture)
-        from robothor.engine.documents.pdf import _picture_pixels
+        from robothor.engine.documents.pdf import picture_pixels
 
         reads = 0
 
@@ -349,7 +349,7 @@ class TestRefusals:
                 return super().values()
 
         shared.get_object()[NameObject("/XObject")] = Counting(objects)
-        assert _picture_pixels(shared) == 10_000
+        assert picture_pixels(shared) == 10_000
 
 
 class TestWhatItIs:
