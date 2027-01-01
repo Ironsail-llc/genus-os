@@ -874,8 +874,8 @@ class RunFinalizationMixin:
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 
-                guard = {"expected_rev": revision} if revision is not None else {}
-                record_unsuccessful_run(run, functools.partial(dal_update_task, **guard))
+                guarded = functools.partial(dal_update_task, expected_rev=revision)
+                record_unsuccessful_run(run, guarded if revision is not None else dal_update_task)
                 return
             if run.status != RunStatus.COMPLETED:
                 return
