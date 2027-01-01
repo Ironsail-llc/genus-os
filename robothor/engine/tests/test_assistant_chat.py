@@ -311,6 +311,23 @@ async def test_a_failed_answer_says_so_and_logs_no_words(
     assert not any(r.exc_info for r in caplog.records)
 
 
+async def test_an_answer_stopped_before_it_began_frees_the_chat(
+    as_role, model, chat_id, monkeypatch
+) -> None:
+    real = assistant_chat.start
+
+    def stopped_at_once(*args: Any, **kwargs: Any) -> Any:
+        task = real(*args, **kwargs)
+        task.cancel()
+        return task
+
+    monkeypatch.setattr(assistant_chat, "start", stopped_at_once)
+    name, done = events(await asyncio.wait_for(send(as_role(), chat_id), 5))[-1]
+    assert (name, done["status"]) == ("done", "stopped")
+    monkeypatch.setattr(assistant_chat, "start", real)
+    assert (await send(as_role(), chat_id)).status_code == 200
+
+
 async def test_a_deleted_chat_does_not_come_back_with_its_answer(
     as_role,
     model,
