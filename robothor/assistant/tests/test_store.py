@@ -9,10 +9,10 @@ import uuid
 from dataclasses import replace
 
 import pytest
-from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
-from robothor.assistant.keys import assistant_session_key
 
 from robothor.assistant import store
+from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
+from robothor.assistant.keys import assistant_session_key
 from robothor.db.connection import get_connection, tenant_scope
 from robothor.engine import chat_store
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+
 from robothor.assistant.keys import (
     assistant_session_key,
     is_private_key,

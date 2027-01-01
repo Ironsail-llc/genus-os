@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from psycopg2.extras import RealDictCursor
 
+from robothor.assistant.keys import is_private_key, parse_assistant_key
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
 from robothor.engine.sanitize import sanitize_log
@@ -43,6 +44,13 @@ CHAT_TURN_TTL_DAYS = 90
 # ── Sync functions (called from async wrappers via run_in_executor) ──
 
 
+def _refuse_private(session_key: str) -> None:
+    """A private chat's words go through ``save_message`` alone, which checks the
+    chat still exists. Every other writer feeds something shared, so it refuses."""
+    if is_private_key(session_key):
+        raise ValueError("a private chat is written by its own turns only")
+
+
 def upsert_session(
     session_key: str,
     channel: str = "telegram",
@@ -50,6 +58,7 @@ def upsert_session(
     tenant_id: str = DEFAULT_TENANT,
 ) -> int:
     """Create or update a session row. Returns the session id."""
+    _refuse_private(session_key)
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -267,6 +276,7 @@ def save_exchange(
     # the entry that gets forgotten is the one that matters.
     from robothor.secrets.redaction import redact
 
+    _refuse_private(session_key)
     user_content = redact(user_content)
     assistant_content = redact(assistant_content)
     # The extras carry one more piece of OPERATOR text: an attachment's caption.
@@ -336,6 +346,8 @@ def save_message(
     email receipt carries ``kind`` and ``receipt``). A message with extras is
     not the turn's reply, so it never takes the turn's published editions.
 
+    None, and nothing saved, when a private chat was deleted meanwhile.
+
     Redacted for the reason ``save_exchange`` is: this writes ``chat_messages``,
     which outlives the session, reaches support bundles, and is read by
     ``backfill_chat_embeddings`` — so a credential here is a credential sent to
@@ -355,6 +367,13 @@ def save_message(
         if edition_ids:
             payload["edition_id"] = edition_ids[-1]
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        if is_private_key(session_key):  # never outlives, or comes back after, its chat
+            from robothor.assistant.store import note_message
+
+            chat_id = parse_assistant_key(session_key)
+            said = content if role == "user" else None
+            if chat_id is None or not note_message(cur, tenant_id, chat_id, said):
+                return None
 
         cur.execute(
             """
@@ -413,6 +432,7 @@ def save_channel_surface(
     """
     from robothor.secrets.redaction import redact
 
+    _refuse_private(session_key)
     content = redact(content)
     payload: dict[str, Any] = {
         "role": "assistant",
@@ -660,6 +680,7 @@ def save_plan_state(
     tenant_id: str = DEFAULT_TENANT,
 ) -> None:
     """Persist plan state JSONB to the chat_sessions row."""
+    _refuse_private(session_key)
     with get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
