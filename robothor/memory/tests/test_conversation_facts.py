@@ -307,6 +307,55 @@ def test_an_explicitly_cited_antecedent_still_supplies_the_number() -> None:
     assert result["turn_refs"] == [31, 32]
 
 
+@pytest.mark.parametrize(
+    ("prior", "now"),
+    [("2027-03-05", "2027-05-03"), ("14:35", "15:34")],
+)
+def test_a_correction_does_not_repeat_an_uncited_date_or_time(prior: str, now: str) -> None:
+    old = ConversationTurn(11, "user", f"My deadline is {prior}.", AT)
+    new = ConversationTurn(12, "user", f"My deadline is now {now}.", AT)
+    claim = _fact(
+        f"The user moved their deadline from {prior} to {now}.",
+        [2],
+        quote=new.text,
+        event_time=now if "-" in now else None,
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert fact["speaker_role"] == "user" and fact["turn_refs"] == [12]
+    assert now in fact["fact_text"] and prior not in json.dumps(fact)
+    assert fact["event_time"] == claim["event_time"]
+
+
+def test_current_text_cannot_keep_the_uncited_deadline_in_its_metadata() -> None:
+    old = ConversationTurn(11, "user", "My deadline is 2027-03-05.", AT)
+    new = ConversationTurn(12, "user", "My deadline is now 2027-05-03.", AT)
+    claim = _fact(
+        "The user's deadline is now 2027-05-03.",
+        [2],
+        quote=new.text,
+        event_time="2027-03-05",
+        mentions=[{"surface_form": "Deadline 2027-03-05", "entity_type": "event"}],
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert fact["fact_text"] == claim["fact_text"]
+    assert "2027-03-05" not in json.dumps(fact)
+
+
+def test_a_relative_date_can_independently_support_the_same_day() -> None:
+    old = ConversationTurn(11, "user", "My meeting is 2023-05-21.", AT)
+    new = ConversationTurn(12, "user", "My deadline is tomorrow.", AT)
+    claim = _fact(
+        "The user's deadline is 2023-05-21.",
+        [2],
+        quote=new.text,
+        event_time="2023-05-21",
+        date_phrase="tomorrow",
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert fact["fact_text"] == claim["fact_text"]
+    assert fact["event_time"] == "2023-05-21"
+
+
 def test_the_model_cannot_supply_an_identity_anchor() -> None:
     item = _fact("The user prefers dark roast coffee.", [1])
     item["mentions"] = [
