@@ -19,7 +19,13 @@ from robothor.engine.chat_recovery import read_outcome
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runner import AgentRunner
 from robothor.engine.runtime.chat_control import request_key
-from robothor.engine.task_context import install_context, make_context, read_context
+from robothor.engine.task_context import (
+    INSTRUCTION,
+    MARKER,
+    install_context,
+    make_context,
+    read_context,
+)
 from robothor.engine.task_registry import get_task_registry
 
 pytestmark = pytest.mark.integration
@@ -59,7 +65,9 @@ async def test_native_checkpoint_continues_saved_conversation(
             "content": json.dumps({"tasks": [{"title": "Synthetic task", "status": "DONE"}]}),
         },
     ]
-    install_context(messages, make_context("Summarize the saved task status", [], run_id=original))
+    expected = make_context("Summarize the saved task status", [], run_id=original)
+    install_context(messages, expected)
+    assert read_context(messages) == expected
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute("INSERT INTO crm_tenants(id,display_name) VALUES (%s,%s)", (tenant, tenant))
         cur.execute(
@@ -94,7 +102,17 @@ async def test_native_checkpoint_continues_saved_conversation(
             )
             assert cur.fetchall() == [("Summarize the saved task status",)]
         conversation = kwargs["messages"]
-        assert read_context(conversation)["request"] == "Summarize the saved task status"
+        # The checkpoint keeps the record in the system message. The cache
+        # layout sends it once on the engine turn before the current user.
+        assert conversation[0]["role"] == "system"
+        assert MARKER.strip() not in conversation[0]["content"]
+        records = [i for i, m in enumerate(conversation) if MARKER.strip() in str(m.get("content"))]
+        assert records == [1]
+        assert conversation[1]["role"] == "developer"
+        prefix = "[engine] " + MARKER.lstrip() + INSTRUCTION
+        assert conversation[1]["content"].startswith(prefix)
+        assert json.loads(conversation[1]["content"][len(prefix) :]) == expected
+        assert conversation[2] == {"role": "user", "content": "Summarize the saved task status"}
         assert any(
             m.get("role") == "tool"
             and m.get("tool_call_id") == "saved_read"
