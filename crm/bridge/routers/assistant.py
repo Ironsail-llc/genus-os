@@ -297,9 +297,11 @@ def search(
 
 #: What a form adds around the file it carries.
 _FORM_BYTES = 64 * 1024
-#: Keeping a file takes about ten times its size in memory for a moment, so only
-#: two are kept at a time and the others wait.
-_KEEPING = asyncio.Semaphore(2)
+#: Keeping a file takes about ten times its size in memory for a moment, and the
+#: process that reads it up to 640 MB, so only two are kept at a time and the
+#: others wait.
+KEPT_AT_ONCE = 2
+_KEEPING = asyncio.Semaphore(KEPT_AT_ONCE)
 
 
 async def _upload(request: Request) -> tuple[UploadFile, str | None]:

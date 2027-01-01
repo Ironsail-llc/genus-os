@@ -34,6 +34,8 @@ MAX_PAGES_PER_CALL = 3
 #: Together inside the default 120 s tool timeout.
 DEFAULT_MAX_SECONDS = 90.0
 PICTURE_SECONDS = 25.0
+#: Address space of the process that opens them, which only the engine starts.
+MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 #: The longest side of a picture that is sent, as the vision tools have it
 #: (``images.MAX_DIMENSION``, too much to import in the child).
 MAX_SIDE = 1568
@@ -259,7 +261,7 @@ def _pictures_isolated(
 
 
 def main() -> None:
-    _limit_memory()
+    _limit_memory(MAX_MEMORY_BYTES)
     request: dict[str, Any] = json.loads(sys.stdin.buffer.readline())
     answer: dict[str, Any]
     try:

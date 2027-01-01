@@ -64,8 +64,8 @@ dashboard has to let a request of 25 MB through.
 plain text and pictures can be read. One that cannot says why in a few words,
 `Damaged` or `Password-protected`, and the Assistant is told the same.
 
-**Reading.** Documents are parsed in a process of their own, and macros never
-run. A long file is read in parts of 30,000 characters, and a message carries only
+**Reading.** Documents are parsed in a process of their own, with 640 MB at
+most, and macros never run. A long file is read in parts of 30,000 characters, and a message carries only
 the names of its files. Scanned pages and pictures are read for their words, three
 at a time, by the instance's own vision model (`ROBOTHOR_VISION_MODEL`) and no
 other; a page is read once. Without that model the Assistant says that it could
