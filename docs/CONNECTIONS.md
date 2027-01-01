@@ -94,7 +94,8 @@ token once. If the app refuses it, the person is asked to sign in again. An app
 that gives no grace to an old refresh token always refuses it.
 
 Disconnecting deletes the tokens first, then asks the app to end them if it has a
-way to.
+way to. Disconnecting and connecting again while a token is being renewed can leave
+the old sign-in alive at the app; end it there.
 
 ## Routes
 

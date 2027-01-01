@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS user_connections (
     state              TEXT NOT NULL CHECK (state IN ('connected', 'needs_sign_in')),
     -- Set while one process renews the token; rev is that process's claim.
     refresh_started_at TIMESTAMPTZ,
-    rev                BIGINT NOT NULL DEFAULT 1,
+    -- It starts from the clock, not 1: a row made after a disconnect must never
+    -- reach a number that a renewal of the deleted one still holds.
+    rev                BIGINT NOT NULL
+        DEFAULT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint,
     connected_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, user_id, connector),

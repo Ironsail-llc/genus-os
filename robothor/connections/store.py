@@ -187,12 +187,13 @@ def current(owner: Owner) -> Row:
 
 
 def claim(owner: Owner, rev: int) -> int | None:
-    """Claim the one renewal of revision ``rev``. Returns the claim, or None when
-    the row has changed or somebody else holds it."""
+    """Claim the one renewal of revision ``rev``, read from a row that was not being
+    renewed. Returns the claim, or None when the row has changed since: a claim
+    changes it too."""
     with _cursor(owner.tenant_id) as cur:
         cur.execute(
             "UPDATE user_connections SET refresh_started_at = clock_timestamp(), rev = rev + 1 "
-            f"WHERE {_MINE} AND rev = %s AND state = 'connected' AND NOT {_RENEWING} "
+            f"WHERE {_MINE} AND rev = %s AND state = 'connected' "
             "RETURNING rev",
             (*_key(owner), rev),
         )

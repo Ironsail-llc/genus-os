@@ -109,7 +109,7 @@ def _look(owner: Owner) -> tuple[Connector, store.Row, Tokens]:
         raise SignInRequired
     held = store.open_tokens(owner, row)
     if (held.mcp_url, held.client_id) != (connector.mcp_url, connector.client_id) or (
-        held.issuer not in connector.authorization_servers
+        not any(issuers_match(held.issuer, s) for s in connector.authorization_servers)
     ):
         # Given for other addresses than the catalogue has now.
         store.lost(owner, row.rev)

@@ -44,6 +44,16 @@ MAX_ANSWER_BYTES = 256 * 1024
 #: Longer lifetimes than this are read as this.
 MAX_LIFETIME_SECONDS = 365 * 24 * 3600
 
+# Some servers say with these answers that a sign-in has ended. Genus cannot tell, so
+# it keeps the tokens and tells the person both ways out.
+SETUP_OR_SIGN_IN = (
+    "This app is not set up correctly here. Ask your administrator, or sign in to it again."
+)
+WAIT_OR_SIGN_IN = (
+    "That app's sign-in service did not answer as expected. "
+    "Try again in a minute, or sign in to it again."
+)
+
 
 class NoAnswer(TemporarilyUnavailable):
     """The request may have been acted on, and the answer is not usable."""
@@ -232,11 +242,13 @@ async def _token_request(
                 status,
                 connector.id,
             )
+            if error == "unauthorized_client":
+                raise AppSetupProblem(SETUP_OR_SIGN_IN)
             raise AppSetupProblem
         logger.warning(
             "connections: %s's sign-in server refused a request (HTTP %d)", connector.id, status
         )
-        raise TemporarilyUnavailable
+        raise TemporarilyUnavailable(WAIT_OR_SIGN_IN)
     token = None
     if status == 200:
         try:
@@ -247,7 +259,7 @@ async def _token_request(
         logger.warning(
             "connections: %s's sign-in server gave no token (HTTP %d)", connector.id, status
         )
-        raise NoAnswer
+        raise NoAnswer(WAIT_OR_SIGN_IN if isinstance(said, dict) and "error" in said else None)
     lifetime = token.expires_in
     return Grant(
         access=token.access_token,
