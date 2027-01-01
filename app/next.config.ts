@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 // Relative, not `@/`: this file is loaded before the app's path aliases exist.
-import { MAX_FILE_BYTES } from "./src/lib/assistant/file-limit";
+import { MAX_FILE_BODY_BYTES } from "./src/lib/assistant/file-limit";
 import { MAX_SEND_BODY_BYTES } from "./src/lib/chat/attachments";
 
 export const SECURITY_HEADERS = [
@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
     // body only up to this limit (10 MB by default), handing the route the
     // rest truncated. A turn carrying three files at the limit is larger, and
     // so is one file for the Assistant, with a little for the form around it.
-    proxyClientMaxBodySize: Math.max(MAX_SEND_BODY_BYTES, MAX_FILE_BYTES + 1024 * 1024),
+    proxyClientMaxBodySize: Math.max(MAX_SEND_BODY_BYTES, MAX_FILE_BODY_BYTES),
   },
   async headers() {
     return [{ source: "/:path*", headers: [...SECURITY_HEADERS] }];

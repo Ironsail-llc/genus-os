@@ -3,6 +3,7 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ask, ASSISTANT_API, AssistantError, call, list } from "./api";
+import { FILE_TOO_LARGE, MAX_FILE_BYTES } from "./file-limit";
 import { noAnswer } from "./look-again";
 import { redraft, useDraft, type Draft, type Drafts } from "./drafts";
 
@@ -49,6 +50,10 @@ const notAdded = (name: string, error: unknown, projectId?: string) => {
 async function uploadEach(files: File[], done: (file: StoredFile) => void, projectId?: string): Promise<string | null> {
   const failures: string[] = [];
   for (const file of files) {
+    if (file.size > MAX_FILE_BYTES) {
+      failures.push(`${file.name} was not added. ${FILE_TOO_LARGE}`);
+      continue;
+    }
     try {
       done(await uploadFile(file, projectId));
     } catch (error) {
