@@ -453,6 +453,40 @@ async def test_a_change_that_may_have_been_made_is_not_sent_again_in_the_same_an
     assert len(live.app.calls) == 3, "asked for again, it is"
 
 
+async def test_a_change_whose_end_could_not_be_written_is_not_sent_again(live, monkeypatch):
+    store.update_preferences(live.actor("alice"), confirm_changes=False)
+    finish, failed = actions.finish, []
+
+    def down_once(*args: Any) -> None:
+        if not failed:
+            failed.append(args)
+            raise ConnectionError("the database went away")
+        finish(*args)
+
+    monkeypatch.setattr(actions, "finish", down_once)
+    await live.say("alice", "ALPHA", new("Once"), new("Once"))
+    assert failed and len(live.app.calls) == 1
+    assert live.told("ALPHA").count("not known") == 2
+    assert "Do not repeat" in str(live.seen["ALPHA"][-1]["messages"])
+
+
+async def test_one_end_that_could_not_be_written_does_not_stop_the_rest(live, monkeypatch):
+    (made,) = (await live.say("alice", "ALPHA", [new("One"), new("Two")]))["items"]
+    finish, failed = actions.finish, []
+
+    def down_once(*args: Any) -> None:
+        if not failed:
+            failed.append(args)
+            raise ConnectionError("the database went away")
+        finish(*args)
+
+    monkeypatch.setattr(actions, "finish", down_once)
+    monkeypatch.setattr(personal_apps, "WAIT_SECONDS", 1.0)
+    after = (await live.approve("alice", made)).json()
+    assert [i.get("result") for i in after["items"]] == [None, "done"]
+    assert live.app.notes["alice"][1:] == ["One", "Two"]
+
+
 async def test_running_out_of_time_never_says_try_again():
     from robothor.engine.tools.registry import timeout_guidance
 
