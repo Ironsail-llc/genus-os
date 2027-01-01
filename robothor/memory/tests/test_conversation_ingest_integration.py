@@ -826,3 +826,49 @@ async def test_a_later_statement_cannot_republish_a_value_from_an_edited_turn(wo
     _, current = world.db.facts()
     assert current["is_active"] and current["origin"] == Origin.USER_STATED
     assert current["metadata"]["source"]["turn_refs"] == new_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False])
+async def test_a_narrowed_correction_still_compares_the_owners_values(
+    world: World, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    from robothor.memory import conflicts
+
+    comparisons = []
+
+    async def compare(new: str, old: str, **kw: Any) -> dict[str, Any]:
+        comparisons.append((kw["attribute"], kw["old_value"], kw["new_value"]))
+        if not available:
+            return {"outcome": None, "unavailable": True, "reasoning": "timeout"}
+        return {"outcome": "changed", "reasoning": "explicit correction"}
+
+    monkeypatch.setattr(conflicts, "judge_slot_change", compare)
+    owner = {"author_user_id": "member-1"}
+    first = ("user", "My age is 39.", owner)
+    second = ("user", "My age is now 42.", owner)
+    world.model.on_turn("is 39", turn_fact("The user's age is 39.", about_user=True, kind="state"))
+    store_chat(world.db, wp.KEY, [first])
+    await _ingest(wp.KEY, [first], "webchat")
+    world.model.on_turn(
+        "now 42",
+        turn_fact(
+            "The user changed their age from 39 to 42.",
+            about_user=True,
+            kind="state",
+            quote=second[1],
+        ),
+    )
+    ids = store_chat(world.db, wp.KEY, [second])
+    await _ingest(wp.KEY, [first, second], "webchat")
+
+    old, new = world.db.facts()
+    assert comparisons == [("age", "39", "42")]
+    assert new["is_active"] and new["origin"] == Origin.USER_STATED
+    assert new["metadata"]["source"]["turn_refs"] == ids
+    assert "42" in new["fact_text"] and "39" not in new["fact_text"]
+    if available:
+        assert not old["is_active"] and old["superseded_by"] == new["id"]
+    else:
+        assert old["is_active"] and old["superseded_by"] is None
+        assert old["id"] in new["metadata"]["conflict_open"]
