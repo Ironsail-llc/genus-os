@@ -105,6 +105,10 @@ def added(client: Any, name: str, data: bytes, **fields: str) -> httpx.Response:
     return client.post(f"{API}/files", files={"file": (name, data, "text/plain")}, data=fields)
 
 
+def job(**over: Any) -> dict[str, Any]:
+    return {"handoffId": str(uuid.uuid4()), "agentId": "shipping", "text": "Chase it", **over}
+
+
 def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
     """Every route that names something by its id."""
     chat, project, prompt, file = (
@@ -125,6 +129,7 @@ def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
         ("POST", f"{chat}/messages", {"content": "hi"}),
         ("GET", f"{chat}/stream", None),
         ("POST", f"{chat}/stop", None),
+        ("POST", f"{chat}/handoff", job(fileIds=[ids["file"]])),
         ("DELETE", chat, None),
         ("GET", project, None),
         ("PATCH", project, {"name": "Mine now"}),
@@ -440,3 +445,105 @@ def test_a_message_takes_its_files_along(as_role, engine, mine) -> None:
     body = {"content": "Sum this up", "fileIds": [mine["file"]]}
     assert as_role("member").post(chat, json=body).status_code == 200
     assert json.loads(engine[-1].content) == body
+
+
+# ─── handing a job to an agent ───────────────────────────────────────────
+
+
+@pytest.fixture
+def fleet(monkeypatch) -> dict[str, Any]:
+    """The company's agents as its engine lists them, and the events sent."""
+    from types import SimpleNamespace
+
+    seen: dict[str, Any] = {"down": False, "asked": [], "events": [], "bus": "1-0"}
+    names = {"shipping": "Shipping agent", "assistant": "Assistant", "books": ""}
+
+    def scan(tenant: str) -> Any:
+        seen["asked"].append(tenant)
+        manifests = [{"id": i, "name": n} for i, n in names.items()]
+        return SimpleNamespace(manifests=manifests, dir_readable=not seen["down"])
+
+    def publish(_stream: str, event: str, payload: dict[str, Any], **_: Any) -> str | None:
+        seen["events"].append((event, payload))
+        return seen["bus"]
+
+    monkeypatch.setattr("routers._manifest_backend.engine_scan_from_worker_thread", scan)
+    monkeypatch.setattr("robothor.events.bus.publish", publish)
+    return seen
+
+
+def started(fleet: dict[str, Any]) -> list[str]:
+    return [p["assigned_to_agent"] for e, p in fleet["events"] if e == "task.assigned"]
+
+
+def test_the_agents_a_person_may_hand_a_job_to(as_role, fleet, firms) -> None:  # noqa: F811
+    listed = as_role("member").get(f"{API}/agents")
+    assert listed.json() == {
+        "agents": [{"id": "books", "name": "books"}, {"id": "shipping", "name": "Shipping agent"}]
+    }
+    assert fleet["asked"] == [firms.ours.tenant]
+    assert as_role("viewer").get(f"{API}/agents").json() == {"agents": []}
+    fleet["down"] = True
+    refused = as_role("member").get(f"{API}/agents")
+    assert refused.status_code == 502
+    assert refused.json()["detail"]["error"] == "agents_unavailable"
+
+
+def test_a_job_goes_to_the_agent_once_with_the_files_that_were_ticked(
+    as_role, fleet, mine, audits
+) -> None:
+    me = as_role("member")
+    chat = f"{API}/chats/{mine['chat']}"
+    kept = added(me, "order.csv", b"id", projectId=mine["project"]).json()
+    body = job(fileIds=[kept["id"]])
+    sent = me.post(f"{chat}/handoff", json=body)
+    assert sent.status_code == 201, sent.text
+    item = sent.json()
+    assert item == {
+        "kind": "handoff",
+        "id": body["handoffId"],
+        "title": "For Shipping agent",
+        "agentId": "shipping",
+        "text": "Chase it",
+        "files": [{"id": kept["id"], "name": "order.csv"}],
+        "status": "sent",
+        "taskId": item["taskId"],
+    }
+    assert me.post(f"{chat}/handoff", json=body).json() == item
+    assert started(fleet) == ["shipping"]
+    assert me.get(f"{chat}/messages").json()["messages"][-1]["items"] == [item]
+    rows = [a for a in audits if a["event"] == "assistant.chat.handoff"]
+    assert rows and item["taskId"] in str(rows[0]) and "Chase" not in str(rows)
+    assert "order.csv" not in str(rows)
+
+
+@pytest.mark.parametrize("agent", ["assistant", "nobody", "", "../books"])
+def test_an_agent_the_person_may_not_use_is_refused(as_role, fleet, mine, agent) -> None:
+    refused = as_role("member").post(f"{API}/chats/{mine['chat']}/handoff", json=job(agentId=agent))
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["error"] == "forbidden"
+    assert fleet["events"] == []
+
+
+@pytest.mark.parametrize("whose", ["not in this chat", "gone"])
+def test_a_job_with_a_file_that_is_not_there_is_not_sent(as_role, fleet, mine, whose) -> None:
+    me = as_role("member")
+    if whose == "gone":
+        me.delete(f"{API}/files/{mine['file']}")
+    refused = me.post(f"{API}/chats/{mine['chat']}/handoff", json=job(fileIds=[mine["file"]]))
+    assert refused.status_code == 404
+    assert fleet["events"] == []
+
+
+def test_a_job_that_cannot_go_says_so(as_role, fleet, mine) -> None:
+    me, path = as_role("member"), f"{API}/chats/{mine['chat']}/handoff"
+    for body in (job(text=" "), job(handoffId="mine"), {"agentId": "shipping", "text": "x"}):
+        assert me.post(path, json=body).status_code == 422
+    fleet["bus"] = None
+    body = job()
+    refused = me.post(path, json=body)
+    assert (refused.status_code, refused.json()["detail"]["error"]) == (503, "unavailable")
+    fleet["bus"] = "1-0"
+    assert me.post(path, json=body).status_code == 201
+    fleet["down"] = True
+    assert me.post(path, json=job()).status_code == 502
