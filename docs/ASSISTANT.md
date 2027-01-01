@@ -18,8 +18,9 @@ a log line, a trace or an alert names the kind of error and its status (such as
 `RateLimitError (status 429)`), not its text, because a provider or a tool quotes
 what it was asked. No CRM task is opened for the run, even with `auto_task` on.
 
-An admin can stop a run from the Runs page, as with any run. That shows them
-nothing that was said.
+An admin can stop a running answer through the engine's API
+(`/api/runs/{run_id}/interrupt`), as with any run, and sees nothing that was
+said. Adding a note to one (`/steer`) is refused: only its person writes there.
 
 Whoever can read the database or a backup of it can read the words, as with any
 other chat. They are in `chat_messages`, and masked for credentials like the rest.
@@ -49,8 +50,8 @@ what an ordinary member may run. A tool with another name needs a
 
 An instance's own agent with `id: assistant` is left alone, whatever its file is
 called. `genus agent remove assistant` lasts until the engine next starts, which
-installs it again. To retire it, remove it and leave an empty file in its place
-(`docs/agents/assistant.yaml`) before the restart. People then keep their chats
+installs it again. To retire it, remove it and leave an empty `assistant.yaml`
+among the instance's agent manifests before the restart. People then keep their chats
 and can read and delete them, but get no new answers.
 
 ## The person's own apps
