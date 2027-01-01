@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from robothor.assistant.privacy import WITHHELD, in_private_chat
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.capability_tier import current_run_tier
 from robothor.engine.private_recall import current_private_reader
@@ -634,7 +635,7 @@ def _audit_tool_call(
             # this closes the one field that could carry a value.
             # Bounded before redaction: redacting megabytes of text on the
             # event loop stalls it, and only 500 characters are kept.
-            details["error"] = redact(error[:4096])[:500]
+            details["error"] = WITHHELD if in_private_chat() else redact(error[:4096])[:500]
         get_event_writer().submit(
             log_event,
             event_type="agent.tool_call",
@@ -647,6 +648,18 @@ def _audit_tool_call(
         )
     except Exception:
         pass
+
+
+def _log_tool_exception(name: str, exc: Exception, message: str, *, crashed: bool) -> None:
+    """One log entry for a handler that raised. In a private chat, only what kind."""
+    if in_private_chat():
+        logger.warning("Tool %s failed in a private chat: %s", name, type(exc).__name__)
+    elif crashed:
+        logger.error("Tool %s raised unhandled exception", name, exc_info=exc)
+    else:
+        # A bad call, not a bug: one line, no traceback. Still audited as
+        # an error and still a failed call — only the message changes.
+        logger.warning("Tool %s: %s", name, message)
 
 
 def _audit_own_dry_run(
@@ -1078,12 +1091,7 @@ async def _dispatch_admitted(
         return tool_response_failure(name, {"error": err_msg, "retryable": True})
     except Exception as e:
         err_msg, crashed = _describe_exception(e)
-        if crashed:
-            logger.exception("Tool %s raised unhandled exception", name)
-        else:
-            # A bad call, not a bug: one line, no traceback. Still audited as
-            # an error and still a failed call — only the message changes.
-            logger.warning("Tool %s: %s", name, err_msg)
+        _log_tool_exception(name, e, err_msg, crashed=crashed)
         _audit_tool_call(name, agent_id, tenant_id, user_id=user_id, status="error", error=err_msg)
         return {"error": err_msg, "tool_crashed": True} if crashed else {"error": err_msg}
     finally:
