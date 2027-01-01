@@ -11,6 +11,7 @@ const HAND: HandOff = {
   text: "Chase order 1042.", files: [{ id: "f1", name: "Late.xlsx" }], status: "draft",
 };
 const ROUTE = `POST /chats/${A}/handoff`;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 let server: ReturnType<typeof fakeServer>;
 const jobs = () => server.calls.filter((c) => c.path.endsWith("/handoff")).map((c) => c.body);
 const openChat = () => {
@@ -45,7 +46,7 @@ describe("a hand-off", () => {
     expect(sheet.getByRole("combobox", { name: "Agent" })).toHaveValue("shipping");
     fireEvent.change(sheet.getByRole("textbox", { name: "Job" }), { target: { value: "Chase it today." } });
     fireEvent.click(sheet.getByRole("button", { name: "Send to Shipping agent" }));
-    expect(await sheet.findByText("Sent to Shipping agent. Its answer will come back to this chat.")).toBeVisible();
+    expect(await sheet.findByText("Sent to Shipping agent. Its answer comes back to this chat.")).toBeVisible();
     expect(jobs()).toEqual([{ handoffId: "h1", agentId: "shipping", text: "Chase it today.", fileIds: ["f1"] }]);
     expect(sheet.queryByRole("button", { name: /^Send to/ })).toBeNull();
   });
@@ -56,7 +57,7 @@ describe("a hand-off", () => {
     fireEvent.change(sheet.getByRole("combobox", { name: "Agent" }), { target: { value: "desk" } });
     fireEvent.click(sheet.getByRole("button", { name: "Send to Help desk agent" }));
     await sheet.findByText(/^Sent to Help desk agent/);
-    expect(jobs()).toMatchObject([{ agentId: "desk", fileIds: [] }]);
+    expect(jobs()).toEqual([{ handoffId: "h1", agentId: "desk", text: "Chase order 1042." }]);
   });
 
   it("sends nothing without a job, and once for two presses", async () => {
@@ -81,7 +82,7 @@ describe("a hand-off", () => {
     expect(sheet.getByRole("textbox", { name: "Job" })).toHaveValue("My words");
     server.on(ROUTE, () => Promise.reject(new TypeError("offline")));
     fireEvent.click(sheet.getByRole("button", { name: "Send to Shipping agent" }));
-    expect(await sheet.findByText(/Look in Work before you send it again/)).toBeVisible();
+    expect(await sheet.findByText("There was no answer. Send it again: the agent gets the job once.")).toBeVisible();
   });
 
   it("says when there is no agent to send to, and when they could not be read", async () => {
@@ -102,6 +103,53 @@ describe("a hand-off", () => {
     fireEvent.change(sheet.getByRole("textbox", { name: "Job" }), { target: { value: "Chase these" } });
     fireEvent.click(await sheet.findByRole("button", { name: "Send to Shipping agent" }));
     await sheet.findByText(/^Sent to/);
-    expect(jobs()).toEqual([{ agentId: "shipping", text: "Chase these", fileIds: ["f9"] }]);
+    expect(jobs()).toEqual([{ handoffId: expect.stringMatching(UUID), agentId: "shipping", text: "Chase these", fileIds: ["f9"] }]);
+  });
+
+  it("is the same job when it is sent again after a lost answer", async () => {
+    server.state.messages[A] = [said(1, "user", "List"), said(2, "assistant", "Here.", { items: [{ kind: "file", id: "f9", title: "Late.xlsx" }] })];
+    server.on(ROUTE, () => Promise.reject(new TypeError("offline")));
+    openChat();
+    fireEvent.click(await screen.findByRole("button", { name: /Late\.xlsx/ }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send to an agent" })));
+    const sheet = within(await screen.findByRole("complementary", { name: "For an agent" }));
+    fireEvent.change(sheet.getByRole("textbox", { name: "Job" }), { target: { value: "Chase these" } });
+    fireEvent.click(await sheet.findByRole("button", { name: "Send to Shipping agent" }));
+    await sheet.findByText(/^There was no answer/);
+    server.on(ROUTE, (body) => reply({ ...HAND, ...body, status: "sent" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Send to Shipping agent" }));
+    await sheet.findByText(/^Sent to/);
+    expect(jobs()[0].handoffId).toMatch(UUID);
+    expect(jobs()[1]).toEqual(jobs()[0]);
+  });
+});
+
+describe("a job that was sent", () => {
+  const sent: HandOff = { ...HAND, title: "For Shipping agent", files: [], status: "sent", taskId: "t1" };
+
+  it("names the agent it went to, even one the person can no longer pick", async () => {
+    server.state.messages[A] = [said(1, "assistant", "Sent.", { items: [{ ...sent, title: "For Old agent", agentId: "gone" } as HandOff] })];
+    openChat();
+    fireEvent.click(await screen.findByRole("button", { name: /For Old agent/ }));
+    const sheet = within(await screen.findByRole("complementary", { name: "For Old agent" }));
+    await sheet.findByRole("option", { name: "Old agent" });
+    expect(sheet.getByText("Sent to Old agent. Its answer comes back to this chat.")).toBeVisible();
+  });
+
+  it("brings its answer to the chat without being asked", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      server.state.messages[A] = [said(1, "assistant", "Sent.", { items: [sent] })];
+      openChat();
+      await screen.findByText("Sent.");
+      server.state.messages[A].push(said(2, "assistant", "Shipping agent has finished.", { kind: "handoff_answer" }));
+      await act(() => vi.advanceTimersByTimeAsync(16_000));
+      expect(await screen.findByText("Shipping agent has finished.")).toBeVisible();
+      const reads = server.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(server.calls.slice(reads).filter((c) => c.path.startsWith(`/chats/${A}/messages`))).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
