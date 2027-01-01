@@ -57,7 +57,9 @@ def check(text: str, facts: Iterable[Fact]) -> list[str]:
     at = 0
     for fact in facts:
         if fact.kind == "absent":
-            if _squash(fact.text) in _squash(text):
+            # A tab in the fact means "not as separate cells": compare as it is.
+            tabbed = "\t" in fact.text
+            if fact.text in text if tabbed else _squash(fact.text) in _squash(text):
                 failures.append(f"should not be there: {fact.text!r}")
             continue
         end = _find(text, fact, at)

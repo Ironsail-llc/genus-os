@@ -1103,6 +1103,23 @@ def pdf_justified_paragraph() -> bytes:
     return _pdf_flow(Paragraph(text, style), rightMargin=250)
 
 
+@case(
+    "clauses.pdf",
+    line("1. Scope", "1.1. Work", "(a) Main office", "2. Payment"),
+)
+def pdf_numbered_clauses() -> bytes:
+    """A number and its clause are one line, however wide the indent."""
+
+    def draw(c: Any) -> None:
+        for i, (label, text) in enumerate(
+            (("1.", "Scope"), ("1.1.", "Work"), ("(a)", "Main office"), ("2.", "Payment"))
+        ):
+            c.drawString(72, 700 - 16 * i, label)
+            c.drawString(120, 700 - 16 * i, text)
+
+    return _canvas(draw)
+
+
 # ── Scans and pictures ───────────────────────────────────────────────
 
 
