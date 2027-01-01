@@ -216,9 +216,13 @@ def restore_window_order(cur: Any, tenant_id: str, session_key: str) -> None:
             WHERE EXISTS (SELECT FROM gaps) AND s.tenant_id=%s
               AND s.source_kind='conversation' AND s.source_ref=%s
             UNION ALL SELECT NULL, id, -1 FROM gaps
-        ), positions AS (
-            SELECT id, row_number() OVER (ORDER BY exchange_ref, exchange_part, id) - 1 AS seq
+        ), marked AS (
+            SELECT *, lead(id) OVER (ORDER BY exchange_ref, exchange_part, id) AS next_id
             FROM timeline
+        ), positions AS (
+            -- Keep one empty position per break, even if both question and reply went.
+            SELECT id, row_number() OVER (ORDER BY exchange_ref, exchange_part, id) - 1 AS seq
+            FROM marked WHERE id IS NOT NULL OR next_id IS NOT NULL
         )
         UPDATE memory_segment_windows w SET conversation_seq=p.seq
         FROM positions p WHERE w.id=p.id AND w.conversation_seq<>p.seq
@@ -282,11 +286,16 @@ def write_windows(
     row = cur.fetchone()
     seq, gaps = (row["seq"], row["gaps"]) if isinstance(row, dict) else row
     stored = 0
+    crossed = 0
     for w, vec in zip(windows, vectors, strict=True):
+        prior_gaps = bisect_left(gaps, w.exchange_ref)
+        if prior_gaps > crossed:
+            seq += 1
+            crossed = prior_gaps
         cur.execute(
             _INSERT_WINDOW,
             (
-                seq + bisect_left(gaps, w.exchange_ref),
+                seq,
                 w.exchange_ref,
                 w.exchange_part,
                 w.start_ref,
