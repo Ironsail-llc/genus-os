@@ -198,7 +198,7 @@ class _Reader:
             if tag in SKIPPED or not tag:
                 continue
             if tag == "t":
-                out.append(child.text or "")
+                out.append(_in_font(element, child.text or ""))
             elif tag in {"tab", "ptab"}:
                 out.append("\t")
             elif tag in {"br", "cr"}:
@@ -236,9 +236,6 @@ class _Reader:
         look = child_of(element, "rPr")
         if look is None or not text:
             return text
-        font = value_of(child_of(look, "rFonts"), "ascii") or ""
-        if is_symbol_font(font) or any("\uf000" <= c <= "\uf0ff" for c in text):
-            text = "".join(c if c.isspace() else glyph(font, ord(c)) for c in text)
         if value_of(child_of(look, "vertAlign")) == "superscript":
             text = raised(text)
         if is_on(child_of(look, "strike")) or is_on(child_of(look, "dstrike")):
@@ -435,6 +432,14 @@ def _form_field(data: Any) -> str:
         at = int_of(value_of(picked if picked is not None else child_of(choice, "default")))
         return entries[at] if 0 <= at < len(entries) else ""
     return ""
+
+
+def _in_font(run: Any, text: str) -> str:
+    """Letters of a symbol font as the signs they draw."""
+    font = value_of(child_of(child_of(run, "rPr"), "rFonts"), "ascii") or ""
+    if is_symbol_font(font) or any("\uf000" <= c <= "\uf0ff" for c in text):
+        return "".join(c if c.isspace() else glyph(font, ord(c)) for c in text)
+    return text
 
 
 def _int_hex(text: str | None) -> int:
