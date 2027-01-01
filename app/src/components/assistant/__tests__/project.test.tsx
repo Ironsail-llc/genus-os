@@ -112,6 +112,20 @@ describe("making a project", () => {
     expect(message).toHaveFocus();
   });
 
+  it("does not say it was not made when the reply was lost, and shows what is there", async () => {
+    server.on("POST /projects", () => {
+      server.state.projects = [...server.state.projects, { ...server.state.projects[0], id: NEW, name: "Returns" }];
+      return Promise.reject(new TypeError("offline"));
+    });
+    open("?v=assistant");
+    fireEvent.click(await within(list()).findByRole("button", { name: "New project" }));
+    const box = within(list()).getByRole("textbox", { name: "Project name" });
+    fireEvent.change(box, { target: { value: "Returns" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await within(list()).findByRole("alert")).toHaveTextContent(/^There was no answer, so this may have been done\./);
+    expect(await within(list()).findByRole("link", { name: "Returns" })).toBeVisible();
+  });
+
   it("makes nothing on Escape, and says when it did not work", async () => {
     server.on("POST /projects", () => reply({}, 500));
     open("?v=assistant");

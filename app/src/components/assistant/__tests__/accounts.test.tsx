@@ -95,6 +95,14 @@ describe("your accounts", () => {
     expect(await screen.findByText("Office is disconnected.")).toBeVisible();
   });
 
+  it("does not say it is still connected when the reply was lost, and shows how it is", async () => {
+    server.on(`DELETE ${PATH}/office`, () => Promise.reject(new TypeError("offline")));
+    open();
+    fireEvent.click((await row("Office")).getByRole("button", { name: "Disconnect Office" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent(/^There was no answer, so this may have been done\./);
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "GET" && c.path === PATH)).toHaveLength(2));
+  });
+
   it("says why to somebody whose role only reads", async () => {
     // What the bridge answers a viewer, before any route of its own.
     server.on(`POST ${PATH}/talk/start`, () => reply(ROLE_REFUSAL, 403));
@@ -175,6 +183,18 @@ describe("when it asks first", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Do it and tell me after" }));
     expect(await within(await page()).findByRole("alert")).toHaveTextContent("Your choice was not saved.");
     expect(screen.getByRole("radio", { name: "Show me first and wait for my OK" })).toBeChecked();
+  });
+
+  it("reads it again when the reply was lost: it may have been kept", async () => {
+    server.on("PATCH /preferences", (body) => {
+      Object.assign(preferences, body);
+      return Promise.reject(new TypeError("offline"));
+    });
+    open();
+    await screen.findByRole("radio", { name: "Show me first and wait for my OK" });
+    fireEvent.click(screen.getByRole("radio", { name: "Do it and tell me after" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent(/^There was no answer, so this may have been done\./);
+    await waitFor(() => expect(screen.getByRole("radio", { name: "Do it and tell me after" })).toBeChecked());
   });
 });
 

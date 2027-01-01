@@ -73,6 +73,19 @@ describe("deleting a chat", () => {
     await waitFor(() => expect(list().getByRole("button", { name: "New chat" })).toHaveFocus());
   });
 
+  it.each([0, 502, 504])("does not say it is still there when the reply was lost (%i)", async (status) => {
+    server.on(`DELETE /chats/${A}`, () => {
+      server.state.chats = server.state.chats.filter((c) => c.id !== A);
+      return status ? reply({}, status) : Promise.reject(new TypeError("offline"));
+    });
+    open();
+    await menu(list(), "Late orders");
+    await pick("Delete");
+    const ask = within(await screen.findByRole("alertdialog"));
+    fireEvent.click(ask.getByRole("button", { name: "Delete" }));
+    expect(await ask.findByRole("alert")).toHaveTextContent(/^There was no answer, so this may have been done\./);
+  });
+
   it("says so when it did not work, and is done when the chat was gone already", async () => {
     server.on(`DELETE /chats/${A}`, () => reply({}, 500));
     open();

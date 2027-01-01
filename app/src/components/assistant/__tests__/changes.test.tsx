@@ -203,6 +203,31 @@ describe("proposed changes", () => {
     expect(sheet.queryByRole("alert")).toBeNull();
   });
 
+  it.each([
+    [true, "3 tasks done in Tracker."],
+    [false, "There was no answer, and nothing shows as done. Look in Tracker before you try again."],
+  ])("do not say that nothing is done while the chat cannot be read (made: %s)", async (made, then) => {
+    let down = false;
+    server.on(`GET /chats/${A}/messages`, () => (down ? reply({}, 503) : undefined));
+    server.on(ROUTE, () => {
+      down = true;
+      if (made) hold(done(["i1", "i2", "i3"]));
+      return Promise.reject(new TypeError("offline"));
+    });
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
+    expect(await sheet.findByRole("alert")).toHaveTextContent("There was no answer. Nobody knows yet whether this was done; looking again.");
+    expect(sheet.getByRole("button", { name: "Create 3 tasks" })).toBeDisabled();
+    // Opened again, it is still not asked for twice.
+    fireEvent.click(sheet.getByRole("button", { name: /Close/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /New tasks/ }));
+    const again = within(await screen.findByRole("complementary", { name: "New tasks" }));
+    expect(again.getByRole("button", { name: "Create 3 tasks" })).toBeDisabled();
+    down = false;
+    expect(await again.findByText(then, undefined, { timeout: 4_000 })).toBeVisible();
+    expect(decisions()).toHaveLength(1);
+  });
+
   it("says why it was refused and leaves the ticks as they were", async () => {
     server.on(ROUTE, () => refuse(409, "not_connected", "Sign in to Tracker first."));
     const sheet = await openSheet();

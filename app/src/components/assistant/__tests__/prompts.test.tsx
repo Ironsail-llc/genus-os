@@ -99,6 +99,16 @@ describe("saved prompts", () => {
     expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Chase it");
   });
 
+  it("does not say it was not saved when the reply was lost", async () => {
+    server.on("POST /prompts", () => Promise.reject(new TypeError("offline")));
+    const dialog = await openPrompts();
+    fireEvent.click(await dialog.findByRole("button", { name: "New prompt" }));
+    write(dialog.getByRole("textbox", { name: "Name" }), "Chase it");
+    write(dialog.getByRole("textbox", { name: "What it puts in the message box" }), "Chase this");
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent(/^There was no answer, so this may have been done\. Look before you try again\.$/);
+  });
+
   it("says when they could not be read, and asks again", async () => {
     let down = true;
     server.on("GET /prompts", () => (down ? reply({}, 500) : undefined));

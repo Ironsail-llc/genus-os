@@ -425,6 +425,65 @@ describe("a message whose reply was lost", () => {
     expect(await within(main()).findByRole("alert")).toHaveTextContent("was not sent");
     expect(box()).toHaveValue("And the rest?");
   });
+
+  describe("while the chat cannot be read either", () => {
+    let down: boolean;
+    beforeEach(async () => {
+      down = false;
+      server.on(`GET /chats/${A}/messages`, () => (down ? reply({}, 503) : undefined));
+    });
+    const sendLost = async (kept: boolean) => {
+      server.on(`POST /chats/${A}/messages`, (body) => {
+        down = true;
+        if (kept) {
+          server.state.messages[A].push(said(5, "user", String(body.content)));
+          server.state.running[A] = true;
+        }
+        return Promise.reject(new TypeError("offline"));
+      });
+      await sendIt();
+      expect(await within(main()).findByRole("alert")).toHaveTextContent("There was no answer. Nobody knows yet whether your message arrived; looking again.");
+    };
+    const LOOKS = { timeout: 4_000 };
+    const sends = () => posts().filter((p) => p.endsWith("/messages"));
+
+    it("nobody says it was not sent, and it is not offered again", async () => {
+      await sendLost(true);
+      expect(within(main()).getByText("And the rest?")).toBeVisible();
+      expect(box()).toHaveValue("");
+      write("Next question");
+      expect(sendButton()).toBeDisabled();
+      // As it was left, for somebody who comes back to it.
+      await goTo("Price sheet");
+      await within(main()).findByText("What does ink cost?");
+      await goTo("Late orders");
+      expect(await within(main()).findByRole("alert")).toHaveTextContent("Nobody knows yet");
+      expect(sendButton()).toBeDisabled();
+      down = false;
+      await waitFor(() => expect(within(main()).queryByRole("alert")).toBeNull(), LOOKS);
+      expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
+      expect(box()).toHaveValue("Next question");
+      expect(sends()).toHaveLength(1);
+    });
+
+    it("gives it back once the chat is seen not to have it", async () => {
+      await sendLost(false);
+      down = false;
+      await waitFor(() => expect(within(main()).getByRole("alert")).toHaveTextContent("was not sent"), LOOKS);
+      expect(box()).toHaveValue("And the rest?");
+      expect(sendButton()).toBeEnabled();
+      expect(sends()).toHaveLength(1);
+    });
+
+    it("leads to a chat that was just started", async () => {
+      server.on(`GET /chats/${NEW}/messages`, () => reply({}, 503));
+      server.on(`POST /chats/${NEW}/messages`, () => Promise.reject(new TypeError("offline")));
+      open();
+      write("Hello");
+      fireEvent.click(sendButton());
+      await waitFor(() => expect(window.location.search).toBe(`?v=assistant&chat=${NEW}`));
+    });
+  });
 });
 
 describe("more of a conversation", () => {
