@@ -38,6 +38,12 @@ async function open(page: Page, path: string) {
     [PRICES]: [{ id: 3, role: "user", content: "What does ink cost?" }, { id: 4, role: "assistant", content: "Twelve." }],
   };
   let asked: Said | null = null;
+  const prompts: Array<{ id: string; title: string; body: string }> = [];
+  let connected = false;
+  const tracker = () => ({
+    connector: "tracker", name: "Tracker", state: connected ? "connected" : "not_connected",
+    accountLabel: connected ? "alice@example.com" : null, scopes: [], connectedAt: null,
+  });
 
   await page.route("**/api/auth/session", (route) =>
     json(route, {
@@ -52,9 +58,23 @@ async function open(page: Page, path: string) {
     const request = route.request();
     const url = new URL(request.url());
     const [, kind, id, rest] = url.pathname.replace("/api/bridge/api/assistant", "").split("/");
+    if (url.pathname.endsWith("/api/connections/callback")) {
+      connected = url.searchParams.get("code") === "c1" && url.searchParams.get("state") === "s1";
+      return connected
+        ? json(route, { connection: tracker() })
+        : json(route, { detail: { error: "sign_in_refused", message: "That sign-in has expired. Start again." } }, 400);
+    }
+    if (url.pathname.endsWith("/api/connections")) return json(route, { connections: [tracker()] });
     if (!url.pathname.includes("/api/assistant/")) return json(route, {}, 404);
     if (kind === "projects") return json(route, { projects: [{ id: PROJECT, name: "Handbook", instructions: "Be brief." }] });
-    if (kind === "prompts") return json(route, { prompts: [] });
+    if (kind === "prompts" && request.method() === "POST") {
+      const made = { id: "p1", ...(request.postDataJSON() as { title: string; body: string }) };
+      prompts.push(made);
+      return json(route, made, 201);
+    }
+    if (kind === "prompts") return json(route, { prompts });
+    if (kind === "preferences") return json(route, { instructions: "", confirmChanges: true });
+    if (kind === "activity") return json(route, { activity: [] });
     if (kind === "chats" && !id && request.method() === "POST") {
       const made = { ...chats[0], id: NEW, title: "" };
       chats.unshift(made);
@@ -136,3 +156,41 @@ test("on a phone the list opens over the chat, and nothing runs off the side", a
   await expect(page.getByRole("textbox", { name: "How to work here" })).toHaveValue("Be brief.");
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 });
+
+for (const width of [1440, 390]) {
+  test.describe(`at ${width}px`, () => {
+    test.use({ viewport: { width, height: 844 } });
+
+    test("coming back from an app finishes the sign-in and leaves nothing of it behind", async ({ page }) => {
+      const asked: string[] = [];
+      page.on("request", (request) => {
+        const referrer = request.headers().referer ?? "";
+        expect(referrer).not.toContain("code=");
+        if (request.url().includes("code=c1")) asked.push(new URL(request.url()).pathname);
+      });
+      await open(page, "/connections/callback?state=s1&code=c1");
+      await expect(page.getByText("Tracker is connected.")).toBeVisible();
+      await expect(page.getByText("Signed in as alice@example.com")).toBeVisible();
+      expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe("/account/connections");
+      // The page itself, and the one call that finishes it.
+      expect(asked).toEqual(["/connections/callback", "/api/bridge/api/connections/callback"]);
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "Your accounts" })).toBeVisible();
+      expect(asked).toHaveLength(2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    });
+
+    test("a prompt is saved, offered, and put in the message box", async ({ page }) => {
+      await open(page, "/?v=assistant");
+      await page.getByRole("button", { name: "Saved prompts" }).click();
+      await page.getByRole("button", { name: "New prompt" }).click();
+      await page.getByRole("textbox", { name: "Name" }).fill("Chase it");
+      await page.getByRole("textbox", { name: "What it puts in the message box" }).fill("Chase this");
+      await page.getByRole("button", { name: "Save" }).click();
+      await page.getByRole("button", { name: "Close" }).click();
+      await page.getByRole("button", { name: "Chase it" }).click();
+      await expect(page.getByRole("textbox", { name: "Message" })).toHaveValue("Chase this");
+      await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
+    });
+  });
+}

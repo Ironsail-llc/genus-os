@@ -474,7 +474,7 @@ Not a dashboard — a control plane. Built with Next.js 16 and Dockview for a pa
   <img src="docs/images/helm-dashboard.png" width="800" alt="The Helm — control plane">
 </p>
 
-- **Assistant** — Your own private chats and projects ([docs](docs/ASSISTANT.md))
+- **Assistant** — Your own private chats and projects ([docs](docs/ASSISTANT_GUIDE.md))
 - **Agent chat** — Talk to agents through the Engine via SSE streaming
 - **Task Board** — Kanban with drag-and-drop, approve/reject workflow
 - **Event Streams** — Real-time feed from all Redis Streams
