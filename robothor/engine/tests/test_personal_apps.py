@@ -321,6 +321,25 @@ async def test_a_change_goes_on_when_the_page_is_closed(live):
     assert live.app.notes["alice"][1:] == ["One", "Two"]
 
 
+async def test_a_change_that_takes_long_is_running_until_it_is_made(live, monkeypatch):
+    monkeypatch.setattr(personal_apps, "WAIT_SECONDS", 0.5)
+    (made,) = (await live.say("alice", "ALPHA", [new("One"), new("Two"), new("No")]))["items"]
+    live.app.trouble = "hold"
+    live.app.may_answer.clear()
+    answer = (await live.approve("alice", made, 0, 1)).json()
+    assert answer["status"] == "running"
+    assert [i.get("result") for i in answer["items"]] == [None, None, "skipped"]
+    assert (await live.approve("alice", made)).json()["status"] == "running", "a second click"
+    assert live.items("alice")[0]["status"] == "running"
+    live.app.may_answer.set()
+    while personal_apps._working:
+        await asyncio.sleep(0.01)
+    (after,) = live.items("alice")
+    assert after["status"] == "done"
+    assert [i["result"] for i in after["items"]] == ["done", "done", "skipped"]
+    assert len(live.app.calls) == 2
+
+
 async def test_it_can_be_turned_down(live):
     (made,) = (await live.say("alice", "ALPHA", new("No")))["items"]
     answer = await live.decide("alice", made["id"], decision="cancel")

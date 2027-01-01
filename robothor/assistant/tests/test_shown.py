@@ -87,8 +87,8 @@ def test_items_of_one_set_share_their_columns():
     ("states", "status"),
     [
         (["waiting", "waiting"], "waiting"),
-        (["done", "running"], "waiting"),
-        (["approved", "skipped"], "waiting"),
+        (["done", "running"], "running"),
+        (["approved", "skipped"], "running"),
         (["done", "failed", "skipped", "unknown"], "done"),
         (["cancelled", "cancelled"], "cancelled"),
     ],
