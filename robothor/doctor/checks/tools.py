@@ -329,9 +329,12 @@ def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
       listing ``spawn_agent`` without the flag does NOT have it, which the
       check used to get backwards;
     * ``PERSONAL_APP_TOOLS`` come from the engine or not at all
-      (:func:`given_by_the_engine`).
+      (:func:`given_by_the_engine`);
+    * ``CHAT_FILE_TOOLS`` are taken from everybody but the Assistant.
     """
+    from robothor.assistant.keys import ASSISTANT_AGENT
     from robothor.engine.tools.constants import (
+        CHAT_FILE_TOOLS,
         GOAL_TOOLS,
         PERSONAL_APP_TOOLS,
         SPAWN_TOOLS,
@@ -354,6 +357,8 @@ def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
         v2 = {}
     given = given_by_the_engine(str(manifest.get("id"))) & registered
     stripped: set[str] = set(TOOLSEARCH_TOOLS) | (PERSONAL_APP_TOOLS - given)
+    if manifest.get("id") != ASSISTANT_AGENT:
+        stripped |= CHAT_FILE_TOOLS
     if not v2.get("can_spawn_agents"):
         stripped |= set(SPAWN_TOOLS)
     if not v2.get("todo_list_enabled"):
