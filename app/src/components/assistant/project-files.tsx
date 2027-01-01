@@ -53,7 +53,6 @@ export function ProjectFiles({ projectId, active }: { projectId: string; active:
               <span
                 className={cn(
                   "ml-auto shrink-0 text-[13px] text-muted-foreground",
-                  file.state === "reading" && "text-[color-mix(in_oklch,var(--warning),var(--foreground)_35%)]",
                   file.state === "failed" && "text-destructive",
                 )}
               >

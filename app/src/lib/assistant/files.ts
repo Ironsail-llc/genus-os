@@ -16,8 +16,8 @@ export interface StoredFile {
   name: string;
   type: string;
   size: number;
-  state: "reading" | "ready" | "failed";
-  /** How much there is, or how far it has been read: "12 pages", "Reading page 2 of 6". */
+  state: "ready" | "failed";
+  /** How much there is, or why it cannot be read: "12 pages", "Password-protected". */
   detail: string;
   projectId: string | null;
   preview: Preview | null;
@@ -99,7 +99,6 @@ export function useProjectFiles(projectId: string, active: boolean) {
       queryKey: filesKey(projectId),
       queryFn: ({ signal }) => list<StoredFile>(`${ASSISTANT_API}/files?${new URLSearchParams({ projectId })}`, "files", signal),
       enabled: active,
-      refetchInterval: (query) => (query.state.data?.some((f) => f.state === "reading") ? 3_000 : false),
     },
     useAppQueryClient(),
   );

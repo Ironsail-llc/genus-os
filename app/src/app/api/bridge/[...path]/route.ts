@@ -96,6 +96,9 @@ async function proxy(
       return new NextResponse(null, { status: 304, headers: caching() });
     }
 
+    // Neither has a 204: a deletion that worked.
+    if (res.status === 204) return new NextResponse(null, { status: 204 });
+
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("json")) {
       return NextResponse.json(await res.json(), {

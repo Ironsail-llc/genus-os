@@ -15,12 +15,17 @@ export function when(iso: string, now = new Date()): string {
   return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year });
 }
 
+/** When a chat was last used. */
+export const usedAt = (chat: Chat) => chat.lastMessageAt ?? chat.createdAt;
+
+export const latestFirst = (a: Chat, b: Chat) => usedAt(b).localeCompare(usedAt(a));
+
 /** The list beside the chat. A project's chats are on the project's own page. */
 export function groupChats(chats: Chat[], now = new Date()): Array<{ label: string; chats: Chat[] }> {
   const mine = chats
     .filter((chat) => !chat.projectId && !chat.archived)
-    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
-  const isToday = (chat: Chat) => when(chat.lastMessageAt, now) === "Today";
+    .sort(latestFirst);
+  const isToday = (chat: Chat) => when(usedAt(chat), now) === "Today";
   return [
     { label: "Today", chats: mine.filter(isToday) },
     { label: "Earlier", chats: mine.filter((chat) => !isToday(chat)) },

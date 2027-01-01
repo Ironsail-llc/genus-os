@@ -7,7 +7,7 @@ import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments } from "@/lib/assistant/files";
 import { changeProject, useChats, useProjects } from "@/lib/assistant/queries";
 import type { Project } from "@/lib/assistant/types";
-import { when } from "@/lib/assistant/when";
+import { latestFirst, usedAt, when } from "@/lib/assistant/when";
 import { Composer } from "./composer";
 import { linkTo, type Go } from "./go";
 import { CHAT_NAME } from "./names";
@@ -85,7 +85,7 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
 
 function ProjectChats({ projectId, active, go }: { projectId: string; active: boolean; go: Go }) {
   const chats = useChats(active, { projectId });
-  const rows = [...(chats.data ?? [])].sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
+  const rows = [...(chats.data ?? [])].sort(latestFirst);
   return (
     <section className="min-w-0 flex-[1.3_1_420px]">
       <h2 className="mb-3 text-base font-semibold leading-[44px]">Chats</h2>
@@ -104,7 +104,7 @@ function ProjectChats({ projectId, active, go }: { projectId: string; active: bo
                 className="flex gap-3 rounded py-[13px] text-sm leading-[21px] hover:bg-accent/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <span className="min-w-0 truncate">{chat.title || CHAT_NAME}</span>{" "}
-                <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">{when(chat.lastMessageAt)}</span>
+                <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">{when(usedAt(chat))}</span>
               </a>
             </li>
           ))}

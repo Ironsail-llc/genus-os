@@ -6,7 +6,9 @@ export interface Chat {
   title: string;
   projectId: string | null;
   archived: boolean;
-  lastMessageAt: string;
+  /** Null until something is said in it. */
+  lastMessageAt: string | null;
+  createdAt: string;
 }
 
 /** Something the Assistant did on the way to an answer: "Looked at 214 orders". */
