@@ -287,17 +287,23 @@ review worker, intake poll and sales queue driver keep their own records
 of pending work. Each tick checks the queue again instead of relying on
 the previous tick's tool reply.
 
-An approval continues with the saved service role. An older wait without
-that record can finish a simple sequence of local transforms or no-ops.
-If the next step needs a tool, an agent or a routing decision, check the
-run and any earlier actions before starting a replacement.
+**Who acts after approval.** A workflow keeps its own service account
+and recorded service role across the wait. Genus checks current grants
+when it calls a tool. Revoking a grant while the workflow waits takes
+effect even if the operator approves. The person who approves grants
+no additional permissions.
+
+An older wait may lack a record of the service account. This can happen
+with manual, agent and fleet runs saved before the upgrade. A simple
+sequence of local transforms or no-ops can still finish. If the next
+step needs a tool, an agent or a routing decision, check the run and
+any earlier actions before starting a replacement.
 
 **When a source changes while you decide.** Before using saved results
 after approval, Genus checks the memory rows, team articles, standing
 instructions and skills used in completed steps against their current
 versions. This includes results read by an agent in a manual, API or
-fleet run. Only a local hook or cron run can restore a scheduled service
-role. Genus does not repeat the completed search or agent step.
+fleet run. Genus does not repeat the completed search or agent step.
 
 A changed fact, a withdrawn article or a missing skill can stop the run.
 If a saved fact now conflicts with another current fact the workflow can
@@ -324,8 +330,14 @@ a fixed reply.
 
 Check **Runs** for the failure and review the latest sources. Confirm
 which actions already reached their destinations before starting a
-replacement. On upgrade or rollback, review pending decisions first.
-An older engine may continue from a saved value without these checks.
+replacement.
+
+**Upgrade and rollback.** Run `robothor engine workflow pending` and
+review pending decisions first. Stop older workers from picking up
+approvals before allowing new workers to continue them. An older
+worker can still act on a withdrawn fact even when a newer worker
+saved the checkpoint. If you roll back, reconcile open decisions before
+turning approval processing back on.
 
 ## Changing a workflow
 
