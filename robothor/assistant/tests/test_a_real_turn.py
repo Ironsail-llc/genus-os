@@ -52,7 +52,8 @@ def _reply(text: str = "", *calls: tuple[str, dict]) -> MagicMock:
     reply.choices[0].message.content = text
     reply.choices[0].message.tool_calls = made or None
     reply.choices[0].message.reasoning_content = None
-    reply.usage = MagicMock(prompt_tokens=10, completion_tokens=5)
+    # Plain numbers: a mock in a count is a step the database refuses to store.
+    reply.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15)
     return reply
 
 

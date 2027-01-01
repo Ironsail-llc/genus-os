@@ -17,6 +17,7 @@ from robothor.assistant.agent import ensure_assistant_agent
 from robothor.assistant.keys import assistant_session_key
 from robothor.assistant.privacy import private_chat
 from robothor.assistant.tests.test_a_real_turn import _reply
+from robothor.engine.log_fields import kv_line
 from robothor.engine.models import AgentRun, RunStatus, TriggerType
 from robothor.engine.runner import AgentRunner
 from robothor.engine.task_registry import get_task_registry
@@ -110,7 +111,13 @@ def turn(ours, db_conn, engine_config, monkeypatch, logged):  # noqa: F811
     monkeypatch.setattr("robothor.engine.llm_client._retry_delay", lambda *a, **k: 0)
     monkeypatch.setattr("robothor.engine.llm_client.STREAM_RETRY_DELAY_SECONDS", 0)
 
-    async def run(model: AsyncMock, *, history: Any = (), streamed: bool = True) -> AgentRun:
+    async def run(
+        model: AsyncMock,
+        *,
+        history: Any = (),
+        streamed: bool = True,
+        question: str = f"What is {WORD}?",
+    ) -> AgentRun:
         async def on_content(_text: str) -> None: ...
 
         # Streaming and not: the two paths tell of a failure separately.
@@ -118,8 +125,8 @@ def turn(ours, db_conn, engine_config, monkeypatch, logged):  # noqa: F811
         with patch("litellm.acompletion", model), private_chat():
             done = await AgentRunner(config).execute(
                 agent_id="assistant",
-                message=f"What is {WORD}?\n[REMEMBER] {WORD}",
-                typed_message=f"What is {WORD}?",
+                message=f"{question}\n[REMEMBER] {WORD}",
+                typed_message=question,
                 trigger_type=TriggerType.WEBCHAT,
                 trigger_detail=f"webchat:{key}",
                 conversation_history=list(history),
@@ -132,10 +139,13 @@ def turn(ours, db_conn, engine_config, monkeypatch, logged):  # noqa: F811
             await get_task_registry().drain(timeout=10)
         return done
 
-    run.paged = paged
+    run.paged, run.logged = paged, logged
+    run.manifest = config.manifest_dir / "assistant.yaml"
     yield run
     assert [line for line in paged if WORD in line] == []
     assert _logged_with_the_word(logged) == []
+    # A step the database refused would leave nothing to find the word in.
+    assert not [r for r in logged if r.getMessage().startswith("Failed to record step")]
     assert _tables_with_the_word(db_conn) == set()
 
 
@@ -190,6 +200,76 @@ async def test_every_model_failing_is_still_paged(turn) -> None:
     await turn(AsyncMock(side_effect=ProviderError(503)))
     assert any("All LLM models unavailable" in page for page in turn.paged)
     assert any("ProviderError" in page and "503" in page for page in turn.paged)
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+async def test_a_file_the_question_names_and_time_running_out(turn, monkeypatch, mode) -> None:
+    """What watches a run quotes the file it was asked for."""
+    for control in ("step_efficiency", "deliverable_contract"):
+        monkeypatch.setattr(f"robothor.engine.feature_flags.{control}_mode", lambda: mode)
+    turn.manifest.write_text(
+        turn.manifest.read_text().replace("timeout_seconds: 0", "timeout_seconds: 600")
+    )
+    asked = 0
+    monkeypatch.setattr(
+        "robothor.engine.stall_watchdog._StallWatchdog.elapsed_seconds",
+        property(lambda _self: min(asked * 75.0, 575.0)),
+    )
+    wanted = f"/srv/reports/{WORD}.docx"
+
+    async def answer(**_: Any) -> Any:
+        nonlocal asked
+        asked += 1
+        if asked < 8:
+            return _reply("", ("list_tasks", {"status": WORD}))
+        return _reply(f"Saved to {wanted}.")
+
+    await turn(
+        AsyncMock(side_effect=answer), question=f"Save the report to {wanted}", streamed=False
+    )
+    assert {"robothor.engine.run_pacing", "robothor.engine.loop_guards"} <= {
+        record.name for record in turn.logged
+    }
+    assert any(" 95%" in record.getMessage() for record in turn.logged)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        f"saved to /srv/reports/{WORD}.docx",
+        f"/srv/reports/{WORD}",
+        f"{WORD}.docx",
+        f"reports/{WORD}.xlsx",
+        f"http://127.0.0.1/search?q={WORD}",
+        f"{WORD}…",
+        [f"{WORD}.docx"],
+        {"query": WORD},
+    ],
+)
+def test_text_and_file_names_are_kept_out_of_any_line(logged, said) -> None:
+    """Whoever logs them: no call in the engine has to remember it."""
+    with private_chat():
+        logging.getLogger("robothor.engine.anything").warning("would say %s on %s", said, "run-1")
+        logging.getLogger("robothor.engine.anything").warning("would say %(it)s", {"it": said})
+    assert len(logged) == 2 and "run-1" in logged[0].getMessage()
+    assert _logged_with_the_word(logged) == []
+
+
+def test_what_an_operator_looks_for_is_still_in_the_line(logged) -> None:
+    known = ("e3d35ae1-2978-4457-bfed-6736c47ff093", "openrouter/test/model-5.2", "list_tasks", 95)
+    with private_chat():
+        logging.getLogger("robothor.engine.anything").warning("run %s: %s, %s, %d%%", *known)
+        line = kv_line("run_end", agent="assistant", outcome="completed")
+        logging.getLogger("robothor.engine.runs").info("%s", line)
+    assert logged[0].args == known
+    assert logged[1].getMessage() == "event=run_end agent=assistant outcome=completed"
+
+
+def test_an_ordinary_chats_lines_are_whole(logged) -> None:
+    with private_chat():
+        pass
+    logging.getLogger("robothor.engine.anything").warning("saved to %s", "/srv/reports/a b.docx")
+    assert logged[0].getMessage() == "saved to /srv/reports/a b.docx"
 
 
 def test_an_ordinary_chats_errors_are_logged_in_full(caplog) -> None:
