@@ -1,0 +1,148 @@
+/** Changes the Assistant proposes: looked at, unticked, approved. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+import type { ChangeSet } from "@/lib/assistant/changes";
+import { AssistantPlace } from "../assistant-place";
+import { A, chat, fakeServer, refuse, reply, said } from "./server";
+
+const CHANGES: ChangeSet = {
+  kind: "changes",
+  id: "set-1",
+  title: "New tasks",
+  app: "Tracker",
+  verb: "Create",
+  noun: { one: "task", many: "tasks" },
+  columns: ["For", "Due"],
+  status: "waiting",
+  items: [
+    { id: "i1", title: "Print label", detail: "Order 1042", values: ["Alice Example", "Tomorrow"] },
+    { id: "i2", title: "Chase supplier", detail: "Order 1057", values: ["Alice Example", "Tomorrow"] },
+    { id: "i3", title: "Call carrier", detail: "Order 1063", values: ["Alice Example", "Tomorrow"] },
+  ],
+};
+const ROUTE = `POST /chats/${A}/changes/set-1`;
+const done = (ids: unknown, failed?: string): ChangeSet => ({
+  ...CHANGES,
+  status: "done",
+  items: CHANGES.items.map((item) => ({
+    ...item,
+    ...(item.id === failed
+      ? { result: "failed" as const, error: "The order is closed." }
+      : { result: (ids as string[]).includes(item.id) ? ("done" as const) : ("skipped" as const) }),
+  })),
+});
+
+let server: ReturnType<typeof fakeServer>;
+const openSheet = async () => {
+  window.history.replaceState(null, "", `/?v=assistant&chat=${A}`);
+  render(<AssistantPlace visible />);
+  fireEvent.click(await screen.findByRole("button", { name: /New tasks/ }));
+  return within(await screen.findByRole("complementary", { name: "New tasks" }));
+};
+const decisions = () => server.calls.filter((c) => c.path.includes("/changes/")).map((c) => c.body);
+const hold = (set: ChangeSet) => {
+  server.state.messages[A] = [said(1, "user", "Make them"), said(2, "assistant", "Here they are.", { items: [set] })];
+};
+
+beforeEach(() => {
+  server = fakeServer();
+  server.state.chats = [chat(A, "Late orders")];
+  hold(CHANGES);
+  vi.stubGlobal("fetch", server.fetchMock);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("proposed changes", () => {
+  it("say what would be done, where, and that nothing is done yet", async () => {
+    const sheet = await openSheet();
+    expect(sheet.getByText("For Tracker")).toBeVisible();
+    expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(3);
+    expect(sheet.getByRole("checkbox", { name: "Print label, Order 1042" })).toBeVisible();
+    expect(sheet.getByRole("columnheader", { name: "Due" })).toBeVisible();
+    expect(sheet.getByText(/Nothing is saved yet\. These will show in Tracker as created by you\./)).toBeVisible();
+  });
+
+  it("does only the ticked ones, and shows how each went", async () => {
+    server.on(ROUTE, (body) => reply(done(body.itemIds)));
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("checkbox", { name: "Call carrier, Order 1063" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
+    expect(await sheet.findByText("2 tasks done in Tracker.")).toBeVisible();
+    expect(decisions()).toEqual([{ decision: "approve", itemIds: ["i1", "i2"] }]);
+    expect(sheet.getAllByText("Done")).toHaveLength(2);
+    expect(sheet.getByText("Left out")).toBeVisible();
+    expect(sheet.queryByRole("button", { name: /Create/ })).toBeNull();
+    expect(sheet.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("counts one as one, and none as nothing to do", async () => {
+    const sheet = await openSheet();
+    const [first, second, third] = sheet.getAllByRole("checkbox");
+    fireEvent.click(first);
+    fireEvent.click(second);
+    expect(sheet.getByRole("button", { name: "Create 1 task" })).toBeEnabled();
+    fireEvent.click(third);
+    expect(sheet.getByRole("button", { name: "Create 0 tasks" })).toBeDisabled();
+  });
+
+  it("approves once for two quick presses", async () => {
+    let answer!: () => void;
+    server.on(ROUTE, (body) => new Promise<void>((go) => (answer = go)).then(() => reply(done(body.itemIds))));
+    const sheet = await openSheet();
+    const button = sheet.getByRole("button", { name: "Create 3 tasks" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(decisions()).toHaveLength(1);
+    await act(async () => answer());
+  });
+
+  it("says which ones did not work, and why", async () => {
+    server.on(ROUTE, (body) => reply(done(body.itemIds, "i2")));
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
+    expect(await sheet.findByText("The order is closed.")).toBeVisible();
+    expect(sheet.getByText("2 tasks done in Tracker. 1 was not.")).toBeVisible();
+  });
+
+  it("looks again when the answer was lost, rather than asking for a second try", async () => {
+    server.on(ROUTE, () => {
+      hold(done(["i1", "i2", "i3"]));
+      return Promise.reject(new TypeError("offline"));
+    });
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
+    expect(await sheet.findByText("3 tasks done in Tracker.")).toBeVisible();
+    expect(sheet.queryByRole("alert")).toBeNull();
+  });
+
+  it("says why it was refused and leaves the ticks as they were", async () => {
+    server.on(ROUTE, () => refuse(409, "not_connected", "Sign in to Tracker first."));
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getAllByRole("checkbox")[0]);
+    fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
+    expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. Sign in to Tracker first.");
+    expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
+  });
+
+  it("can be turned down", async () => {
+    server.on(ROUTE, () => reply({ ...CHANGES, status: "cancelled" }));
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Cancel" }));
+    expect(await sheet.findByText("Cancelled. Nothing was done.")).toBeVisible();
+    expect(decisions()).toEqual([{ decision: "cancel" }]);
+  });
+
+  it("opens by itself when it has just been proposed", async () => {
+    server.state.messages[A] = [said(1, "user", "Make them")];
+    server.state.running[A] = true;
+    window.history.replaceState(null, "", `/?v=assistant&chat=${A}`);
+    render(<AssistantPlace visible />);
+    await waitFor(() => expect(server.answers(A)).toHaveLength(1));
+    act(() => server.finish(A, said(2, "assistant", "Here they are.", { items: [CHANGES] })));
+    expect(await screen.findByRole("complementary", { name: "New tasks" })).toBeInTheDocument();
+  });
+});
