@@ -1065,9 +1065,15 @@ LEFT_BEHIND_TABLES = (
 
 
 def _left_behind(cur: Any, source: str, user_id: str) -> dict[str, int]:
-    """How many rows the account leaves in each. Only the non-zero ones."""
+    """How many rows the account leaves in each. Only the non-zero ones.
+
+    A table this database does not have yet (an unapplied migration) has none.
+    """
     found = {}
     for table in LEFT_BEHIND_TABLES:
+        cur.execute("SELECT to_regclass(%s) AS present", (table,))
+        if not cur.fetchone()["present"]:
+            continue
         cur.execute(
             f"SELECT COUNT(*) AS n FROM {table} "  # noqa: S608
             "WHERE tenant_id = %s AND user_id = %s::uuid",
