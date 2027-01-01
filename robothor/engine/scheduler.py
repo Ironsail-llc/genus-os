@@ -63,6 +63,7 @@ from robothor.engine.schedule_reconcile import (
     desired_job_specs,
     job_matches,
 )
+from robothor.engine.scheduled_completion import confirm_scheduled_run
 from robothor.engine.task_registry import get_task_registry
 from robothor.engine.tracking import (
     delete_stale_schedules,
@@ -756,10 +757,8 @@ class CronScheduler:
             conversation_history=conversation_history,
         )
 
-        # Save session for persistent agents — but only if the output is clean.
-        # Mid-thought fragments and budget-capped runs would poison the next beat
-        # by making the model continue a stale chain-of-thought. See
-        # delivery._beat_incomplete / _looks_like_mid_thought for the heuristics.
+        run = await confirm_scheduled_run(run, self.config.tenant_id)
+        # Never seed the next beat with truncated or unconfirmed output.
         if agent_config.session_target == "persistent" and run.output_text:
             skip_reason = _persistent_save_skip_reason(run)
             if skip_reason:
