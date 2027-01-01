@@ -342,7 +342,8 @@ def _sign_in_record(connector: str) -> str:
 
 def delete(owner: Owner) -> tuple[bool, Tokens | None]:
     """Forget a connection and any sign-in under way. Returns whether there was
-    one, and its tokens (if they open) for the other app to revoke."""
+    one, and its tokens (if they can be opened) for the other app to revoke. The
+    rows are gone by then, so a vault key that cannot be read is no failure."""
     with _cursor(owner.tenant_id) as cur:
         cur.execute(f"DELETE FROM connection_sign_ins WHERE {_MINE}", _key(owner))
         cur.execute(f"DELETE FROM user_connections WHERE {_MINE} RETURNING {_COLUMNS}", _key(owner))
@@ -351,5 +352,5 @@ def delete(owner: Owner) -> tuple[bool, Tokens | None]:
         return False, None
     try:
         return True, open_tokens(owner, _row(found))
-    except CannotOpen:
+    except (CannotOpen, NotSetUp):
         return True, None
