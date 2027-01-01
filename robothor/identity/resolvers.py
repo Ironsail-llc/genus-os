@@ -201,6 +201,61 @@ def _account_of(
     return None
 
 
+#: Who was last read as shut out. Consulted only while the database does not answer.
+_shut_out: dict[tuple[str, str, str], str] = {}
+
+
+def access_ended(channel: str, identifier: str, tenant_id: str) -> str:
+    """Why somebody known on ``channel`` may not use it any more, or ``""``.
+
+    ``resolve_identity`` answers None for them and for a stranger alike, and a
+    stranger may be let in: by an ``open`` channel, or by a Telegram group.
+
+    Read each time, so that disabling or enabling an account counts from the
+    next message. When it cannot be read the last answer stands, and somebody
+    never read as shut out is let through, as ``auth.session_standing`` does for
+    a dashboard session: refusing would lock everyone out, the operator first,
+    over a fault that has nothing to do with them. A tool that acts as the
+    person makes its own check, which refuses.
+    """
+    key = (channel, identifier, tenant_id)
+    try:
+        ended = _read_access_ended(*key)
+    except Exception as error:  # noqa: BLE001 - see above
+        logger.warning("Could not check a %s sender's account: %s", channel, type(error).__name__)
+        return _shut_out.get(key, "")
+    if ended:
+        _shut_out[key] = ended
+    else:
+        _shut_out.pop(key, None)
+    return ended
+
+
+def _read_access_ended(channel: str, identifier: str, tenant_id: str) -> str:
+    with get_connection() as conn:
+        cur = conn.cursor()
+        if channel == "telegram":
+            cur.execute(
+                "SELECT user_id, person_id::TEXT FROM tenant_users "
+                "WHERE telegram_user_id = %s AND tenant_id = %s",
+                (identifier, tenant_id),
+            )
+        else:
+            cur.execute(
+                "SELECT uci.user_id, tu.person_id::TEXT FROM user_channel_identities uci "
+                "LEFT JOIN tenant_users tu "
+                "  ON tu.tenant_id = uci.tenant_id AND tu.user_id = uci.user_id "
+                "WHERE uci.native_id = %s AND uci.tenant_id = %s AND uci.channel = %s "
+                "  AND uci.revoked_at IS NULL LIMIT 1",
+                (identifier, tenant_id, channel),
+            )
+        row = cur.fetchone()
+    if row is None:
+        return ""
+    account = _account_of(row[0], row[1], tenant_id) or {}
+    return "disabled" if account.get("status") == "disabled" else ""
+
+
 def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None:
     """telegram identifier = the sender's Telegram user id.
 

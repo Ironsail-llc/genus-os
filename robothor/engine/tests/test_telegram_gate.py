@@ -342,7 +342,7 @@ async def test_messages_keep_their_order_past_a_slow_check(
         for part in ("first", "second", "third"):
             group.create_task(chatting.send(native, text=part))
     assert await chatting.settled() == 1
-    assert "first\nsecond\nthird" in str(chatting.runs.await_args)
+    assert chatting.runs.await_args.kwargs["message"] == "first\nsecond\nthird"
 
 
 # ── The shared gate: Slack and every plugin channel ──────────────────────────

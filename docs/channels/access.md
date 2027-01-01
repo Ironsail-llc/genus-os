@@ -236,12 +236,26 @@ answer.
 A **disabled account** is nobody here. Disabling somebody changes
 `user_accounts.status` and leaves their `tenant_users` row and their pairings in
 place, so both lookups read that status too: the account the pairing names, or
-the accounts of the person it belongs to. On Slack and a plugin channel the
-sender is then unknown, and the channel's mode decides as it does for any other
-unknown sender: `open` still gives them a run, with no identity attached.
-Approving a new pairing does not help; enabling the account does. The 60 s
-window above applies.
+the accounts of the person it belongs to.
 
-Telegram's own message gate reads `tenant_users` through `lookup_user` and does
-not look at the account, so a disabled person's messages there still get a run
-until that row's `is_active` is false.
+Nor are they a stranger the channel's mode decides on. They are refused in every
+mode, `open` and `allowlist` included, by `access.ended`. In a 1:1 chat they are
+told that the account is disabled and who can enable it; in a shared room they
+get silence. Approving a new pairing does not help; enabling the account does.
+
+- **Telegram** asks before any handler runs (`engine/telegram_gate.py`), so it
+  covers commands, buttons, files, reactions and messages into a live run as well
+  as plain messages. The account is read each time: disabling or enabling it
+  counts from the next message. The instance owner cannot approve a pending plan
+  whose author was disabled either, because a plan runs as its author.
+- **Slack and plugin channels** ask in `access.evaluate`. The 60 s window above
+  applies to somebody the cache still holds.
+
+Work accepted before the account was disabled is not stopped: a run that has
+started finishes, and a message already waiting behind it gets its turn.
+
+If the account **cannot be read**, the last answer stands: somebody last seen
+disabled stays out, and everybody else goes on. A dashboard session is treated
+the same way. Refusing would lock the operator out of the bot during a database
+fault, which is when they need it. A tool that acts with a person's own sign-ins
+checks the account for itself and refuses when it cannot read it.

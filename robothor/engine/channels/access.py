@@ -57,10 +57,12 @@ __all__ = [
     "MODES",
     "PAIRING_CODE_ALPHABET",
     "PAIRING_CODE_LENGTH",
+    "ACCESS_ENDED_REPLY",
     "AccessDecision",
     "AccessMode",
     "PAIRING_REPLY_TEMPLATE",
     "access_mode",
+    "ended",
     "evaluate",
     "mode_was_configured",
     "pairing_reply",
@@ -109,6 +111,12 @@ PAIRING_CODE_LENGTH = identities.PAIRING_CODE_LENGTH
 #: nothing that helps them find a human to social-engineer. "the operator of
 #: this assistant" is deliberately a role and not an identity.
 PAIRING_REPLY_TEMPLATE = "Share this code with the operator of this assistant to be paired: {code}"
+
+#: What somebody is told whose account is disabled. They were let in once, so
+#: unlike a stranger they may know that there is something here.
+ACCESS_ENDED_REPLY = (
+    "Your account here is disabled, so I can't act on this. An administrator can enable it again."
+)
 
 #: At most three replies per sender per hour, the shape
 #: ``_ONBOARDING_NOTIFY_INTERVAL_SECONDS`` already uses in ``engine/telegram.py``.
@@ -305,6 +313,27 @@ def _resolve_known(
     )
 
 
+async def ended(
+    channel: str,
+    native_id: str,
+    *,
+    tenant_id: str = DEFAULT_TENANT,
+    surface: str = DIRECT_SURFACE,
+) -> AccessDecision | None:
+    """The refusal for somebody whose access here ended, or None for anyone else.
+
+    No mode lets them in: every mode is about people nobody has decided on yet.
+    """
+    from robothor.identity.resolvers import access_ended
+
+    if not await asyncio.to_thread(access_ended, channel, native_id, tenant_id):
+        return None
+    logger.info("channel %s refused a sender whose account is disabled", channel)
+    if surface == GROUP_SURFACE or not _may_reply(channel, native_id):
+        return AccessDecision(allowed=False)
+    return AccessDecision(allowed=False, refusal=ACCESS_ENDED_REPLY)
+
+
 async def evaluate(
     channel: str,
     native_id: str,
@@ -351,6 +380,10 @@ async def evaluate(
     )
     if identity is not None:
         return AccessDecision(allowed=True, identity=identity)
+
+    refused = await ended(channel, native_id, tenant_id=tenant_id, surface=surface)
+    if refused is not None:
+        return refused
 
     if resolved_mode == "open":
         return AccessDecision(allowed=True)
