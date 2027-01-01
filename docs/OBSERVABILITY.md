@@ -292,7 +292,8 @@ Before it publishes a successful result, a scheduled agent waits for its own
 run to finish saving. The engine checks that the stored run, tenant, agent,
 status and answer match. If that check fails, the scheduler withholds the
 answer and attachments, skips the history entry and leaves dependent agents
-idle. A failed run save also prevents automatic closure of the assigned task.
+idle. A heartbeat diagnostic or saved note cannot replace the warning.
+A failed run save also prevents automatic closure of the assigned task.
 Interactive replies keep their usual delivery timing.
 
 If you see **Could not confirm the saved result**, open **Runs** and check

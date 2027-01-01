@@ -43,6 +43,7 @@ async def confirm_scheduled_run(run: AgentRun, tenant_id: str, agent_id: str) ->
     return replace(
         run,
         status=RunStatus.FAILED,
+        scheduled_result_unconfirmed=True,
         output_text=None,
         attachments=[],
         outcome_assessment=None,
