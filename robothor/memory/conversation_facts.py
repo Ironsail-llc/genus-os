@@ -99,7 +99,7 @@ import asyncio
 import functools
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -1542,6 +1542,15 @@ class _Turns:
     sources: tuple[_Source, ...]
     relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
     turn_dates: tuple[date | None, ...] = ()
+    _clauses_by_position: dict[int, tuple[_Clause, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def clauses(self, position: int) -> tuple[_Clause, ...]:
+        """Read an owner's clauses once per cited turn, only for this response."""
+        if position not in self._clauses_by_position:
+            self._clauses_by_position[position] = tuple(_clauses(self.own_text[position]))
+        return self._clauses_by_position[position]
 
 
 #: How far apart, at the least, the owner's next message must be from one that
@@ -1611,12 +1620,12 @@ _MODEL_DATES = re.compile(
 )
 
 
-def _has_statement(fact_text: str, cited: list[str]) -> bool:
+def _has_statement(fact_text: str, cited: list[int], read: _Turns) -> bool:
     """A standalone reply can confirm earlier context. When a question
     shares words with the proposed answer, it cannot supply the whole claim
     or license a concrete value that no cited turn contains.
     """
-    clauses = [clause for text in cited for clause in _clauses(text)]
+    clauses = [clause for pos in cited for clause in read.clauses(pos)]
     questions = " ".join(c.text for c in clauses if c.question)
     if not questions:
         return bool(clauses)
@@ -1630,7 +1639,7 @@ def _has_statement(fact_text: str, cited: list[str]) -> bool:
     if not fact_words - question_words:
         return False  # The supposed statement adds nothing the question did not ask.
     specifics, _ = _specifics(fact_text)
-    if specifics - _keys(" ".join(cited)):
+    if specifics - _keys(" ".join(read.own_text[pos] for pos in cited)):
         return False  # A concrete value may not be invented by the model.
     return not _unsaid_specific(fact_text, statements, "")
 
@@ -1706,7 +1715,7 @@ def _trust(
             cited_own_text=cited_own_text,
             anchors=anchors,
         )
-        and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns], strict=strict)
+        and _asserted(fact_text, fact, own_turns, read, strict=strict)
     ):
         return "user"
     # Not the owner's: the lowest label any evidence points to. A fact drawn
@@ -1746,7 +1755,12 @@ def _same_polarity(fact: str, clauses: list[_Clause]) -> bool:
 
 
 def _asserted(
-    fact_text: str, fact: frozenset[str], own_texts: list[str], *, strict: bool = False
+    fact_text: str,
+    fact: frozenset[str],
+    own_turns: list[int],
+    read: _Turns,
+    *,
+    strict: bool = False,
 ) -> bool:
     """Each clause of the fact is asserted by the owner's clause that carries
     it best (the first on a tie): not a question, not someone else's account,
@@ -1755,7 +1769,7 @@ def _asserted(
     carries "The user has diabetes"; "not vegan but happy to cook vegan" is
     two clauses, each matched with its own). In strict mode every clause of
     the fact must be carried by an own clause."""
-    own_clauses = [(turn_idx, c) for turn_idx, text in enumerate(own_texts) for c in _clauses(text)]
+    own_clauses = [(pos, c) for pos in own_turns for c in read.clauses(pos)]
     plain = _MODEL_DATES.sub(" ", fact_text)
     fact_parts = [p for p in _CLAUSE_SPLIT.split(plain) if _content(p)] or [plain]
     carried_any = False
@@ -2183,9 +2197,10 @@ def parse_conversation_response(
             t.role == "user" and (not t.author_is_owner or _from_relayed_span(t, item.get("quote")))
             for t in cited
         )
+        positions = [offset + p for p in cites.positions]
         speaker_role = _trust(
             text,
-            [offset + p for p in cites.positions],
+            positions,
             read,
             model_says_user=item.get("speaker") == "user",
             lowered_external=lowered,
@@ -2244,7 +2259,7 @@ def parse_conversation_response(
             speaker_role == "assistant"
             and item.get("speaker") == "user"
             and cites.all_user
-            and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
+            and _has_statement(text, positions, read)
         ):
             fact["unconfirmed_statement"] = True
         if passes_quality_filter(fact, require_entities=False):
