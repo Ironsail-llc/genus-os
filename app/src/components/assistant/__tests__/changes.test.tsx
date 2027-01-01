@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 
 import type { ChangeSet } from "@/lib/assistant/changes";
 import { AssistantPlace } from "../assistant-place";
-import { NOT_DONE, REFUSED, UNKNOWN } from "./real-answers";
+import { CONNECTION, LEFT_OUT, MADE, NOT_DONE, REFUSED, SIGNED_OUT, UNKNOWN } from "./real-answers";
 import { A, chat, fakeServer, refuse, reply, said } from "./server";
 
 const CHANGES: ChangeSet = {
@@ -12,6 +12,7 @@ const CHANGES: ChangeSet = {
   id: "set-1",
   title: "New tasks",
   app: "Tracker",
+  account: "alice@example.com",
   verb: "Create",
   noun: { one: "task", many: "tasks" },
   columns: ["For", "Due"],
@@ -29,8 +30,8 @@ const done = (ids: unknown, failed?: string): ChangeSet => ({
   items: CHANGES.items.map((item) => ({
     ...item,
     ...(item.id === failed
-      ? { result: "failed" as const, error: "The order is closed." }
-      : { result: (ids as string[]).includes(item.id) ? ("done" as const) : ("skipped" as const) }),
+      ? REFUSED
+      : (ids as string[]).includes(item.id) ? MADE : LEFT_OUT),
   })),
 });
 
@@ -60,7 +61,7 @@ afterEach(() => {
 describe("proposed changes", () => {
   it("say what would be done, where, and that nothing is done yet", async () => {
     const sheet = await openSheet();
-    expect(sheet.getByText("For Tracker")).toBeVisible();
+    expect(sheet.getByText("For Tracker, as alice@example.com")).toBeVisible();
     expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(3);
     expect(sheet.getByRole("checkbox", { name: "Print label, Order 1042, For: Alice Example, Due: Tomorrow" })).toBeVisible();
     expect(sheet.getByRole("columnheader", { name: "Due" })).toBeVisible();
@@ -74,6 +75,63 @@ describe("proposed changes", () => {
     expect(sheet.getByText("now: no")).toBeInTheDocument();
     expect(sheet.queryByText(/^was:/)).toBeNull();
     expect(sheet.getByRole("checkbox", { name: "Savings, field: Current, now: no" })).toBeVisible();
+  });
+
+  it("name no account where the app gives none", async () => {
+    hold({ ...CHANGES, account: "" });
+    expect((await openSheet()).getByText("For Tracker")).toBeVisible();
+  });
+
+  it("keep the further lines of a value with it", async () => {
+    hold({ ...CHANGES, columns: [], items: [{ id: "i1", title: "Print label", detail: "text: Hello\n│ to: bob@example.com\nto: all@example.com", values: [] }] });
+    const sheet = await openSheet();
+    const further = sheet.getByText("to: bob@example.com");
+    // Set apart inside its own value, where the real one stands by itself.
+    expect(further.closest("[data-further]")).not.toBeNull();
+    expect(sheet.getByText("to: all@example.com").closest("[data-further]")).toBeNull();
+    expect(sheet.getByRole("checkbox", { name: "Print label, text: Hello to: bob@example.com, to: all@example.com" })).toBeVisible();
+  });
+
+  describe("when the sign-in has ended", () => {
+    const START = "POST /api/bridge/api/connections/tracker/start";
+    const tab = () => ({ opener: window as unknown, location: { assign: vi.fn() }, close: vi.fn() });
+    const approve = async () => {
+      server.on(ROUTE, () => reply(SIGNED_OUT, 409));
+      server.on("GET /api/bridge/api/connections", () => reply({ connections: [CONNECTION, { ...CONNECTION, connector: "tracker", name: "Tracker", state: "needs_sign_in" }] }));
+      const sheet = await openSheet();
+      fireEvent.click(sheet.getAllByRole("checkbox")[0]);
+      fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
+      expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. The sign-in to Tracker has ended.");
+      return sheet;
+    };
+
+    it("sign in beside it, and the page waits with its ticks", async () => {
+      const opened = tab();
+      vi.stubGlobal("open", vi.fn(() => opened));
+      server.on(START, () => reply({ authorizationUrl: "https://tracker.example.com/allow", expiresAt: "" }));
+      const sheet = await approve();
+      fireEvent.click(sheet.getByRole("button", { name: "Sign in again" }));
+      await waitFor(() => expect(opened.location.assign).toHaveBeenCalledWith("https://tracker.example.com/allow"));
+      // The other site has no hold on this page.
+      expect(opened.opener).toBeNull();
+      expect(await sheet.findByText("Sign in on the page that opened, then come back and approve.")).toBeVisible();
+      expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
+      server.on(ROUTE, (body) => reply(done(body.itemIds)));
+      fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
+      expect(await sheet.findByText("2 tasks done in Tracker.")).toBeVisible();
+      expect(sheet.queryByText(/^Sign in on the page/)).toBeNull();
+    });
+
+    it("say why when it could not start, and leave no empty page", async () => {
+      const opened = tab();
+      vi.stubGlobal("open", vi.fn(() => opened));
+      server.on(START, () => refuse(503, "not_set_up", "Connecting apps is not set up here."));
+      const sheet = await approve();
+      fireEvent.click(sheet.getByRole("button", { name: "Sign in again" }));
+      await waitFor(() => expect(sheet.getByRole("alert")).toHaveTextContent("Connecting apps is not set up here."));
+      expect(opened.close).toHaveBeenCalled();
+      expect(sheet.getByRole("button", { name: "Sign in again" })).toBeVisible();
+    });
   });
 
   it("does only the ticked ones, and shows how each went", async () => {
@@ -120,8 +178,8 @@ describe("proposed changes", () => {
 
   it.each([
     ["Create", [REFUSED, NOT_DONE, REFUSED], "Tracker refused all 3 tasks. Nothing was made."],
-    ["Close", [REFUSED, { result: "skipped" as const }, NOT_DONE], "Tracker refused all 2 tasks. Nothing was changed."],
-    ["Create", [REFUSED, { result: "skipped" as const }, { result: "skipped" as const }], "Tracker refused the task. Nothing was made."],
+    ["Close", [REFUSED, LEFT_OUT, NOT_DONE], "Tracker refused all 2 tasks. Nothing was changed."],
+    ["Create", [REFUSED, LEFT_OUT, LEFT_OUT], "Tracker refused the task. Nothing was made."],
     ["Create", [REFUSED, UNKNOWN, REFUSED], "No task is known to be done in Tracker."],
     ["Create", [UNKNOWN, UNKNOWN, UNKNOWN], "No task is known to be done in Tracker."],
   ])("say plainly when nothing was done (%s, %#)", async (verb, went, words) => {
@@ -131,7 +189,7 @@ describe("proposed changes", () => {
     // Only what nobody knows is for the person to look into.
     const unknown = went.filter((w) => w === UNKNOWN).length;
     expect(sheet.queryAllByText("Look at this")).toHaveLength(unknown);
-    expect(sheet.queryAllByText("Not done")).toHaveLength(went.filter((w) => w.result === "failed").length - unknown);
+    expect(sheet.queryAllByText("Not done")).toHaveLength(went.filter((w) => w.outcome === "failed").length);
   });
 
   it("looks again when the answer was lost, rather than asking for a second try", async () => {
@@ -155,9 +213,9 @@ describe("proposed changes", () => {
   });
 
   it("does not say that one is not done when nobody knows", async () => {
-    hold({ ...CHANGES, status: "done", items: [{ ...CHANGES.items[0], result: "failed", error: "It is not known whether this was done." }] });
+    hold({ ...CHANGES, status: "done", items: [{ ...CHANGES.items[0], ...UNKNOWN, error: "No word came back." }] });
     const sheet = await openSheet();
-    expect(sheet.getByText("It is not known whether this was done.")).toBeVisible();
+    expect(sheet.getByText("No word came back.")).toBeVisible();
     expect(sheet.queryByText("Not done")).toBeNull();
     expect(sheet.getByText("Look at this")).toBeVisible();
     expect(sheet.getByText("No task is known to be done in Tracker.")).toBeVisible();
@@ -165,7 +223,7 @@ describe("proposed changes", () => {
 
   it("are left alone while they are being made, then shown as they went", async () => {
     server.on(ROUTE, () => {
-      const running: ChangeSet = { ...CHANGES, status: "running", items: CHANGES.items.map((i, n) => (n ? i : { ...i, result: "done" })) };
+      const running: ChangeSet = { ...CHANGES, status: "running", items: CHANGES.items.map((i, n) => (n ? i : { ...i, ...MADE })) };
       hold(running);
       return reply(running);
     });

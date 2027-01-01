@@ -21,7 +21,7 @@ export const NOT_FINISHED = "I could not finish this answer. Please try again.";
 /** crm/bridge/tests/test_assistant_router.py: `test_projects_prompts_and_preferences`. */
 export const PROJECT = { id: "dddddddd-1111-4111-8111-111111111111", name: "Move", instructions: "The budget is 900", createdAt: AT, updatedAt: AT };
 export const PROMPT = { id: "99999999-1111-4111-8111-111111111111", title: "Weekly", body: "Be brief", createdAt: AT, updatedAt: AT };
-export const PREFERENCES = { instructions: "", confirmChanges: true };
+export const PREFERENCES = { instructions: "", confirmChanges: true, note: "Check what matters before you use it." };
 
 /** robothor/assistant/tests/test_files.py: `test_a_file_comes_back_as_it_went_in`. */
 export const FILE = {
@@ -33,14 +33,20 @@ export const MADE_FILE = { kind: "file", id: FILE.id, title: FILE.name };
 
 /** robothor/assistant/tests/test_shown.py: `test_a_set_says_what_would_be_done`. */
 export const CHANGES = {
-  kind: "changes" as const, id: "s1", title: "Create 1 task", app: "Tracker", verb: "Create", noun: { one: "task", many: "tasks" },
+  kind: "changes" as const, id: "s1", title: "Create 1 task", app: "Tracker", account: "alice@example.com", verb: "Create", noun: { one: "task", many: "tasks" },
   columns: ["for", "due"], status: "waiting" as const,
   items: [{ id: "i1", title: "Print label", detail: "", values: ["Alice", "Tomorrow"] }],
 };
 /** robothor/assistant/shown.py `_item`: an app's refusal in its own words, its silence, and an outcome nobody knows. */
-export const REFUSED = { result: "failed" as const, error: "The order is closed." };
-export const NOT_DONE = { result: "failed" as const, error: "The app did not do this." };
-export const UNKNOWN = { result: "failed" as const, error: "It is not known whether this was done. Look in Tracker before you ask for it again." };
+export const REFUSED = { outcome: "failed" as const, result: "failed" as const, error: "The order is closed." };
+export const NOT_DONE = { outcome: "failed" as const, result: "failed" as const, error: "The app did not do this." };
+export const UNKNOWN = { outcome: "unknown" as const, result: "failed" as const, error: "It is not known whether this was done. Look in Tracker before you ask for it again." };
+export const LEFT_OUT = { outcome: "skipped" as const, result: "skipped" as const };
+export const MADE = { outcome: "done" as const, result: "done" as const };
+/** Approving when the sign-in has ended: robothor/engine/personal_apps.py. */
+export const SIGNED_OUT = {
+  detail: { error: "not_connected", message: "The sign-in to Tracker has ended. Open Your accounts, sign in to Tracker again, then ask again.", field: null },
+};
 /** The same file: `test_the_activity_list_says_what_was_done_and_how_it_went`. */
 export const DEED = { id: "s1", at: AT, text: "Created 1 task in Tracker. 1 did not work" };
 
@@ -52,17 +58,18 @@ export const HAND_OFF = {
 export const AGENT = { id: "shipping", name: "Shipping agent" };
 
 /** crm/bridge/routers/connections.py: `_json`. */
-export const CONNECTION = { connector: "notes", name: "Notes", state: "connected" as const, accountLabel: "alice@example.com", scopes: ["read"], connectedAt: AT };
+export const CONNECTION = { connector: "notes", name: "Notes", description: "Your own notes.", state: "connected" as const, accountLabel: "alice@example.com", scopes: ["read"], connectedAt: AT };
 
 /** Said by the routes, and by what stands before them. */
 export const REFUSAL = { detail: { error: "not_found", message: "That is not here, or you don't have access to it.", field: null } };
 export const ROLE_REFUSAL = { error: "insufficient scope" };
 
-/** robothor/engine/assistant_steps.py `label`: each as it begins, as it ends, and as it ends when it did not work. */
+/** robothor/engine/assistant_steps.py `step`: each as it begins, as it ends, and as it ends when it did not work. */
+const step = (id: string, label: string, state: "running" | "done" | "failed") => ({ id, label, state });
 export const STEPS = [
-  ["Looking at tasks", "Looked at tasks", "Could not look at tasks"],
-  ["Looking at shared knowledge", "Looked at shared knowledge", "Could not look at shared knowledge"],
-  ["Looking at what is there", "Looked at what is there", "Could not look at what is there"],
-  ["Using Tracker", "Used Tracker", "Could not use Tracker"],
-  ["Using Tracker", "Prepared a change in Tracker", "Could not use Tracker"],
+  [step("step-1", "Looking at tasks", "running"), step("step-1", "Looked at tasks", "done"), step("step-1", "Could not look at tasks", "failed")],
+  [step("step-1", "Looking at what is there", "running"), step("step-1", "Looked at what is there", "done"), step("step-1", "Could not look at what is there", "failed")],
+  [step("step-1", "Using Tracker", "running"), step("step-1", "Prepared a change in Tracker", "done"), step("step-1", "Could not use Tracker", "failed")],
 ] as const;
+/** The same answer in `/messages`, with the steps that ended. */
+export const ANSWERED_WITH_STEPS = { ...ANSWERED, steps: [step("step-1", "Looked at tasks", "done"), step("step-2", "Could not use Tracker", "failed")] };

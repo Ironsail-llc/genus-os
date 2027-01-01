@@ -38,6 +38,31 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
+describe("a document the Assistant wrote", () => {
+  const show = async (format: "markdown" | "text") => {
+    const text = "# Late orders\n\n**Three** are late.\n\n![Seal](https://pictures.example.net/s.png)";
+    server.state.messages[A] = [said(1, "user", "Write it up"), said(2, "assistant", "Here.", { items: [{ kind: "file", id: "f9", title: "Late.docx" }] })];
+    server.on("GET /files/f9", () => reply(file("f9", "Late.docx", { preview: { kind: "text", format, text, more: false } })));
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: /Late\.docx/ }));
+    return within(await screen.findByRole("complementary", { name: "Late.docx" }));
+  };
+
+  it("is drawn as one, and loads nothing", async () => {
+    const sheet = await show("markdown");
+    expect(await sheet.findByRole("heading", { name: "Late orders" })).toBeVisible();
+    expect(sheet.getByText("Three").tagName).toBe("STRONG");
+    expect(sheet.queryByRole("img")).toBeNull();
+    expect(sheet.getByRole("link", { name: "Seal" })).toBeVisible();
+  });
+
+  it("is shown letter by letter when it is plain text", async () => {
+    const sheet = await show("text");
+    expect(await sheet.findByText(/# Late orders/)).toBeVisible();
+    expect(sheet.queryByRole("heading", { name: "Late orders" })).toBeNull();
+  });
+});
+
 describe("files with a message", () => {
   it("are uploaded at once, named, and go with the words", async () => {
     open();

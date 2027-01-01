@@ -6,16 +6,16 @@ import { valuesOf, type ChangeSet } from "@/lib/assistant/changes";
 import type { Connection, Preferences } from "@/lib/assistant/connections";
 import type { StoredFile } from "@/lib/assistant/files";
 import type { HandOff, HandOffAgent } from "@/lib/assistant/handoff";
-import type { Chat, Message, Project, Prompt, SheetItem } from "@/lib/assistant/types";
+import type { Chat, Message, Project, Prompt, SheetItem, Step } from "@/lib/assistant/types";
 import { AssistantPlace } from "../assistant-place";
 import * as REAL from "./real-answers";
 import { fakeServer, reply } from "./server";
 
 /** Checked when this compiles: a field the screens read that the server does not send is an error here. */
-type Read = [Chat, Message, Message, Project, Prompt, Preferences, StoredFile, SheetItem, ChangeSet, HandOff, HandOffAgent, Connection];
+type Read = [Chat, Message, Message, Project, Prompt, Preferences, StoredFile, SheetItem, ChangeSet, HandOff, HandOffAgent, Connection, Step];
 const READ: Read = [
   REAL.CHAT, REAL.ASKED, REAL.ANSWERED, REAL.PROJECT, REAL.PROMPT, REAL.PREFERENCES,
-  REAL.FILE, REAL.MADE_FILE, REAL.CHANGES, REAL.HAND_OFF, REAL.AGENT, REAL.CONNECTION,
+  REAL.FILE, REAL.MADE_FILE, REAL.CHANGES, REAL.HAND_OFF, REAL.AGENT, REAL.CONNECTION, REAL.STEPS[0][0],
 ];
 
 const ID = REAL.CHAT.id;
@@ -70,7 +70,7 @@ describe("what the server really answers", () => {
     expect(await screen.findByText("Answer finished")).toBeInTheDocument();
   });
 
-  it.each(REAL.STEPS)("is a step that says how it went: %s", async (begun, worked, failed) => {
+  it.each(REAL.STEPS)("is a step that says how it went: $label", async (begun, worked, failed) => {
     server.state.messages[ID] = [REAL.ASKED];
     server.state.running[ID] = true;
     open();
@@ -78,15 +78,22 @@ describe("what the server really answers", () => {
     const { say } = server.answers(ID)[0];
     const states = () => screen.getAllByRole("listitem").filter((li) => li.dataset.state).map((li) => [li.textContent, li.dataset.state]);
     act(() => {
-      say("step", { id: "step-1", label: begun });
-      say("step", { id: "step-2", label: begun });
+      say("step", begun);
+      say("step", { ...begun, id: "step-2" });
     });
-    await waitFor(() => expect(states()).toEqual([[begun, "running"], [begun, "running"]]));
+    await waitFor(() => expect(states()).toEqual([[begun.label, "running"], [begun.label, "running"]]));
     act(() => {
-      say("step", { id: "step-1", label: worked });
-      say("step", { id: "step-2", label: failed });
+      say("step", worked);
+      say("step", { ...failed, id: "step-2" });
     });
-    await waitFor(() => expect(states()).toEqual([[worked, "done"], [failed, "failed"]]));
+    await waitFor(() => expect(states()).toEqual([[worked.label, "done"], [failed.label, "failed"]]));
+  });
+
+  it("is the steps of an answer that is opened again", async () => {
+    server.state.messages[ID] = [REAL.ASKED, REAL.ANSWERED_WITH_STEPS];
+    open();
+    expect((await screen.findByText("Looked at tasks")).closest("li")!.dataset.state).toBe("done");
+    expect(screen.getByText("Could not use Tracker").closest("li")!.dataset.state).toBe("failed");
   });
 
   it("is a file, a set of changes and a job on the sheet", async () => {
@@ -98,6 +105,7 @@ describe("what the server really answers", () => {
     expect(file.getByText(/2 sheets/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /Create 1 task/ }));
     const changes = await sheet("Create 1 task");
+    expect(changes.getByText("For Tracker, as alice@example.com")).toBeVisible();
     expect(changes.getByRole("checkbox", { name: "Print label, for: Alice, due: Tomorrow" })).toBeChecked();
     expect(changes.getByRole("button", { name: "Create 1 task" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: /For Shipping agent/ }));
@@ -108,6 +116,7 @@ describe("what the server really answers", () => {
     open("/account/connections");
     const page = within(await screen.findByRole("region", { name: "Your accounts" }));
     expect(await page.findByText("Signed in as alice@example.com")).toBeVisible();
+    expect(page.getByText("Your own notes.")).toBeVisible();
     expect(await page.findByText("Created 1 task in Tracker. 1 did not work")).toBeVisible();
     await waitFor(() => expect(page.getByRole("radio", { name: "Show me first and wait for my OK" })).toBeChecked());
   });
@@ -122,6 +131,32 @@ describe("what the server really answers", () => {
     fireEvent.click(await screen.findByRole("link", { name: "Move" }));
     expect(await screen.findByDisplayValue("The budget is 900")).toBeVisible();
     expect(await screen.findByText("late.xlsx")).toBeVisible();
+  });
+});
+
+describe("the instance's own line", () => {
+  const LINE = REAL.PREFERENCES.note;
+  it.each([["the opening screen", "/?v=assistant"], ["a chat", `/?v=assistant&chat=${ID}`], ["a project", `/?v=assistant&project=${REAL.PROJECT.id}`]])(
+    "is under the message box of %s, and told with it",
+    async (_, address) => {
+      server.state.projects = [REAL.PROJECT];
+      open(address);
+      expect(await screen.findByText(LINE)).toBeVisible();
+      expect(screen.getByRole("textbox", { name: "Message" })).toHaveAccessibleDescription(LINE);
+    },
+  );
+
+  it("is not there when the instance has none, nor lost when a choice is saved", async () => {
+    let note = "";
+    server.on("GET /preferences", () => reply({ ...REAL.PREFERENCES, note }));
+    const view = open("/?v=assistant");
+    await waitFor(() => expect(server.calls.some((c) => c.path === "/preferences")).toBe(true));
+    await act(async () => {});
+    expect(screen.getByRole("textbox", { name: "Message" })).not.toHaveAttribute("aria-describedby");
+    view.unmount();
+    note = LINE;
+    open("/?v=assistant");
+    expect(await screen.findByText(LINE)).toBeVisible();
   });
 });
 

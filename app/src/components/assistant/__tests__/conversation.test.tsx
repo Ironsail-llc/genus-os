@@ -76,7 +76,7 @@ describe("the opening screen", () => {
     expect(posts()).toEqual(["/chats", `/chats/${NEW}/messages`]);
     const answer = await stream(NEW);
     expect(within(main()).getByText("Which orders are late?")).toBeVisible();
-    act(() => answer.say("step", { id: "s1", label: "Looked at 214 orders" }));
+    act(() => answer.say("step", { id: "s1", label: "Looked at 214 orders", state: "done" }));
     act(() => answer.say("delta", { text: "Three are " }));
     expect(await within(main()).findByText("Three are")).toBeVisible();
     expect(within(main()).getByText("Looked at 214 orders")).toBeVisible();
@@ -209,14 +209,14 @@ describe("a conversation", () => {
     open(`?v=assistant&chat=${A}`);
     const live = await stream(A);
     const step = (label: string) => within(main()).findByText(label).then((words) => words.closest("li")!);
-    act(() => live.say("step", { id: "s1", label: "Looking at tasks" }));
+    act(() => live.say("step", { id: "s1", label: "Looking at tasks", state: "running" }));
     expect((await step("Looking at tasks")).dataset.state).toBe("running");
-    act(() => live.say("step", { id: "s1", label: "Looked at tasks" }));
+    act(() => live.say("step", { id: "s1", label: "Looked at tasks", state: "done" }));
     expect((await step("Looked at tasks")).dataset.state).toBe("done");
     expect(within(main()).queryByText("Looking at tasks")).toBeNull();
-    act(() => live.say("step", { id: "s2", label: "Using Tracker" }));
-    act(() => live.say("step", { id: "s2", label: "Could not use Tracker" }));
-    expect((await step("Could not use Tracker")).dataset.state).toBe("failed");
+    act(() => live.say("step", { id: "s2", label: "Using Tracker", state: "running" }));
+    act(() => live.say("step", { id: "s2", label: "Tracker was busy", state: "failed" }));
+    expect((await step("Tracker was busy")).dataset.state).toBe("failed");
   });
 
   it("says an answer did not finish, and asks again", async () => {
