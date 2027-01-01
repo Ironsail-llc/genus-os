@@ -30,6 +30,18 @@ describe("POST /api/assistant/files", () => {
     expect(await res.json()).toEqual({ id: FILE });
   });
 
+  it("refuses one that says it is too large before reading it, in words", async () => {
+    const send = (length: number) =>
+      POST(new Request("http://app.test/", { method: "POST", body: "x", headers: { "content-length": String(length) } }));
+    const res = await send(26 * 1024 * 1024 + 1);
+    expect(res.status).toBe(413);
+    expect((await res.json()).detail.message).toBe("It is larger than 25 MB.");
+    expect(fetchMock).not.toHaveBeenCalled();
+    // A file at the limit, with the form around it.
+    fetchMock.mockResolvedValue(Response.json({ id: FILE }, { status: 201 }));
+    expect((await send(25 * 1024 * 1024 + 300)).status).toBe(201);
+  });
+
   it("carries the reason for a refusal", async () => {
     const detail = { error: "too_large", message: "That file is too large.", field: null };
     fetchMock.mockResolvedValue(Response.json({ detail }, { status: 413 }));

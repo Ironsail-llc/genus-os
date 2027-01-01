@@ -129,6 +129,18 @@ describe("files with a message", () => {
     expect(await screen.findByRole("button", { name: "Remove more.txt" })).toBeVisible();
   });
 
+  it("are not sent at all when they are too large, and the others are", async () => {
+    server.on("POST /files", () => reply(file("f2", "more.txt"), 201));
+    open();
+    await screen.findByText("Hello.");
+    const big = pick("big.bin");
+    Object.defineProperty(big, "size", { value: 25 * 1024 * 1024 + 1 });
+    add(big, pick("more.txt"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("big.bin was not added. It is larger than 25 MB.");
+    expect(await screen.findByRole("button", { name: "Remove more.txt" })).toBeVisible();
+    expect(server.calls.filter((c) => c.method === "POST" && c.path === "/files")).toHaveLength(1);
+  });
+
   it("can be dropped on the message box", async () => {
     open("?v=assistant");
     fireEvent.drop(screen.getByTestId("composer"), { dataTransfer: { files: [pick()], types: ["Files"] } });
