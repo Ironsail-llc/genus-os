@@ -129,8 +129,9 @@ class CurrentRuntime:
             if await asyncio.to_thread(stopped, context.tenant_id, request.resume_from):
                 raise ValueError("stopped runs cannot be resumed implicitly")
             from robothor.engine.runtime.resume_deadline import restore
+            from robothor.engine.runtime.resume_effects import continuation
 
-            context = restore(context, saved)
+            context = continuation(restore(context, saved), request.resume_from, saved)
             options["resume_from_run_id"] = request.resume_from
         elif "resume_from_run_id" in options:
             raise ValueError("use the explicit resume contract")
@@ -226,6 +227,8 @@ def run_identity(run: Any) -> dict[str, Any]:
         "budget_id": context.budget_id if context else (goal.attempt if goal else None),
         "deadline": context.deadline.isoformat() if context and context.deadline else None,
     }
+    if context and context.resumed_run_ids:
+        identity["resumed_run_ids"] = list(context.resumed_run_ids)
     if getattr(run, "agent_mode", ""):  # off / shadow / live (robothor/engine/agent_mode.py)
         identity["mode"] = run.agent_mode
     if getattr(run, "capability_tier", ""):

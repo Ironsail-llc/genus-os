@@ -229,6 +229,8 @@ async def _invoke(
     event: tuple[str, str] | None,
 ) -> dict[str, Any]:
     context = active_context.get()
+    from robothor.engine.runtime.resume_effects import ResumeReconciliationError
+
     if context is None or _bypass(name, args, ctx):
         return await dispatch()
     if context.tenant_id != ctx.tenant_id or not ctx.agent_id:
@@ -280,6 +282,8 @@ async def _invoke(
                     continue
                 _audit_held(name, args, ctx, exc)
                 return _refused(exc)
+    except ResumeReconciliationError as exc:
+        return {"error": str(exc), "not_sent": True, "retryable": False}
     except Exception as exc:
         missing = _schema_behind(exc)
         if missing is not None:

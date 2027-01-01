@@ -324,6 +324,12 @@ def begin(
     ):
         _lock(cur, context)
         if tool_name not in NEVER_REPLAYED_TOOLS:
+            if context.resumed_run_ids:
+                from robothor.engine.runtime.resume_effects import previous_receipt
+
+                previous = previous_receipt(cur, context, agent_id, digest, refresh)
+                if previous is not None:
+                    return previous
             cur.execute(
                 """SELECT * FROM agent_runtime_effects WHERE tenant_id=%s AND principal_id=%s
                    AND request_id=%s AND fingerprint=%s AND (state='confirmed'
