@@ -388,6 +388,37 @@ def test_a_separate_sentence_can_supply_a_repeated_detail_of_a_fact() -> None:
     assert fact["fact_text"] == claim["fact_text"] and fact["turn_refs"] == [22]
 
 
+def test_a_shared_attribute_of_another_object_cannot_confirm_an_old_value() -> None:
+    old = ConversationTurn(21, "user", "I was in seat 12A.", AT)
+    quote = "My flight is at 14:35 on 2027-03-05."
+    new = ConversationTurn(22, "user", f"{quote} My train seat is 12A.", AT)
+    claim = _fact("The user's flight is at 14:35 on 2027-03-05 in seat 12A.", [2], quote=quote)
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert "12A" not in fact["fact_text"]
+    assert "flight" in fact["fact_text"] and "14:35" in fact["fact_text"]
+
+
+@pytest.mark.parametrize(
+    ("words", "day", "expected"),
+    [
+        ("My deadline is next Monday.", "2027-04-05", True),
+        ("My deadline is Friday.", "2027-04-05", False),
+        ("My deadline is Monday, May 3.", "2027-04-05", False),
+    ],
+)
+def test_a_later_echo_of_a_weekday_must_match_the_cited_day(
+    words: str, day: str, expected: bool
+) -> None:
+    at = AT.replace(year=2027, month=4, day=2)
+    owner = ConversationTurn(21, "user", words, at)
+    echo = ConversationTurn(22, "assistant", f"Your deadline is {day}.", at)
+    claim = _fact(f"The user's deadline is {day}.", [1], quote="My deadline", event_time=day)
+    result = parse_conversation_response(_answer(claim), [owner, echo])
+    assert bool(result) == expected
+    if expected:
+        assert result[0]["event_time"] == day and result[0]["turn_refs"] == [21]
+
+
 def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
     text = "The user's desk number is 87."
     (current,) = _desk_change(None, fact_text=text)
