@@ -7,6 +7,7 @@ then answers.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,7 +27,15 @@ pytestmark = pytest.mark.integration
 
 SECRET = "the-word-only-alice-knows"
 #: Where a finished turn of any other chat may leave something behind.
-SHARED = ("memory_facts", "memory_blocks", "conversation_segments", "crm_tasks", "contact_timeline")
+SHARED = (
+    "agent_memory_blocks",
+    "crm_tasks",
+    "memory_episodes",
+    "memory_facts",
+    "memory_segments",
+    "memory_write_jobs",
+    "timeline_activity",
+)
 
 
 def _reply(text: str = "", *calls: tuple[str, dict]) -> MagicMock:
@@ -56,13 +65,10 @@ async def test_it_answers_and_leaves_no_words_behind(
 ) -> None:
     def rows(table: str) -> int:
         with db_conn.cursor() as cur:
-            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
-            if not cur.fetchone()[0]:
-                return 0
             cur.execute(f"SELECT count(*) FROM {table}")
             return int(cur.fetchone()[0])
 
-    engine_config.tenant_id = ours.tenant
+    engine_config = replace(engine_config, tenant_id=ours.tenant)  # noqa: F811
     (engine_config.manifest_dir / "_defaults.yaml").write_text(
         "model:\n  primary: openrouter/test/model\n"
     )

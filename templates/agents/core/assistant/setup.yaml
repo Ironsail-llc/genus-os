@@ -1,0 +1,5 @@
+# Assistant — private chat agent template
+agent_id: assistant
+version: "2027-01-01"
+instruction_file_path: brain/agents/assistant.md
+variables: {}
