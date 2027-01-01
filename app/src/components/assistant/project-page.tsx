@@ -69,7 +69,7 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
         </div>
         <div className="flex flex-wrap gap-x-14 gap-y-8">
           <ProjectChats projectId={projectId} active={active} go={go} />
-          <div className="min-w-0 flex-[1_1_320px] space-y-[22px]">
+          <div className="min-w-0 flex-[1_1_320px] pt-2.5">
             {project && <Instructions key={project.id} project={project} />}
           </div>
         </div>

@@ -93,7 +93,7 @@ function Assistant({ visible }: { visible: boolean }) {
   const list = <ChatList active={visible} open={{ chat, project }} go={phone ? goAndClose : go} onNewChat={newChat} />;
 
   return (
-    <div className="flex h-full flex-col md:flex-row" hidden={!visible} data-testid="assistant-place">
+    <div className="flex h-full flex-col bg-background md:flex-row" hidden={!visible} data-testid="assistant-place">
       {phone ? (
         <header className="flex shrink-0 items-center gap-1 border-b border-border p-2">
           <button ref={menuButton} type="button" aria-label="Your chats" onClick={() => setListOpen(true)} className={BAR_BUTTON}>

@@ -88,7 +88,7 @@ export function ListRow({ name, target, go, current, around = false, icon, onRen
           takeFocus.current = false;
         }}
         aria-current={current ? "page" : around ? "true" : undefined}
-        className={cn(ROW, "pr-9", current && "font-semibold")}
+        className={cn(ROW, "group-focus-within:pr-9 group-hover:pr-9 [@media(hover:none)]:pr-11", current && "font-semibold")}
       >
         {icon}
         <span className="truncate">{name}</span>

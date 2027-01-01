@@ -42,7 +42,7 @@ export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
     );
   }
   return (
-    <div className="group [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
+    <div className="group [&_.prose]:text-foreground [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
       <span className="sr-only">Assistant: </span>
       <Steps steps={message.steps} />
       {message.content && <ChatMarkdown content={message.content} />}
@@ -64,7 +64,7 @@ export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
 export function LiveRow({ answer, reconnecting }: { answer: LiveAnswer; reconnecting: boolean }) {
   const text = useThrottle(answer.text, 100);
   return (
-    <div data-testid="live-answer">
+    <div data-testid="live-answer" className="[&_.prose]:text-foreground">
       <Steps steps={answer.steps} />
       {text ? <ChatMarkdown content={text} /> : <TypingDots />}
       {reconnecting && (

@@ -3,12 +3,20 @@
 /** The Assistant's reads, through the dashboard's one cache, and the writes that change them. */
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { fetchChats, fetchProjects, patchChat, patchProject } from "./api";
+import { fetchChat, fetchChats, fetchProjects, patchChat, patchProject } from "./api";
 import type { Chat, ChatDetail, Project } from "./types";
 
 const CHATS = ["assistant", "chats"] as const;
 const PROJECTS = ["assistant", "projects"] as const;
 export const chatKey = (id: string) => ["assistant", "chat", id] as const;
+
+/** One chat's read. Always fresh when its screen opens. */
+export const chatQuery = (id: string, enabled: boolean) => ({
+  queryKey: chatKey(id),
+  queryFn: ({ signal }: { signal: AbortSignal }): Promise<ChatDetail> => fetchChat(id, signal),
+  enabled,
+  staleTime: 0,
+});
 
 const STALE_MS = 30_000;
 
@@ -29,15 +37,15 @@ export function useProjects(active: boolean) {
 
 /** The project the open chat is in, from the chat as the screen already holds it. */
 export function useOpenProject(chatId: string | undefined): string | null {
-  const held = useQuery<ChatDetail>({ queryKey: chatKey(chatId ?? ""), enabled: false }, useAppQueryClient());
+  const held = useQuery(chatQuery(chatId ?? "", false), useAppQueryClient());
   return (chatId && held.data?.chat.project_id) || null;
 }
 
 /** What the open chat is called, from whichever read has it first; null while neither does. */
 export function useOpenTitle(chatId: string | undefined): string | null {
   const client = useAppQueryClient();
-  const held = useQuery<ChatDetail>({ queryKey: chatKey(chatId ?? ""), enabled: false }, client);
-  const mine = useQuery<Chat[]>({ queryKey: [...CHATS, "mine"], enabled: false }, client);
+  const held = useQuery(chatQuery(chatId ?? "", false), client);
+  const mine = useChats(false);
   if (!chatId) return null;
   return (mine.data?.find((c) => c.id === chatId) ?? held.data?.chat)?.title ?? null;
 }

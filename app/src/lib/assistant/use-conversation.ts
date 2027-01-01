@@ -13,9 +13,9 @@ import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { FetchRefused } from "@/lib/query/fetch-refused";
-import { fetchChat, readAnswer, sendMessage } from "./api";
+import { readAnswer, sendMessage } from "./api";
 import type { Drafts } from "./drafts";
-import { chatKey, refreshChats } from "./queries";
+import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, SentMessage, Step } from "./types";
 import { notSent } from "./words";
 
@@ -78,10 +78,7 @@ export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: st
 
 export function useConversation(chatId: string, active: boolean) {
   const client = useAppQueryClient();
-  const query = useQuery<ChatDetail>(
-    { queryKey: chatKey(chatId), queryFn: ({ signal }) => fetchChat(chatId, signal), enabled: active, staleTime: 0 },
-    client,
-  );
+  const query = useQuery(chatQuery(chatId, active), client);
   const running = query.data?.running ?? null;
   const [live, setLive] = useState<{ turn: string | null; answer: LiveAnswer }>({ turn: null, answer: NOTHING_YET });
   const [reconnecting, setReconnecting] = useState(false);
