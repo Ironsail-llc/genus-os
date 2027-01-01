@@ -265,6 +265,7 @@ class _Table:
 
     def __init__(self, line: _Line, before: Spans | None = None) -> None:
         self._before = before  # the columns of the table above; none when uncertain
+        self._parted = False  # from lines right above it
         self.lines = [line]
         self._full = [line]  # those with two cells or more
         #: Single lines after the last row: nothing says yet that they belong to it.
@@ -286,7 +287,7 @@ class _Table:
         lead._full, self._full = self._full[:cut], self._full[cut:]
         at = self.lines.index(lead._full[-1]) + 1
         lead.lines, self.lines = self.lines[:at], self.lines[at:]
-        self._before = lead.headings()
+        self._before, self._parted = lead.headings(), True
         return lead
 
     def _after_a_space(self, line: _Line) -> bool:
@@ -324,7 +325,7 @@ class _Table:
                 for (start, end), text in zip(line.spans, line.texts, strict=True)
                 if _is_number(text)
             ]
-            if any(over) or not self._before:
+            if any(over) or self._parted or not self._before:
                 sure = all(over) and _numbers_agree(self._full, self._before)
                 return self._before if self._before and sure else None
         return _columns(self._full)
