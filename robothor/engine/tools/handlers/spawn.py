@@ -15,7 +15,7 @@ from robothor.engine.spawn_cancel import ChildRunWatch, finalize_abandoned_child
 from robothor.engine.task_completion import worker_delegation
 from robothor.engine.tools.constants import OPT_IN_TOOLS
 
-_TASK_HOLD = "Verify pending work; resolve only when done, otherwise arrange follow-up."
+_TASK_HOLD = "Verify pending work before resolving. Arrange follow-up if unfinished."
 
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
@@ -405,24 +405,26 @@ async def _handle_spawn_agent(
             0.0, spawn_ctx.remaining_cost_budget_usd - run.total_cost_usd
         )
 
+    result: dict[str, Any] = {
+        "agent_id": child_agent_id,
+        "run_id": run.id,
+        "status": run.status.value,
+        "output_text": run.output_text or "",
+        "duration_ms": elapsed_ms,
+        "input_tokens": run.input_tokens,
+        "output_tokens": run.output_tokens,
+        "total_cost_usd": run.total_cost_usd,
+        "steps": len(run.steps),
+    }
     owner = worker_delegation(run, child_spawn_ctx)
-    result: dict[str, Any] = {}
     if owner is not None and owner.pending:
-        # Keep this first: retained tool-result summaries show only the first fields.
-        result["task_hold"] = _TASK_HOLD
-    result.update(
-        {
+        # Retained summaries show three fields. Keep the hold, agent and status visible.
+        result = {
+            "task_hold": _TASK_HOLD,
             "agent_id": child_agent_id,
-            "run_id": run.id,
             "status": run.status.value,
-            "output_text": run.output_text or "",
-            "duration_ms": elapsed_ms,
-            "input_tokens": run.input_tokens,
-            "output_tokens": run.output_tokens,
-            "total_cost_usd": run.total_cost_usd,
-            "steps": len(run.steps),
+            **result,
         }
-    )
     if run.error_message:
         result["error"] = run.error_message
 
@@ -504,17 +506,19 @@ async def _handle_spawn_agents(
             else:
                 results.append({"status": "completed", "result": str(r)})
 
-    summary: dict[str, Any] = {}
+    summary: dict[str, Any] = {
+        "results": results,
+        "total": len(agents_list),
+        "completed": completed,
+        "failed": failed,
+    }
     if any(isinstance(r, dict) and r.get("task_hold") == _TASK_HOLD for r in results):
-        summary["task_hold"] = _TASK_HOLD
-    summary.update(
-        {
-            "results": results,
-            "total": len(agents_list),
+        summary = {
+            "task_hold": _TASK_HOLD,
             "completed": completed,
-            "failed": failed,
+            "total": len(agents_list),
+            **summary,
         }
-    )
     return summary
 
 
