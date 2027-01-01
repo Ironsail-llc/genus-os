@@ -52,21 +52,35 @@ CREATE TABLE IF NOT EXISTS connection_sign_ins (
 );
 CREATE INDEX IF NOT EXISTS idx_connection_sign_ins_user ON connection_sign_ins (user_id);
 
-DO $$
-DECLARE
-    t TEXT;
-BEGIN
-    FOREACH t IN ARRAY ARRAY['connector_catalog', 'user_connections', 'connection_sign_ins'] LOOP
-        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
-        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
-        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
-        EXECUTE format(
-            'CREATE POLICY tenant_isolation ON %I
-                USING (current_setting(''app.tenant_id'', true) IS NULL
-                       OR current_setting(''app.tenant_id'', true) = ''''
-                       OR tenant_id = current_setting(''app.tenant_id'', true))
-                WITH CHECK (current_setting(''app.tenant_id'', true) IS NULL
-                            OR current_setting(''app.tenant_id'', true) = ''''
-                            OR tenant_id = current_setting(''app.tenant_id'', true))', t);
-    END LOOP;
-END $$;
+ALTER TABLE connector_catalog ENABLE ROW LEVEL SECURITY;
+ALTER TABLE connector_catalog FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON connector_catalog;
+CREATE POLICY tenant_isolation ON connector_catalog
+    USING (current_setting('app.tenant_id', true) IS NULL
+           OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (current_setting('app.tenant_id', true) IS NULL
+                OR current_setting('app.tenant_id', true) = ''
+                OR tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE user_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_connections FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON user_connections;
+CREATE POLICY tenant_isolation ON user_connections
+    USING (current_setting('app.tenant_id', true) IS NULL
+           OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (current_setting('app.tenant_id', true) IS NULL
+                OR current_setting('app.tenant_id', true) = ''
+                OR tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE connection_sign_ins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE connection_sign_ins FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON connection_sign_ins;
+CREATE POLICY tenant_isolation ON connection_sign_ins
+    USING (current_setting('app.tenant_id', true) IS NULL
+           OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (current_setting('app.tenant_id', true) IS NULL
+                OR current_setting('app.tenant_id', true) = ''
+                OR tenant_id = current_setting('app.tenant_id', true));
