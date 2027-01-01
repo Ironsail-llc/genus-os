@@ -351,6 +351,43 @@ def test_a_short_confirmation_cannot_own_an_uncited_time() -> None:
     assert "unconfirmed_statement" not in fact
 
 
+@pytest.mark.parametrize(
+    ("field", "old", "new", "aside"),
+    [
+        ("desk number", "54", "87", "I take bus 54."),
+        ("deadline", "14:35", "15:34", "My train leaves at 14:35."),
+    ],
+)
+def test_an_unrelated_number_does_not_confirm_the_previous_value(
+    field: str, old: str, new: str, aside: str
+) -> None:
+    before = ConversationTurn(11, "user", f"My {field} is {old}.", AT)
+    quote = f"My {field} is now {new}."
+    current = ConversationTurn(12, "user", f"{quote} {aside}", AT)
+    claim = _fact(f"The user changed their {field} from {old} to {new}.", [2], quote=quote)
+    (fact,) = parse_conversation_response(_answer(claim), [current], context=[before])
+    assert new in fact["fact_text"] and old not in fact["fact_text"]
+    assert fact["turn_refs"] == [12]
+
+
+def test_a_day_without_a_year_cannot_import_the_year_of_an_old_event() -> None:
+    old = ConversationTurn(21, "user", "My meeting was 2018-05-03.", AT)
+    new = ConversationTurn(22, "user", "My deadline is May 3.", AT)
+    claim = _fact(
+        "The user's deadline is 2018-05-03.", [2], quote=new.text, event_time="2018-05-03"
+    )
+    assert not parse_conversation_response(_answer(claim), [new], context=[old])
+
+
+def test_a_separate_sentence_can_supply_a_repeated_detail_of_a_fact() -> None:
+    old = ConversationTurn(21, "user", "I was in seat 12A.", AT)
+    quote = "My flight is at 14:35 on 2027-03-05."
+    new = ConversationTurn(22, "user", f"{quote} It's seat 12A.", AT)
+    claim = _fact("The user's flight is at 14:35 on 2027-03-05 in seat 12A.", [2], quote=quote)
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert fact["fact_text"] == claim["fact_text"] and fact["turn_refs"] == [22]
+
+
 def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
     text = "The user's desk number is 87."
     (current,) = _desk_change(None, fact_text=text)
