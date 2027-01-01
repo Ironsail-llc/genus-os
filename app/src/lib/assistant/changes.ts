@@ -41,7 +41,9 @@ export type Decision = { decision: "approve"; itemIds: string[] } | { decision: 
 export async function decide(client: QueryClient, chatId: string, set: ChangeSet, decision: Decision): Promise<void> {
   const key = chatKey(chatId);
   try {
-    const decided = await call<ChangeSet>(chatUrl(chatId, `/changes/${encodeURIComponent(set.id)}`), { method: "POST", body: decision });
+    const answer = await call<ChangeSet>(chatUrl(chatId, `/changes/${encodeURIComponent(set.id)}`), { method: "POST", body: decision });
+    // Still to be made, whatever it is called.
+    const decided: ChangeSet = answer.status === "waiting" ? { ...answer, status: "running" } : answer;
     await client.cancelQueries({ queryKey: key });
     client.setQueryData<ChatDetail>(
       key,
