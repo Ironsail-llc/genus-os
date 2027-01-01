@@ -1946,7 +1946,10 @@ A greeting or thanks alone cannot supply evidence for a new claim.
 The writer recognizes a small set of common English courtesies using the
 whole cited turn. Quoting the greeting exactly gives it no extra weight.
 A statement in the same turn can still support a fact. A short answer
-such as "yes" can confirm something said earlier.
+such as "yes" can confirm something said earlier. One exception matters
+for forgetting. If a reply cites only "yes" and a number, date or time
+comes solely from a separate question, the writer skips that claim.
+It would otherwise keep the value even after the question was withdrawn.
 
 If neither condition holds, the writer skips the claim and continues with
 the others. A question alone cannot establish its answer. This relies on
@@ -2007,8 +2010,18 @@ current sentence when it trusts the speaker and the message contains
 that exact sentence. A statement such as "My age is now 42" still goes
 through the usual conflict checks. If the parser cannot isolate the
 supported sentence, the writer skips the mixed claim. When it keeps a
-shorter statement, it drops the combined claim's links and keeps an
-event date only if the quote names it.
+shorter statement, it drops the combined claim's links. It can keep a
+date and time given separately in the quoted sentence. It drops
+unsupported times and extra seconds.
+
+A short quote can be just part of the evidence. The user can give
+a flight time in one sentence and the seat in the next. A reply that
+repeats the seat should leave both details intact. If a number also
+appeared earlier, a sentence about another subject cannot confirm it
+by matching digits alone. This comparison uses words and values.
+It cannot resolve every ambiguous reference. An assistant's list of
+recommendations can support its item count when the fact names details
+from each bullet. That fact still has the assistant as its source.
 
 The parser compares numbers, ISO dates and clock times in the turns
 supplied for extraction. It checks mentions, relations and event times
