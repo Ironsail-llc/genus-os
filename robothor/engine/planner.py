@@ -24,6 +24,7 @@ from robothor.engine.json_utils import parse_llm_json
 from robothor.engine.llm_attempts import describe_completion
 from robothor.engine.llm_client import short_answer_kwargs
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
+from robothor.engine.runtime.provider_budget import usage_cost_usd
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -167,6 +168,12 @@ async def _plan_completion(model: str, prompt: str, session: AgentSession | None
                 duration_ms=int((time.monotonic() - started) * 1000),
                 auxiliary=True,
             )
+            # The provider wrapper already accounted for goal-level spend.
+            # Mirror the reported charge on this run without billing it again.
+            cost = usage_cost_usd(response)
+            if cost is not None:
+                session.run.total_cost_usd += cost
+                session.record_step_cost(cost)
         except Exception as exc:
             # A recording error must never cause another provider call.
             logger.warning("Could not record planning usage (%s)", type(exc).__name__)
