@@ -49,7 +49,7 @@ export function FileSheet({ item }: SheetProps) {
 
 function Shown({ preview }: { preview: Preview }) {
   if (preview.kind === "text" && preview.format === "markdown") {
-    return <div className="max-w-[70ch] pb-4 [&_.prose]:text-foreground"><ChatMarkdown content={preview.text} /></div>;
+    return <div className="max-w-[70ch] pb-4 pt-3 md:pt-1 [&_.prose]:text-foreground"><ChatMarkdown content={preview.text} /></div>;
   }
   if (preview.kind === "text") return <div className="max-w-[70ch] whitespace-pre-wrap break-words pb-4">{preview.text}</div>;
   return (
