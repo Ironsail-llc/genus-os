@@ -1,3 +1,9 @@
+## [1.166.1](https://github.com/Ironsail-llc/genus-os/compare/v1.166.0...v1.166.1) (2027-01-01)
+
+### Bug Fixes
+
+* **engine:** read skills by their displayed catalog names (GEN-1499) ([62f9617](https://github.com/Ironsail-llc/genus-os/commit/62f9617e9769968b4db5cef8e0138cffb453fba8))
+
 ## [1.166.0](https://github.com/Ironsail-llc/genus-os/compare/v1.165.2...v1.166.0) (2026-12-31)
 
 ### Features
