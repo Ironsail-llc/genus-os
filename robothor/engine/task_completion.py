@@ -182,6 +182,16 @@ def handed_off(run: AgentRun) -> bool:
     return task.get("assignedToAgent") != run.agent_id or bool(task.get("requiresHuman"))
 
 
+def finalization_revision(run: AgentRun) -> tuple[bool, int | None]:
+    """Check handoff first, then pin an open resumed delegation."""
+    if handed_off(run):
+        return False, None
+    if run.resume_from_run_id and has_pending_delegation(run):
+        revision = delegation_revision(run)
+        return revision is not None, revision
+    return True, None
+
+
 def keep_pending_task_open(run: AgentRun) -> bool:
     """Persist the next step; a completed turn is not completed task work."""
     if not run.pending_task_items or not run.task_id:
