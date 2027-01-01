@@ -19,6 +19,7 @@ _TASK_HOLD = "Verify pending work before resolving. Arrange follow-up if unfinis
 
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
+    from robothor.engine.models import AgentRun
     from robothor.engine.runner import AgentRunner
     from robothor.engine.tools.dispatch import ToolContext
 
@@ -405,6 +406,13 @@ async def _handle_spawn_agent(
             0.0, spawn_ctx.remaining_cost_budget_usd - run.total_cost_usd
         )
 
+    return _worker_result(run, child_agent_id, child_spawn_ctx, elapsed_ms)
+
+
+def _worker_result(
+    run: AgentRun, child_agent_id: str, child_spawn_ctx: SpawnContext, elapsed_ms: int
+) -> dict[str, Any]:
+    """Keep the actionable fields visible even when the result is shortened."""
     result: dict[str, Any] = {
         "agent_id": child_agent_id,
         "run_id": run.id,
