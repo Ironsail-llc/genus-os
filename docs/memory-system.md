@@ -1864,8 +1864,10 @@ taken from, and the `quote` of the turn the fact is drawn from.
 is what the owner's turns say with every relayed span (below) removed; a turn
 that follows one ending with a lead-in ("Here's the email I got:") is relayed
 as a whole. Every other body of words in the window and its context is
-another source: an assistant turn, a guest's turn, a relayed span. A fact is
-`user_stated` only when:
+another source, including an assistant turn, a guest's turn or a relayed
+span. Facts that cite the same turn share its clause analysis for the
+duration of that response. Each claim still gets its own speaker and
+evidence checks. A fact is `user_stated` only when:
 
 - the model says the user said it, every number it cites is a turn of the
   window, no cited user turn is a guest's, and its quote is not inside a span;
