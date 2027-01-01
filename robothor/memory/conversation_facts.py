@@ -2149,6 +2149,47 @@ def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
     return needed is not None and not any(needed in t.text.lower() for t in cited)
 
 
+def _cited_values(
+    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], read: _Turns
+) -> bool:
+    """A new number can arrive in a sentence that also repeats an older one.
+
+    The earlier turn can be withdrawn independently of the cited statement.
+    Keep only a complete, independently supported statement in that case.
+    A quote can narrow an already trusted claim, never raise its authority.
+    """
+    text = fact["fact_text"]
+    values = {k for k in _specifics(text)[0] if k.isdigit()}
+    if len(values) < 2:
+        return True
+    direct = values & _keys(" ".join(t.text for t in cited))
+    if not direct or not (values - direct) & _keys(" ".join(read.own_text)):
+        return True
+
+    if fact["speaker_role"] != "user" or len(cited) != 1 or not isinstance(quote, str):
+        return False
+    quote = quote.strip()
+    if not quote or quote not in {m[0].strip() for m in _SENTENCE.finditer(cited[0].text)}:
+        return False
+    # Never introduce another detail or select a number without its subject.
+    words = _keys(quote)
+    if not direct < words <= _keys(text) or len(quote) > len(text):
+        return False
+    clauses = _clauses(quote)
+    if len(clauses) != 1 or clauses[0].question or clauses[0].reported or clauses[0].irrealis:
+        return False
+    # Neither graph edges nor a model date for the combined claim are proven
+    # by the narrower statement.
+    fact.update(
+        fact_text=f'The user said, "{quote}"',
+        entities=[],
+        mentions=[],
+        relations=[],
+        event_time=None,
+    )
+    return True
+
+
 def parse_conversation_response(
     raw: str,
     window: list[ConversationTurn],
@@ -2248,6 +2289,8 @@ def parse_conversation_response(
             and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
         ):
             fact["unconfirmed_statement"] = True
+        if not _cited_values(fact, item.get("quote"), cited, read):
+            continue
         if passes_quality_filter(fact, require_entities=False):
             out.append(fact)
     return out
