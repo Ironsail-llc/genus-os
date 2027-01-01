@@ -35,6 +35,7 @@ from robothor.db.connection import tenant_scope
 from robothor.engine import chat, chat_store
 from robothor.engine.chat_history import MAX_HISTORY
 from robothor.engine.chat_sse import outlive_stream, sse_response
+from robothor.engine.handed_over import as_data
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runtime.chat_control import start, stop
 from robothor.rooms.access import Actor
@@ -196,7 +197,7 @@ async def _begin(
     asked = {
         "message": _for_model(context, _about_files(sent, reach), message),
         "typed_message": message,
-        "conversation_history": earlier.get("history", []),
+        "conversation_history": [as_data(m) for m in earlier.get("history", [])],
         "identity": identity,
     }
 

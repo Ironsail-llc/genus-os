@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.engine import handed_over
 from robothor.engine.config import ROOT_EVENT_GROUP
 from robothor.engine.dedup import is_running, release, try_acquire
 from robothor.engine.deferrals import DeferredRuns
@@ -262,11 +263,13 @@ def _datadog_in_use() -> bool:
 def platform_streams() -> tuple[str, ...]:
     """The platform streams this engine reads, on top of its manifests' hooks.
 
+    ``crm`` always: a job a person hands to an agent starts it, whether or not
+    any manifest hooks ``task.assigned`` (``engine/handed_over.py``).
     ``datadog`` (monitor alerts) is read once the instance uses Datadog, that
     is once ``ROBOTHOR_DATADOG_SCOPES`` is set; an instance without it adds no
     stream and no consumer group.
     """
-    return ("datadog",) if _datadog_in_use() else ()
+    return (TASK_ASSIGNED_STREAM, *(("datadog",) if _datadog_in_use() else ()))
 
 
 _neutralise_boundary = neutralise_boundary
@@ -1073,6 +1076,16 @@ class EventHooks:
             and payload_matches(trigger.get("match"), decoded)
         ]
         if _is_task_assigned(bare_stream, event_type):
+            task_id, assignee = _assignment(decoded)
+            if (not addressed or assignee in retry_agents) and not any(
+                trigger["agent_id"] == assignee for trigger in matched
+            ):
+                try:
+                    handed = await handed_over.trigger_for(self.config.tenant_id, task_id, assignee)
+                    matched += [handed] if handed else []
+                except Exception as e:
+                    logger.warning("Could not read who assigned a task: %s", type(e).__name__)
+                    failed_agents.append(assignee)
             matched = await self._task_assigned_runs(
                 matched, decoded, redis_client, msg_id, addressed
             )
@@ -1112,6 +1125,7 @@ class EventHooks:
                     logger.warning("Failed to re-queue for retry: %s", e)
             else:
                 await self._dead_letter(redis_client, dlq_of, retry_data, event_type)
+                await self._given_up(bare_stream, event_type, decoded, failed_agents)
 
         # Requeue for busy agents on their own budget, off the consumer loop
         if busy_agents:
@@ -1127,12 +1141,20 @@ class EventHooks:
                 )
             else:
                 await self._dead_letter(redis_client, dlq_of, busy_data, event_type)
+                await self._given_up(bare_stream, event_type, decoded, busy_agents)
 
         # Acknowledge the original message
         try:
             await redis_client.xack(stream, group, msg_id)
         except Exception as e:
             logger.warning("Failed to ack message %s: %s", msg_id, e)
+
+    async def _given_up(
+        self, stream: str, event_type: str, decoded: dict[str, Any], agents: list[str]
+    ) -> None:
+        task_id, assignee = _assignment(decoded)
+        if _is_task_assigned(stream, event_type) and assignee in agents:
+            await handed_over.given_up(self.config.tenant_id, task_id)
 
     async def _task_assigned_runs(
         self,
@@ -1256,7 +1278,7 @@ class EventHooks:
                     **task_kwargs,
                 )
 
-                if agent_config:
+                if agent_config and trigger.get("deliver", True):
                     await deliver(agent_config, run)
 
                 failed_flag = run.status.value in ("failed", "timeout")
