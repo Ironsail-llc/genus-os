@@ -1,0 +1,28 @@
+suite: SSO by invitation only reaches the bridge
+release:
+  name: gos
+  namespace: genus
+templates:
+  - bridge/workload.yaml
+tests:
+  - it: tells the bridge when it is on
+    set:
+      global.ssoInvitationOnly: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GENUS_SSO_INVITATION_ONLY
+            value: "true"
+        documentIndex: 0
+
+  # Left out rather than "false": an environment value beats config.yaml, so a
+  # rendered "false" would silently undo an operator who set it there.
+  - it: renders nothing by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GENUS_SSO_INVITATION_ONLY
+          any: true
+        documentIndex: 0

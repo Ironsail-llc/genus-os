@@ -106,4 +106,19 @@ describe("the sign-in page", () => {
     expect(screen.getByText(/fails for everyone/i)).toBeInTheDocument();
     expect(screen.queryByText(/not set up for sign-in yet/i)).not.toBeInTheDocument();
   });
+
+  it("tells an uninvited person to ask for an invitation", async () => {
+    stubMethods({ local: false, oidc: ["https://idp.example.com"], cloudflare_access: false });
+
+    const element = await SignInPage({
+      searchParams: Promise.resolve({
+        error: "CredentialsSignin",
+        code: "invitation_required",
+      }),
+    } as Parameters<typeof SignInPage>[0]);
+    render(element);
+
+    expect(screen.getByText(/ask your administrator to invite you/i)).toBeInTheDocument();
+    expect(screen.queryByText(/please try again/i)).not.toBeInTheDocument();
+  });
 });

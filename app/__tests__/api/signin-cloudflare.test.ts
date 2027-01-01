@@ -210,4 +210,14 @@ describe("GET /signin/cloudflare", () => {
       });
     },
   );
+
+  it("keeps the invitation refusal apart from a failed exchange", async () => {
+    signIn.mockRejectedValue(
+      Object.assign(new Error("refused"), { code: "invitation_required" }),
+    );
+    const response = await GET(request("/signin/cloudflare"));
+    expect(response.headers.get("location")).toBe(
+      "https://genus.example/signin?error=CredentialsSignin&code=invitation_required",
+    );
+  });
 });
