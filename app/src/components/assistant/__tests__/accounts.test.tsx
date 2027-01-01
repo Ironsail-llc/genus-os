@@ -1,0 +1,150 @@
+/** Your accounts: the apps the Assistant may use as the person, and when it asks first. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+const { leaveFor } = vi.hoisted(() => ({ leaveFor: vi.fn() }));
+vi.mock("@/lib/assistant/leave", () => ({ leaveFor }));
+
+import type { Connection } from "@/lib/assistant/connections";
+import { AssistantPlace } from "../assistant-place";
+import { A, chat, fakeServer, refuse, reply } from "./server";
+
+const app = (connector: string, name: string, state: Connection["state"], accountLabel: string | null = null): Connection => ({
+  connector, name, state, accountLabel, scopes: [], connectedAt: null,
+});
+let server: ReturnType<typeof fakeServer>;
+let apps: Connection[];
+let preferences: { instructions: string; confirmChanges: boolean };
+const PATH = "/api/bridge/api/connections";
+const open = (search = "") => {
+  window.history.replaceState(null, "", `/account/connections${search}`);
+  return render(<AssistantPlace visible />);
+};
+const page = () => screen.findByRole("region", { name: "Your accounts" });
+const row = async (name: string) => within((await within(await page()).findByText(name)).closest("li")!);
+
+beforeEach(() => {
+  server = fakeServer();
+  server.state.chats = [chat(A, "Late orders")];
+  apps = [
+    app("tracker", "Tracker", "connected", "alice@example.com"),
+    app("office", "Office", "needs_sign_in", "alice@example.com"),
+    app("talk", "Team talk", "not_connected"),
+  ];
+  preferences = { instructions: "", confirmChanges: true };
+  server.on(`GET ${PATH}`, () => reply({ connections: apps }));
+  server.on("GET /preferences", () => reply(preferences));
+  server.on("PATCH /preferences", (body) => reply(Object.assign(preferences, body)));
+  vi.stubGlobal("fetch", server.fetchMock);
+});
+afterEach(() => {
+  leaveFor.mockReset();
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("your accounts", () => {
+  it("says how each app stands, in words", async () => {
+    open();
+    expect((await row("Tracker")).getByText("Signed in as alice@example.com")).toBeVisible();
+    expect((await row("Office")).getByText("Your sign-in has ended")).toBeVisible();
+    expect((await row("Team talk")).getByText("Not connected")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Your accounts" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("goes to the app to sign in, once", async () => {
+    server.on(`POST ${PATH}/talk/start`, () => reply({ authorizationUrl: "https://talk.example.com/allow", expiresAt: "" }));
+    open();
+    const button = (await row("Team talk")).getByRole("button", { name: "Connect Team talk" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(leaveFor).toHaveBeenCalledWith("https://talk.example.com/allow"));
+    expect(server.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("says why signing in could not start", async () => {
+    server.on(`POST ${PATH}/office/start`, () => refuse(503, "not_set_up", "Connecting apps is not set up here."));
+    open();
+    fireEvent.click((await row("Office")).getByRole("button", { name: "Sign in to Office again" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent("Connecting apps is not set up here.");
+    expect(leaveFor).not.toHaveBeenCalled();
+  });
+
+  it("disconnects, and says when the app did not confirm it", async () => {
+    server.on(`DELETE ${PATH}/tracker`, () => {
+      apps = [app("tracker", "Tracker", "not_connected")];
+      return reply({ ok: true, revoked: false });
+    });
+    open();
+    fireEvent.click((await row("Tracker")).getByRole("button", { name: "Disconnect Tracker" }));
+    expect(await screen.findByText(/Disconnected here, but Tracker did not confirm/)).toBeVisible();
+    expect((await row("Tracker")).getByText("Not connected")).toBeVisible();
+  });
+
+  it("says when there is nothing to connect, and when the apps could not be read", async () => {
+    apps = [];
+    const view = open();
+    expect(await within(await page()).findByText(/No apps have been set up/)).toBeVisible();
+    view.unmount();
+    server.on(`GET ${PATH}`, () => reply({}, 500));
+    open();
+    expect(await within(await page()).findByText("Your apps could not be loaded.")).toBeVisible();
+  });
+});
+
+describe("coming back from an app", () => {
+  it("finishes the sign-in once, and takes its secrets out of the address first", async () => {
+    let finish!: () => void;
+    server.on(`GET ${PATH}/callback`, (_, url) => {
+      expect(window.location.search).toBe("");
+      expect(Object.fromEntries(url.searchParams)).toEqual({ state: "s1", code: "c1" });
+      return new Promise<void>((go) => (finish = go)).then(() => {
+        apps = [app("talk", "Team talk", "connected", "alice")];
+        return reply({ connection: apps[0] });
+      });
+    });
+    open("?state=s1&code=c1&extra=x");
+    expect(await screen.findByText("Finishing the sign-in")).toBeVisible();
+    await act(async () => finish());
+    expect(await screen.findByText("Team talk is connected.")).toBeVisible();
+    expect((await row("Team talk")).getByText("Signed in as alice")).toBeVisible();
+    expect(server.calls.filter((c) => c.path.includes("/callback"))).toHaveLength(1);
+  });
+
+  it("says why it did not work", async () => {
+    server.on(`GET ${PATH}/callback`, () => refuse(400, "sign_in_refused", "That sign-in has expired. Start again."));
+    open("?state=s1&error=access_denied");
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent("That sign-in has expired. Start again.");
+  });
+});
+
+describe("when it asks first", () => {
+  it("shows the choice and keeps a new one", async () => {
+    open();
+    expect(await screen.findByRole("radio", { name: "Show me first and wait for my OK" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "Do it and tell me after" }));
+    await waitFor(() => expect(server.calls.find((c) => c.method === "PATCH")?.body).toEqual({ confirmChanges: false }));
+    expect(screen.getByRole("radio", { name: "Do it and tell me after" })).toBeChecked();
+  });
+
+  it("goes back to what is stored when it was not kept", async () => {
+    server.on("PATCH /preferences", () => reply({}, 500));
+    open();
+    await screen.findByRole("radio", { name: "Show me first and wait for my OK" });
+    fireEvent.click(screen.getByRole("radio", { name: "Do it and tell me after" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent("Your choice was not saved.");
+    expect(screen.getByRole("radio", { name: "Show me first and wait for my OK" })).toBeChecked();
+  });
+});
+
+describe("the way there and back", () => {
+  it("is a row in the list, and a chat leads out again", async () => {
+    window.history.replaceState(null, "", "/?v=assistant");
+    render(<AssistantPlace visible />);
+    fireEvent.click(await screen.findByRole("link", { name: "Your accounts" }));
+    expect(window.location.pathname + window.location.search).toBe("/account/connections");
+    await page();
+    fireEvent.click(screen.getByRole("link", { name: "Late orders" }));
+    expect(window.location.pathname + window.location.search).toBe(`/?v=assistant&chat=${A}`);
+  });
+});
