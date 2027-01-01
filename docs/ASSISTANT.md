@@ -132,13 +132,14 @@ has no `steps` when there were none. They go when the chat is deleted.
 An answer that asks to change something has `items`, on `done` and on the message in
 `/messages`. Each is one set, the calls of one tool: `{kind: "changes", id, title, app,
 account, verb, noun: {one, many}, columns, status, items: [{id, title, detail, values, result?,
-error?}]}`. `account` is the account at the app it would be done in, as the app names it,
+outcome?, error?}]}`. `account` is the account at the app it would be done in, as the app names it,
 or empty. `detail` has one line an argument; a further line of the same value starts with
 `│ `. `status` is `waiting`, `running`, `done` or `cancelled`. `running`
 is a set that was decided and is still being made: an item without a `result` is
 still to come, and nothing is left to decide. A decision waits up to 25 seconds for
 its changes and then answers `running`; read the messages again to see them finish. `result`
-is `done`, `failed` or `skipped`, and `error` is a sentence for the person. Approving
+is `done`, `failed` or `skipped`. `outcome` comes with it and says `unknown` where the
+app's answer was lost, which `result` calls `failed`. `error` is a sentence for the person. Approving
 while the app is not connected, or when its sign-in turns out to have ended, is 409
 `not_connected`: nothing was sent, and the set goes on waiting.
 

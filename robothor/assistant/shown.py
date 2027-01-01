@@ -39,6 +39,8 @@ _MORE = "│ "
 #: How much of an earlier change's arguments the model is told again.
 _TOLD_CHARS = 500
 _BEING_MADE = {"approved", "running"}
+#: How a change can have gone. ``cancelled`` is said of the whole set.
+_OVER = {"done", "failed", "unknown", "skipped"}
 
 
 def _plural(noun: str) -> str:
@@ -140,6 +142,8 @@ def _item(row: Mapping[str, Any], columns: Sequence[str]) -> dict[str, Any]:
         "values": [_value(given[key]) if key in in_columns else "" for key in columns],
     }
     state = row["state"]
+    if state in _OVER:
+        item["outcome"] = state
     if state in ("done", "skipped"):
         item["result"] = state
     elif state == "failed":
