@@ -17,10 +17,10 @@ def cmd_connector(args: argparse.Namespace) -> int:
     command = getattr(args, "connector_command", None)
     tenant = getattr(args, "tenant", None) or DEFAULT_TENANT
     if command == "list":
-        secrets = catalog.with_client_secret(tenant)
+        confidential = catalog.confidential(tenant)
         for connector in catalog.offered(tenant):
-            secret = "client secret set" if connector.id in secrets else "no client secret"
-            print(f"{connector.id}  {connector.name}  {connector.mcp_url}  {secret}")
+            kind = "client secret set" if connector.id in confidential else "no client secret"
+            print(f"{connector.id}  {connector.name}  {connector.mcp_url}  {kind}")
         return 0
     if command == "remove":
         if not catalog.remove(tenant, args.id):
@@ -55,10 +55,10 @@ def _set(tenant: str, file: str) -> int:
             where = ".".join(str(part) for part in problem["loc"]) or "file"
             print(f"Error: {where}: {problem['msg']}", file=sys.stderr)
         return 1
-    had_secret = connector.id in catalog.with_client_secret(tenant)
+    was_confidential = connector.id in catalog.confidential(tenant)
     catalog.put(tenant, connector)
     print(f"'{connector.id}' is offered in tenant '{tenant}'.")
-    if had_secret and connector.id not in catalog.with_client_secret(tenant):
+    if was_confidential and connector.id not in catalog.confidential(tenant):
         print(
             "Its client secret was for another client or sign-in server and is gone. "
             f"Set it again with: genus connector secret {connector.id}"

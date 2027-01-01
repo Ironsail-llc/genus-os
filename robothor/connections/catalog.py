@@ -164,31 +164,39 @@ def set_client_secret(tenant_id: str, connector_id: str, secret: str | None) -> 
             raise UnknownConnector
 
 
-def _sealed_client_secrets(tenant_id: str) -> dict[str, bytes]:
+def confidential(tenant_id: str) -> set[str]:
+    """The ids of the apps that have a client secret. Does not read the secrets."""
     with (
         connection.tenant_scope(tenant_id),
         connection.get_connection() as conn,
         conn.cursor() as cur,
     ):
         cur.execute(
-            "SELECT connector, sealed_client_secret FROM connector_catalog "
+            "SELECT connector FROM connector_catalog "
             "WHERE tenant_id = %s AND sealed_client_secret IS NOT NULL",
             (tenant_id,),
         )
-        return {connector: bytes(sealed) for connector, sealed in cur.fetchall()}
-
-
-def with_client_secret(tenant_id: str) -> set[str]:
-    """The apps that have one."""
-    return set(_sealed_client_secrets(tenant_id))
+        return {connector_id for (connector_id,) in cur.fetchall()}
 
 
 def client_secret(tenant_id: str, connector_id: str) -> str | None:
     """The secret to send, or None when none is set."""
-    sealed = _sealed_client_secrets(tenant_id).get(connector_id)
-    if sealed is None:
+    with (
+        connection.tenant_scope(tenant_id),
+        connection.get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "SELECT sealed_client_secret FROM connector_catalog "
+            "WHERE tenant_id = %s AND connector = %s",
+            (tenant_id, connector_id),
+        )
+        found = cur.fetchone()
+    if not found or found[0] is None:
         return None
-    secret = unseal(sealed, keyring()[1], tenant_id, None, client_secret_record(connector_id))
+    secret = unseal(
+        bytes(found[0]), keyring()[1], tenant_id, None, client_secret_record(connector_id)
+    )
     if secret is None:
         logger.error("connections: the client secret of %s does not open", connector_id)
         raise AppSetupProblem
