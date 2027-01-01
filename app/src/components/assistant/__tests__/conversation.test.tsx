@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
@@ -24,6 +25,12 @@ const stream = async (id: string, n = 1) => {
   await waitFor(() => expect(server.answers(id)).toHaveLength(n));
   return server.answers(id)[n - 1];
 };
+/** Somebody comes back to this tab, and what it shows is read again. */
+const comeBack = () =>
+  act(async () => {
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+  });
 const posts = () => server.calls.filter((c) => c.method === "POST").map((c) => c.path);
 
 beforeEach(() => {
@@ -38,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  focusManager.setFocused(undefined);
   window.history.replaceState(null, "", "/");
 });
 
@@ -188,6 +196,7 @@ describe("a conversation", () => {
       server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed");
     });
     const alert = await within(main()).findByRole("alert");
+    await within(alert).findByRole("button", { name: "Ask again" });
     expect(alert).toHaveTextContent(/^The answer stopped before it was finished\.\s*Ask again$/);
     const words = within(main()).getByText("Three are late, and");
     expect(alert).not.toContainElement(words);
@@ -222,6 +231,96 @@ describe("a conversation", () => {
   });
 });
 
+describe("an answer nobody is writing any more", () => {
+  it("is said to be missing, and can be asked for again", async () => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    open(`?v=assistant&chat=${A}`);
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("No answer came back.");
+    fireEvent.click(within(main()).getByRole("button", { name: "Ask again" }));
+    const again = await stream(A);
+    await waitFor(() => expect(within(main()).queryByRole("alert")).toBeNull());
+    act(() => again.say("delta", { text: "Three are" }));
+    expect(await within(main()).findByText("Three are")).toBeVisible();
+  });
+
+  it("keeps the words that had come", async () => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const first = await stream(A);
+    act(() => first.say("delta", { text: "Three are late, and" }));
+    await within(main()).findByText("Three are late, and");
+    server.state.running[A] = false;
+    act(() => first.close());
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("The answer stopped before it was finished.");
+    expect(within(main()).getByText("Three are late, and")).toBeVisible();
+    // Reading the chat again changes nothing.
+    await comeBack();
+    expect(within(main()).getByText("Three are late, and")).toBeVisible();
+  });
+
+  it("is not missing when it could not be looked for", async () => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    let reads = 0;
+    server.on(`GET /chats/${A}/messages`, () => ((reads += 1) > 1 ? reply({}, 503) : undefined));
+    open(`?v=assistant&chat=${A}`);
+    await waitFor(() => expect(reads).toBe(2));
+    await act(async () => {});
+    expect(within(main()).queryByText("No answer came back.")).toBeNull();
+  });
+});
+
+describe("an answer with other things going on", () => {
+  it("goes on showing when a job's answer lands in the chat", async () => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const live = await stream(A);
+    act(() => live.say("delta", { text: "Three are" }));
+    await within(main()).findByText("Three are");
+    server.state.messages[A].push(said(2, "assistant", "Shipping agent has finished.", { kind: "handoff_answer" }));
+    await comeBack();
+    expect(await within(main()).findByText("Shipping agent has finished.")).toBeVisible();
+    expect(within(main()).getByText("Three are")).toBeVisible();
+  });
+
+  it("shows in a second tab, which sees the question first", async () => {
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText("Which orders are late?");
+    server.state.messages[A].push(said(5, "user", "And the rest?"));
+    server.state.running[A] = true;
+    await comeBack();
+    expect(await within(main()).findByText("And the rest?")).toBeVisible();
+    const live = await stream(A);
+    act(() => live.say("delta", { text: "The rest are fine" }));
+    expect(await within(main()).findByText("The rest are fine")).toBeVisible();
+  });
+
+  it("tells somebody who cannot see it that it has finished", async () => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    await stream(A);
+    expect(within(main()).queryByText("Answer finished")).toBeNull();
+    act(() => server.finish(A, said(5, "assistant", "Done.")));
+    expect((await within(main()).findByText("Answer finished")).closest("[role=status]")).toBeInTheDocument();
+  });
+
+  it("leaves what waits in the box alone when it is asked for again", async () => {
+    server.on("POST /files", () => reply({ id: "f1", name: "notes.txt", type: "text/plain", size: 5, state: "ready", detail: "", projectId: null, preview: null }, 201));
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByRole("alert");
+    write("Next question");
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [new File(["words"], "notes.txt")] } });
+    await within(main()).findByRole("button", { name: "Remove notes.txt" });
+    fireEvent.click(within(main()).getByRole("button", { name: "Ask again" }));
+    await stream(A);
+    expect(server.calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))?.body).toEqual({ content: "Which orders are late?" });
+    expect(within(main()).getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    expect(box()).toHaveValue("Next question");
+  });
+});
+
 describe("a message whose reply was lost", () => {
   const lose = (kept: boolean) =>
     server.on(`POST /chats/${A}/messages`, (body) => {
@@ -242,6 +341,20 @@ describe("a message whose reply was lost", () => {
     lose(true);
     await sendIt();
     await stream(A, 1 + server.answers(A).length);
+    expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
+    expect(box()).toHaveValue("");
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
+  // A proxy gives up on a server that went on and kept it.
+  it.each([502, 504])("is found after a %i too", async (status) => {
+    server.on(`POST /chats/${A}/messages`, (body) => {
+      server.state.messages[A].push(said(5, "user", String(body.content)));
+      server.state.running[A] = true;
+      return reply({}, status);
+    });
+    await sendIt();
+    await stream(A);
     expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
     expect(box()).toHaveValue("");
     expect(within(main()).queryByRole("alert")).toBeNull();
@@ -276,6 +389,26 @@ describe("more of a conversation", () => {
     const first = await within(main()).findByText("The very first thing");
     expect(first.compareDocumentPosition(within(main()).getByText("Which orders are late?"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(within(main()).queryByRole("button", { name: "Show earlier messages" })).toBeNull();
+  });
+});
+
+describe("earlier messages", () => {
+  it("stay when the chat was being read again meanwhile", async () => {
+    server.state.earlier[A] = [said(0, "user", "The very first thing")];
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText("Which orders are late?");
+    let arrive!: () => void;
+    server.on(`GET /chats/${A}/messages`, (_, url) =>
+      url.searchParams.has("before")
+        ? undefined
+        : new Promise<void>((done) => (arrive = done)).then(() => reply({ messages: server.state.messages[A], hasMore: true })),
+    );
+    await comeBack();
+    await waitFor(() => expect(arrive).toBeDefined());
+    fireEvent.click(within(main()).getByRole("button", { name: "Show earlier messages" }));
+    await within(main()).findByText("The very first thing");
+    await act(async () => arrive());
+    expect(within(main()).getByText("The very first thing")).toBeVisible();
   });
 });
 

@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 
 import type { StoredFile } from "@/lib/assistant/files";
 import { AssistantPlace } from "../assistant-place";
-import { A, P, chat, fakeServer, refuse, reply, said } from "./server";
+import { A, B, P, chat, fakeServer, refuse, reply, said } from "./server";
 
 const file = (id: string, name: string, extra: Partial<StoredFile> = {}): StoredFile => ({
   id, name, type: "application/pdf", size: 10, state: "ready", detail: "12 pages", projectId: null, preview: null, ...extra,
@@ -70,6 +70,27 @@ describe("files with a message", () => {
     expect(send()).toBeDisabled();
     await act(async () => up());
     await waitFor(() => expect(send()).toBeEnabled());
+  });
+
+  it("are waited for by somebody who went to another chat and came back", async () => {
+    let up!: () => void;
+    server.state.chats = [chat(A, "Late orders"), chat(B, "Price sheet")];
+    server.on("POST /files", () => new Promise<void>((go) => (up = go)).then(() => reply(file("f1", "notes.txt"), 201)));
+    open();
+    await screen.findByText("Hello.");
+    write("Sum this up");
+    add(pick());
+    await screen.findByText("Adding notes.txt");
+    fireEvent.click(screen.getByRole("link", { name: "Price sheet" }));
+    await waitFor(() => expect(screen.queryByText("Adding notes.txt")).toBeNull());
+    fireEvent.click(screen.getByRole("link", { name: "Late orders" }));
+    expect(await screen.findByText("Adding notes.txt")).toBeVisible();
+    await screen.findByText("Hello.");
+    expect(send()).toBeDisabled();
+    await act(async () => up());
+    expect(await screen.findByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    fireEvent.click(send());
+    await waitFor(() => expect(sent()).toEqual({ content: "Sum this up", fileIds: ["f1"] }));
   });
 
   it("say why one was not taken, and keep the others", async () => {
