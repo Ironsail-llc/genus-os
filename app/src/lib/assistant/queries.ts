@@ -22,7 +22,7 @@ function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
 export const chatQuery = (id: string, enabled: boolean) => ({
   queryKey: chatKey(id),
   queryFn: async ({ client, signal }: { client: QueryClient; signal: AbortSignal }): Promise<ChatDetail> =>
-    joined(client.getQueryData<ChatDetail>(chatKey(id)), await fetchChat(id, undefined, signal)),
+    joined(client.getQueryData<ChatDetail>(chatKey(id)), await fetchChat(id, signal)),
   enabled,
   staleTime: 0,
 });

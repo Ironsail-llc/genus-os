@@ -89,9 +89,19 @@ export async function fetchChats(of: { projectId?: string; archived?: boolean } 
 export const createChat = (projectId?: string) =>
   call<Chat>(`${ASSISTANT_API}/chats`, { method: "POST", body: projectId ? { projectId } : {} });
 
-/** The latest page of a chat, or the one before a message. 404 for a missing chat and somebody else's, alike. */
-export const fetchChat = (id: string, before?: Message["id"], signal?: AbortSignal) =>
-  call<ChatDetail>(chatUrl(id, before === undefined ? "" : `?before=${before}`), { signal });
+/** The latest page of a chat's messages, oldest first, or the one before a message. */
+export async function fetchMessages(id: string, before?: Message["id"], signal?: AbortSignal): Promise<Omit<ChatDetail, "chat">> {
+  const endpoint = chatUrl(id, `/messages${before === undefined ? "" : `?before=${before}`}`);
+  const page = await call<Omit<ChatDetail, "chat"> | null>(endpoint, { signal });
+  if (!Array.isArray(page?.messages)) throw new AssistantError(endpoint, 0);
+  return page;
+}
+
+/** A chat and its latest messages. 404 for a missing chat and somebody else's, alike. */
+export async function fetchChat(id: string, signal?: AbortSignal): Promise<ChatDetail> {
+  const [chat, page] = await Promise.all([call<Chat>(chatUrl(id), { signal }), fetchMessages(id, undefined, signal)]);
+  return { chat, ...page };
+}
 
 export const patchChat = (id: string, changes: { title?: string; archived?: boolean }) =>
   call<Chat>(chatUrl(id), { method: "PATCH", body: changes });

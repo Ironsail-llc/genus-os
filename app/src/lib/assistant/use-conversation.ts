@@ -12,7 +12,7 @@ import { useEffect, useState } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { AssistantError, fetchChat, readAnswer, sendMessage, stopAnswer } from "./api";
+import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
 import type { Drafts } from "./drafts";
 import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, Step } from "./types";
@@ -40,7 +40,7 @@ const adding = (message: Message, insteadOf?: string) => (messages: Message[]) =
 /** Whether a message whose reply was lost arrived all the same. */
 async function arrived(chatId: string, content: string, known: ReadonlySet<Message["id"]>): Promise<Message | null> {
   try {
-    const { messages } = await fetchChat(chatId);
+    const { messages } = await fetchMessages(chatId);
     return messages.findLast((m) => m.role === "user" && m.content === content && !known.has(m.id)) ?? null;
   } catch {
     return null;
@@ -175,7 +175,7 @@ export function useConversation(chatId: string, active: boolean) {
     /** Brings in the page before the first message held. */
     loadEarlier: async () => {
       const first = query.data?.messages.find((m) => typeof m.id === "number")?.id;
-      const page = await fetchChat(chatId, first);
+      const page = await fetchMessages(chatId, first);
       client.setQueryData<ChatDetail>(
         chatKey(chatId),
         (held) => held && { ...held, messages: [...page.messages, ...held.messages], hasMore: page.hasMore },
