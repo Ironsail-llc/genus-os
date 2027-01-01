@@ -8,11 +8,11 @@ from pathlib import Path
 
 import psycopg2
 import pytest
-from robothor.connections.errors import AccountInactive, CannotOpen
-from robothor.connections.store import Owner, Tokens
 
 from robothor.autonomy.store import AutonomyStore
 from robothor.connections import store
+from robothor.connections.errors import AccountInactive, CannotOpen
+from robothor.connections.store import Owner, Tokens
 from robothor.db.connection import tenant_scope
 
 pytestmark = pytest.mark.integration

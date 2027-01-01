@@ -1,0 +1,67 @@
+-- A person's own sign-ins to other apps (robothor/connections).
+--
+-- connector_catalog: which apps an admin offers, and where they live. It holds
+-- no secret. Kept here, not in a file, because the engine and the bridge both
+-- read it and share nothing else.
+CREATE TABLE IF NOT EXISTS connector_catalog (
+    tenant_id   TEXT NOT NULL REFERENCES crm_tenants(id),
+    connector   TEXT NOT NULL CHECK (connector ~ '^[a-z][a-z0-9-]{0,39}$'),
+    declaration JSONB NOT NULL CHECK (jsonb_typeof(declaration) = 'object'),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, connector)
+);
+
+-- One sign-in per person and app. sealed_tokens is bound to the tenant, the
+-- person and the connector, so a row copied to anyone else does not open.
+CREATE TABLE IF NOT EXISTS user_connections (
+    tenant_id          TEXT NOT NULL REFERENCES crm_tenants(id),
+    user_id            UUID NOT NULL REFERENCES user_accounts(id) ON DELETE CASCADE,
+    connector          TEXT NOT NULL CHECK (connector ~ '^[a-z][a-z0-9-]{0,39}$'),
+    account_label      TEXT NOT NULL DEFAULT '' CHECK (char_length(account_label) <= 200),
+    scopes             TEXT[] NOT NULL DEFAULT '{}',
+    sealed_tokens      BYTEA,
+    -- When the access token ends. NULL: the other app did not say.
+    expires_at         TIMESTAMPTZ,
+    state              TEXT NOT NULL CHECK (state IN ('connected', 'needs_sign_in')),
+    -- Set while one process renews the token; rev is that process's claim.
+    refresh_started_at TIMESTAMPTZ,
+    rev                BIGINT NOT NULL DEFAULT 1,
+    connected_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, user_id, connector),
+    CONSTRAINT user_connections_tokens_match_state
+        CHECK ((state = 'connected') = (sealed_tokens IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_user_connections_user ON user_connections (user_id);
+
+-- A sign-in that was started and not finished. At most one per person and app.
+CREATE TABLE IF NOT EXISTS connection_sign_ins (
+    tenant_id  TEXT NOT NULL REFERENCES crm_tenants(id),
+    user_id    UUID NOT NULL REFERENCES user_accounts(id) ON DELETE CASCADE,
+    connector  TEXT NOT NULL CHECK (connector ~ '^[a-z][a-z0-9-]{0,39}$'),
+    state_hash BYTEA NOT NULL UNIQUE,
+    sealed     BYTEA NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, user_id, connector)
+);
+CREATE INDEX IF NOT EXISTS idx_connection_sign_ins_user ON connection_sign_ins (user_id);
+
+DO $$
+DECLARE
+    t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['connector_catalog', 'user_connections', 'connection_sign_ins'] LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation ON %I
+                USING (current_setting(''app.tenant_id'', true) IS NULL
+                       OR current_setting(''app.tenant_id'', true) = ''''
+                       OR tenant_id = current_setting(''app.tenant_id'', true))
+                WITH CHECK (current_setting(''app.tenant_id'', true) IS NULL
+                            OR current_setting(''app.tenant_id'', true) = ''''
+                            OR tenant_id = current_setting(''app.tenant_id'', true))', t);
+    END LOOP;
+END $$;

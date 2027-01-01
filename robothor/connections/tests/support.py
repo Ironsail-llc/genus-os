@@ -70,7 +70,7 @@ def world(connections_dsn, monkeypatch) -> SimpleNamespace:
         conn = admin()
         try:
             with conn, conn.cursor() as cur:
-                cur.execute(statement, params)
+                cur.execute(statement, params or None)
                 return cur.fetchall() if cur.description else []
         finally:
             conn.close()
