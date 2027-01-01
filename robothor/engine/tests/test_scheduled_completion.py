@@ -8,6 +8,7 @@ import pytest
 
 from robothor.engine import chat_store, scheduler, tracking
 from robothor.engine.models import AgentConfig, AgentRun, RunStatus, TriggerType
+from robothor.engine.runtime.current import runtime_entrypoint
 from robothor.engine.task_registry import get_task_registry
 
 
@@ -21,8 +22,6 @@ def schedule(monkeypatch, engine_config):
         output_text="Result\nThe check passed.",
         attachments=["report"],
     )
-
-    from robothor.engine.runtime.current import runtime_entrypoint
 
     class Worker:
         config = engine_config
@@ -95,11 +94,15 @@ async def test_only_the_scheduled_runs_own_save_blocks_publication(schedule):
         await asyncio.gather(other, writer, job, return_exceptions=True)
 
 
-@pytest.mark.parametrize("missing", ["write", "status", "output", "lookup"])
+@pytest.mark.parametrize(
+    "missing", ["write", "status", "output", "lookup", "tenant_id", "agent_id", "id"]
+)
 async def test_no_success_or_follow_on_job_without_saved_outcome(schedule, missing, monkeypatch):
     cron, execute, run, saved, sinks = schedule
     if missing == "write":
         monkeypatch.setattr(tracking, "get_run", lambda *a, **k: None)
+    elif missing in {"tenant_id", "agent_id", "id"}:
+        saved[missing] = "someone-else"
     elif missing == "status":
         saved["status"] = "running"
     elif missing == "output":
