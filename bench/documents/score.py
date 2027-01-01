@@ -42,7 +42,9 @@ def _find(text: str, fact: Fact, start: int) -> int:
     """Where ``fact`` ends in ``text``, looking from ``start``; -1 if nowhere."""
     if fact.kind == "line":
         # Leading blanks matter (an empty first column); trailing ones do not.
-        found = re.compile(rf"^{re.escape(fact.text)}[ \t]*$", re.MULTILINE).search(text, start)
+        found = re.compile(rf"^{re.escape(fact.text.rstrip())}[ \t]*$", re.MULTILINE).search(
+            text, start
+        )
     else:
         words = r"\s+".join(re.escape(w) for w in fact.text.split())
         found = re.compile(words).search(text, start)

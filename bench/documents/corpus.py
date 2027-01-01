@@ -724,7 +724,7 @@ def slides_chart() -> bytes:
     p = _deck()
     s = p.slides.add_slide(p.slide_layouts[5])
     s.shapes.title.text = "Visits"
-    data = CategoryChartData()
+    data: Any = CategoryChartData()  # type: ignore[no-untyped-call]
     data.categories = ["Jan", "Feb"]
     data.add_series("North", (10, 12))
     data.add_series("South", (7, 9))
