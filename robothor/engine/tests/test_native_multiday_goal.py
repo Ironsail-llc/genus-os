@@ -216,6 +216,14 @@ async def test_native_multiday_parent_child_and_everyday_requests(
     controller = GoalController(runner, config)
     await overlap(controller, runner, 1)
     assert store.get(tenant, child["id"])["status"] == "waiting"
+    # The child can queue its parent in a different controller tick.
+    # Establish that both are idle before checking for repeated work.
+    if store.get(tenant, parent["id"])["status"] == "queued":
+        assert not counts[parent["id"]]
+        await controller.tick()
+    assert store.get(tenant, parent["id"])["status"] == "waiting"
+    assert counts[child["id"]] == counts[parent["id"]] == 1
+    assert planning_calls[child["id"]] == planning_calls[parent["id"]] == 1
     before = (counts.copy(), planning_calls.copy())
     for _ in range(3):
         await controller.tick()
@@ -279,6 +287,14 @@ async def test_native_multiday_parent_child_and_everyday_requests(
             "SELECT status,count(*) FROM agent_runs WHERE tenant_id=%s GROUP BY status", (tenant,)
         )
         assert cur.fetchall() == [("completed", 7)]
+        cur.execute(
+            """SELECT a.tokens, r.input_tokens, r.output_tokens
+                 FROM pursuit_goal_attempts a JOIN agent_runs r
+                   ON r.id=a.run_id AND r.tenant_id=a.tenant_id
+                WHERE a.tenant_id=%s ORDER BY a.tokens""",
+            (tenant,),
+        )
+        assert cur.fetchall() == [(300, 200, 100)] * 2 + [(450, 300, 150)] * 2
     artifact = os.environ.get("ROBOTHOR_RUNTIME_MULTIDAY_ARTIFACT")
     if artifact:
         with Path(artifact).open("x") as stream:
