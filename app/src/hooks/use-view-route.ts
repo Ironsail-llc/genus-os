@@ -54,8 +54,10 @@ export interface ViewRoute {
   since?: string;
 }
 
-/** Where an app sends the browser back to after a sign-in, so it is a path and not a parameter. */
 export const ACCOUNTS_PATH = "/account/connections";
+/** Where an app sends the browser back to after a sign-in. Your accounts opens, and puts its own address here. */
+export const SIGN_IN_RETURN_PATH = "/connections/callback";
+const inAccountsNow = () => [ACCOUNTS_PATH, SIGN_IN_RETURN_PATH].includes(window.location.pathname);
 
 const VIEW_PARAM = "v";
 const TAB_PARAM = "tab";
@@ -199,15 +201,15 @@ function subscribe(onChange: () => void): () => void {
   return () => window.removeEventListener("popstate", onChange);
 }
 
-/** The query, behind its path only where the path says something itself. */
-const readAddress = () => (window.location.pathname === ACCOUNTS_PATH ? ACCOUNTS_PATH : "") + window.location.search;
+/** The query, or the path where that says it all. */
+const readAddress = () => (inAccountsNow() ? ACCOUNTS_PATH : window.location.search);
 // The server cannot see the query string and renders the default; the real
 // address is adopted right after hydration, so the two renders agree.
 const readServerAddress = () => "";
 
 function go(next: ViewRoute) {
   const { pathname } = window.location;
-  const inAccounts = pathname === ACCOUNTS_PATH;
+  const inAccounts = inAccountsNow();
   if (next.accounts) {
     if (inAccounts) return;
     window.history.pushState(null, "", ACCOUNTS_PATH);
@@ -226,13 +228,13 @@ function go(next: ViewRoute) {
 
 export function useViewRoute(): ViewRouteApi {
   const address = useSyncExternalStore(subscribe, readAddress, readServerAddress);
-  const route = useMemo(() => (address.startsWith(ACCOUNTS_PATH) ? ACCOUNTS_ROUTE : parseViewRoute(address)), [address]);
+  const route = useMemo(() => (address === ACCOUNTS_PATH ? ACCOUNTS_ROUTE : parseViewRoute(address)), [address]);
 
   // A link carrying an unknown or old view is rewritten to where it actually
   // landed, so the old address does not survive a copy or a reload. A bare URL
   // is left alone — nothing to correct there.
   useEffect(() => {
-    if (window.location.pathname === ACCOUNTS_PATH) return;
+    if (inAccountsNow()) return;
     const current = window.location.search;
     const params = toParams(current);
     if (!params.has(VIEW_PARAM) && !params.has(ROOM_PARAM)) return;

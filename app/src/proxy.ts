@@ -154,6 +154,13 @@ export function authorizeDashboardRequest(
 
   const url = req.nextUrl.clone();
   url.pathname = "/signin";
+  if (pathname === "/connections/callback") {
+    // Its query holds the secrets of a sign-in to an app. They would be copied into
+    // this address and every log of it, so that sign-in is started again instead.
+    url.search = "";
+    url.searchParams.set("callbackUrl", "/account/connections");
+    return NextResponse.redirect(url);
+  }
   url.searchParams.set("callbackUrl", `${pathname}${req.nextUrl.search}`);
   return NextResponse.redirect(url);
 }

@@ -8,8 +8,8 @@ import {
   disconnect,
   finishSignIn,
   refreshConnections,
-  returnedFrom,
   startSignIn,
+  takeReturned,
   useConnections,
   usePreferences,
   type Connection,
@@ -53,10 +53,8 @@ function Apps({ active }: { active: boolean }) {
   const [problem, setProblem] = useState<string | null>(null);
 
   useEffect(() => {
-    const returned = active ? returnedFrom(window.location.search) : null;
+    const returned = active ? takeReturned() : null;
     if (!returned) return;
-    // Out of the address, the history and any copied link before anything else happens.
-    window.history.replaceState(window.history.state, "", window.location.pathname);
     void (async () => {
       setSaid("Finishing the sign-in");
       try {

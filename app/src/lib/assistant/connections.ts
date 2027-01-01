@@ -2,6 +2,7 @@
 
 /** The person's own sign-ins to other apps, and when the Assistant asks before it changes something. */
 import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { ACCOUNTS_PATH, SIGN_IN_RETURN_PATH } from "@/hooks/use-view-route";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ASSISTANT_API, call, list } from "./api";
 
@@ -34,7 +35,7 @@ export const refreshConnections = (client: QueryClient) => client.invalidateQuer
 
 const connectorUrl = (connector: string, rest = "") => `${CONNECTIONS_API}/${encodeURIComponent(connector)}${rest}`;
 
-/** Starts a sign-in; answers with the app's own page, which sends the browser back to `/account/connections`. */
+/** Starts a sign-in; answers with the app's own page, which sends the browser back to `/connections/callback`. */
 export const startSignIn = (connector: string) =>
   call<{ authorizationUrl: string }>(connectorUrl(connector, "/start"), { method: "POST" });
 
@@ -43,11 +44,16 @@ export const disconnect = (connector: string) => call<{ revoked: boolean }>(conn
 
 const RETURNED = ["state", "code", "iss", "error"];
 
-/** What an app sent the browser back with; null when this is an ordinary visit. */
-export function returnedFrom(search: string): URLSearchParams | null {
-  const params = new URLSearchParams(search);
-  if (!params.has("state")) return null;
-  return new URLSearchParams([...params].filter(([name]) => RETURNED.includes(name)));
+/**
+ * What an app sent the browser back with; null when this is an ordinary visit.
+ * It is taken out of the address and the history before anything else happens.
+ */
+export function takeReturned(): URLSearchParams | null {
+  const { pathname, search } = window.location;
+  if (pathname !== SIGN_IN_RETURN_PATH) return null;
+  window.history.replaceState(window.history.state, "", ACCOUNTS_PATH);
+  const returned = [...new URLSearchParams(search)].filter(([name]) => RETURNED.includes(name));
+  return returned.length ? new URLSearchParams(returned) : null;
 }
 
 export const finishSignIn = async (returned: URLSearchParams) =>

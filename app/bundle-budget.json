@@ -6,6 +6,7 @@
     "/_not-found": 186207,
     "/account/autonomy": 208679,
     "/account/connections": 304200,
+    "/connections/callback": 304200,
     "/account/security": 191237,
     "/qa/route-error": 186207,
     "/setup": 191448,
