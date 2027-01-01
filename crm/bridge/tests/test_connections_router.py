@@ -237,3 +237,18 @@ def test_a_disabled_account_is_refused(signed_in, world, notes):  # noqa: F811
     connect(alice, notes)
     world.sql("UPDATE user_accounts SET status = 'disabled' WHERE id = %s", (world.alice,))
     assert alice.post("/api/connections/notes/start").status_code == 403
+
+
+def test_a_viewer_sees_the_list_and_changes_nothing(signed_in, notes, audits):
+    viewer = signed_in(role="viewer")
+    (listed,) = viewer.get("/api/connections").json()["connections"]
+    assert listed["state"] == "not_connected"
+    assert viewer.post("/api/connections/notes/start").status_code == 403
+    assert notes.requests == []
+
+    assert connect(signed_in(), notes).status_code == 200
+    audits.clear()
+    assert viewer.delete("/api/connections/notes").status_code == 403
+    (listed,) = viewer.get("/api/connections").json()["connections"]
+    assert listed["state"] == "connected"
+    assert (notes.revoked, audits) == ([], [])
