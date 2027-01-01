@@ -2991,9 +2991,14 @@ changes accepted; macros are never run), Excel `.xlsx` / `.xlsm` (every sheet,
 rows tab-separated, capped per sheet; percentages, currencies and dates as the
 sheet shows them, a formula with no stored result as the formula) and
 PowerPoint `.pptx` / `.pptm` (titles, bullets, tables and chart numbers per
-slide, including grouped shapes, with speaker notes). A PDF page whose words
-line up in columns comes back as tab-separated rows, filled-in form fields are
-listed, and a scanned page among typed ones is named instead of left out. A
+slide, including grouped shapes, with speaker notes). The value of a merged
+table cell is repeated in each cell it covers, struck-out text stands between
+`~~` marks, ticked and unticked boxes differ, and hidden sheets, rows and
+columns are marked. A PDF page whose words line up in columns comes back as
+tab-separated rows; the second line of a wrapped cell is a row of its own, under
+its column. Filled-in form fields are listed by their full name. A page that is
+scanned, damaged or without text is named instead of left out. What was not read
+(pictures, cell comments) is said in a `[Note: ...]` at the end. A
 password-protected file, or one that unpacks to an unreasonable size, is an
 error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an
