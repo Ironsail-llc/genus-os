@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_local_login_child_tenant_rls_integration import (  # noqa: E402, F401, F811 - fixtures
+    ISSUER,
     _bound,
     _claim,
     _sso,
@@ -307,3 +308,181 @@ async def test_an_invitation_without_sso_carries_no_sign_in_warning(
     )
     assert invited.status_code == 201, invited.text
     assert "warning" not in invited.json()
+
+
+# ─── a root invitation that cannot work ──────────────────────────────────
+
+
+def _root_operator(db_conn, tenant: str) -> dict[str, str]:
+    """A root admin, acting in ``tenant`` (or at home, when it is the root)."""
+    return _bearer(_account(db_conn, ROOT, "admin"), tenant, "admin", home=ROOT)
+
+
+def _bind(db_conn, account: str, subject: str) -> None:
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE user_accounts SET idp_issuer = %s, idp_subject = %s WHERE id = %s",
+            (ISSUER, subject, account),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("where", "bound"),
+    [(ROOT, True), (ROOT, False), ("b", True)],
+    ids=["routed-bound", "routed-unbound", "elsewhere-bound"],
+)
+async def test_a_root_invite_says_the_person_has_an_account_elsewhere_and_the_remedy_works(
+    test_client,
+    db_conn,
+    tenants,  # noqa: F811 - the imported fixture
+    child,
+    person,  # noqa: F811 - the imported fixture
+    where,
+    bound,
+):
+    """Refused before anything is written: a second account here would be dead,
+    and would itself make ``move-account`` refuse."""
+    from robothor.auth import accounts
+
+    email, subject = person
+    other = tenants.get(where, where)
+    existing = _account(db_conn, other, "member", email=email)
+    if bound:
+        _bind(db_conn, existing, subject)
+    headers = _root_operator(db_conn, child)
+
+    invited = await _invite(test_client, headers, email)
+    assert invited.status_code == 409, invited.text
+    detail = invited.json()["detail"]
+    assert other in detail
+    assert f"genus tenant move-account --email {email} --to {child}" in detail
+    assert [row[0] for row in _bound(db_conn, email)] == [other]
+
+    accounts.move_account(existing, child, actor="cli:test")
+    if not bound:
+        armed = await test_client.post(f"/api/users/{existing}/binding-grant", headers=headers)
+        assert armed.status_code == 201, armed.text
+        assert "warning" not in armed.json()
+    r = await _sso(test_client, email, subject)
+    assert r.status_code == 200, r.text
+    assert r.json()["user"]["tenant_id"] == child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [True, False])
+async def test_a_root_re_arm_says_the_person_has_an_account_elsewhere(
+    test_client,
+    db_conn,
+    child,
+    person,  # noqa: F811 - the imported fixture
+    bound,
+):
+    email, subject = person
+    existing = _account(db_conn, ROOT, "member", email=email)
+    if bound:
+        _bind(db_conn, existing, subject)
+    here = _account(db_conn, child, "member", email=email)
+
+    armed = await test_client.post(
+        f"/api/users/{here}/binding-grant", headers=_root_operator(db_conn, child)
+    )
+    assert armed.status_code == 201, armed.text
+    warning = armed.json()["warning"]
+    assert ROOT in warning
+    assert "TENANT_HIERARCHY.md" in warning
+
+    r = await _sso(test_client, email, subject)
+    assert r.status_code == (200 if bound else 403)
+    if bound:
+        assert r.json()["user"]["tenant_id"] == ROOT
+
+    # The runbook's way out ("One person, two accounts"): delete the account
+    # never used here, then move the other one in.
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM user_accounts WHERE tenant_id = %s AND email = %s "
+            "AND idp_issuer IS NULL AND password_hash IS NULL AND last_login_at IS NULL",
+            (child, email),
+        )
+        assert cur.rowcount == 1
+    from robothor.auth import accounts
+
+    assert accounts.move_account(existing, child, actor="cli:test").to_tenant == child
+
+
+@pytest.mark.asyncio
+async def test_a_second_root_invitation_names_the_first_and_revoking_it_works(
+    test_client,
+    db_conn,
+    tenants,  # noqa: F811 - the imported fixture
+    child,
+    person,  # noqa: F811 - the imported fixture
+):
+    from robothor.auth import accounts
+
+    email, subject = person
+    sibling = tenants["b"]
+    first = await _invite(test_client, _root_operator(db_conn, sibling), email)
+    assert first.status_code == 201, first.text
+    assert "warning" not in first.json()
+
+    second = await _invite(test_client, _root_operator(db_conn, child), email)
+    assert second.status_code == 201, second.text
+    warning = second.json()["warning"]
+    assert f"genus auth grants --tenant {sibling}" in warning
+    assert "genus auth revoke-binding" in warning
+    assert (await _sso(test_client, email, subject)).status_code == 403
+
+    assert accounts.revoke_binding_grant(first.json()["grant"]["id"], sibling)
+    r = await _sso(test_client, email, subject)
+    assert r.status_code == 200, r.text
+    assert r.json()["user"]["tenant_id"] == child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["expired", "a child admin's", "another issuer's", "unbound"])
+async def test_a_root_invitation_that_will_work_carries_no_warning(
+    test_client,
+    db_conn,
+    tenants,  # noqa: F811 - the imported fixture
+    child,
+    person,  # noqa: F811 - the imported fixture
+    earlier,
+):
+    """What is in another tenant, but does not stand in the way."""
+    email, subject = person
+    _account(db_conn, tenants["b"], "member", email=email)
+    if earlier != "unbound":
+        creator = "operator:x" if earlier == "a child admin's" else "root:operator:x"
+        issuer = "https://other-idp.example.com" if earlier == "another issuer's" else None
+        age = "-1 hour" if earlier == "expired" else "1 hour"
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO sso_binding_grants (tenant_id, email, created_by, issuer, "
+                "expires_at) VALUES (%s, %s, %s, %s, NOW() + %s::interval)",
+                (tenants["b"], email, creator, issuer, age),
+            )
+    invited = await _invite(test_client, _root_operator(db_conn, child), email)
+    assert invited.status_code == 201, invited.text
+    assert "warning" not in invited.json()
+    r = await _sso(test_client, email, subject)
+    assert r.status_code == 200, r.text
+    assert r.json()["user"]["tenant_id"] == child
+
+
+@pytest.mark.asyncio
+async def test_a_child_admin_learns_nothing_about_an_account_elsewhere(
+    test_client,
+    db_conn,
+    child,
+):
+    headers = _bearer(_account(db_conn, child, "admin"), child, "admin")
+    answers = []
+    for known in (False, True):
+        email = f"alice@case-{uuid.uuid4().hex[:8]}.example"
+        if known:
+            _account(db_conn, ROOT, "member", email=email)
+        invited = await _invite(test_client, headers, email)
+        answers.append((invited.status_code, invited.json()["warning"]))
+    assert answers[0] == answers[1]
