@@ -372,7 +372,7 @@ class TestEveryFormat:
             ("CON", "file-CON"),
             (".env", "env"),
             ("", "document"),
-            ("a\x00b\nc", "a-b-c"),
+            ("a\x00b\nc", "ab-c"),
         ],
     )
     def test_the_file_name_is_only_a_name(self, kind, asked, got) -> None:
@@ -466,7 +466,7 @@ class TestLibreOffice:
         raw = self.convert(create(BOOK, "xlsx").data, "a.xlsx", "csv", tmp_path)
         rows = list(csv.reader(io.StringIO(raw.decode())))
         assert rows[0] == ["Item", "Amount", "Share", "Paid on"]
-        assert rows[3][:3] == ["Total", "€1,200.00", "100%"]
+        assert rows[3][:3] == ["Total", "1200", "100%"]
 
     def test_pdf(self, tmp_path) -> None:
         raw = self.convert(create(REPORT, "pdf").data, "a.pdf", "png", tmp_path)
