@@ -182,3 +182,129 @@ async def test_checkpoint_respects_the_original_pending_assignment(mode):
         restore(prior, resumed)
     capture_pending_items(resumed.run, resumed)
     assert keep_completed_task_open(resumed.run, {"status": "IN_PROGRESS"})
+
+
+@pytest.mark.parametrize("first_ok", [True, False])
+async def test_first_worker_hold_is_saved_immediately_and_retried_until_written(first_ok):
+    from robothor.engine.checkpoint import CheckpointManager, save_iteration
+
+    session, context = _assigned_run()
+    session.messages = [{"role": "user", "content": "Finish both checks"}]
+    session._step_counter = 1
+    checkpoint = CheckpointManager(run_id=session.run.id, clock=lambda: 0.0)
+
+    async def tick():
+        checkpoint.record_success()
+        assert not checkpoint.should_checkpoint()
+        await save_iteration(
+            checkpoint,
+            session,
+            agent_config=None,
+            scratchpad=None,
+            plan_result=None,
+            hook_registry=None,
+        )
+        session._step_counter += 1
+
+    with patch.object(checkpoint, "save", side_effect=[first_ok, True]) as write:
+        await tick()
+        write.assert_not_called()
+        _finish_child(context)
+        await tick()
+        assert write.call_count == 1
+        saved = write.call_args.kwargs
+        assert saved["step_number"] == 2
+        assert saved["scratchpad"]["_pending_delegation"] == ["parent", "team", "lead", "task"]
+        await tick()
+        await tick()
+        assert write.call_count == (1 if first_ok else 2)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "current",
+        "explicit",
+        "wrong-task",
+        "other-agent",
+        "reassigned",
+        "human",
+        "closed",
+        "deleted",
+        "spawn",
+        "mismatch",
+    ],
+)
+async def test_resume_rechecks_the_current_assignment_before_entering_the_runner(condition):
+    import os
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    import psycopg2
+
+    from robothor.engine.checkpoint import CheckpointManager
+    from robothor.engine.runtime.contracts import ExecutionContext, RunRequest, StateEnvelope
+    from robothor.engine.runtime.current import CurrentRuntime
+    from robothor.engine.tracking import create_run
+
+    dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN", "")
+    if "host=/tmp/runtime-migrated-" not in dsn:
+        pytest.skip("requires disposable canonical migration harness")
+    tenant, task = "assignment-" + uuid4().hex, str(uuid4())
+    agent = "other" if condition == "other-agent" else "lead"
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO crm_tenants(id, display_name) VALUES (%s,%s)", (tenant, tenant))
+        cur.execute(
+            """INSERT INTO crm_tasks(id, tenant_id, title, status, assigned_to_agent, requires_human)
+               VALUES (%s,%s,'Continue the checks',%s,%s,%s)""",
+            (
+                task,
+                tenant,
+                "DONE" if condition == "closed" else "IN_PROGRESS",
+                "other" if condition == "reassigned" else "lead",
+                condition == "human",
+            ),
+        )
+        if condition == "deleted":
+            cur.execute("UPDATE crm_tasks SET deleted_at=NOW() WHERE id=%s", (task,))
+    source = AgentRun(
+        tenant_id=tenant,
+        agent_id="lead",
+        task_id=task,
+        status=RunStatus.CANCELLED,
+        started_at=datetime.now(UTC),
+        error_message="daemon_restart",
+    )
+    create_run(source)
+    saved_task = str(uuid4()) if condition == "mismatch" else task
+    assert CheckpointManager(source.id).save(
+        2,
+        [{"role": "user", "content": "Check both items"}],
+        scratchpad={"_pending_delegation": [source.id, tenant, "lead", saved_task]},
+    )
+    options = {}
+    if condition in {"explicit", "wrong-task"}:
+        options["run_task_id"] = task if condition == "explicit" else str(uuid4())
+    if condition == "spawn":
+        options["spawn_context"] = SimpleNamespace(parent_task_id=task)
+    request = RunRequest(
+        ExecutionContext(tenant, "service:" + agent, str(uuid4())),
+        agent,
+        "Resume",
+        options,
+        source.id,
+        StateEnvelope(),
+    )
+    execute = AsyncMock(return_value=AgentRun(status=RunStatus.COMPLETED))
+    runtime = CurrentRuntime(execute)
+    if condition in {"current", "explicit"}:
+        await runtime.run(request)
+        execute.assert_awaited_once()
+        assert execute.await_args.kwargs["run_task_id"] == task
+        assert execute.await_args.kwargs["resume_from_run_id"] == source.id
+    else:
+        with pytest.raises(ValueError, match="assignment|reconcile"):
+            await runtime.run(request)
+        execute.assert_not_awaited()
