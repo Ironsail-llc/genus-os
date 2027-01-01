@@ -30,7 +30,8 @@ def _parse_format(number_format: str) -> _Format:
     """The parts of an Excel number format that change what a number means."""
     first = number_format.split(";", 1)[0]
     bracketed = re.search(r"\[\$([^\]-]+)", first)
-    bare = re.sub(r"\[[^\]]*\]|\\.", "", first)
+    literal = re.sub(r"\\(.)", r'"\1"', first)  # \$ is another way to write "$"
+    bare = re.sub(r"\[[^\]]*\]", "", literal)
     quoted = re.findall(r'"([^"]*)"', bare)
     unquoted = re.sub(r'"[^"]*"', "", bare)
     currency = bracketed.group(1).strip() if bracketed else ""

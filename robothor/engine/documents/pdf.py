@@ -30,6 +30,8 @@ _SCAN_MIN_PIXELS = 400_000
 #: Words per cell above which columns are newspaper columns, not a table.
 _PROSE_WORDS = 3.5
 
+#: A bullet or clause number standing in a hanging indent.
+_LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
 _GAP = re.compile(r"\S(?: ?\S)*")
 
 
@@ -51,12 +53,52 @@ def _columns(lines: list[str]) -> list[tuple[int, int]]:
     return spans
 
 
+def _segments(text: str) -> list[tuple[int, int]]:
+    """Runs of text separated by two or more spaces."""
+    return [m.span() for m in _GAP.finditer(text)]
+
+
+def _rows_by_order(lines: list[str]) -> list[list[str]] | None:
+    """Cells by their place in the line, for columns whose edges overlap.
+
+    A number set to the right often starts after its heading has ended. The
+    lines with the most cells say where the columns are; a shorter line puts
+    each of its cells in the nearest one.
+    """
+    found = [_segments(text) for text in lines]
+    width = max(map(len, found))
+    full = [s for s in found if len(s) == width]
+    if len(full) < 2:
+        return None
+    columns = [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(width)]
+    rows = []
+    for text, segments in zip(lines, found, strict=True):
+        cells = [""] * width
+        at = -1
+        for start, end in segments:
+            # Most overlap wins; without any, the smallest distance.
+            best = max(
+                range(width),
+                key=lambda k: min(end, columns[k][1]) - max(start, columns[k][0]),
+            )
+            if best <= at:
+                return None
+            cells[best], at = text[start:end], best
+        rows.append(cells)
+    return rows
+
+
 def _as_rows(lines: list[str]) -> list[list[str]] | None:
     """Aligned lines as table cells; None when they are not a table."""
-    spans = _columns(lines)
-    if len(lines) < 2 or len(spans) < 2:
+    if len(lines) < 2:
         return None
-    return [[text[a:b].strip() for a, b in spans] for text in lines]
+    spans = _columns(lines)
+    widest = max(len(_segments(text)) for text in lines)
+    by_gaps = [[text[a:b].strip() for a, b in spans] for text in lines]
+    if len(spans) == widest:
+        return by_gaps
+    # More gaps than cells: headings and numbers set to different sides.
+    return _rows_by_order(lines) or (by_gaps if len(spans) > widest else None)
 
 
 def _is_prose(rows: list[list[str]]) -> bool:
@@ -81,6 +123,8 @@ def tables_from_layout(plain: str, layout: str) -> str | None:
         """Write the open group. False when it turns out to be prose."""
         nonlocal found
         rows = _as_rows(group) if group else None
+        if rows and all(len(r) == 2 and _LABEL.fullmatch(r[0]) for r in rows):
+            rows = None  # a numbered list
         if rows and _is_prose(rows):
             return False
         if rows:
@@ -94,7 +138,7 @@ def tables_from_layout(plain: str, layout: str) -> str | None:
     for text in layout.split("\n"):
         if not text.strip():
             continue
-        if len(_GAP.findall(text)) >= 2:
+        if len(_segments(text)) >= 2:
             group.append(text)
             continue
         if not close():
