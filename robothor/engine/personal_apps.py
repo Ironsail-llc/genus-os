@@ -9,6 +9,10 @@ Looking something up runs at once. A change is stored and shown, and is made by
 :func:`decide` when the person approves it, from the stored row
 (:mod:`robothor.assistant.actions`). With their "confirm changes" preference off
 it runs at once, and is recorded the same way.
+
+Every agent's tools are collected with this module, and what talks to an app needs
+the optional ``mcp`` package. So that is imported where it is used: without it
+these two tools say so, and no other tool notices.
 """
 
 from __future__ import annotations
@@ -23,10 +27,10 @@ from robothor.assistant import actions, shown, store
 from robothor.assistant.errors import AssistantNotFound
 from robothor.assistant.keys import parse_assistant_key
 from robothor.assistant.privacy import private_chat
-from robothor.connections import service, tools
 from robothor.connections.errors import (
     ConnectionsError,
     NotConnected,
+    NotSetUp,
     OtherAccount,
     SignInRequired,
     UnknownConnector,
@@ -37,6 +41,7 @@ from robothor.engine.session_registry import lookup
 from robothor.rooms.access import Actor
 
 if TYPE_CHECKING:
+    from robothor.connections import tools
     from robothor.connections.service import Listed
     from robothor.engine.tools.dispatch import ToolContext
 
@@ -56,10 +61,12 @@ _SHOWN = (
     "this again for the same change, and do not say it is done."
 )
 
-_LOST = (
-    "It is not known whether this was done: the app's answer was lost. Tell the person to "
-    "look in the app. Do not try it again."
-)
+#: The mark makes the engine tell the model the same, and not to try again.
+_LOST = {
+    "error": "It is not known whether this was done: the app's answer was lost. Tell the "
+    "person to look in the app. Do not try it again.",
+    "outcome_unknown": True,
+}
 
 #: Set id -> the task making its changes in this process.
 _working: dict[str, asyncio.Task[None]] = {}
@@ -98,6 +105,11 @@ def _problem(app: Listed) -> str | None:
 
 
 async def _apps(tenant_id: str, user_id: str) -> list[Listed]:
+    """Asked first by everything here, so the one place that finds ``mcp`` missing."""
+    try:
+        from robothor.connections import service
+    except ImportError:
+        raise NotSetUp("Connected apps are not installed here. Ask an admin.") from None
     return await asyncio.to_thread(service.listing, tenant_id, user_id)
 
 
@@ -136,6 +148,8 @@ async def list_my_apps(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         return {"error": verdict.refusal}
     try:
         apps = await _apps(ctx.tenant_id, verdict.account_id)
+        from robothor.connections import tools
+
         if not args.get("app"):
             return {
                 "apps": [
@@ -201,6 +215,8 @@ async def use_my_app(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 async def _use(
     ctx: ToolContext, person: str, app: Listed, tool: str, given: dict[str, Any]
 ) -> dict[str, Any]:
+    from robothor.connections import tools
+
     session = lookup(ctx.run_id)
     chat_id = session and parse_assistant_key(_webchat_session_key(session.run.trigger_detail))
     if not chat_id:
@@ -223,7 +239,7 @@ async def _use(
         await record(given, "waiting")
         return {"status": "waiting for approval", "note": _SHOWN}
     if await asyncio.to_thread(actions.may_have_been_made, asked, app.connector, tool, given):
-        return {"error": _LOST}
+        return dict(_LOST)
     action_id = await record(given, "running")
     return _told(
         await _make(
@@ -239,11 +255,24 @@ def _told(answer: tools.Answer) -> dict[str, Any]:
         return {"result": answer.text}
     if answer.state == "failed":
         return {"error": f"The app did not do this. It answered: {answer.text}"}
-    return {"error": _LOST}
+    return dict(_LOST)
+
+
+async def _record(actor: Actor, action: dict[str, Any], state: str, answer: str) -> bool:
+    """Whether it could be written down. If not, the change goes on reading as running
+    and then as not known, and neither is ever sent again."""
+    try:
+        await asyncio.to_thread(actions.finish, actor.tenant_id, action["id"], state, answer)
+    except Exception as exc:  # noqa: BLE001 - the change was sent; its text may quote the app
+        logger.error("How a change went could not be written down: %s", type(exc).__name__)
+        return False
+    return True
 
 
 async def _make(actor: Actor, action: dict[str, Any]) -> tools.Answer:
     """Make one change that is marked as running, and record how it went."""
+    from robothor.connections import service, tools
+
     try:
         answer = await tools.change(
             actor.tenant_id, actor.user_id, action["connector"], action["tool"],
@@ -252,12 +281,11 @@ async def _make(actor: Actor, action: dict[str, Any]) -> tools.Answer:
     except ConnectionsError as exc:  # raised only when nothing was done
         answer = tools.Answer("failed", _sentence(exc, action["app"]))
     except asyncio.CancelledError:  # stopped while the app may be doing it
-        await asyncio.to_thread(actions.finish, actor.tenant_id, action["id"], "unknown", "")
+        await _record(actor, action, "unknown", "")
         raise
-    await asyncio.to_thread(
-        actions.finish, actor.tenant_id, action["id"], answer.state, answer.text
-    )
-    return answer
+    if await _record(actor, action, answer.state, answer.text):
+        return answer
+    return tools.Answer("unknown")  # as the person will read it
 
 
 async def _make_all(actor: Actor, set_id: str) -> None:
@@ -272,11 +300,22 @@ async def _make_all(actor: Actor, set_id: str) -> None:
 class SignInFirst(Exception):  # noqa: N818 - says what to do
     """The set waits; the person has to sign in to the app before it can be made."""
 
+    code = "not_connected"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
 
 async def _can_be_made(actor: Actor, rows: list[dict[str, Any]]) -> None:
-    app = _named(await _apps(actor.tenant_id, actor.user_id), rows[0]["connector"])
+    try:
+        app = _named(await _apps(actor.tenant_id, actor.user_id), rows[0]["connector"])
+    except ConnectionsError as exc:
+        raise SignInFirst(exc.message) from None
     problem = _problem(app) if app else _sentence(UnknownConnector(), rows[0]["app"])
     if app and not problem:
+        from robothor.connections import tools
+
         try:
             async with asyncio.timeout(CHECK_SECONDS):
                 await tools.check_sign_in(actor.tenant_id, actor.user_id, app.connector)

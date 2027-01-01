@@ -344,7 +344,7 @@ async def decide(chat_id: str, set_id: str, request: Request) -> dict[str, Any] 
     except AssistantInvalid as exc:
         return _problem(422, exc.code, exc.message)
     except personal_apps.SignInFirst as exc:
-        return _problem(409, "not_connected", str(exc))
+        return _problem(409, exc.code, exc.message)
     except ValueError:
         return _problem(422, "invalid_request", "The request is not valid.")
 

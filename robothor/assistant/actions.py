@@ -132,11 +132,13 @@ def begin(
 
 
 def may_have_been_made(asked: Asked, connector: str, tool: str, arguments: dict[str, Any]) -> bool:
-    """Whether this very change was sent for the answer being written, and lost."""
+    """Whether this very change was sent for the answer being written, and nothing
+    says how it went: its answer was lost, or could not be written down."""
     with _cursor(asked.tenant_id) as cur:
         cur.execute(
             f"SELECT arguments FROM assistant_actions WHERE {_MINE} AND chat_id = %s::uuid "
-            "AND message_id IS NULL AND connector = %s AND tool = %s AND state = 'unknown'",
+            "AND message_id IS NULL AND connector = %s AND tool = %s "
+            "AND state IN ('running', 'unknown')",
             (asked.tenant_id, asked.user_id, asked.chat_id, connector, tool),
         )
         return any(row["arguments"] == arguments for row in cur.fetchall())

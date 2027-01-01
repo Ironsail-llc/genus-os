@@ -21,6 +21,8 @@ from robothor.engine.session import AgentSession
 
 REPO = Path(__file__).resolve().parents[3]
 
+pytestmark = pytest.mark.timeout(120)  # an interpreter of its own starts slowly on a busy machine
+
 _WITHOUT_MCP = """
 import asyncio, importlib, sys
 class Block:

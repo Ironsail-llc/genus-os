@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from robothor.assistant.privacy import is_private_run
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.deliverable_contract import task_text_for_column
 from robothor.engine.memory_delivery import compact_memory_results
@@ -812,11 +813,7 @@ class AgentSession:
         # Offload large results to temp file, keeping summary + path in context
         self._last_offload_path = None
         is_readback = self._is_offload_readback(call_name, call_args)
-        if (
-            self._tool_offload_threshold
-            and len(content) > self._tool_offload_threshold
-            and not is_readback
-        ):
+        if self._offloads_over and len(content) > self._offloads_over and not is_readback:
             content = self._offload_tool_result(content, tool_name)
         elif call_name == "search_memory":
             content = compact_memory_results(model_output, content)
@@ -1051,6 +1048,12 @@ class AgentSession:
         in_tmp = str(p.resolve().parent) == tempfile.gettempdir()
         return in_tmp and p.name.startswith("tool_") and p.name.endswith(".txt")
 
+    @property
+    def _offloads_over(self) -> int:
+        """Longer results than this go to a file; 0, none do. A private chat's never
+        do: the file is in clear and outlives the chat."""
+        return 0 if is_private_run(self.run) else self._tool_offload_threshold
+
     def _offload_tool_result(self, content: str, tool_name: str) -> str:
         """Write large tool result to temp file, return summary + file path."""
         from robothor.engine.compaction import extract_tool_summary
@@ -1129,7 +1132,7 @@ class AgentSession:
             # via the offload ledger. With offloading disabled, the historical
             # lossy contract stands rather than writing temp files nobody
             # opted into.
-            if self._tool_offload_threshold:
+            if self._offloads_over:
                 summary = self._offload_tool_result(content, "thinned")
             chars_saved += len(content) - len(summary)
             msg["content"] = summary

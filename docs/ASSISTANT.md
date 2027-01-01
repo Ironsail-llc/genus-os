@@ -91,6 +91,10 @@ With "confirm changes" off in the person's preferences, changes run at once. The
 shown and recorded in the same way. One whose answer was lost is refused if the
 Assistant asks for the very same again in that answer.
 
+Using apps needs the `mcp` package, which is in the `api` and `mcp` extras. An engine
+without it says so when the Assistant tries, and everything else works. A long answer
+from an app is not written to a file, also when `ROBOTHOR_TOOL_OFFLOAD_THRESHOLD` is set.
+
 `GENUS_ASSISTANT_NOTE` puts one line of your own under the message box, for what people
 should keep in mind. Left empty, there is none.
 
