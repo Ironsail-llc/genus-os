@@ -7,8 +7,8 @@ user id. No answer holds a token.
 ``GET /callback`` changes state although it is a GET, because another app sends
 the browser back with one. It does nothing without a sign-in this same person
 started with ``POST /{connector}/start`` in the last minutes, and only once. It
-answers JSON: the dashboard page at the registered address calls it and shows
-the result.
+answers JSON: the registered address is the dashboard page ``/connections/callback``,
+which passes its query here with the person's session and shows the result.
 """
 
 from __future__ import annotations

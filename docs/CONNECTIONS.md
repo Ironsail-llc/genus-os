@@ -12,12 +12,13 @@ service account.
 The app needs an MCP server that people sign in to with OAuth 2.1, and a client
 registered there for Genus.
 
-1. Choose the dashboard address people return to after they sign in, such as
-   `https://genus.example.com/connections/callback`. Set it for the bridge as
+1. People return to the dashboard page `/connections/callback` after they sign
+   in. Set its full address, such as
+   `https://genus.example.com/connections/callback`, for the bridge as
    `GENUS_CONNECTIONS_REDIRECT_URL`, and register exactly that address with the
    app.
-2. Register Genus as a **public** client, with no client secret. Genus proves
-   itself with PKCE (S256).
+2. Register Genus with the app and note the client id, and the client secret if
+   the app gives one. Genus always uses PKCE (S256) as well.
 3. Describe the app in a file:
 
     ```yaml
@@ -33,7 +34,16 @@ registered there for Genus.
 
 4. Offer it: `genus connector set notes.yaml --tenant acme`.
 
-`genus connector list` shows what is offered. `genus connector remove notes`
+5. If the app gave a client secret, set it. It is read from standard input, or
+   from an environment variable you name, and never from the command line:
+
+    ```sh
+    genus connector secret notes --tenant acme < secret.txt
+    genus connector secret notes --tenant acme --from-env NOTES_CLIENT_SECRET
+    ```
+
+`genus connector list` shows what is offered and whether each app has a client
+secret, never the secret. `genus connector remove notes`
 stops everyone's use of it at once; people can still disconnect.
 
 The file holds no secret, and one that has a field for a secret is refused. Genus
@@ -44,6 +54,19 @@ another.
 
 The bridge and every engine read the list from the database, so they need no
 shared file. They do need the same vault key (`GENUS_VAULT_KEY_FILE`).
+
+### The client secret
+
+- It is encrypted like people's tokens, bound to the company and the app, and
+  rotated with them. No route, log or audit row shows it.
+- Genus sends it in the header (`client_secret_basic`), or in the form when that
+  is the only one of the two the sign-in server lists (`client_secret_post`).
+- Setting a new secret does not make anyone sign in again.
+- While it is wrong or has expired, people are told to ask their administrator.
+  They keep their sign-ins, and connections work again once you set the right one.
+  The log names the app.
+- Changing `client_id` or `authorization_servers` forgets it, so that it never goes
+  to a server it was not set for. The command says so; set it again.
 
 ## How a sign-in is kept
 
@@ -67,7 +90,8 @@ Many apps replace the refresh token each time it is used and end the sign-in if 
 old one comes back. So one process renews a connection at a time, and the others
 wait for its result. If that process dies after the app answered and before the
 new tokens are saved, they are lost. After 90 seconds the next use tries the stored
-token once. If the app refuses it, the person is asked to sign in again.
+token once. If the app refuses it, the person is asked to sign in again. An app
+that gives no grace to an old refresh token always refuses it.
 
 Disconnecting deletes the tokens first, then asks the app to end them if it has a
 way to.
@@ -86,8 +110,11 @@ acting in another company, gets 403.
 
 `state` is `connected`, `needs_sign_in`, `not_connected` or `not_offered`.
 
-The callback answers JSON. The dashboard page at the registered address passes it
-the query it was opened with (`state`, `code`, `iss`, `error`) and shows the result.
+The registered address is the dashboard page `/connections/callback`. It passes the
+query it was opened with (`state`, `code`, `iss`, `error`) to the callback route with
+the person's session. The route answers JSON and the page shows the result. The
+bridge leaves the query out of its access log; a proxy in front of the dashboard
+has its own.
 Only the person who started a sign-in can finish it, once.
 
 A refusal is `{"detail": {"error", "message"}}`, and `message` can be shown as it is:
@@ -97,4 +124,6 @@ A refusal is `{"detail": {"error", "message"}}`, and `message` can be shown as i
 | 400 | `sign_in_refused` |
 | 403 | `account_inactive` |
 | 404 | `not_connected`, `unknown_connector` |
-| 503 | `not_set_up`, `temporarily_unavailable` |
+| 503 | `not_set_up`, `app_setup_problem`, `temporarily_unavailable` |
+
+A viewer can list and cannot start or disconnect.

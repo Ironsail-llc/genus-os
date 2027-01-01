@@ -739,7 +739,7 @@ have no agent tool, and the route refuses a service token. Saved views live in
 another app with OAuth and gives `service.usable_token(tenant, user, connector)`
 to whatever acts for them. The bridge serves the sign-in at `/api/connections`
 (`crm/bridge/routers/connections.py`). Migration 216 adds `connector_catalog`
-(the apps an admin offers, no secret), `user_connections` (sealed tokens) and
+(the apps an admin offers, and a sealed client secret where one is needed), `user_connections` (sealed tokens) and
 `connection_sign_ins` (sign-ins under way), all under forced row-level security.
 A renewal is claimed in the row, so one process at a time uses a refresh token.
 
