@@ -131,7 +131,11 @@ async def _vision_call(
 @_handler("look")
 async def _look(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     prompt = args.get("prompt", "Describe what you see in this image in detail.")
-    return await _vision_call("POST", "/look", json={"prompt": prompt}, timeout=300.0)
+    from robothor.engine.service_class import current_service_class
+
+    # The service runs in its own process and cannot see whose run this is.
+    asked = {"prompt": prompt, "service_class": current_service_class().value}
+    return await _vision_call("POST", "/look", json=asked, timeout=300.0)
 
 
 def _join_face_identities(ctx: ToolContext, labels: list[str]) -> list[dict[str, Any]]:

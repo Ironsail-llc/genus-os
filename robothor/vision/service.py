@@ -1248,8 +1248,10 @@ class VisionService:
                 snapshot_path = self.save_snapshot(frame)
                 from robothor.engine.lanes import Lane, in_lane
 
+                # A person is waiting unless the caller says its run has nobody.
+                unattended = req_data.get("service_class") == "background"
                 try:
-                    with in_lane(Lane.INTERACTIVE):  # the caller waits for this one
+                    with in_lane(Lane.BACKGROUND if unattended else Lane.INTERACTIVE):
                         description = await self.analyze_vlm(frame, prompt)
                     return self._json_response(
                         "200 OK",
