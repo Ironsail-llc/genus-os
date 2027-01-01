@@ -43,7 +43,7 @@ from routers._audit import audited
 from routers._engine_client import engine_passthrough
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +271,7 @@ async def _upload(request: Request) -> tuple[UploadFile, str | None]:
     limit = files.MAX_FILE_BYTES + _FORM_BYTES
     size = 0
 
-    async def body() -> AsyncIterator[bytes]:
+    async def body() -> AsyncGenerator[bytes, None]:
         nonlocal size
         async for chunk in request.stream():
             size += len(chunk)

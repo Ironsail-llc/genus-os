@@ -88,7 +88,7 @@ async def _read(actor: Actor, chat_id: str, args: dict[str, Any]) -> dict[str, A
     part = await asyncio.to_thread(
         read_part, file.data, file.name, cursor=None if cursor is None else str(cursor)
     )
-    out = {**about, "about": part.total, "text": part.text, "notes": part.notes}
+    out: dict[str, Any] = {**about, "about": part.total, "text": part.text, "notes": part.notes}
     if part.scanned_pages:
         out["scanned_pages"] = part.scanned_pages
         out["next_step"] = (
