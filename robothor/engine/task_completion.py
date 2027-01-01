@@ -242,22 +242,17 @@ def keep_completed_task_open(
     """
     if run.parent_run_id:
         return True
-    if _stopped(run):
-        _note_interrupted_work(run, task, expected_rev)
-        return True
+    stopped = _stopped(run)
     if task is not None:
         if str(task.get("status") or "").upper() in _CLOSED_STATUSES:
             return True
-        _record_progress(run, task, expected_rev)
-    if expected_rev is not None:
+        _record_progress(run, task, expected_rev, stopped=stopped)
+    if stopped or expected_rev is not None:
         # A recovered delegation remains open, including when a concurrent edit won.
         return True
     if keep_pending_task_open(run):
         return True
     if has_pending_delegation(run):
-        # A worker can fail before it has a checklist to pass back. Never
-        # replace a recorded next step or follow-up with this fallback.
-        _note_interrupted_work(run, task, expected_rev)
         return True
     return task is not None and _follow_up_pending(task.get("followUpAt"))
 
@@ -298,55 +293,53 @@ def _tenant(run: AgentRun) -> str:
     return run.tenant_id or DEFAULT_TENANT
 
 
-def _note_interrupted_work(
-    run: AgentRun, task: dict[str, Any] | None, expected_rev: int | None
-) -> None:
+def _verification_fields(
+    run: AgentRun, task: dict[str, Any], expected_rev: int | None
+) -> dict[str, Any]:
     """Leave the owner a verification step, without overwriting a plan or retrying an action."""
     if (
-        not run.task_id
-        or not task
-        or task.get("status") not in {"TODO", "IN_PROGRESS", "REVIEW"}
+        task.get("status") not in {"TODO", "IN_PROGRESS", "REVIEW"}
         or task.get("assignedToAgent") != run.agent_id
         or task.get("requiresHuman")
         or task.get("nextAction")
         or task.get("nextActionAgent")
         or _follow_up_pending(task.get("followUpAt"))
     ):
-        return
+        return {}
     if expected_rev is None:
         # Match the DAL's exact microsecond revision. A concurrent edit wins.
         stamp = task.get("updatedAt")
         if not stamp:
-            return
+            return {}
         written = datetime.fromisoformat(stamp)
         if written.tzinfo is None:
-            return
+            return {}
         expected_rev = (written - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
-    from robothor.crm import dal
 
     step = "Verify the interrupted run's actions before continuing this task."
     if run.pending_task_items:
         step += " Next step is " + run.pending_task_items[0]
-    dal.update_task(
-        run.task_id,
-        changed_by="engine",
-        tenant_id=_tenant(run),
-        expected_rev=expected_rev,
-        next_action=step[:500],
-        next_action_agent=run.agent_id,
-    )
+    return {
+        "expected_rev": expected_rev,
+        "next_action": step[:500],
+        "next_action_agent": run.agent_id,
+    }
 
 
-def _record_progress(run: AgentRun, task: dict[str, Any], expected_rev: int | None) -> None:
-    """Keep tag cleanup and a resumed parent's next step on the same revision."""
+def _record_progress(
+    run: AgentRun, task: dict[str, Any], expected_rev: int | None, *, stopped: bool
+) -> None:
+    """Save progress once so removing old tags cannot invalidate the next step."""
     if not run.task_id:
         return
     fields: dict[str, Any] = {}
     tags = list(task.get("tags") or [])
-    if FAILURE_TAGS.intersection(tags):
+    if not stopped and FAILURE_TAGS.intersection(tags):
         drop = FAILURE_TAGS | {run.agent_id}
         fields["tags"] = [t for t in tags if t not in drop]
-    if expected_rev is not None and run.pending_task_items:
+    if stopped or (not run.pending_task_items and has_pending_delegation(run)):
+        fields.update(_verification_fields(run, task, expected_rev))
+    elif expected_rev is not None and run.pending_task_items:
         fields["next_action"] = ("Continue: " + run.pending_task_items[0])[:500]
         fields["next_action_agent"] = run.agent_id
     if not fields:
