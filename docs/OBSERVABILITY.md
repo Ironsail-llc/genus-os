@@ -124,8 +124,11 @@ reported. The planner's model appears on its own run step. The run's
 model field identifies the answering model, so use individual steps
 to attribute tokens when a run uses several models.
 
-Reported planning charges contribute to the run's spending limit.
-Genus records no additional charge on the goal for the same response.
+Reported planning charges count toward the run's spending limit.
+If the provider omits the price, Genus still records reported tokens
+and leaves the planning charge unknown. The goal counts a reported
+charge only once. The cost forecast for the next answer uses recent
+answer calls, since planning can use a different model and token cap.
 Missing usage limits what a total can tell you. For example, if one
 planning call lacks cache details, the other calls keep their measured
 cache reads and the run's cache hit ratio remains unknown.

@@ -410,6 +410,7 @@ class RunLifecycleMixin:
         models: list[str],
         session: AgentSession | None = None,
     ) -> Any:
+        """Return a plan or None, recording each provider reply on the supplied session."""
         try:
             from robothor.engine.model_tiers import resolve_planning_model
             from robothor.engine.planner import generate_plan
