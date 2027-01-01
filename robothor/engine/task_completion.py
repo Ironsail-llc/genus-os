@@ -61,14 +61,13 @@ def _stopped(run: AgentRun) -> bool:
 def capture_pending_items(
     run: AgentRun, session: AgentSession | None, spawn_context: SpawnContext | None = None
 ) -> None:
-    if session is None:
-        return
-    todos = getattr(session, "todo_list", None)
-    run.pending_task_items = [
-        item.content.strip()
-        for item in (getattr(todos, "items", None) or [])
-        if item.status in {"pending", "in_progress"}
-    ]
+    if session is not None:
+        todos = getattr(session, "todo_list", None)
+        run.pending_task_items = [
+            item.content.strip()
+            for item in (getattr(todos, "items", None) or [])
+            if item.status in {"pending", "in_progress"}
+        ]
     # Publish before returning to the parent. Writing the task's next action
     # happens asynchronously and may race the parent's own finalization.
     if spawn_context is not None and (run.pending_task_items or _stopped(run)):
@@ -318,12 +317,15 @@ def _note_interrupted_work(
         expected_rev = (written - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
     from robothor.crm import dal
 
+    step = "Verify the interrupted run's actions before continuing this task."
+    if run.pending_task_items:
+        step += " Next step is " + run.pending_task_items[0]
     dal.update_task(
         run.task_id,
         changed_by="engine",
         tenant_id=_tenant(run),
         expected_rev=expected_rev,
-        next_action="Verify the interrupted run's actions before continuing this task.",
+        next_action=step[:500],
         next_action_agent=run.agent_id,
     )
 
