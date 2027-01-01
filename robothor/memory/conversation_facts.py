@@ -2149,6 +2149,16 @@ def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
     return needed is not None and not any(needed in t.text.lower() for t in cited)
 
 
+def _source_keys(text: str) -> frozenset[str]:
+    """Compare whole dates and clocks. The same digits can name two different days."""
+    stamps = _MODEL_DATES.findall(text)
+    if not stamps:
+        return _keys(text)
+    return _keys(_MODEL_DATES.sub(" ", text)) | {
+        part for stamp in stamps for part in stamp.replace("T", " ").split()
+    }
+
+
 def _cited_values(
     fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: set[str]
 ) -> bool:
@@ -2160,18 +2170,26 @@ def _cited_values(
     """
     if not numbers:
         return True
-    cited_keys = _keys(" ".join(t.text for t in cited))
+    cited_keys = set().union(*(_source_keys(t.text) for t in cited))
+    if any("-" in key for key in numbers):
+        cited_keys.update(day.isoformat() for t in cited for day in relative_days(t.text, t.at))
     uncited = numbers - cited_keys
     if not uncited:
         return True
-    # Even a current-only sentence can still name the older value in its graph.
-    fact["mentions"] = [m for m in fact["mentions"] if uncited.isdisjoint(_keys(m["surface_form"]))]
+    # An obsolete value may appear only in the event date or graph.
+    when = fact["event_time"]
+    if when and (when[:10] in uncited or when[11:16] in uncited):
+        fact["event_time"] = None
+    fact["mentions"] = [
+        m for m in fact["mentions"] if uncited.isdisjoint(_source_keys(m["surface_form"]))
+    ]
     fact["entities"] = [m["surface_form"] for m in fact["mentions"]]
     fact["relations"] = [
-        r for r in fact["relations"] if uncited.isdisjoint(_keys(" ".join(r.values())))
+        r for r in fact["relations"] if uncited.isdisjoint(_source_keys(" ".join(r.values())))
     ]
     text = fact["fact_text"]
-    values = _specifics(text)[0] & numbers
+    claim = _source_keys(text)
+    values = claim & numbers
     direct = values & cited_keys
     if values.isdisjoint(uncited):
         return True
@@ -2191,8 +2209,8 @@ def _cited_values(
     if not quote or quote not in {m[0].strip() for m in _SENTENCE.finditer(cited[0].text)}:
         return False
     # Never introduce another detail or select a number without its subject.
-    words = _keys(quote)
-    if not direct < words <= _keys(text) or len(quote) > len(text):
+    words = _source_keys(quote)
+    if not direct < words <= claim or len(quote) > len(text):
         return False
     clauses = _clauses(quote)
     if len(clauses) != 1 or clauses[0].question or clauses[0].reported or clauses[0].irrealis:
@@ -2203,14 +2221,13 @@ def _cited_values(
     current = f'The user said, "{quote}"'
     if fact["about_user"] and quote[:3].lower() == "my ":
         current = f"The user's {quote[3:]}"
-    # Neither graph edges nor a model date for the combined claim are proven
-    # by the narrower statement.
+    # Keep a date only if the narrower statement names it verbatim.
     fact.update(
         fact_text=current,
         entities=[],
         mentions=[],
         relations=[],
-        event_time=None,
+        event_time=when if when and when in quote else None,
     )
     return True
 
@@ -2236,7 +2253,7 @@ def parse_conversation_response(
     offset = len(context)
     turns = [*context, *window]
     read = _read_turns(turns)
-    numbers = {k for turn in turns for k in _keys(turn.text) if k.isdigit()}
+    numbers = {k for turn in turns for k in _source_keys(turn.text) if k[:1].isdigit()}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
