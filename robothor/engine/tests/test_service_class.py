@@ -593,8 +593,16 @@ async def test_describing_an_inbound_photo_is_interactive(monkeypatch, stub):
     assert _sent(stub) == ["people"]
 
 
-async def test_asking_the_camera_service_to_look_is_interactive(monkeypatch, stub):
-    """A watch loop's own descriptions are background; a request for one is not."""
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [
+        ({}, "people"),  # the dashboard and other callers say nothing
+        ({"service_class": "interactive"}, "people"),
+        ({"service_class": "background"}, "batch"),
+    ],
+)
+async def test_the_camera_service_looks_as_its_caller_asks(monkeypatch, stub, asked, expected):
+    """A request is a person's unless it says not; the watch loop's own are background."""
     from robothor.vision import service as vision
 
     _configure(monkeypatch, stub)
@@ -614,6 +622,29 @@ async def test_asking_the_camera_service_to_look_is_interactive(monkeypatch, stu
     service = vision.VisionService.__new__(vision.VisionService)
     service.rtsp_url, service.current_mode = "", "armed"
     service.save_snapshot = lambda _frame: None
-    await service._route_request("POST", "/look", "{}")
+    await service._route_request("POST", "/look", json.dumps(asked))
     await service.analyze_vlm(object())
-    assert _sent(stub) == ["people", "batch"]
+    assert _sent(stub) == [expected, "batch"]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [(TriggerType.WEBCHAT, "interactive"), (TriggerType.CRON, "background")],
+)
+async def test_the_look_tool_says_whether_its_run_is_waited_on(
+    monkeypatch, run_agent, trigger, expected
+):
+    from robothor.engine.tools.handlers import vision
+
+    posted = AsyncMock(return_value={"description": "a door"})
+    monkeypatch.setattr(vision, "call_service", posted)
+    monkeypatch.setattr(vision, "_cfg", lambda: SimpleNamespace(vision_url="http://camera.test"))
+
+    async def look() -> None:
+        await vision._look({"prompt": "Who is there?"}, SimpleNamespace())
+
+    await run_agent(trigger, during=look)
+    assert posted.await_args.kwargs["json"] == {
+        "prompt": "Who is there?",
+        "service_class": expected,
+    }

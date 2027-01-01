@@ -593,7 +593,7 @@ class TestASubAgentWhoseParentLentItsSlot:
         class FakeRunner:
             @lanes.lane_gated
             async def execute(self, agent_id, message, trigger_type=TriggerType.MANUAL):
-                active = {name: st["active"] for name, st in pool.snapshot().items()}
+                active = {name: state["active"] for name, state in pool.snapshot().items()}
                 seen.append((lanes.current_lane(), {k: v for k, v in active.items() if v}))
 
         return FakeRunner()
@@ -613,7 +613,7 @@ class TestASubAgentWhoseParentLentItsSlot:
             await self._give_up()
             await self._runner(pool, seen).execute("sub", "x", trigger_type=TriggerType.SUB_AGENT)
         assert seen == [(lane, {lane.value: 1})]
-        assert all(st["active"] == 0 for st in pool.snapshot().values())
+        assert not any(state["active"] for state in pool.snapshot().values())
 
     async def test_a_persons_sub_agent_does_not_queue_behind_background_runs(self, monkeypatch):
         pool = ExecutionLanes(background_limit=1, yield_ms=0)
