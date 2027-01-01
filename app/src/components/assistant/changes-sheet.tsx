@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AssistantError } from "@/lib/assistant/api";
-import { decide, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
+import { decide, isUnknown, makesNew, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { Notice } from "./notice";
@@ -16,6 +16,10 @@ function outcome(set: ChangeSet): string {
   if (set.status === "cancelled") return "Cancelled. Nothing was done.";
   const of = (result: Change["result"]) => set.items.filter((i) => i.result === result).length;
   const [done, failed] = [of("done"), of("failed")];
+  if (!done && failed && !set.items.some(isUnknown)) {
+    const all = failed === 1 ? `the ${set.noun.one}` : `all ${count(set, failed)}`;
+    return `${set.app} refused ${all}. Nothing was ${makesNew(set) ? "made" : "changed"}.`;
+  }
   if (!done && failed) return `No ${set.noun.one} is known to be done in ${set.app}.`;
   // Not "were not done": of some nobody knows, and each says so itself.
   const others = failed === 1 ? " Look at the other one." : failed ? ` Look at the other ${failed}.` : "";
@@ -24,14 +28,15 @@ function outcome(set: ChangeSet): string {
 
 const RESULT = {
   done: ["Done", "text-[color-mix(in_oklch,var(--success),var(--foreground)_35%)]"],
-  failed: ["Look at this", "text-destructive"],
+  failed: ["Not done", "text-destructive"],
+  unknown: ["Look at this", "text-destructive"],
   skipped: ["Left out", "text-muted-foreground"],
   making: ["Being made", "text-muted-foreground"],
 } as const;
 
 /** What the person is told before they approve. */
 const before = (set: ChangeSet) =>
-  ["Create", "Add"].includes(set.verb)
+  makesNew(set)
     ? `Nothing is saved yet. These will show in ${set.app} as created by you.`
     : `Nothing is done yet. This will be done in ${set.app} as you.`;
 
@@ -83,7 +88,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           </thead>
           <tbody className="block md:table-row-group">
             {set.items.map((change) => {
-              const [word, tone] = RESULT[change.result ?? "making"];
+              const [word, tone] = RESULT[isUnknown(change) ? "unknown" : (change.result ?? "making")];
               const label = `change-${set.id}-${change.id}`;
               return (
                 <tr key={change.id} className="flex items-start gap-3.5 border-b border-border py-3.5 md:table-row md:py-0 [&>td]:md:h-[52px] [&>td]:md:px-3 [&>td]:md:py-2">
