@@ -1,7 +1,8 @@
 # Private Assistant chats
 
 The Assistant answers one signed-in person in chats only they can open. It acts
-when asked, as that person, and today it looks things up; it changes nothing.
+when asked, as that person. Today it looks things up, reads the files it is given
+and makes new ones; it changes no record.
 
 ## Who can read a chat
 
@@ -38,13 +39,55 @@ Assistant knows the chat it is in, the person's own instructions and the
 project's, and nothing of their other chats. They do not move when a workload
 moves to another tenant.
 
+## Files
+
+A person adds files to a message, where they become the chat's, or to a project,
+where every chat of the project can use them. The Assistant reads them when a
+question needs them, and makes Word, Excel and PDF files that appear under its
+answer.
+
+| Limit | |
+|---|---|
+| One file | 25 MB |
+| With one message | 20 files |
+| In one chat, or one project | 100 files |
+| Everything one person keeps | 1 GB |
+
+They are constants in `robothor/assistant/files.py`. A proxy in front of the
+dashboard has to let a request of 25 MB through.
+
+**Kinds.** Any kind can be kept and downloaded. Word, Excel, PowerPoint, PDF, CSV,
+plain text and pictures can be read. One that cannot says why in a few words,
+`Damaged` or `Password-protected`, and the Assistant is told the same.
+
+**Reading.** Documents are parsed in a process of their own, and macros never
+run. A long file is read in parts of 30,000 characters, and a message carries only
+the names of its files. Scanned pages and pictures are read for their words, three
+at a time, by the instance's own vision model (`ROBOTHOR_VISION_MODEL`) and no
+other; a page is read once. Without that model the Assistant says that it could
+not read them. It does not describe what a picture shows.
+
+**Where they are.** In the database, in `assistant_files`, bytes included, so a
+database backup has them and grows with them. They are not in the workspace,
+where every agent with a file tool could read them, and what the Assistant read
+of them is not written to disk either. Only the person who added a file can open
+it, as with a chat. Shared memory never gets its words.
+
+**Deleting.** Deleting a file, or its chat or project, deletes its bytes at once. A
+file that was added and never sent is deleted a day later, when somebody next
+adds one.
+
 ## The agent
 
 `assistant`, from `templates/agents/core/assistant`. Every preset includes it,
 and an instance that does not have it gets it when the engine starts. Its tools
-are listed one by one and are all named `search_*`, `get_*` or `list_*`, which is
-what an ordinary member may run. A tool with another name needs a
-`role_permissions` rule for members as well as a line in the manifest.
+are listed one by one. An ordinary member may run what is named `search_*`, `get_*`
+or `list_*`; a tool with another name needs a `role_permissions` rule for members as
+well as a line in the manifest, as `create_chat_document` has (migration 218).
+
+An instance keeps the manifest it has when it upgrades. One installed before files
+came needs `list_chat_files`, `get_chat_file` and `create_chat_document` in its
+`tools_allowed`.
 
 An instance's own agent with `id: assistant` is left alone, whatever its file is
 called. `genus agent remove assistant` lasts until the engine next starts, which
@@ -63,11 +106,14 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `POST /chats` `{title?, projectId?}` | A new chat (201). An unnamed one is named by its first message |
 | `GET`, `PATCH`, `DELETE /chats/{id}` | `PATCH` takes `title`, `projectId` (null takes it out) and `archived` |
 | `GET /chats/{id}/messages?limit=&before=` | `{messages, hasMore}`, oldest first; `before` is a message id |
-| `POST /chats/{id}/messages` `{content}` | Keeps the message and streams the answer |
+| `POST /chats/{id}/messages` `{content, fileIds?}` | Keeps the message, makes the files the chat's, and streams the answer |
 | `GET /chats/{id}/stream` | The running answer from its start, or one `idle` event |
 | `POST /chats/{id}/stop` | `{stopped}`. What was said so far stays |
+| `POST /files`, a form with `file` and `projectId?` | Keeps a file (201). Without a project it waits for the message that sends it. Over the limit is 413 |
+| `GET /files?chatId=` or `?projectId=` | `{files}`, the oldest first, without `preview` |
+| `GET /files/{id}`, `?download=1`, `DELETE` | The file's description, its bytes, or 204 |
 | `GET /search?q=&limit=` | `{results: [{chat, snippet}]}` over titles and words |
-| `/projects`, `/projects/{id}` | `{name, instructions}`. Deleting one keeps its chats |
+| `/projects`, `/projects/{id}` | `{name, instructions}`. Deleting one deletes its files and keeps its chats |
 | `/prompts`, `/prompts/{id}` | `{title, body}` |
 | `GET`, `PATCH /preferences` | `{instructions, confirmChanges}` |
 
@@ -76,6 +122,13 @@ An answer is a stream of server-sent events: `turn` first (`chatId` and the kept
 other chats, and `done` last (`text`, `status`, `messageId`, `runId`). `status` is
 `completed`, `stopped` or `failed`. `text` in `done` is the whole answer and
 replaces what the deltas built up.
+
+A file is `{id, name, type, size, state, detail, projectId, preview, createdAt}`.
+`state` is `ready` or `failed`, and `detail` is a few words, such as `12 pages`,
+`2 sheets` or why it cannot be read. `preview` is how it starts: `{kind: "text",
+text, more}`, `{kind: "table", columns, rows, more}` or null. A kept message has
+`files` (`[{id, name}]`), an answer that made files has `items` (`[{kind: "file",
+id, title}]`), and so has its `done`.
 
 The answer belongs to the chat, not to the page: closing the page does not stop
 it, and `stream` picks it up. A second message while one is being answered is
@@ -88,6 +141,8 @@ it, and `stream` picks it up. A second message while one is being answered is
   caller who sends one.
 - `robothor/assistant/store.py` takes the person with every call.
   `owner_of_session_key(key, tenant_id)` says whose a live chat is.
+- `robothor/assistant/files.py` does the same for files, and `reading.py` turns one
+  into text through `robothor.engine.documents`.
 - A new place that stores, logs or shows what a run said asks
   `robothor.assistant.privacy.is_private_run(run)` or `in_private_chat()` first.
   One that reads `chat_messages` adds `not_private_sql(...)`.

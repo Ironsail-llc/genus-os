@@ -472,6 +472,19 @@ no `tools_allowed` list gets it only when its manifest has `escalates_to`. Use i
 rather than `create_task` when the case belongs to whoever this agent escalates
 to: the manifest, not the model, names the target.
 
+### Files of a private chat (`*_chat_file*`, `create_chat_document`)
+
+For the `assistant` agent only, in a person's [private chat](ASSISTANT.md#files).
+Another agent is not shown them, whatever its manifest names, and a call from
+anywhere else is refused. The chat and the person come from the run, not from an
+argument.
+
+| Tool | What it does |
+|---|---|
+| `list_chat_files` | The files of this chat and its project: `file_id`, `name`, `about`, `from`, and `cannot_be_read` |
+| `get_chat_file` | The text of one, in parts: `cursor` takes the `next_cursor` of the part before. `pages` reads scanned pages, three a call; `pages_left` names the rest |
+| `create_chat_document` | Makes a `docx` or `pdf` from `blocks`, or an `xlsx` from `sheets`. The file appears under the answer. A request it cannot build comes back as an error that names the field |
+
 ### Sales intelligence (`sales_*`)
 
 | Tool | Purpose |
