@@ -110,7 +110,7 @@ function statusClass(status: string): string {
  */
 export function signInInstructions(
   email: string,
-  grant: BindingGrant,
+  grant: Omit<BindingGrant, "warning">,
   dashboard: string = window.location.origin
 ): string {
   // The grant's issuer is deliberately not here. It is the identity provider's
@@ -283,7 +283,7 @@ export function UsersPage({ visible = true, role }: UsersPageProps) {
       `${BRIDGE}/api/users/${encodeURIComponent(user.id)}/binding-grant`,
       { method: "POST" },
       (body) => {
-        const grant = normalizeGrant((body as { grant?: unknown })?.grant);
+        const grant = normalizeGrant(body);
         if (grant) setGrants((prev) => ({ ...prev, [user.id]: grant }));
       }
     );
@@ -317,7 +317,7 @@ export function UsersPage({ visible = true, role }: UsersPageProps) {
         setInviteError("The bridge created the account but answered in a shape this page cannot read.");
         return;
       }
-      setCreated({ account, grant: normalizeGrant(body.grant) });
+      setCreated({ account, grant: normalizeGrant(body) });
       setCopied(false);
       freshInvite();
       setInviteOpen(false);
@@ -507,33 +507,46 @@ export function UsersPage({ visible = true, role }: UsersPageProps) {
           data-testid="invite-grant"
         >
           <p className="text-sm font-medium text-foreground">
-            {created.account.email} can sign in once, and only once, with this grant
+            {created.grant.warning
+              ? `${created.account.email} has an account but cannot sign in yet`
+              : `${created.account.email} can sign in once, and only once, with this grant`}
           </p>
-          <p className="text-xs text-muted-foreground">
-            {signInInstructions(created.account.email, created.grant)}
-          </p>
-          {created.grant.issuer ? (
+          {/* No instructions beside a warning: following them would be refused. */}
+          {created.grant.warning ? (
+            <p role="alert" className="text-xs text-warning">
+              {created.grant.warning}
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {signInInstructions(created.account.email, created.grant)}
+            </p>
+          )}
+          {created.grant.issuer && !created.grant.warning ? (
             <p className="text-[11px] text-muted-foreground">
               Only a sign-in through <span className="font-mono">{created.grant.issuer}</span> can
               use it. That is the identity provider&apos;s identifier, not a page to send them to.
             </p>
           ) : null}
-          <p className="text-[11px] text-muted-foreground">
-            This panel is shown once. Nothing here is a secret, but nothing here comes back either —
-            arm a new grant from the row below if it is lost.
-          </p>
+          {created.grant.warning ? null : (
+            <p className="text-[11px] text-muted-foreground">
+              This panel is shown once. Nothing here is a secret, but nothing here comes back either
+              — arm a new grant from the row below if it is lost.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              variant="outline"
-              size="xs"
-              data-testid="invite-grant-copy"
-              onClick={() =>
-                void copyInstructions(signInInstructions(created.account.email, created.grant!))
-              }
-            >
-              <Copy aria-hidden />
-              {copied ? "Copied" : "Copy the sign-in instructions"}
-            </Button>
+            {created.grant.warning ? null : (
+              <Button
+                variant="outline"
+                size="xs"
+                data-testid="invite-grant-copy"
+                onClick={() =>
+                  void copyInstructions(signInInstructions(created.account.email, created.grant!))
+                }
+              >
+                <Copy aria-hidden />
+                {copied ? "Copied" : "Copy the sign-in instructions"}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="xs"
@@ -794,25 +807,33 @@ export function UsersPage({ visible = true, role }: UsersPageProps) {
                   className="flex flex-col gap-1 rounded-md border border-info/30 bg-info/5 px-2 py-1.5"
                   data-testid={`user-grant-${user.id}`}
                 >
-                  <span className="text-xs text-foreground">
-                    {signInInstructions(user.email, grant)}
-                  </span>
-                  {grant.issuer ? (
+                  {grant.warning ? (
+                    <span role="alert" className="text-xs text-warning">
+                      {grant.warning}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-foreground">
+                      {signInInstructions(user.email, grant)}
+                    </span>
+                  )}
+                  {grant.issuer && !grant.warning ? (
                     <span className="text-[11px] text-muted-foreground">
                       Only a sign-in through <span className="font-mono">{grant.issuer}</span> can
                       use it.
                     </span>
                   ) : null}
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      data-testid={`user-grant-copy-${user.id}`}
-                      onClick={() => void copyInstructions(signInInstructions(user.email, grant))}
-                    >
-                      <Copy aria-hidden />
-                      Copy the sign-in instructions
-                    </Button>
+                    {grant.warning ? null : (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        data-testid={`user-grant-copy-${user.id}`}
+                        onClick={() => void copyInstructions(signInInstructions(user.email, grant))}
+                      >
+                        <Copy aria-hidden />
+                        Copy the sign-in instructions
+                      </Button>
+                    )}
                     <Button
                       variant="ghost"
                       size="xs"

@@ -37,8 +37,8 @@ GRANT_OVERRODE_ROUTING = "_grant_overrode_routing"
 #: operator's, the only grants SSO sign-in honours against domain routing:
 #: ``cli`` (older CLI grants) and ``cli:<user>`` from ``genus auth
 #: grant-binding`` (a shell on the appliance), and ``root:<actor>`` from the
-#: bridge when the caller's home and acting tenant are both the platform
-#: tenant. Mirrored in ``_jit_provision``'s SQL.
+#: bridge for an operator whose home is the platform tenant, at home or
+#: switched into a tenant below it. Mirrored in ``_jit_provision``'s SQL.
 ROOT_GRANT_PREFIX = "root:"
 JIT_PROVISIONABLE_ROLES = frozenset({"member", "viewer"})
 
