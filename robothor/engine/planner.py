@@ -12,6 +12,7 @@ mismatch), the planner can produce a revised plan mid-run.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -20,13 +21,16 @@ from typing import TYPE_CHECKING, Any
 # this path kept hammering a credential the pool had already retired and
 # could not rotate to a spare. No-op for unpooled providers.
 from robothor.engine.json_utils import parse_llm_json
+from robothor.engine.llm_attempts import describe_completion
 from robothor.engine.llm_client import short_answer_kwargs
 from robothor.engine.pooled_completion import acompletion as pooled_acompletion
+from robothor.engine.runtime.provider_budget import usage_cost_usd
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
     from robothor.engine.escalation import EscalationManager
     from robothor.engine.scratchpad import Scratchpad
+    from robothor.engine.session import AgentSession
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +143,49 @@ class PlanResult:
     error: str | None = None
 
 
+async def _plan_completion(model: str, prompt: str, session: AgentSession | None) -> Any:
+    """Account for each returned response, even when parsing triggers a fallback."""
+    started = time.monotonic()
+    response = await pooled_acompletion(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.1,
+        **short_answer_kwargs(model, 500),
+        response_format={"type": "json_object"},
+    )
+    if session is not None and response is not None:
+        try:
+            used = describe_completion(response)
+            served = getattr(response, "model", None)
+            created = getattr(getattr(response, "usage", None), "cache_creation_input_tokens", None)
+            session.record_llm_call(
+                model=served if isinstance(served, str) and served else model,
+                input_tokens=used.input_tokens,
+                output_tokens=used.output_tokens,
+                input_tokens_estimated=used.estimated,
+                cache_read_tokens=used.cached_tokens,
+                cache_creation_tokens=created if type(created) is int and created > 0 else 0,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                auxiliary=True,
+            )
+            # The provider wrapper already accounted for goal-level spend.
+            # Count the charge, but only answer calls predict the next answer cost.
+            cost = usage_cost_usd(response)
+            if cost is not None:
+                session.run.total_cost_usd += cost
+        except Exception as exc:
+            # A recording error must never cause another provider call.
+            logger.warning("Could not record planning usage (%s)", type(exc).__name__)
+    return response
+
+
 async def generate_plan(
     message: str,
     tools: list[str],
     model: str,
     fallback_models: list[str] | None = None,
+    *,
+    session: AgentSession | None = None,
 ) -> PlanResult:
     """Generate an execution plan via a separate LLM call.
 
@@ -161,13 +203,7 @@ async def generate_plan(
 
     for m in models:
         try:
-            response = await pooled_acompletion(
-                model=m,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                **short_answer_kwargs(m, 500),
-                response_format={"type": "json_object"},
-            )
+            response = await _plan_completion(m, prompt, session)
             content = response.choices[0].message.content
             if not content:
                 continue
@@ -256,6 +292,8 @@ async def replan(
     scratchpad: Scratchpad,
     model: str,
     fallback_models: list[str] | None = None,
+    *,
+    session: AgentSession | None = None,
 ) -> PlanResult:
     """Generate a revised plan based on execution progress and failures.
 
@@ -289,13 +327,7 @@ async def replan(
 
     for m in models:
         try:
-            response = await pooled_acompletion(
-                model=m,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                **short_answer_kwargs(m, 500),
-                response_format={"type": "json_object"},
-            )
+            response = await _plan_completion(m, prompt, session)
             content = response.choices[0].message.content
             if not content:
                 continue

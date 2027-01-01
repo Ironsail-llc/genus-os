@@ -128,15 +128,20 @@ async def test_the_planner_is_given_the_whole_remaining_chain():
     chain = ["openrouter/a", "openrouter/b", "openrouter/c", "ollama_chat/qwen3.8:27b"]
     seen: dict[str, object] = {}
 
-    async def fake_generate_plan(message, tool_names, model, fallback_models=None):
+    async def fake_generate_plan(message, tool_names, model, fallback_models=None, *, session=None):
+        seen["session"] = session
         seen["primary"] = model
         seen["fallbacks"] = fallback_models
         return
 
     cfg = SimpleNamespace(planning_model=None)
+    owner = object()
     with patch("robothor.engine.planner.generate_plan", fake_generate_plan):
-        await RunLifecycleMixin._run_planner(SimpleNamespace(), cfg, "do a thing", [], chain)
+        await RunLifecycleMixin._run_planner(
+            SimpleNamespace(), cfg, "do a thing", [], chain, session=owner
+        )
 
+    assert seen["session"] is owner
     assert seen["fallbacks"] == chain[1:], seen
     assert "ollama_chat/qwen3.8:27b" in (seen["fallbacks"] or []), (
         "the planner still cannot reach the offline tier"

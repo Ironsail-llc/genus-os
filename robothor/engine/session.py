@@ -565,8 +565,9 @@ class AgentSession:
         assistant_message: dict[str, Any] | None = None,
         *,
         input_tokens_estimated: bool = False,
+        auxiliary: bool = False,
     ) -> RunStep:
-        """Record an LLM API call step."""
+        """Record usage. Auxiliary calls do not answer or add messages."""
         self._step_counter += 1
         step = RunStep(
             run_id=self.run_id,
@@ -588,7 +589,8 @@ class AgentSession:
         self.run.cache_creation_tokens += cache_creation_tokens
         self.run.cache_read_tokens += cache_read_tokens or 0
 
-        # Track model used
+        if auxiliary:
+            return step
         if model and model not in self.run.models_attempted:
             self.run.models_attempted.append(model)
         if model:
