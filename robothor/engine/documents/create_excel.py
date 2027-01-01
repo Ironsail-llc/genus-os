@@ -96,7 +96,6 @@ def _write_sheet(ws: Any, sheet: Sheet, sheets: set[str]) -> int:
         head.font = Font(name="Calibri", size=11, bold=True)
         if column.numeric:
             head.alignment = Alignment(horizontal="right")
-    formats = [excel_format(c) for c in sheet.columns]
     for r, row in enumerate(sheet.rows, start=2):
         for i, (raw, column) in enumerate(zip(row, sheet.columns, strict=True)):
             value = typed(raw, column)
@@ -115,7 +114,7 @@ def _write_sheet(ws: Any, sheet: Sheet, sheets: set[str]) -> int:
             else:
                 cell.value = value
             if not isinstance(value, str):
-                cell.number_format = formats[i]
+                cell.number_format = excel_format(column, value)
             if not isinstance(value, Formula):
                 widths[i] = max(widths[i], min(len(shown(raw, column)), 60))
     for i, width in enumerate(widths, start=1):

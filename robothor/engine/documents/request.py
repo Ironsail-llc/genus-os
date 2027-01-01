@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-import unicodedata
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -25,6 +25,8 @@ MAX_COLUMNS = 200
 
 _SYMBOLS = {"USD": "$", "EUR": "€", "GBP": "£"}
 _NUMBER = re.compile(r"-?\d{1,15}(\.\d+)?")
+#: Control characters, lone surrogates and two code points that XML forbids.
+_NOT_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
 _WINDOWS_NAMES = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)", re.IGNORECASE)
 
 
@@ -46,18 +48,30 @@ class Column(_Model):
     format: Literal["text", "integer", "number", "currency", "percent", "date", "datetime"] = "text"
     #: Three-letter code, for ``currency``.
     currency: str = Field("USD", pattern=r"^[A-Z]{3}$")
-    #: Digits after the point; the format's usual number when left out.
+    #: Digits after the point. Left out, a value keeps all the digits it has.
     decimals: int | None = Field(None, ge=0, le=8)
 
-    @property
-    def places(self) -> int:
+    def places(self, value: Any) -> int:
+        """Digits after the point for one value, as it is printed."""
         if self.decimals is not None:
             return self.decimals
-        return 2 if self.format in {"number", "currency"} else 0
+        if isinstance(value, Formula):  # nobody knows its digits yet
+            return 0 if self.format == "integer" else 2
+        usual = 2 if self.format in {"number", "currency"} else 0
+        written = -int(_exact(value, self).as_tuple().exponent)
+        return min(max(usual, written), 30)  # what Excel's formats can hold
 
     @property
     def numeric(self) -> bool:
         return self.format in {"integer", "number", "currency", "percent"}
+
+
+def _exact(value: Any, column: Column) -> Decimal:
+    """The number as a person wrote it: 17.5, not 17.499999999999996."""
+    number = Decimal(value) if isinstance(value, int) else Decimal(format(value, ".15g"))
+    number = number * 100 if column.format == "percent" else number
+    whole = number.to_integral_value()
+    return whole if number == whole else number.normalize()
 
 
 class _Table(_Model):
@@ -155,16 +169,12 @@ def _clean(value: Any, budget: list[int] | None = None) -> Any:
         budget[0] -= len(value)
         if budget[0] < 0:
             raise DocumentError("too_large", f"the text has more than {MAX_CHARS} characters")
-        return "".join(c for c in value if c in "\t\n\r" or unicodedata.category(c) not in _BANNED)
+        return _NOT_XML.sub("", value)
     if isinstance(value, dict):
         return {k: _clean(v, budget) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return [_clean(v, budget) for v in value]
     return value
-
-
-#: Control characters and lone surrogates.
-_BANNED = {"Cc", "Cs"}
 
 
 def safe_file_name(asked: str, kind: str) -> str:
@@ -211,20 +221,21 @@ def shown(value: Cell, column: Column) -> str:
     if isinstance(cell, dt.date):
         return cell.isoformat()
     if isinstance(cell, int | float) and column.numeric:
-        if column.format == "percent":
-            return f"{cell * 100:,.{column.places}f}%"
-        digits = f"{abs(cell):,.{column.places}f}"
+        with localcontext(rounding=ROUND_HALF_UP):
+            digits = f"{abs(_exact(cell, column)):,.{column.places(cell)}f}"
         sign = "-" if cell < 0 else ""
+        if column.format == "percent":
+            return f"{sign}{digits}%"
         if column.format == "currency":
-            symbol = _SYMBOLS.get(column.currency, f"{column.currency} ")
-            return f"{sign}{symbol}{digits}"
+            return f"{sign}{_SYMBOLS.get(column.currency, f'{column.currency} ')}{digits}"
         return f"{sign}{digits}"
     return str(cell)
 
 
-def excel_format(column: Column) -> str:
-    """The Excel number format of a column."""
-    point = f".{'0' * column.places}" if column.places else ""
+def excel_format(column: Column, value: Any) -> str:
+    """The Excel number format of a cell."""
+    places = column.places(value) if column.numeric and not isinstance(value, str) else 0
+    point = f".{'0' * places}" if places else ""
     if column.format == "currency":
         symbol = _SYMBOLS.get(column.currency, f"{column.currency} ")
         return f'"{symbol}"#,##0{point}'
