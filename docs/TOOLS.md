@@ -3002,7 +3002,7 @@ field's own name in brackets, and ticked boxes as `☑`. Text set sideways or ri
 left is read, and a line says that its columns may be lost. A page that is
 scanned, damaged or without text is named instead of left out. A damaged part
 (a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is
-still read. What was not read (pictures, macros) is said in a `[Note: ...]` at the end. A
+still read. What was not read (pictures, slide comments) is said in a `[Note: ...]` at the end. A
 password-protected file, or one that unpacks to an unreasonable size, is an
 error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an
