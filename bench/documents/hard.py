@@ -984,3 +984,138 @@ def slides_chart_with_an_error_value() -> bytes:
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         part = next(n for n in z.namelist() if re.fullmatch(r"ppt/charts/chart\w*\.xml", n))
     return _edit_zip(raw, {part: change})
+
+
+# ── One bad part costs only itself ───────────────────────────────────
+
+
+@case(
+    "signed.pdf",
+    line("[Page 1]"),
+    has("Agreement", "Approval: signed by Alice Example on 2026-05-04"),
+    line("[Page 2]", "Second page"),
+    absent("deadbeef", "0000"),
+)
+def pdf_signed() -> bytes:
+    """A signature is a field whose value is a certificate, not words."""
+    import pypdf
+    from pypdf.generic import (
+        ArrayObject,
+        ByteStringObject,
+        DictionaryObject,
+        NameObject,
+        TextStringObject,
+    )
+
+    def draw(c: Any) -> None:
+        c.drawString(72, 740, "Agreement")
+        c.showPage()
+        c.drawString(72, 740, "Second page")
+
+    writer = pypdf.PdfWriter(clone_from=io.BytesIO(_canvas(draw)))
+    signature = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Sig"),
+            NameObject("/Name"): TextStringObject("Alice Example"),
+            NameObject("/M"): TextStringObject("D:20260504101500+02'00'"),
+            NameObject("/Contents"): ByteStringObject(bytes.fromhex("deadbeef") + bytes(60_000)),
+        }
+    )
+    field = DictionaryObject(
+        {
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Sig"),
+            NameObject("/T"): TextStringObject("Approval"),
+            NameObject("/V"): writer._add_object(signature),
+        }
+    )
+    writer.pages[0][NameObject("/Annots")] = ArrayObject([writer._add_object(field)])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@case("ink.pptx", line("[Slide 1]", "Before", "[Picture: a circle drawn by hand]", "After"))
+def slides_with_pen_ink() -> bytes:
+    """Pen strokes are stored in a way the library cannot open, next to a picture of them."""
+    office = "http://schemas.openxmlformats.org/"
+    ink = (
+        f'<mc:AlternateContent xmlns:mc="{office}markup-compatibility/2006">'
+        '<mc:Choice Requires="p14" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+        f'<p:contentPart xmlns:r="{office}officeDocument/2006/relationships" r:id="rId9">'
+        '<p14:nvContentPartPr><p14:cNvPr id="3" name="Ink 3"/></p14:nvContentPartPr>'
+        "</p:contentPart></mc:Choice><mc:Fallback><p:pic><p:nvPicPr>"
+        '<p:cNvPr id="3" name="Ink 3" descr="a circle drawn by hand"/><p:cNvPicPr/><p:nvPr/>'
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic></mc:Fallback></mc:AlternateContent>"
+    )
+    return _slide(_box(2, _said("Before")), ink, _box(5, _said("After")))
+
+
+@case(
+    "linked-note.docx",
+    has("the site (https://example.com/body)", "the rules (https://example.com/note)"),
+    has("the page (https://example.com/header)"),
+    absent("the rules (https://example.com/body)"),
+)
+def word_links_outside_the_body() -> bytes:
+    """Every part numbers its links for itself, so the same number means another address."""
+    office = "http://schemas.openxmlformats.org/"
+    kinds = f"{office}officeDocument/2006/relationships"
+
+    def link(text: str) -> str:
+        return f'<w:hyperlink xmlns:r="{kinds}" r:id="rId91"><w:r><w:t>{text}</w:t></w:r></w:hyperlink>'
+
+    def address(name: str) -> str:
+        where = f'Target="https://example.com/{name}" TargetMode="External"'
+        return f'<Relationship Id="rId91" Type="{kinds}/hyperlink" {where}/>'
+
+    def sheet(name: str) -> bytes:
+        space = f"{office}package/2006/relationships"
+        return f'<Relationships xmlns="{space}">{address(name)}</Relationships>'.encode()
+
+    def parts(xml: bytes) -> bytes:
+        more = f'<Relationship Id="rId92" Type="{kinds}/footnotes" Target="footnotes.xml"/>'
+        more += f'<Relationship Id="rId93" Type="{kinds}/header" Target="header9.xml"/>'
+        end = b"</Relationships>"
+        return xml.replace(end, (address("body") + more).encode() + end)
+
+    def types(xml: bytes) -> bytes:
+        word = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+        more = "".join(
+            f'<Override PartName="/word/{name}.xml" ContentType="{word}.{kind}+xml"/>'
+            for name, kind in (("footnotes", "footnotes"), ("header9", "header"))
+        )
+        return xml.replace(b"</Types>", more.encode() + b"</Types>")
+
+    note = f'<w:footnote w:id="2"><w:p>{link("the rules")}</w:p></w:footnote>'
+    return _edit_zip(
+        _word(_par(link("the site"), '<w:r><w:footnoteReference w:id="2"/></w:r>')),
+        {"word/_rels/document.xml.rels": parts, "[Content_Types].xml": types},
+        {
+            "word/footnotes.xml": f"<w:footnotes {_W}>{note}</w:footnotes>".encode(),
+            "word/_rels/footnotes.xml.rels": sheet("note"),
+            "word/header9.xml": f"<w:hdr {_W}><w:p>{link('the page')}</w:p></w:hdr>".encode(),
+            "word/_rels/header9.xml.rels": sheet("header"),
+        },
+    )
+
+
+@case(
+    "bad-cells.xlsx",
+    row("Name", "Cost"),
+    row("Alice", "[not read]"),
+    row("Bob", "20"),
+    row("Carol", "30 [format not read]"),
+    line("## Sheet: Second"),
+    row("Dan", "40"),
+)
+def excel_cells_that_cannot_be_read() -> bytes:
+    """A number that is none, and a style that does not exist."""
+
+    def change(xml: bytes) -> bytes:
+        xml = re.sub(rb'<c r="B2"[^>]*><v>10</v>', b'<c r="B2" t="n"><v>ten</v>', xml)
+        return re.sub(rb'<c r="B4"[^>]*><v>30</v>', b'<c r="B4" s="999" t="n"><v>30</v>', xml)
+
+    first: list[list[Any]] = [["Name", "Cost"], ["Alice", 10], ["Bob", 20], ["Carol", 30]]
+    raw = _save(_book({"First": first, "Second": [["Dan", 40]]}))
+    return _edit_zip(raw, {"xl/worksheets/sheet1.xml": change})

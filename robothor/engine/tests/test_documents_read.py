@@ -483,6 +483,115 @@ class TestIsolated:
         assert "EXAMPLE_API_KEY" not in isolated.child_env()
 
 
+class TestOneBadPart:
+    """Whatever a part raises, the rest of the file is read and the part is named."""
+
+    @staticmethod
+    def spoil(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, word: str) -> None:
+        """Make ``owner.name`` raise when what it is given holds ``word``."""
+        real = getattr(owner, name)
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            element = getattr(args[-1], "_element", args[-1])
+            if word in "".join(element.itertext()):
+                raise KeyError("rId9")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, broken)
+
+    @pytest.mark.parametrize(
+        ("name", "word"),
+        [
+            ("_paragraph", "Body two"),
+            ("_rows", "In a table"),
+            ("_cell_text", "A note"),
+            ("_cell_text", "A remark"),
+            ("_paragraph", "On top"),
+        ],
+    )
+    def test_word(self, monkeypatch, name, word) -> None:
+        import docx
+
+        from robothor.engine.documents.word import _Reader
+
+        d = docx.Document()
+        d.sections[0].header.paragraphs[0].text = "On top"
+        for text in ("Body one", "Body two", "Body three"):
+            body = d.add_paragraph(text)
+        d.add_table(1, 1).cell(0, 0).text = "In a table"
+        d.add_comment(body.runs, text="A remark", author="Bob")
+        d.add_comment(body.runs, text="A note", author="Alice")
+        out = io.BytesIO()
+        d.save(out)
+        whole = docs().read_document(out.getvalue(), "a.docx").text
+        words = ["On top", "Body one", "Body two", "Body three", "In a table", "A remark", "A note"]
+        assert all(w in whole for w in words)
+        self.spoil(monkeypatch, _Reader, name, word)
+        text = docs().read_document(out.getvalue(), "a.docx").text
+        assert [w for w in words if w not in text] == [word]
+        assert text.count("[Not read: ") == 1
+
+    @pytest.mark.parametrize("word", ["The title", "A point", "Say hello"])
+    def test_slides(self, monkeypatch, word) -> None:
+        import pptx
+
+        from robothor.engine.documents import powerpoint
+
+        deck = pptx.Presentation()
+        for _ in range(2):
+            slide = deck.slides.add_slide(deck.slide_layouts[1])
+            slide.shapes.title.text = "Another"
+        slide = deck.slides[0]
+        slide.shapes.title.text = "The title"
+        slide.placeholders[1].text = "A point"
+        slide.notes_slide.notes_text_frame.text = "Say hello"
+        out = io.BytesIO()
+        deck.save(out)
+        self.spoil(monkeypatch, powerpoint, "_line", word)
+        text = docs().read_document(out.getvalue(), "a.pptx").text
+        words = ["The title", "A point", "Say hello", "[Slide 2]", "Another"]
+        assert [w for w in words if w not in text] == [word]
+        assert text.count("[Not read: ") == 1
+
+    def test_a_sheet(self, monkeypatch) -> None:
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        wb.active.append(["First"])
+        wb.active.append(["Lost"])
+        wb.create_sheet("Two").append(["Second"])
+        out, cut = io.BytesIO(), io.BytesIO()
+        wb.save(out)
+        with zipfile.ZipFile(out) as src, zipfile.ZipFile(cut, "w") as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name.endswith("sheet1.xml"):
+                    data = data[: data.index(b'<row r="2"')] + b"<row <"
+                dst.writestr(name, data)
+        text = docs().read_document(cut.getvalue(), "a.xlsx").text
+        assert "First" in text
+        assert "[Not read: the rest of the sheet]" in text
+        assert "Second" in text
+
+    def test_a_remark_on_a_pdf_page(self) -> None:
+        import pypdf
+        from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+        def remark(text: str, **more: Any) -> DictionaryObject:
+            fields = {"Subtype": NameObject("/FreeText"), "Contents": TextStringObject(text)}
+            return DictionaryObject({NameObject(f"/{k}"): v for k, v in (fields | more).items()})
+
+        bad = remark("x", Subtype=NameObject("/Widget"), T=TextStringObject("t"))
+        bad[NameObject("/Parent")] = TextStringObject("not a field")
+        writer = pypdf.PdfWriter(clone_from=io.BytesIO(built("pdf_two_pages")[0]))
+        writer.pages[0][NameObject("/Annots")] = ArrayObject([remark("One"), bad, remark("Three")])
+        out = io.BytesIO()
+        writer.write(out)
+        text = docs().read_document(out.getvalue(), "a.pdf").text
+        assert all(w in text for w in ("Annual report", "[Comment] One", "[Comment] Three"))
+        assert text.count("[Not read: ") == 1
+
+
 # ── read_file and the channels get the same text ─────────────────────
 
 
