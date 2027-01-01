@@ -18,8 +18,8 @@ from typing import TYPE_CHECKING, Any
 from psycopg2.extras import RealDictCursor
 
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
-from robothor.assistant.keys import assistant_session_key
-from robothor.db.connection import get_connection
+from robothor.assistant.keys import assistant_session_key, parse_assistant_key
+from robothor.db.connection import get_connection, tenant_scope
 from robothor.rooms.keys import canonical_uuid
 from robothor.views.sources import HUMAN_ROLES
 
@@ -251,6 +251,25 @@ def note_message(cur: Any, tenant_id: str, chat_id: str, said: str | None) -> bo
         (title, tenant_id, chat_id),
     )
     return bool(cur.rowcount)
+
+
+def owner_of_session_key(session_key: Any, tenant_id: str) -> str | None:
+    """The ``user_accounts.id`` whose live chat this session key is, read now.
+
+    None for any other key, a deleted chat and another tenant's. Raises when the
+    database cannot be read: that is not an answer. Call it off the event loop.
+    """
+    chat_id = parse_assistant_key(session_key)
+    if chat_id is None or session_key != assistant_session_key(chat_id):
+        return None
+    with tenant_scope(tenant_id), _cursor(read_only=True) as cur:
+        cur.execute(
+            "SELECT user_id::text AS user_id FROM assistant_chats "
+            "WHERE tenant_id = %s AND id = %s::uuid",
+            (tenant_id, chat_id),
+        )
+        row = cur.fetchone()
+    return str(row["user_id"]) if row else None
 
 
 def turn_context(actor: Actor, chat_id: Any) -> dict[str, str]:
