@@ -536,4 +536,4 @@ async def test_a_plan_is_no_way_in_for_somebody_unknown(
         monkeypatch.setattr(users, "get_connection", down)
     await chatting.send(native, text=text)
     assert await chatting.settled() == 0
-    assert "not open for self-registration" in chatting.said()[0]
+    assert "not open for self-registration" in chatting.said()[-1]

@@ -63,3 +63,15 @@ class TelegramGate(BaseMiddleware):
         elif message is not None and refused.refusal:
             await message.answer(refused.refusal, parse_mode=None)
         return None
+
+
+async def known_sender(
+    bot: Any, chat_id: str, message: Any, resolved: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Who sent ``message``: ``resolved`` when the caller knows. None when nobody the
+    bot knows, who has then been answered as for a plain message."""
+    user = resolved if resolved is not None else bot._resolve_user(chat_id, message)
+    if user is None:
+        sender = str(message.from_user.id)
+        await message.answer(await bot._handle_unregistered_sender(message, sender))
+    return user
