@@ -308,3 +308,36 @@ async def test_resume_rechecks_the_current_assignment_before_entering_the_runner
         with pytest.raises(ValueError, match="assignment|reconcile"):
             await runtime.run(request)
         execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.COMPLETED])
+@pytest.mark.parametrize("change", ["same", "other-agent", "human", "closed", "missing"])
+def test_restarted_run_respects_assignment_changes_at_finalization(status, change):
+    session, context = _assigned_run()
+    _finish_child(context)
+    run = session.run
+    run.status = status
+    run.resume_from_run_id = "earlier"
+    run.trigger_detail = "resume:earlier"
+    task = {
+        "assignedToAgent": "other" if change == "other-agent" else run.agent_id,
+        "requiresHuman": change == "human",
+        "status": "DONE" if change == "closed" else "IN_PROGRESS",
+        "tags": ["keep", "failed"] if status == RunStatus.COMPLETED else ["keep"],
+    }
+    with (
+        patch("robothor.crm.dal.get_task", return_value=None if change == "missing" else task),
+        patch("robothor.crm.dal.update_task") as update,
+        patch("robothor.crm.dal.resolve_task") as resolve,
+    ):
+        RunFinalizationMixin._update_task_for_run(run)
+    resolve.assert_not_called()
+    if change != "same":
+        update.assert_not_called()
+    elif status == RunStatus.FAILED:
+        update.assert_called_once()
+        assert update.call_args.kwargs["status"] == "TODO"
+        assert set(update.call_args.kwargs["tags"]) == {"keep", "lead", "failed"}
+    else:
+        update.assert_called_once()
+        assert update.call_args.kwargs["tags"] == ["keep"]
