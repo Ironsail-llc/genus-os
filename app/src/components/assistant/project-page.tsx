@@ -6,11 +6,11 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments } from "@/lib/assistant/files";
 import { changeProject, useChats, useProjects } from "@/lib/assistant/queries";
-import type { Project } from "@/lib/assistant/types";
 import { latestFirst, usedAt, when } from "@/lib/assistant/when";
 import { Composer } from "./composer";
 import { linkTo, type Go } from "./go";
 import { CHAT_NAME } from "./names";
+import { Instructions } from "./instructions";
 import { Notice } from "./notice";
 import { ProjectFiles } from "./project-files";
 import type { Start } from "./opening";
@@ -26,6 +26,7 @@ interface ProjectPageProps {
 
 /** A project: its chats, and what the Assistant is told in every one of them. */
 export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: ProjectPageProps) {
+  const client = useAppQueryClient();
   const projects = useProjects(active);
   const project = projects.data?.find((p) => p.id === projectId);
   const [text, setText] = useDraftText(drafts, projectId);
@@ -75,7 +76,15 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
           <ProjectChats projectId={projectId} active={active} go={go} />
           <div className="min-w-0 flex-[1_1_320px]">
             <ProjectFiles projectId={projectId} active={active} />
-            {project && <Instructions key={project.id} project={project} />}
+            {project && (
+              <Instructions
+                key={project.id}
+                label="How to work here"
+                placeholder="Anything the Assistant should know or do in every chat here"
+                saved={project.instructions}
+                onSave={(instructions) => changeProject(client, project.id, { instructions })}
+              />
+            )}
           </div>
         </div>
       </div>
@@ -111,48 +120,5 @@ function ProjectChats({ projectId, active, go }: { projectId: string; active: bo
         </ul>
       )}
     </section>
-  );
-}
-
-function Instructions({ project }: { project: Project }) {
-  const client = useAppQueryClient();
-  const [text, setText] = useState(project.instructions);
-  const [state, setState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
-  const changed = text !== project.instructions;
-
-  const save = async () => {
-    setState("saving");
-    try {
-      await changeProject(client, project.id, { instructions: text });
-      setState("saved");
-    } catch {
-      setState("failed");
-    }
-  };
-  return (
-    <div className="space-y-2">
-      <label className="flex flex-col gap-2 text-base font-semibold">
-        How to work here
-        <textarea
-          rows={4}
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            setState("idle");
-          }}
-          placeholder="Anything the Assistant should know or do in every chat here"
-          className="w-full rounded-[9px] border border-input bg-card p-3 text-base font-normal leading-[21px] placeholder:text-muted-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring md:text-sm"
-        />
-      </label>
-      <div className="flex min-h-9 flex-wrap items-center gap-3">
-        {changed && (
-          <Button size="sm" variant="outline" className="h-9 bg-card" disabled={state === "saving"} onClick={() => void save()}>
-            Save
-          </Button>
-        )}
-        {!changed && state === "saved" && <span role="status" className="text-[13px] text-muted-foreground">Saved</span>}
-        {state === "failed" && <Notice>Your words were not saved. They are still here.</Notice>}
-      </div>
-    </div>
   );
 }

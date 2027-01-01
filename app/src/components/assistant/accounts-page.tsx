@@ -18,6 +18,7 @@ import { leaveFor } from "@/lib/assistant/leave";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { Activity } from "./activity";
+import { Instructions } from "./instructions";
 import { Notice } from "./notice";
 
 const reason = (error: unknown, otherwise: string) => (error instanceof AssistantError && error.said) || otherwise;
@@ -37,6 +38,7 @@ export function AccountsPage({ active }: { active: boolean }) {
           <div className="min-w-0 flex-[1.3_1_420px]">
             <Apps active={active} />
             <AskFirst active={active} />
+            <ForYou active={active} />
           </div>
           <Activity active={active} />
         </div>
@@ -201,5 +203,23 @@ function AskFirst({ active }: { active: boolean }) {
       )}
       {problem && <Notice>Your choice was not saved.</Notice>}
     </fieldset>
+  );
+}
+
+/** What the Assistant is told in every chat of this person's. */
+function ForYou({ active }: { active: boolean }) {
+  const client = useAppQueryClient();
+  // The choice above reads the same answer, and says when there is none.
+  const { data } = usePreferences(active);
+  if (!data) return null;
+  return (
+    <div className="mt-8">
+      <Instructions
+        label="How to work for you"
+        placeholder="Anything the Assistant should know or do in every chat of yours"
+        saved={data.instructions}
+        onSave={(instructions) => changePreferences(client, { instructions })}
+      />
+    </div>
   );
 }

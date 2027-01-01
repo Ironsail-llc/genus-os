@@ -2,15 +2,14 @@
 
 import { useState } from "react";
 import { useSession } from "next-auth/react";
-import { useQuery } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
-import { useAppQueryClient } from "@/lib/query/query-client";
-import { fetchPrompts } from "@/lib/assistant/api";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
+import { usePrompts } from "@/lib/assistant/prompts";
 import type { Prompt } from "@/lib/assistant/types";
 import { Composer } from "./composer";
 import { Notice } from "./notice";
+import { SavedPrompts } from "./saved-prompts";
 
 /** Offered until the person has prompts of their own. Each needs nothing but its text. */
 const STARTERS: Array<Prompt & { hint: string }> = [
@@ -37,12 +36,9 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const firstName = useSession().data?.user?.name?.trim().split(/\s+/)[0];
-  const saved = useQuery(
-    { queryKey: ["assistant", "prompts"], queryFn: ({ signal }) => fetchPrompts(signal), enabled: active, staleTime: 300_000 },
-    useAppQueryClient(),
-  );
+  const saved = usePrompts(active);
   // Not there yet, none saved or not readable: the starters do.
-  const prompts: Array<Prompt & { hint?: string }> = saved.data?.length ? saved.data.slice(0, 3) : saved.isPending ? [] : STARTERS;
+  const prompts: Array<Prompt & { hint?: string }> = saved.data?.length ? saved.data : saved.isPending ? [] : STARTERS;
 
   const start = async (words: string) => {
     if (starting) return;
@@ -90,10 +86,13 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
             </li>
           ))}
         </ul>
-        <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
-          <Lock aria-hidden className="size-3.5 shrink-0" />
-          Only you can open your chats.
-        </p>
+        <div className="-mt-2 flex flex-wrap items-center justify-between gap-x-6">
+          <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
+            <Lock aria-hidden className="size-3.5 shrink-0" />
+            Only you can open your chats.
+          </p>
+          <SavedPrompts active={active} />
+        </div>
       </div>
     </div>
   );
