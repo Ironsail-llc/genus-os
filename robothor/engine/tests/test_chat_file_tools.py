@@ -108,6 +108,12 @@ async def test_a_long_file_is_read_in_parts_and_all_of_it(call, alice, chat) -> 
     assert told == words and calls > 2
 
 
+async def test_a_csv_file_is_read_as_a_table(call, alice, chat) -> None:
+    data = 'sep=;\nOrder;Note\nA-1;"late; twice"\n'.encode("utf-16")
+    answer = await call("get_chat_file", {"file_id": sent(alice, chat, "late.csv", data)})
+    assert answer["text"] == "Order\tNote\nA-1\tlate; twice"
+
+
 async def test_a_file_that_cannot_be_read_says_why(call, alice, chat) -> None:
     for name, data, why in (
         ("a.pdf", b"%PDF-1.7 broken", "damaged"),

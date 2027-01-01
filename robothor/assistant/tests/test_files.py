@@ -101,6 +101,23 @@ def test_the_person_sees_how_it_starts(alice, name, make, detail, preview) -> No
         assert all(len(row) == 2 for row in kept["preview"]["rows"])
     else:
         assert start in kept["preview"]["text"]
+        plain = name.startswith("notes.")  # the person's own text, whatever it is called
+        assert kept["preview"]["format"] == ("text" if plain else "markdown")
+
+
+def test_a_sum_nobody_has_worked_out_yet_says_when_it_will_be(alice) -> None:
+    sheet = {
+        "name": "Costs",
+        "columns": [{"name": "Order"}, {"name": "Cost"}],
+        "rows": [["A-1", 3], ["Total (not calculated)", {"formula": "=SUM(B2:B2)"}]],
+    }
+    data = create_document({"file_name": "x", "sheets": [sheet]}, "xlsx").data
+    kept = files.add_file(alice, name="costs.xlsx", data=data)
+    assert kept["preview"]["rows"] == [
+        ["A-1", "3"],
+        ["Total (not calculated)", "worked out when you open it"],
+    ]
+    assert "=SUM(B2:B2) (not calculated)" in reading.read_part(data, "costs.xlsx").text
 
 
 def test_a_long_table_says_there_is_more(alice) -> None:

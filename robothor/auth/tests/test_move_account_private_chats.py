@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from robothor.assistant import store
+from robothor.assistant import files, store
+from robothor.assistant.errors import AssistantNotFound
 from robothor.auth import accounts
 from robothor.auth.tests.test_move_account_integration import world  # noqa: F401 - fixture
 from robothor.cli import tenant as cli
@@ -15,7 +16,18 @@ from robothor.rooms.access import Actor
 pytestmark = pytest.mark.integration
 
 TITLE = "only-alice-knows"
-TABLES = ("assistant_chats", "assistant_projects", "assistant_prompts", "assistant_preferences")
+TABLES = (
+    "assistant_files",
+    "assistant_chats",
+    "assistant_projects",
+    "assistant_prompts",
+    "assistant_preferences",
+)
+
+
+def _file(world) -> str:  # noqa: F811
+    world["cur"].execute("SELECT id::text FROM assistant_files WHERE name = %s", (f"{TITLE}.txt",))
+    return str(world["cur"].fetchone()[0])
 
 
 @pytest.fixture
@@ -24,6 +36,7 @@ def alice(world):  # noqa: F811
     store.create_chat(person, title=TITLE)
     store.create_chat(person, title=TITLE)
     store.create_prompt(person, title=TITLE, body="x")
+    files.add_file(person, name=f"{TITLE}.txt", data=b"x")
     try:
         yield person
     finally:
@@ -35,7 +48,7 @@ def alice(world):  # noqa: F811
 
 
 def test_what_stays_is_counted_and_comes_back_with_the_person(world, alice) -> None:  # noqa: F811
-    stays = {"assistant_chats": 2, "assistant_prompts": 1}
+    stays = {"assistant_chats": 2, "assistant_prompts": 1, "assistant_files": 1}
     dry = accounts.move_account(alice.user_id, world["child"], actor="cli:test", dry_run=True)
     moved = accounts.move_account(alice.user_id, world["child"], actor="cli:test")
     assert dry.left_behind == moved.left_behind == stays
@@ -43,6 +56,8 @@ def test_what_stays_is_counted_and_comes_back_with_the_person(world, alice) -> N
 
     there = Actor(user_id=alice.user_id, role="member", tenant_id=world["child"])
     assert store.list_chats(there)["chats"] == []
+    with pytest.raises(AssistantNotFound):
+        files.get_file(there, _file(world))
     accounts.move_account(alice.user_id, world["parent"], actor="cli:test")
     assert len(store.list_chats(alice)["chats"]) == 2
 

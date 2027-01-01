@@ -456,7 +456,9 @@ def test_a_file_is_added_listed_opened_saved_and_deleted(as_role, mine, audits) 
 
 def test_a_file_shows_how_it_starts(as_role, mine) -> None:
     file = as_role("member").get(f"{API}/files/{mine['file']}").json()
-    assert file["preview"] == {"kind": "text", "text": WORD, "more": False}
+    assert file["preview"] == {
+        "kind": "text", "format": "text", "text": WORD, "more": False,
+    }  # fmt: skip
 
 
 def test_a_file_that_is_too_large_or_not_a_file_is_refused(as_role, monkeypatch) -> None:
