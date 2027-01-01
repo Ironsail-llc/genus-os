@@ -116,6 +116,20 @@ is logged too, from a model turn or from an `execute_code` snippet (whose own
 call and approval caps log as `refused`). A workflow tool step's line names the
 workflow run in `run_id`.
 
+### Planning calls and run totals
+
+Run totals include planning and replanning responses. A reply that
+cannot be used as a plan still contributes the usage the provider
+reported. The planner's model appears on its own run step. The run's
+model field identifies the answering model, so use individual steps
+to attribute tokens when a run uses several models.
+
+Reported planning charges contribute to the run's spending limit.
+Genus records no additional charge on the goal for the same response.
+Missing usage limits what a total can tell you. For example, if one
+planning call lacks cache details, the other calls keep their measured
+cache reads and the run's cache hit ratio remains unknown.
+
 ### Failures over a window
 
 ```bash
