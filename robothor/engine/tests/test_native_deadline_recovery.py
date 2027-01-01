@@ -275,8 +275,9 @@ async def test_planned_chat_obeys_the_admitted_deadline(
 
 
 @pytest.mark.parametrize("approved_plan", [False, True])
+@pytest.mark.parametrize("late_reply", [False, True])
 async def test_initial_chat_delivers_verified_task_after_reply_deadline(
-    engine_config, sample_agent_config, monkeypatch, approved_plan
+    engine_config, sample_agent_config, monkeypatch, approved_plan, late_reply
 ):
     import json
 
@@ -301,7 +302,10 @@ async def test_initial_chat_delivers_verified_task_after_reply_deadline(
     sample_agent_config.model_fallbacks = []
     sample_agent_config.tools_allowed = ["create_task"]
     engine = AgentRunner(replace(engine_config, tenant_id=tenant))
-    monkeypatch.setattr("robothor.engine.runtime.action_policy.SIMPLE_ACTION_SECONDS", 0.5)
+    # Keep the short deadline cases. The late-response controls also require
+    # that the first call commits and the provider is waiting on a second call.
+    deadline = 2.0 if late_reply else 0.5
+    monkeypatch.setattr("robothor.engine.runtime.action_policy.SIMPLE_ACTION_SECONDS", deadline)
     monkeypatch.setattr(
         "robothor.engine.runner.load_agent_config_or_reason",
         lambda *a, **k: (sample_agent_config, None),
@@ -318,7 +322,23 @@ async def test_initial_chat_delivers_verified_task_after_reply_deadline(
     async def provider(self, messages, models, tools, on_content=None, **kwargs):
         calls.append(True)
         if len(calls) > 1:
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if not late_reply:
+                    raise
+                return litellm.ModelResponse(
+                    choices=[
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "All unchecked steps finished.",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                )
         return litellm.ModelResponse(
             choices=[
                 {
@@ -388,6 +408,9 @@ async def test_initial_chat_delivers_verified_task_after_reply_deadline(
         ]
         assert len(events) == 1
         delivered = events[0]
+        if late_reply:
+            assert len(calls) == 2
+            assert "unchecked steps" not in delivered["text"]
         assert delivered["status"] == "cancelled"
         assert delivered["audit_outcome"] is True
         assert delivered["text"].startswith("The task was created.")
