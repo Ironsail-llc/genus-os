@@ -329,8 +329,7 @@ async def decide(chat_id: str, set_id: str, request: Request) -> dict[str, Any] 
     try:
         chat_id = await _owned(auth, chat_id)
         chosen = _chosen(await request.json())
-        with tenant_scope(auth.tenant_id):
-            return await personal_apps.decide(Actor.from_auth(auth), chat_id, set_id, chosen)
+        return await personal_apps.decide(Actor.from_auth(auth), chat_id, set_id, chosen)
     except AssistantNotFound as exc:
         return _problem(404, exc.code, exc.message)
     except AssistantInvalid as exc:
