@@ -1184,6 +1184,21 @@ def pdf_two_columns_out_of_step() -> bytes:
     return _canvas(draw)
 
 
+@case("news-and-prices.pdf", has(*_CANTEEN, *_BIKES), has("Soup", "2.10", "Stew", "4.40"))
+def pdf_two_columns_out_of_step_and_a_table() -> bytes:
+    """A real table further down does not mix the columns above it."""
+
+    def draw(c: Any) -> None:
+        c.setFont("Helvetica", 9)
+        for at, top, lines in ((40, 700, _CANTEEN), (320, 692, _BIKES)):
+            for n, text in enumerate(lines):
+                c.drawString(at, top - 16 * n, text)
+        rows = [["Dish", "May", "June"], ["Soup", "2.10", "2.20"], ["Stew", "4.40", "4.50"]]
+        _grid(c, 600, [40, -200, -260], rows)
+
+    return _canvas(draw)
+
+
 @case(
     "terms.pdf",
     has("Name of the new tenant", "Alice Example of Leeds"),
@@ -1250,6 +1265,7 @@ def pdf_short_notes_above_wrapped_cells() -> bytes:
 @case(
     "permit.pdf",
     has("Account holder (Text1): Alice Example", "Daily limit (Text2): 300"),
+    has("Branch of the bank (Text3): Leeds"),
     has("☐ Send paper statements", "☑ Allow overdraft"),
 )
 def pdf_form_fields_by_their_labels() -> bytes:
@@ -1262,6 +1278,8 @@ def pdf_form_fields_by_their_labels() -> bytes:
             c.drawString(60, 740 - 30 * n, label)
             where = {"x": 180, "y": 732 - 30 * n, "width": 200, "height": 20}
             c.acroForm.textfield(name=f"Text{n + 1}", value=value, **where)
+        where = {"x": 180, "y": 660, "width": 200, "height": 20}
+        c.acroForm.textfield(name="Text3", value="Leeds", tooltip="Branch of the bank", **where)
         for n, label in enumerate(("Send paper statements", "Allow overdraft")):
             name = f"Check Box{n + 1}"
             c.acroForm.checkbox(name=name, checked=n == 1, x=60, y=590 - 24 * n, size=14)

@@ -469,6 +469,20 @@ class TestIsolated:
         assert "EXAMPLE_API_KEY" not in isolated.child_env()
 
 
+def test_a_page_in_arabic_letters_says_that_columns_may_be_lost() -> None:
+    from robothor.engine.documents import pdf
+
+    class Page:
+        text = "\u062a\u0627\u0631\u064a\u062e 14\nDate 14"
+
+        def extract_text(self) -> str:
+            return self.text
+
+    assert "right to left; columns may be lost" in pdf._page_text(Page())
+    Page.text = "Date\n14"
+    assert pdf._page_text(Page()) == Page.text
+
+
 class TestOneBadPart:
     """Whatever a part raises, the rest of the file is read and the part is named."""
 
