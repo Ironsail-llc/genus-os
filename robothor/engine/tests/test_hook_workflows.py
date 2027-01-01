@@ -14,9 +14,9 @@ from robothor.engine.hooks import (
     STREAM_PREFIX,
     EventHooks,
 )
-from robothor.engine.models import RunStatus, WorkflowTriggerDef
+from robothor.engine.models import RunStatus, WorkflowRun, WorkflowTriggerDef
 from robothor.engine.tests.test_workflow_burst_drain import FakeRedis, VirtualTime
-from robothor.engine.workflow import _render_template, parse_workflow
+from robothor.engine.workflow import _event_identity, _render_template, parse_workflow
 from robothor.engine.workflow_edits import WorkflowEdits
 
 STREAM = f"{STREAM_PREFIX}platform"
@@ -77,7 +77,7 @@ async def _settle(hooks) -> None:
     await hooks.backlog.stop()
 
 
-async def _fire(hooks, data, redis=None, *, busy=False):
+async def _fire(hooks, data, redis=None, *, busy=False, entry=b"1-0"):
     """Handle one event and let the workflow backlog run it."""
     redis = redis or FakeRedis(VirtualTime())
     registry = MagicMock()
@@ -90,7 +90,7 @@ async def _fire(hooks, data, redis=None, *, busy=False):
         patch("robothor.engine.hooks.get_task_registry", return_value=registry),
         patch("robothor.engine.workflow_backlog.LOCK_WAIT_SECONDS", 0),
     ):
-        await hooks._handle_event(STREAM, b"1-0", data, redis, "engine")
+        await hooks._handle_event(STREAM, entry, data, redis, "engine")
         await _settle(hooks)
     return redis, registry
 
@@ -107,7 +107,11 @@ class TestEventReachesTheWorkflow:
         }
         await _fire(hooks, data)
         kwargs = hooks.workflow_engine.execute.call_args.kwargs
-        assert kwargs["initial_context"] == {
+        context = dict(kwargs["initial_context"])
+        # Which event it is travels beside the event: a step that hands the
+        # whole event to its tool hands over what the sender sent.
+        assert context.pop("_event_entry")
+        assert context == {
             "event": {
                 "id": "evt-1",
                 "type": EVENT,
@@ -117,6 +121,19 @@ class TestEventReachesTheWorkflow:
             }
         }
         assert kwargs["trigger_type"] == "hook"
+
+    @pytest.mark.asyncio
+    async def test_two_events_that_read_the_same_are_told_apart(self, engine_config):
+        """An event from inside Genus has no delivery id of its own."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b'{"data": {}}'}
+        redis, seen = None, []
+        for entry in (b"1-1", b"1-2"):
+            redis, _ = await _fire(hooks, data, redis, entry=entry)
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert all(seen) and len(set(seen)) == 2
 
     @pytest.mark.asyncio
     async def test_non_json_payload_kept_as_text(self, engine_config):
