@@ -147,7 +147,8 @@ async def test_worker_result_reports_a_hold_only_to_the_same_assignment(monkeypa
 
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("retention", ["offload", "thin"])
-async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, retention):
+@pytest.mark.parametrize("difference", ["held", "clear", "unrelated"])
+async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, retention, difference):
     from unittest.mock import AsyncMock
 
     from robothor.engine.models import AgentConfig
@@ -155,10 +156,11 @@ async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, ret
     from robothor.engine.tools.handlers import spawn
 
     _, context = _assigned_run()
-    _finish_child(context)
+    if difference != "clear":
+        _finish_child(context)
     child = AgentRun(
         tenant_id="team",
-        task_id="task",
+        task_id="other" if difference == "unrelated" else "task",
         parent_run_id="parent",
         status=RunStatus.COMPLETED,
         output_text="Verified result. " * 50,
@@ -172,7 +174,11 @@ async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, ret
     token = spawn._current_spawn_context.set(context)
     try:
         one = await spawn._handle_spawn_agent(
-            {"agent_id": "worker", "message": "Check the record", "parent_task_id": "task"},
+            {
+                "agent_id": "worker",
+                "message": "Check the record",
+                "parent_task_id": child.task_id,
+            },
             agent_id="lead",
             _runner=runner,
         )
@@ -187,6 +193,22 @@ async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, ret
     finally:
         spawn._current_spawn_context.reset(token)
 
+    if difference != "held":
+        assert list(result) == (
+            ["results", "total", "completed", "failed"]
+            if batch
+            else [
+                "agent_id",
+                "run_id",
+                "status",
+                "output_text",
+                "duration_ms",
+                "input_tokens",
+                "output_tokens",
+                "total_cost_usd",
+                "steps",
+            ]
+        )
     session = AgentSession("lead", tool_offload_threshold=500 if retention == "offload" else 0)
     session.record_tool_call(
         "spawn_agents" if batch else "spawn_agent",
@@ -197,8 +219,11 @@ async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, ret
     if retention == "thin":
         session.thin_previous_tool_results(len(session.messages))
     retained = session.messages[-1]["content"]
-    assert "task_hold" in retained
-    assert "Verify" in retained
+    if difference == "held":
+        assert "task_hold" in retained
+        assert "Verify" in retained
+    else:
+        assert "task_hold" not in retained
 
 
 @pytest.mark.parametrize("status", ["pending", "in_progress"])

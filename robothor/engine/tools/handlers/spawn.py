@@ -15,6 +15,8 @@ from robothor.engine.spawn_cancel import ChildRunWatch, finalize_abandoned_child
 from robothor.engine.task_completion import worker_delegation
 from robothor.engine.tools.constants import OPT_IN_TOOLS
 
+_TASK_HOLD = "Verify pending work; resolve only when done, otherwise arrange follow-up."
+
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
     from robothor.engine.runner import AgentRunner
@@ -403,23 +405,24 @@ async def _handle_spawn_agent(
             0.0, spawn_ctx.remaining_cost_budget_usd - run.total_cost_usd
         )
 
-    result: dict[str, Any] = {
-        "agent_id": child_agent_id,
-        "run_id": run.id,
-        "status": run.status.value,
-        "output_text": run.output_text or "",
-        "duration_ms": elapsed_ms,
-        "input_tokens": run.input_tokens,
-        "output_tokens": run.output_tokens,
-        "total_cost_usd": run.total_cost_usd,
-        "steps": len(run.steps),
-    }
     owner = worker_delegation(run, child_spawn_ctx)
+    result: dict[str, Any] = {}
     if owner is not None and owner.pending:
-        result["task_hold"] = (
-            "A worker left work pending. This turn cannot close the task automatically. "
-            "Verify the remaining work before resolving the task or arrange follow-up."
-        )
+        # Keep this first: retained tool-result summaries show only the first fields.
+        result["task_hold"] = _TASK_HOLD
+    result.update(
+        {
+            "agent_id": child_agent_id,
+            "run_id": run.id,
+            "status": run.status.value,
+            "output_text": run.output_text or "",
+            "duration_ms": elapsed_ms,
+            "input_tokens": run.input_tokens,
+            "output_tokens": run.output_tokens,
+            "total_cost_usd": run.total_cost_usd,
+            "steps": len(run.steps),
+        }
+    )
     if run.error_message:
         result["error"] = run.error_message
 
@@ -501,12 +504,18 @@ async def _handle_spawn_agents(
             else:
                 results.append({"status": "completed", "result": str(r)})
 
-    return {
-        "results": results,
-        "total": len(agents_list),
-        "completed": completed,
-        "failed": failed,
-    }
+    summary: dict[str, Any] = {}
+    if any(isinstance(r, dict) and r.get("task_hold") == _TASK_HOLD for r in results):
+        summary["task_hold"] = _TASK_HOLD
+    summary.update(
+        {
+            "results": results,
+            "total": len(agents_list),
+            "completed": completed,
+            "failed": failed,
+        }
+    )
+    return summary
 
 
 # Register handlers — wrap to extract agent_id from ctx
