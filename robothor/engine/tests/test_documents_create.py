@@ -324,6 +324,35 @@ class TestPdf:
         }
         assert "END" in "".join(pdf_text(create(request, "pdf").data))
 
+    @pytest.mark.parametrize("after", [[], [{"type": "page_break"}]])
+    def test_a_heading_longer_than_a_page_with_nothing_under_it(self, after) -> None:
+        """reportlab keeps such a heading waiting for its text for ever."""
+        import signal
+
+        def stop(*_a: Any) -> None:
+            raise TimeoutError("still laying out the heading")
+
+        long = {"type": "heading", "text": "word " * 900 + "END"}
+        old = signal.signal(signal.SIGALRM, stop)
+        signal.alarm(10)
+        try:
+            data = create({"file_name": "a", "blocks": [long, *after]}, "pdf").data
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        assert "END" in "".join(pdf_text(data))
+
+    def test_a_heading_stays_with_the_text_under_it(self) -> None:
+        for lines in range(40, 50):
+            blocks = [{"type": "paragraph", "text": "line\n" * lines}]
+            blocks += [
+                {"type": "heading", "text": "Costs"},
+                {"type": "heading", "text": "Rent", "level": 2},
+                {"type": "paragraph", "text": "It went up."},
+            ]
+            pages = pdf_text(create({"file_name": "a", "blocks": blocks}, "pdf").data)
+            assert any("Costs" in p and "Rent" in p and "It went up." in p for p in pages)
+
     def test_letters_outside_western_europe(self) -> None:
         from robothor.engine.documents import create_pdf
 
