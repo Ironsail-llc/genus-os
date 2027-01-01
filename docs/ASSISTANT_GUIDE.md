@@ -15,6 +15,8 @@ which takes its name from your first message. Shift+Enter starts a new line.
 - **An answer does not need you to wait.** You can open another chat, go to
   another place or close the page. When you come back the answer is there, or
   still being written.
+- **What it did on the way** stays above its answer, with a cross where a step did
+  not work.
 - **Stop** ends an answer and keeps what was said so far.
 - If an answer breaks off, or never comes, the chat says so and offers **Ask
   again**. What was already written stays.
@@ -40,13 +42,16 @@ the message box.
 
 The paper clip adds files to a message, up to 25 MB each and 20 with one message.
 You can also drop or paste them. A file the Assistant makes appears under its
-answer: open it beside the chat, and download it.
+answer: open it beside the chat, and download it. A document it wrote is shown as
+one, with its headings and tables.
 
 ## Changes it wants to make
 
 When the Assistant wants to change something in one of your apps, it shows a list
-first. Untick what you do not want, then approve the rest. Nothing is done before
+first, and whose account it would use. Untick what you do not want, then approve the rest. Nothing is done before
 that. Afterwards each line says how it went; where nobody knows, it says that too.
+If your sign-in has ended, nothing is sent: **Sign in again** opens the app beside
+the list, and the list waits.
 
 ## Giving a job to an agent
 
