@@ -2159,8 +2159,21 @@ def _source_keys(text: str) -> frozenset[str]:
     }
 
 
+def _value_evidence(turn: ConversationTurn, quote: Any, dates: bool) -> set[str]:
+    """A date on another event in the same message cannot confirm this one."""
+    text = turn.text
+    if isinstance(quote, str) and quote.strip():
+        matches = [c.text for c in _clauses(text) if quote.strip() in c.text]
+        if len(matches) == 1:
+            text = matches[0]
+    values = {key for key in _source_keys(text) if key[:1].isdigit()}
+    if dates:
+        values.update(day.isoformat() for day in relative_days(text, turn.at))
+    return values
+
+
 def _cited_values(
-    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: set[str]
+    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: dict[int, set[str]]
 ) -> bool:
     """A new number can arrive in a sentence that also repeats an older one.
 
@@ -2168,12 +2181,13 @@ def _cited_values(
     Keep only a complete, independently supported statement in that case.
     A quote can narrow an already trusted claim, never raise its authority.
     """
-    if not numbers:
+    other = {k for ref, keys in numbers.items() if ref not in fact["turn_refs"] for k in keys}
+    if not other:
         return True
-    cited_keys = set().union(*(_source_keys(t.text) for t in cited))
-    if any("-" in key for key in numbers):
-        cited_keys.update(day.isoformat() for t in cited for day in relative_days(t.text, t.at))
-    uncited = numbers - cited_keys
+    dates = any("-" in key for key in other)
+    anchor = quote if len(cited) == 1 else None
+    cited_keys = {k for t in cited for k in _value_evidence(t, anchor, dates)}
+    uncited = other - cited_keys
     if not uncited:
         return True
     # An obsolete value may appear only in the event date or graph.
@@ -2189,10 +2203,9 @@ def _cited_values(
     ]
     text = fact["fact_text"]
     claim = _source_keys(text)
-    values = claim & numbers
-    direct = values & cited_keys
-    if values.isdisjoint(uncited):
+    if claim.isdisjoint(uncited):
         return True
+    direct = claim & cited_keys
     if not direct and fact["speaker_role"] == "assistant" and all(t.role == "user" for t in cited):
         # Preserve the parser's low-trust result. Without a cited assistant
         # or an independent statement the writer cannot publish it.
@@ -2253,7 +2266,7 @@ def parse_conversation_response(
     offset = len(context)
     turns = [*context, *window]
     read = _read_turns(turns)
-    numbers = {k for turn in turns for k in _source_keys(turn.text) if k[:1].isdigit()}
+    numbers = {turn.ref: _value_evidence(turn, None, dates=False) for turn in turns}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
