@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import re
+import zipfile
 from typing import Any
 
 from bench.documents.corpus import (
@@ -803,3 +805,601 @@ def pdf_two_tables_with_only_space_between() -> bytes:
         _grid(c, y - 15, [72, 350, -430, -500], items)
 
     return _canvas(draw)
+
+
+# ── First cells, charts and ticks ────────────────────────────────────
+
+
+def _months(c: Any) -> None:
+    rows = [["", "Jan", "Feb"], ["North", "10", "12"], ["South", "7", "9"]]
+    _grid(c, 740, [72, 200, 300], rows)
+
+
+@case("months.pdf", row("", "Jan", "Feb"), row("North", "10", "12"), row("South", "7", "9"))
+def pdf_page_begins_with_an_empty_cell() -> bytes:
+    """The first heading stands over the second column, also at the top of a page."""
+    return _canvas(_months)
+
+
+@case(
+    "months-note.pdf",
+    row("", "Jan", "Feb"),
+    row("North", "10", "12"),
+    has("Ask Bob about May"),
+)
+def pdf_page_with_a_note_begins_with_an_empty_cell() -> bytes:
+    def draw(c: Any) -> None:
+        _months(c)
+        c.textAnnotation("Ask Bob about May", Rect=[400, 600, 420, 620])
+
+    return _canvas(draw)
+
+
+@case("months.docx", row("", "Jan", "Feb"), row("North", "10", "12"))
+def word_line_begins_with_a_tab() -> bytes:
+    """A table made with tabs: its first line has nothing in the first column."""
+    return _doc_lines("\tJan\tFeb", "North\t10\t12")
+
+
+def _doc_lines(*lines: str) -> bytes:
+    d = _doc()
+    for text in lines:
+        d.add_paragraph(text)
+    return _save(d)
+
+
+@case("ticks.docx", line("☑ Agreed", "☐ Refused", "× 2 ≤ 5"))
+def word_ticks_set_in_their_own_font() -> bytes:
+    """Word names the font twice: on the symbol and on the run around it."""
+
+    def sign(font: str, code: str) -> str:
+        fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+        return f'<w:r><w:rPr>{fonts}</w:rPr><w:sym w:font="{font}" w:char="{code}"/></w:r>'
+
+    return _word(
+        _par(sign("Wingdings", "F0FE"), _run(" Agreed"))
+        + _par(sign("Wingdings", "F0A8"), _run(" Refused"))
+        + _par(sign("Symbol", "F0B4"), _run(" 2 "), sign("Symbol", "F0A3"), _run(" 5"))
+    )
+
+
+def _charts(*charts: tuple[str, Any, tuple[str, str] | None]) -> bytes:
+    """A slide per chart; the pair renames the kind, for those the library cannot make."""
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    p = _deck()
+    for kind, data, rename in charts:
+        s = p.slides.add_slide(p.slide_layouts[5])
+        s.shapes.title.text = "Sales"
+        size = (Inches(1), Inches(2), Inches(5), Inches(4))
+        chart = s.shapes.add_chart(XL_CHART_TYPE[kind], *size, data).chart
+        for plot in chart._chartSpace.iter():
+            if rename and str(plot.tag).endswith("}" + rename[0]):
+                plot.tag = plot.tag.replace(*rename)
+    return _save(p)
+
+
+@case(
+    "kinds.pptx",
+    *(f for n in range(1, 5) for f in (line(f"[Slide {n}]"), row(f"North {n}", str(n)))),
+)
+def slides_every_kind_of_chart() -> bytes:
+    """Three-dimensional, stock and surface charts hold the same numbers as any other."""
+    from pptx.chart.data import CategoryChartData
+
+    kinds = [
+        ("PIE", ("pieChart", "pie3DChart")),
+        ("PIE", ("pieChart", "ofPieChart")),
+        ("LINE", ("lineChart", "stockChart")),
+        ("COLUMN_CLUSTERED", ("barChart", "surfaceChart")),
+    ]
+    charts = []
+    for n, (kind, rename) in enumerate(kinds, 1):
+        data: Any = CategoryChartData()  # type: ignore[no-untyped-call]
+        data.categories = [f"North {n}", "South"]
+        data.add_series("May", (n, 9))
+        charts.append((kind, data, rename))
+    return _charts(*charts)
+
+
+@case(
+    "scatter.pptx",
+    row("X", "Run"),
+    row("0.5", "10"),
+    row("2.5", "40"),
+    row("X", "Walk"),
+    row("1.5", "7"),
+    row("X", "Site", "Size"),
+    row("7", "20", "9"),
+)
+def slides_scatter_and_bubble() -> bytes:
+    """Each point has a place of its own on both axes."""
+    from pptx.chart.data import BubbleChartData, XyChartData
+
+    points: Any = XyChartData()  # type: ignore[no-untyped-call]
+    run = points.add_series("Run")
+    run.add_data_point(0.5, 10)
+    run.add_data_point(2.5, 40)
+    points.add_series("Walk").add_data_point(1.5, 7)
+    bubbles: Any = BubbleChartData()  # type: ignore[no-untyped-call]
+    bubbles.add_series("Site").add_data_point(7, 20, 9)
+    return _charts(("XY_SCATTER", points, None), ("BUBBLE", bubbles, None))
+
+
+@case(
+    "broken-parts.pptx",
+    line("[Slide 1]", "Before", "[Not read: Chart 3]"),
+    line("[Not read: Diagram 4]", "After"),
+)
+def slides_with_parts_that_cannot_be_read() -> bytes:
+    """One damaged drawing costs its own words, not the deck."""
+
+    def frame(n: int, name: str, kind: str, inner: str) -> str:
+        space = "http://schemas.openxmlformats.org/drawingml/2006/"
+        return (
+            f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{n}" name="{name}"/>'
+            "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+            '<p:xfrm><a:off x="0" y="0"/><a:ext cx="9" cy="9"/></p:xfrm>'
+            f'<a:graphic><a:graphicData uri="{space}{kind}"><k:{inner} xmlns:k="{space}{kind}" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'r:id="rId77" r:dm="rId78"/></a:graphicData></a:graphic></p:graphicFrame>'
+        )
+
+    return _slide(
+        _box(2, _said("Before")),
+        frame(3, "Chart 3", "chart", "chart"),
+        frame(4, "Diagram 4", "diagram", "relIds"),
+        _box(5, _said("After")),
+    )
+
+
+@case("dates.pptx", row("2026-05-04", "40%"), row("2026-05-11", "55%"))
+def slides_chart_over_dates() -> bytes:
+    """A chart stores days as numbers, and says in which format they are shown."""
+    from pptx.chart.data import CategoryChartData
+
+    data: Any = CategoryChartData(number_format="0%")  # type: ignore[no-untyped-call]
+    data.categories = [dt.date(2026, 5, 4), dt.date(2026, 5, 11)]
+    data.add_series("Done", (0.4, 0.55))
+    return _charts(("LINE", data, None))
+
+
+@case("gaps.pptx", row("", "Typed name"), row("North", "#N/A"), row("South", "5"))
+def slides_chart_with_an_error_value() -> bytes:
+    """A missing value is stored as a word; a name may be typed into the chart."""
+    from pptx.chart.data import CategoryChartData
+
+    data: Any = CategoryChartData()  # type: ignore[no-untyped-call]
+    data.categories = ["North", "South"]
+    data.add_series("May", (3, 5))
+    space = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+    def change(xml: bytes) -> bytes:
+        name = re.compile(rb"<c:tx>.*?</c:tx>", re.DOTALL)
+        xml = name.sub(f'<c:tx xmlns:c="{space}"><c:v>Typed name</c:v></c:tx>'.encode(), xml, 1)
+        return re.sub(rb"<c:v>3(\.0)?</c:v>", b"<c:v>#N/A</c:v>", xml, count=1)
+
+    raw = _charts(("COLUMN_CLUSTERED", data, None))
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        part = next(n for n in z.namelist() if re.fullmatch(r"ppt/charts/chart\w*\.xml", n))
+    return _edit_zip(raw, {part: change})
+
+
+# ── One bad part costs only itself ───────────────────────────────────
+
+
+@case(
+    "signed.pdf",
+    line("[Page 1]"),
+    has("Agreement", "Approval: signed by Alice Example on 2026-05-04"),
+    line("[Page 2]", "Second page"),
+    absent("deadbeef", "0000"),
+)
+def pdf_signed() -> bytes:
+    """A signature is a field whose value is a certificate, not words."""
+    import pypdf
+    from pypdf.generic import (
+        ArrayObject,
+        ByteStringObject,
+        DictionaryObject,
+        NameObject,
+        TextStringObject,
+    )
+
+    def draw(c: Any) -> None:
+        c.drawString(72, 740, "Agreement")
+        c.showPage()
+        c.drawString(72, 740, "Second page")
+
+    writer = pypdf.PdfWriter(clone_from=io.BytesIO(_canvas(draw)))
+    signature = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Sig"),
+            NameObject("/Name"): TextStringObject("Alice Example"),
+            NameObject("/M"): TextStringObject("D:20260504101500+02'00'"),
+            NameObject("/Contents"): ByteStringObject(bytes.fromhex("deadbeef") + bytes(60_000)),
+        }
+    )
+    field = DictionaryObject(
+        {
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Sig"),
+            NameObject("/T"): TextStringObject("Approval"),
+            NameObject("/V"): writer._add_object(signature),
+        }
+    )
+    writer.pages[0][NameObject("/Annots")] = ArrayObject([writer._add_object(field)])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@case("ink.pptx", line("[Slide 1]", "Before", "[Picture: a circle drawn by hand]", "After"))
+def slides_with_pen_ink() -> bytes:
+    """Pen strokes are stored in a way the library cannot open, next to a picture of them."""
+    office = "http://schemas.openxmlformats.org/"
+    ink = (
+        f'<mc:AlternateContent xmlns:mc="{office}markup-compatibility/2006">'
+        '<mc:Choice Requires="p14" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+        f'<p:contentPart xmlns:r="{office}officeDocument/2006/relationships" r:id="rId9">'
+        '<p14:nvContentPartPr><p14:cNvPr id="3" name="Ink 3"/></p14:nvContentPartPr>'
+        "</p:contentPart></mc:Choice><mc:Fallback><p:pic><p:nvPicPr>"
+        '<p:cNvPr id="3" name="Ink 3" descr="a circle drawn by hand"/><p:cNvPicPr/><p:nvPr/>'
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic></mc:Fallback></mc:AlternateContent>"
+    )
+    return _slide(_box(2, _said("Before")), ink, _box(5, _said("After")))
+
+
+@case(
+    "linked-note.docx",
+    has("the page (https://example.com/header)"),
+    has("the site (https://example.com/body)", "the rules (https://example.com/note)"),
+    absent("the rules (https://example.com/body)"),
+)
+def word_links_outside_the_body() -> bytes:
+    """Every part numbers its links for itself, so the same number means another address."""
+    office = "http://schemas.openxmlformats.org/"
+    kinds = f"{office}officeDocument/2006/relationships"
+
+    def link(text: str) -> str:
+        return f'<w:hyperlink xmlns:r="{kinds}" r:id="rId91"><w:r><w:t>{text}</w:t></w:r></w:hyperlink>'
+
+    def address(name: str) -> str:
+        where = f'Target="https://example.com/{name}" TargetMode="External"'
+        return f'<Relationship Id="rId91" Type="{kinds}/hyperlink" {where}/>'
+
+    def sheet(name: str) -> bytes:
+        space = f"{office}package/2006/relationships"
+        return f'<Relationships xmlns="{space}">{address(name)}</Relationships>'.encode()
+
+    def parts(xml: bytes) -> bytes:
+        more = f'<Relationship Id="rId92" Type="{kinds}/footnotes" Target="footnotes.xml"/>'
+        more += f'<Relationship Id="rId93" Type="{kinds}/header" Target="header9.xml"/>'
+        end = b"</Relationships>"
+        return xml.replace(end, (address("body") + more).encode() + end)
+
+    def types(xml: bytes) -> bytes:
+        word = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+        more = "".join(
+            f'<Override PartName="/word/{name}.xml" ContentType="{word}.{kind}+xml"/>'
+            for name, kind in (("footnotes", "footnotes"), ("header9", "header"))
+        )
+        return xml.replace(b"</Types>", more.encode() + b"</Types>")
+
+    note = f'<w:footnote w:id="2"><w:p>{link("the rules")}</w:p></w:footnote>'
+    return _edit_zip(
+        _word(_par(link("the site"), '<w:r><w:footnoteReference w:id="2"/></w:r>')),
+        {"word/_rels/document.xml.rels": parts, "[Content_Types].xml": types},
+        {
+            "word/footnotes.xml": f"<w:footnotes {_W}>{note}</w:footnotes>".encode(),
+            "word/_rels/footnotes.xml.rels": sheet("note"),
+            "word/header9.xml": f"<w:hdr {_W}><w:p>{link('the page')}</w:p></w:hdr>".encode(),
+            "word/_rels/header9.xml.rels": sheet("header"),
+        },
+    )
+
+
+@case(
+    "bad-cells.xlsx",
+    row("Name", "Cost"),
+    row("Alice", "[not read]"),
+    row("Bob", "20"),
+    row("Carol", "30 [format not read]"),
+    line("## Sheet: Second"),
+    row("Dan", "40"),
+)
+def excel_cells_that_cannot_be_read() -> bytes:
+    """A number that is none, and a style that does not exist."""
+
+    def change(xml: bytes) -> bytes:
+        xml = re.sub(rb'<c r="B2"[^>]*><v>10</v>', b'<c r="B2" t="n"><v>ten</v>', xml)
+        return re.sub(rb'<c r="B4"[^>]*><v>30</v>', b'<c r="B4" s="999" t="n"><v>30</v>', xml)
+
+    first: list[list[Any]] = [["Name", "Cost"], ["Alice", 10], ["Bob", 20], ["Carol", 30]]
+    raw = _save(_book({"First": first, "Second": [["Dan", 40]]}))
+    return _edit_zip(raw, {"xl/worksheets/sheet1.xml": change})
+
+
+# ── What stands around a table, and what only looks like one ─────────
+
+
+@case(
+    "bank.pdf",
+    has("Account 7714-2209", "Period 1 October 2026", "Sort code 10-20-30"),
+    row("Date", "Details", "Money out", "Money in", "Balance"),
+    row("1 Oct", "Opening balance", "", "", "2,310.44"),
+    row("2 Oct", "Card payment", "62.18", "", "2,248.26"),
+    row("5 Oct", "Transfer", "", "400.00", "2,648.26"),
+)
+def pdf_facts_above_a_table() -> bytes:
+    """Lines of two facts above the headings are not rows of the table."""
+
+    def draw(c: Any) -> None:
+        for n, pair in enumerate((("Account 7714-2209", "Period 1 October 2026"),
+                                  ("Sort code 10-20-30", "Branch Example Street"))):  # fmt: skip
+            c.drawString(68, 740 - 16 * n, pair[0])
+            c.drawString(185, 740 - 16 * n, pair[1])
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["1 Oct", "", "", "", "2,310.44"],
+            ["2 Oct", "Card payment", "62.18", "", "2,248.26"],
+            ["5 Oct", "Transfer", "", "400.00", "2,648.26"],
+        ]
+        _grid(c, 706, [72, 135, -400, -480, -560], rows)
+        c.drawString(135, 686, "Opening")
+        c.drawString(185, 686, "balance")
+
+    return _canvas(draw)
+
+
+_CANTEEN = [
+    "From June the canteen opens earlier and",
+    "closes later. Hot food is served until two,",
+    "and prices stay as they are until autumn.",
+    "Please tell the chef about any allergy now.",
+]
+_BIKES = [
+    "The bicycle scheme closes on Friday and",
+    "repayments run over twelve whole months.",
+    "Ask the payroll office for the right form.",
+    "Three people joined the team in April, too.",
+]
+
+
+@case("staff-news.pdf", has(*_CANTEEN, "Cycle scheme", *_CANTEEN, *_BIKES, "front desk."))
+def pdf_two_columns_out_of_step() -> bytes:
+    """Columns whose lines meet by chance here and there are read one after the other."""
+
+    def draw(c: Any) -> None:
+        left = [(700 - 12 * n, text) for n, text in enumerate(_CANTEEN)]
+        left += [(640, "Cycle scheme")]
+        left += [(617 - 12 * n, text) for n, text in enumerate(_CANTEEN)]
+        # The heading and the last line have a neighbour at their height; no other line has.
+        right = [(652, _BIKES[0]), (640, _BIKES[1]), (632, _BIKES[2]), (624, _BIKES[3])]
+        for at, lines in ((40, left), (320, [*right, (617, "front desk.")])):
+            for top, text in lines:
+                c.drawString(at, top, text)
+
+    return _canvas(draw)
+
+
+@case("news-and-prices.pdf", has(*_CANTEEN, *_BIKES), has("Soup", "2.10", "Stew", "4.40"))
+def pdf_two_columns_out_of_step_and_a_table() -> bytes:
+    """A real table further down does not mix the columns above it."""
+
+    def draw(c: Any) -> None:
+        c.setFont("Helvetica", 9)
+        for at, top, lines in ((40, 700, _CANTEEN), (320, 692, _BIKES)):
+            for n, text in enumerate(lines):
+                c.drawString(at, top - 16 * n, text)
+        rows = [["Dish", "May", "June"], ["Soup", "2.10", "2.20"], ["Stew", "4.40", "4.50"]]
+        _grid(c, 600, [40, -200, -260], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "terms.pdf",
+    has("Name of the new tenant", "Alice Example of Leeds"),
+    has("Address of the flat let", "Second floor of the mill"),
+    row("Month", "Rent", "Paid"),
+    row("May", "900.00", ""),
+    row("June", "", "900.00"),
+)
+def pdf_two_pairs_of_phrases_and_a_table() -> bytes:
+    """Two lines of phrases side by side are no reason to give up a table below."""
+
+    def draw(c: Any) -> None:
+        pairs = [["Name of the new tenant", "Alice Example of Leeds"]]
+        pairs += [["Address of the flat let", "Second floor of the mill"]]
+        y = _grid(c, 740, [72, 300], pairs)
+        c.drawString(72, y - 10, "What is owed and what has been paid so far this year:")
+        rows = [["Month", "Rent", "Paid"], ["May", "900.00", ""], ["June", "", "900.00"]]
+        _grid(c, y - 40, [72, -250, -350], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "one-line-between.pdf",
+    has("Account 7714-2209", "Branch: Example", "Date"),
+    row("2 Oct", "Card payment", "62.18", "", "2,248.26"),
+)
+def pdf_one_line_between_facts_and_table() -> bytes:
+    def draw(c: Any) -> None:
+        c.drawString(68, 740, "Account 7714-2209")
+        c.drawString(185, 740, "Period 1 October 2026")
+        c.drawString(68, 724, "Branch: Example")
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["2 Oct", "Card payment", "62.18", "", "2,248.26"],
+            ["5 Oct", "Transfer", "", "400.00", "2,648.26"],
+        ]
+        _grid(c, 706, [72, 135, -400, -480, -560], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "once-per-day.pdf",
+    row("Date", "Details", "Money out", "Money in", "Balance"),
+    row("2 Oct", "Card payment", "62.18", "", "3,148.26"),
+    row("3 Oct", "Refund", "", "20.00", "3,168.26"),
+)
+def pdf_statement_with_the_date_once_per_day() -> bytes:
+    def draw(c: Any) -> None:
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["1 Oct", "Opening balance", "", "", "2,310.44"],
+            ["", "Salary", "", "900.00", "3,210.44"],
+            ["2 Oct", "Card payment", "62.18", "", "3,148.26"],
+            ["3 Oct", "Refund", "", "20.00", "3,168.26"],
+        ]
+        _grid(c, 740, [72, 135, -400, -480, -560], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "delivery.pdf",
+    row("F102", "Chopped tomatoes 2.5 kg", "24", "24", "0"),
+    row("D011", "Blue roll", "8", "0", "8"),
+)
+def pdf_headings_over_a_line_of_dashes() -> bytes:
+    """One line of headings, parted from its rows by text, is still their headings."""
+
+    def draw(c: Any) -> None:
+        columns = [72, 130, -360, -420, -520]
+        y = _grid(c, 740, columns, [["Code", "Item", "Ordered", "Sent", "Back order"]])
+        c.drawString(72, y, "-" * 110)
+        rows = [["F102", "Chopped tomatoes 2.5 kg", "24", "24", "0"]]
+        _grid(c, y - 20, columns, [*rows, ["D011", "Blue roll", "8", "0", "8"]])
+
+    return _canvas(draw)
+
+
+@case(
+    "agree.pdf",
+    has("☑ Yes (first: Yes)", "☐ No (second: Off)"),
+    absent("☑ No"),
+    has("☑ unsure: Yes"),
+)
+def pdf_tick_boxes_after_their_words() -> bytes:
+    """The words of a box are the nearer ones; between two it has none."""
+
+    def draw(c: Any) -> None:
+        c.drawString(60, 704, "Yes")
+        c.drawString(110, 704, "No")
+        c.acroForm.checkbox(name="first", checked=True, x=84, y=702, size=10)
+        c.acroForm.checkbox(name="second", x=130, y=702, size=10)
+        c.drawString(60, 604, "Yes")
+        c.acroForm.checkbox(name="unsure", checked=True, x=90, y=602, size=10)
+        c.drawString(108, 604, "No")
+
+    return _canvas(draw)
+
+
+@case(
+    "notes-and-works.pdf",
+    row("Roof", "", "900.00"),
+    row("Gate", "New hinges and a lock", ""),
+)
+def pdf_short_notes_above_wrapped_cells() -> bytes:
+    """Sentences on the left and, further down, sentences on the right are no newspaper."""
+
+    def draw(c: Any) -> None:
+        for n in range(4):
+            c.drawString(72, 740 - 14 * n, "Ask us if it is late")
+        rows = [["Work", "Details", "Price"], ["Roof", "", "900.00"]]
+        y = _grid(c, 660, [72, 250, -520], rows)
+        rows = [["Gate", "New hinges and a lock", ""]]
+        y = _grid(c, y, [72, 250, -520], rows)
+        for n in range(4):
+            c.drawString(250, y - 14 * n, "and all that goes with it")
+
+    return _canvas(draw)
+
+
+@case(
+    "permit.pdf",
+    has("Account holder (Text1): Alice Example", "Daily limit (Text2): 300"),
+    has("Branch of the bank (Text3): Leeds"),
+    has("☐ Send paper statements", "☑ Allow overdraft"),
+)
+def pdf_form_fields_by_their_labels() -> bytes:
+    """Nobody knows what Text1 is: the words beside the field say it."""
+
+    def draw(c: Any) -> None:
+        for n, (label, value) in enumerate(
+            (("Account holder", "Alice Example"), ("Daily limit", "300"))
+        ):
+            c.drawString(60, 740 - 30 * n, label)
+            where = {"x": 180, "y": 732 - 30 * n, "width": 200, "height": 20}
+            c.acroForm.textfield(name=f"Text{n + 1}", value=value, **where)
+        where = {"x": 180, "y": 660, "width": 200, "height": 20}
+        c.acroForm.textfield(name="Text3", value="Leeds", tooltip="Branch of the bank", **where)
+        for n, label in enumerate(("Send paper statements", "Allow overdraft")):
+            name = f"Check Box{n + 1}"
+            c.acroForm.checkbox(name=name, checked=n == 1, x=60, y=590 - 24 * n, size=14)
+            c.drawString(84, 594 - 24 * n, label)
+
+    return _canvas(draw)
+
+
+@case("target.pdf", has("18 tonnes by 2028³ at the latest"), absent("20283"))
+def pdf_raised_footnote_number() -> bytes:
+    def draw(c: Any) -> None:
+        c.drawString(72, 700, "Our target is 18 tonnes by 2028")
+        at = 72 + c.stringWidth("Our target is 18 tonnes by 2028", "Helvetica", 12)
+        c.setFont("Helvetica", 7)
+        c.drawString(at, 704, "3")
+        c.setFont("Helvetica", 12)
+        c.drawString(at + 5, 700, " at the latest")
+        c.drawString(72, 670, "3 Measured at the gate.")
+
+    return _canvas(draw)
+
+
+@case("turned.pdf", has("Lathe", "Oil", "columns may be lost"))
+def pdf_turned_table() -> bytes:
+    """A table set sideways cannot be laid out yet, and that is said."""
+
+    def draw(c: Any) -> None:
+        c.translate(300, 100)
+        c.rotate(90)
+        _grid(c, 0, [72, 200, 300], [["Machine", "May", "June"], ["Lathe", "", "Oil"]])
+
+    return _canvas(draw)
+
+
+@case(
+    "checklist.docx",
+    line("- Before the day", "  - Order a laptop", "    - Ask for a bag", "- On the day"),
+)
+def word_bullets_nested_by_style() -> bytes:
+    """Word's own styles List Bullet 2 and 3 are a level each."""
+    d = _doc()
+    for text, style in (
+        ("Before the day", "List Bullet"),
+        ("Order a laptop", "List Bullet 2"),
+        ("Ask for a bag", "List Bullet 3"),
+        ("On the day", "List Bullet"),
+    ):
+        d.add_paragraph(text, style=style)
+    return _save(d)
+
+
+@case(
+    "remarks.xlsx",
+    row("Rent", "900"),
+    line("[Comment on B1 by Alice] until May", "## Sheet: Second"),
+    line("[Comment on A1 by Bob] ask again"),
+)
+def excel_comments() -> bytes:
+    from openpyxl.comments import Comment
+
+    wb = _book({"First": [["Rent", 900]], "Second": [["Heat", 40]]})
+    wb["First"]["B1"].comment = Comment("until\nMay", "Alice")
+    wb["Second"]["A1"].comment = Comment("ask again", "Bob")
+    return _save(wb)

@@ -27,9 +27,14 @@ loopback (`localhost`, `127.0.0.1`, `::1`), private RFC1918/link-local IPs, and
 `.local` hostnames; all other URLs (including plain LAN hostnames such as
 `http://gpu-box:8000/v1`) are inferred as non-local with an info log so cloud
 endpoints can never bypass `ROBOTHOR_INFERENCE_PROFILE=local`. Set
-`locality: local` explicitly for plain LAN hostnames. Scanned documents are sent
-only to a vision model whose address is on your own network or whose endpoint
-declares `local` or `self_hosted_cloud` itself; an inferred locality is not enough.
+`locality: local` explicitly for plain LAN hostnames.
+
+`read_scanned_pages` (`robothor/engine/documents/scans.py`, not yet called by any
+tool) sends pages only to `ROBOTHOR_VISION_MODEL`, and only when its address is on
+your own network or its endpoint declares `local` or `self_hosted_cloud` itself; an
+inferred locality is not enough. This does not hold for `analyze_pdf`: it sends the
+pages of a scan to `ROBOTHOR_VISION_REMOTE_MODEL` first when that is set. Leave that
+setting empty to keep them on your own servers.
 
 For turnkey Docker Compose templates to serve your own cloud tokens, see
 [Self-Hosted Cloud Tokens](SELF_HOSTED_TOKENS.md).

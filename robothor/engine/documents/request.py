@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Annotated, Any, Literal
 
@@ -179,13 +180,30 @@ def _clean(value: Any, budget: list[int] | None = None) -> Any:
 
 def safe_file_name(asked: str, kind: str) -> str:
     """A plain name with the right extension: no folder, no tricks, no reserved word."""
-    from robothor.engine.attachments import safe_name
-
-    name = safe_name(asked, default="document")
+    name = unicodedata.normalize("NFC", re.split(r"[/\\]", asked)[-1])
+    # Letters of every script, with the marks they carry.
+    kept = (c if c in "._" or unicodedata.category(c)[0] in "LMN" else "-" for c in name)
+    name = re.sub("-+", "-", "".join(kept)).strip(".-_")
     name = name.removesuffix(f".{kind}") or "document"
     if _WINDOWS_NAMES.fullmatch(name.split(".", 1)[0]):
         name = f"file-{name}"
-    return f"{name[:100]}.{kind}"
+    return f"{name.encode()[:200].decode(errors='ignore')}.{kind}"
+
+
+#: More columns than this turn the page on its side.
+MAX_UPRIGHT_COLUMNS = 7
+
+
+def column_shares(rows: list[list[str]]) -> list[float]:
+    """Shares of the page by what the columns hold, none too thin to read."""
+    longest = [max(min(len(t), 60) for t in column) + 3 for column in zip(*rows, strict=True)]
+    floor = sum(longest) / len(longest) * 0.4
+    shares = [max(n, floor) for n in longest]
+    return [s / sum(shares) for s in shares]
+
+
+def is_wide(request: DocumentRequest) -> bool:
+    return any(len(b.columns) > MAX_UPRIGHT_COLUMNS for b in request.blocks if isinstance(b, Table))
 
 
 # ── Values ───────────────────────────────────────────────────────────
