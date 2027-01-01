@@ -1,0 +1,130 @@
+"use client";
+
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { useMessageWindow } from "@/components/chat/use-message-window";
+import { usePinnedScroll } from "@/components/chat/use-pinned-scroll";
+import { useStableCallback } from "@/components/chat/use-stable-callback";
+import { useAppQueryClient } from "@/lib/query/query-client";
+import { FetchRefused } from "@/lib/query/fetch-refused";
+import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
+import { sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
+import type { Message } from "@/lib/assistant/types";
+import { Composer } from "./composer";
+import { LiveRow, MessageRow } from "./message";
+import { CHAT_NAME } from "./names";
+import { Notice } from "./notice";
+
+const NO_MESSAGES: Message[] = [];
+const COLUMN = "mx-auto w-full max-w-[760px]";
+
+interface ConversationProps {
+  chatId: string;
+  active: boolean;
+  drafts: Drafts;
+  focus: number;
+  onNewChat: () => void;
+}
+
+/** One chat. Give it the chat's id as its key: nothing in it outlives a switch. */
+export function Conversation({ chatId, active, drafts, focus, onNewChat }: ConversationProps) {
+  const client = useAppQueryClient();
+  const { query, running, live, reconnecting } = useConversation(chatId, active);
+  const [text, setText] = useDraftText(drafts, chatId);
+  const [problem, setProblem] = useState(() => drafts.get(chatId)?.problem ?? null);
+  const [sending, setSending] = useState(false);
+  const [sentCount, setSentCount] = useState(0);
+
+  const messages = query.data?.messages ?? NO_MESSAGES;
+  const { visible, hiddenCount, showEarlier } = useMessageWindow(messages);
+  const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([messages, live], sentCount, true);
+
+  const send = async (words: string) => {
+    if (sending || running) return;
+    setSending(true);
+    setProblem(null);
+    const typed = text;
+    setSentCount((n) => n + 1);
+    const delivery = sendOrKeep(client, drafts, chatId, words);
+    // Asked again from an answer, what is in the box stays there.
+    setText(typed.trim() === words ? "" : typed);
+    const failure = await delivery;
+    setSending(false);
+    setProblem(failure);
+    if (failure) setText(drafts.get(chatId)?.text ?? "");
+  };
+  const askAgain = useStableCallback(() => {
+    const last = messages.findLast((m) => m.role === "user");
+    if (last) void send(last.content);
+  });
+
+  if (query.isError && !query.data) {
+    return query.error instanceof FetchRefused && query.error.status === 404 ? (
+      <Missing onNewChat={onNewChat} />
+    ) : (
+      <div className={`${COLUMN} p-6`}>
+        <Notice onRetry={() => void query.refetch()}>This chat could not be loaded.</Notice>
+      </div>
+    );
+  }
+  // Gone since it was opened: what is still held is not shown as if it were there.
+  if (query.error instanceof FetchRefused && query.error.status === 404) return <Missing onNewChat={onNewChat} />;
+
+  const last = messages.at(-1);
+  return (
+    <div className="flex h-full flex-col">
+      <div ref={containerRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 pt-6 md:px-6">
+        <div className={`${COLUMN} flex flex-col gap-4 pb-6 text-[15px] leading-[22px] md:text-sm md:leading-[21px]`}>
+          <h1 className="hidden truncate text-[15px] font-semibold md:block">{query.data?.chat.title || CHAT_NAME}</h1>
+          {query.isPending && (
+            <div role="status" aria-label="Loading this chat" className="space-y-4 pt-2">
+              <div className="ml-auto h-11 w-2/5 animate-pulse rounded-[14px] bg-muted" />
+              <div className="h-4 w-4/5 animate-pulse rounded bg-muted" />
+              <div className="h-4 w-3/5 animate-pulse rounded bg-muted" />
+            </div>
+          )}
+          {hiddenCount > 0 && (
+            <button type="button" onClick={showEarlier} className="min-h-9 self-center text-[13px] text-muted-foreground hover:text-foreground">
+              Show {hiddenCount} earlier {hiddenCount === 1 ? "message" : "messages"}
+            </button>
+          )}
+          {visible.map((message) => (
+            <MessageRow
+              key={message.id}
+              message={message}
+              onAskAgain={message.failed && message === last && !running ? askAgain : undefined}
+            />
+          ))}
+          {live && <LiveRow answer={live} reconnecting={reconnecting} />}
+        </div>
+      </div>
+      <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">
+        <div className={`${COLUMN} space-y-2`}>
+          {problem && <Notice>{problem}</Notice>}
+          <Composer
+            rows={1}
+            text={text}
+            onText={setText}
+            onSend={(words) => void send(words)}
+            placeholder="Ask anything"
+            waiting={running ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
+            focus={focus}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The same words for a chat that is gone, never was, or is somebody else's. */
+function Missing({ onNewChat }: { onNewChat: () => void }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+      <h1 className="text-lg font-medium">This chat is not here</h1>
+      <p className="max-w-[44ch] text-sm text-muted-foreground">
+        It may have been deleted, or the link may belong to somebody else. Nobody can open another person&apos;s chats.
+      </p>
+      <Button onClick={onNewChat} className="h-11 rounded-[9px]">New chat</Button>
+    </div>
+  );
+}

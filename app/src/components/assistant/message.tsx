@@ -1,0 +1,77 @@
+"use client";
+
+import { memo } from "react";
+import { Check } from "lucide-react";
+import { ChatMarkdown } from "@/components/chat/chat-markdown";
+import { MessageActions } from "@/components/chat/message-actions";
+import { TypingDots } from "@/components/chat/typing-dots";
+import { useThrottle } from "@/hooks/use-throttle";
+import type { Message, Step } from "@/lib/assistant/types";
+import type { LiveAnswer } from "@/lib/assistant/use-conversation";
+import { Notice } from "./notice";
+
+/** What was done on the way to an answer, said before the answer is. */
+function Steps({ steps }: { steps?: Step[] }) {
+  if (!steps?.length) return null;
+  return (
+    <ul className="mb-3 space-y-1.5">
+      {steps.map((step) => (
+        <li key={step.id} className="flex gap-2 text-[13px] leading-5 text-muted-foreground">
+          <Check aria-hidden className="mt-[3px] size-3.5 shrink-0 text-success" />
+          {step.label}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** One message as stored. Memoised: an answer being written below it draws it only once. */
+export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
+  message: Message;
+  /** Offered under an answer that did not finish. */
+  onAskAgain?: () => void;
+}) {
+  if (message.role === "user") {
+    return (
+      <div className="flex justify-end [contain-intrinsic-size:auto_3rem] [content-visibility:auto]">
+        <div className="max-w-[78%] whitespace-pre-wrap break-words rounded-[14px] bg-sidebar-accent px-4 py-[11px]">
+          <span className="sr-only">You: </span>
+          <span>{message.content}</span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="group [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
+      <span className="sr-only">Assistant: </span>
+      <Steps steps={message.steps} />
+      {message.content && <ChatMarkdown content={message.content} />}
+      {message.failed && (
+        <Notice className="mt-2" onRetry={onAskAgain} retry="Ask again">
+          {message.error || "This answer did not finish."}
+        </Notice>
+      )}
+      {message.content && (
+        <div className="mt-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+          <MessageActions role="assistant" content={message.content} busy={false} />
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** The answer as it is written. */
+export function LiveRow({ answer, reconnecting }: { answer: LiveAnswer; reconnecting: boolean }) {
+  const text = useThrottle(answer.text, 100);
+  return (
+    <div data-testid="live-answer">
+      <Steps steps={answer.steps} />
+      {text ? <ChatMarkdown content={text} /> : <TypingDots />}
+      {reconnecting && (
+        <p role="status" className="mt-2 text-[13px] text-muted-foreground">
+          The connection was lost. The answer is still being written; connecting again.
+        </p>
+      )}
+    </div>
+  );
+}

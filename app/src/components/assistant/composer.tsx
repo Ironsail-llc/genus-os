@@ -1,0 +1,82 @@
+"use client";
+
+import { useEffect, useRef, type ReactNode } from "react";
+import { useSession } from "next-auth/react";
+import { ArrowUp } from "lucide-react";
+import { ComposerTextarea } from "@/components/chat/composer-textarea";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+
+interface ComposerProps {
+  text: string;
+  onText: (text: string) => void;
+  onSend: (text: string) => void;
+  placeholder: string;
+  /** Lines it is tall before anything is typed. */
+  rows: number;
+  /** The opening screen's larger box. */
+  large?: boolean;
+  /** Why nothing can be sent just now; what is typed stays. */
+  waiting?: string | null;
+  /** Each new non-zero number puts the focus here. */
+  focus?: number;
+  /** Anything that goes with the message, beside the person's name. */
+  children?: ReactNode;
+}
+
+/** Where a message to the Assistant is written, and whose name it works under. */
+export function Composer({ text, onText, onSend, placeholder, rows, large, waiting, focus = 0, children }: ComposerProps) {
+  const box = useRef<HTMLTextAreaElement>(null);
+  const name = useSession().data?.user?.name?.trim();
+  useEffect(() => {
+    if (focus) box.current?.focus();
+  }, [focus]);
+  const ready = text.trim() !== "" && !waiting;
+  const send = () => {
+    if (ready) onSend(text.trim());
+  };
+
+  return (
+    <div
+      className={cn(
+        "rounded-2xl border border-foreground/15 bg-card transition-shadow focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/40",
+        large ? "pb-2.5 pl-5 pr-3 pt-[18px]" : "pb-1.5 pl-4 pr-2 pt-3",
+      )}
+      // Enter that only picks a word in an input method is not a send.
+      onKeyDownCapture={(e) => {
+        if (e.nativeEvent.isComposing) e.stopPropagation();
+      }}
+    >
+      <ComposerTextarea
+        ref={box}
+        aria-label="Message"
+        value={text}
+        onChange={(e) => onText(e.target.value)}
+        onSend={send}
+        placeholder={placeholder}
+        rows={rows}
+        className={cn(
+          "field-sizing-content block max-h-[40vh] w-full resize-none bg-transparent placeholder:text-muted-foreground focus:outline-none",
+          // 16px on a phone: anything smaller makes its browser zoom in on focus.
+          large ? "min-h-[78px] text-[17px] leading-[26px]" : "text-base leading-6 md:text-sm md:leading-[21px]",
+          !large && rows > 1 && "min-h-12",
+        )}
+      />
+      <div className="flex min-h-11 items-center gap-0.5">
+        {children}
+        <span className="min-w-0 truncate text-[13px] text-muted-foreground">{name && `Working as ${name}`}</span>
+        {waiting && <span className="sr-only" role="status">{waiting}</span>}
+        <Button
+          size="icon"
+          aria-label="Send"
+          title={waiting ?? undefined}
+          disabled={!ready}
+          onClick={send}
+          className="ml-auto size-11 rounded-[11px]"
+        >
+          <ArrowUp aria-hidden className="size-[18px]" />
+        </Button>
+      </div>
+    </div>
+  );
+}
