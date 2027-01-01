@@ -9,6 +9,7 @@ import { useAppQueryClient } from "@/lib/query/query-client";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
+import { handOffFrom } from "@/lib/assistant/handoff";
 import { sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
 import type { Message, SheetItem } from "@/lib/assistant/types";
 import { Composer } from "./composer";
@@ -37,7 +38,7 @@ interface ConversationProps {
 /** One chat. Give it the chat's id as its key: nothing in it outlives a switch. */
 export function Conversation({ chatId, active, drafts, focus, title, titled, onNewChat }: ConversationProps) {
   const client = useAppQueryClient();
-  const [open, setOpen] = useState<{ id: string; byPerson: boolean } | null>(null);
+  const [open, setOpen] = useState<{ id: string; byPerson: boolean; own?: SheetItem } | null>(null);
   const root = useRef<HTMLDivElement>(null);
   // Focus asked for from inside this screen, on top of what the place asks for.
   const [asks, setAsks] = useState(0);
@@ -116,7 +117,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   if (query.error instanceof FetchRefused && query.error.status === 404) return <Missing titled={titled} onNewChat={onNewChat} />;
 
   const last = messages.at(-1);
-  const item = open && messages.flatMap((m) => m.items ?? []).find((i) => i.id === open.id);
+  const item = open && (open.own ?? messages.flatMap((m) => m.items ?? []).find((i) => i.id === open.id));
   const closeSheet = () => {
     setOpen(null);
     // To the card it came from; a sheet nobody asked for has taken no focus.
@@ -184,6 +185,9 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
           phone={titled}
           takeFocus={open.byPerson}
           onClose={closeSheet}
+          onHandOff={
+            item.kind === "handoff" ? undefined : () => setOpen({ id: open.id, byPerson: true, own: handOffFrom(item) })
+          }
           onAskForChange={() => {
             if (sheetCovers()) setOpen(null);
             setAsks((n) => n + 1);

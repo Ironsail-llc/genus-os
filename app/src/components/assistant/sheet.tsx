@@ -2,14 +2,14 @@
 
 /** The sheet beside a chat: a file, a list of changes, a hand-off. */
 import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
-import { FileText, X } from "lucide-react";
+import { Bot, FileText, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import type { SheetItem } from "@/lib/assistant/types";
 import { cn } from "@/lib/utils";
 import { SHEETS, type SheetProps } from "./sheet-kinds";
 
-const Frame = createContext<{ phone: boolean; takeFocus: boolean; onClose: () => void } | null>(null);
+const Frame = createContext<{ phone: boolean; takeFocus: boolean; onClose: () => void; onHandOff?: () => void } | null>(null);
 
 function useFrame() {
   const frame = useContext(Frame);
@@ -21,14 +21,16 @@ interface ItemSheetProps extends SheetProps {
   phone: boolean;
   /** Opened by the person, so the focus goes to it. */
   takeFocus: boolean;
+  /** Give what is on the sheet to an agent. */
+  onHandOff?: () => void;
 }
 
 /** Beside the chat where there is room, over it where there is not. */
-export function ItemSheet({ phone, takeFocus, ...props }: ItemSheetProps) {
+export function ItemSheet({ phone, takeFocus, onHandOff, ...props }: ItemSheetProps) {
   const { item, onClose } = props;
   const Body = SHEETS[item.kind].Body;
   const inside = (
-    <Frame.Provider value={{ phone, takeFocus, onClose }}>
+    <Frame.Provider value={{ phone, takeFocus, onClose, onHandOff }}>
       <Body {...props} />
     </Frame.Provider>
   );
@@ -62,7 +64,7 @@ export function ItemSheet({ phone, takeFocus, ...props }: ItemSheetProps) {
 }
 
 export function SheetHead({ title, sub, children }: { title: string; sub?: ReactNode; children?: ReactNode }) {
-  const { phone, takeFocus, onClose } = useFrame();
+  const { phone, takeFocus, onClose, onHandOff } = useFrame();
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (!phone && takeFocus) heading.current?.focus();
@@ -80,6 +82,12 @@ export function SheetHead({ title, sub, children }: { title: string; sub?: React
       </div>
       <div className="ml-auto flex items-center gap-1">
         {children}
+        {onHandOff && (
+          <Button variant="outline" onClick={onHandOff} className="hidden h-11 rounded-[9px] bg-card md:inline-flex">
+            <Bot aria-hidden />
+            Send to an agent
+          </Button>
+        )}
         <Button variant="ghost" size="icon" aria-label="Close" onClick={onClose} className="size-11 rounded-[9px]">
           <X aria-hidden className="size-[18px]" />
         </Button>

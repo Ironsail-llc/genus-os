@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import type { SheetItem } from "@/lib/assistant/types";
 import { ChangesSheet } from "./changes-sheet";
 import { FileSheet } from "./file-sheet";
+import { HandOffSheet } from "./handoff-sheet";
 
 export interface SheetProps {
   chatId: string;
@@ -22,4 +23,5 @@ export interface SheetKind {
 export const SHEETS: Record<string, SheetKind> = {
   file: { Body: FileSheet },
   changes: { Body: ChangesSheet, opensItself: true },
+  handoff: { Body: HandOffSheet, opensItself: true },
 };
