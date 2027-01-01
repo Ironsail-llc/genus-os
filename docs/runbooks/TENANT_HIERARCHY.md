@@ -353,7 +353,8 @@ child.
 
 A brand-new SSO user (someone nobody has added) is provisioned into the tenant
 that **claims their email domain**, and into the default tenant
-(`ROBOTHOR_DEFAULT_TENANT` of the bridge) when no tenant does. Claims are
+(`ROBOTHOR_DEFAULT_TENANT` of the bridge) when no tenant does, unless the
+instance admits people [by invitation only](#joining-by-invitation-only). Claims are
 optional, and only matter for people like that: anyone the root operator
 added with `genus user add --sso` and armed a binding grant for signs in to
 the tenant that holds their account, provided the tenant the address routes
@@ -406,6 +407,32 @@ The same list is `settings.sso_domains` on `PATCH /api/tenants/{id}`.
   to already holds an account for it. A grant armed from the dashboard (by
   anyone, including a root owner acting in a child) is spent only when the
   address routes to the tenant it was armed in.
+
+### Joining by invitation only
+
+With `GENUS_SSO_INVITATION_ONLY=true` on the bridge, a first SSO sign-in
+never creates an account. A domain claim then lets nobody in by itself; it
+decides whose invitations count:
+
+| Invitation armed by | Honoured |
+|---|---|
+| The root operator, from a root shell | Whatever the address's domain, unless the tenant the address routes to already holds an account for it |
+| A tenant's own admin, from the dashboard | Only when the address routes to that tenant: the tenant claims the domain, or it is the default tenant and nobody does |
+
+So for a child's admins to invite their own people, claim the child's domain
+first. For one person on any other domain, arm the grant from a root shell.
+
+A child admin's invitation to any other address is refused even when it is the
+only one and the person has no account elsewhere. The first sign-in binds the
+person's identity to one account for the whole deployment. If any child could
+invite any address, the first to type one would receive that person's sign-in
+from then on, and a later invitation from the tenant they belong to could not
+reach them.
+
+A refusal writes `auth.sso.refused` to the platform tenant's audit log, with
+the routed tenant and the reason (`not_invited`, `binding_required` or
+`inactive`) but not the address. `binding_required` means an account exists
+for the address but no live grant this sign-in could spend.
 
 ## Move an account to another tenant
 

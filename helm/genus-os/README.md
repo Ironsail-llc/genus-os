@@ -153,6 +153,9 @@ Private ingress is not the application authentication mechanism:
 - The dashboard requires Auth.js OIDC configuration and a successful
   Bridge-authenticated session exchange. Existing users require an explicit
   issuer/subject binding; verified email does not silently link accounts.
+- A first SSO sign-in creates a member account by default. Set
+  `global.ssoInvitationOnly: true` to admit invited people only; people who
+  already sign in with SSO are unaffected.
 - Local email+password sign-in (`global.localLogin`) is a supported
   alternative to OIDC for deployments with no identity provider. Owner MFA is
   mandatory for as long as it is on — `global.ownerMfaRequired: false` is the

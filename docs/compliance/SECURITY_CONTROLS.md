@@ -32,7 +32,8 @@ Status meanings:
   default. Sign-in requires an `email_verified=true` claim, an active account,
   and an explicit issuer/subject binding for an existing user; email matching
   does not silently link accounts, and just-in-time users do not receive a
-  privileged role. A failed Bridge exchange or refresh clears dashboard
+  privileged role. `GENUS_SSO_INVITATION_ONLY` (off by default) turns
+  just-in-time accounts off: a first sign-in then needs a live invitation. A failed Bridge exchange or refresh clears dashboard
   authority instead of leaving a partial session. A refresh token spent less
   than 30 seconds earlier and presented again returns the same rotated pair, so
   concurrent dashboard replicas do not sign the operator out; signed-out or
