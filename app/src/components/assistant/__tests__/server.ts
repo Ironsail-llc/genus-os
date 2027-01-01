@@ -1,5 +1,6 @@
 /** A stand-in for the Assistant's routes: what the screens ask for, and an answer a test writes by hand. */
 import { vi } from "vitest";
+import * as REAL from "./real-answers";
 import type { Chat, Message, Project, Prompt, SearchResult } from "@/lib/assistant/types";
 
 export const A = "aaaaaaaa-1111-4111-8111-111111111111";
@@ -8,10 +9,10 @@ export const NEW = "cccccccc-1111-4111-8111-111111111111";
 export const P = "dddddddd-1111-4111-8111-111111111111";
 
 export const chat = (id: string, title: string, extra: Partial<Chat> = {}): Chat => ({
-  id, title, projectId: null, archived: false, lastMessageAt: new Date().toISOString(), createdAt: new Date().toISOString(), ...extra,
+  ...REAL.CHAT, id, title, lastMessageAt: new Date().toISOString(), createdAt: new Date().toISOString(), ...extra,
 });
 export const said = (id: Message["id"], role: Message["role"], content: string, extra: Partial<Message> = {}): Message => ({
-  id, role, content, ...extra,
+  ...REAL.ASKED, id, role, content, ...extra,
 });
 
 export interface Answer {
@@ -25,7 +26,7 @@ type Reply = Response | Promise<Response>;
 type Handler = (body: Record<string, unknown>, url: URL) => Reply | undefined;
 
 export const refuse = (status: number, error: string, message: string) =>
-  new Response(JSON.stringify({ detail: { error, message, field: null } }), { status });
+  new Response(JSON.stringify({ detail: { ...REAL.REFUSAL.detail, error, message } }), { status });
 
 export const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
@@ -139,11 +140,11 @@ export function fakeServer() {
     if (kind === "chats") {
       const found = state.chats.find((c) => c.id === id);
       if (found) return reply(rest === "messages" ? page(id, url.searchParams.get("before")) : found);
-      return refuse(404, "not_found", "That is not here, or you don't have access to it.");
+      return reply(REAL.REFUSAL, 404);
     }
     if (kind === "projects" && method === "GET") return reply({ projects: state.projects });
     if (kind === "projects" && method === "POST") {
-      const made = { id: P, name: String(body.name), instructions: "" };
+      const made = { ...REAL.PROJECT, id: P, name: String(body.name), instructions: "" };
       state.projects = [...state.projects, made];
       return reply(made, 201);
     }
@@ -154,7 +155,7 @@ export function fakeServer() {
     if (kind === "files" && !id && method === "GET") return reply({ files: [] });
     if (kind === "prompts") return reply({ prompts: state.prompts });
     if (kind === "search") return reply({ results: state.results });
-    return refuse(404, "not_found", "That is not here, or you don't have access to it.");
+    return reply(REAL.REFUSAL, 404);
   });
 
   return {
@@ -168,7 +169,7 @@ export function fakeServer() {
     finish(id: string, message: Message, status = "completed") {
       (state.messages[id] ??= []).push(message);
       state.running[id] = false;
-      answers[id]?.at(-1)?.say("done", { text: message.content, status, messageId: message.id, runId: null, items: message.items });
+      answers[id]?.at(-1)?.say("done", { ...REAL.DONE, text: message.content, status, messageId: message.id, items: message.items });
     },
   };
 }

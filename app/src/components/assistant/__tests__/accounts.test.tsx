@@ -7,10 +7,11 @@ vi.mock("@/lib/assistant/leave", () => ({ leaveFor }));
 
 import type { Connection } from "@/lib/assistant/connections";
 import { AssistantPlace } from "../assistant-place";
+import { CONNECTION, ROLE_REFUSAL } from "./real-answers";
 import { A, chat, fakeServer, refuse, reply } from "./server";
 
 const app = (connector: string, name: string, state: Connection["state"], accountLabel: string | null = null): Connection => ({
-  connector, name, state, accountLabel, scopes: [], connectedAt: null,
+  ...CONNECTION, connector, name, state, accountLabel,
 });
 let server: ReturnType<typeof fakeServer>;
 let apps: Connection[];
@@ -96,7 +97,7 @@ describe("your accounts", () => {
 
   it("says why to somebody whose role only reads", async () => {
     // What the bridge answers a viewer, before any route of its own.
-    server.on(`POST ${PATH}/talk/start`, () => reply({ error: "insufficient scope" }, 403));
+    server.on(`POST ${PATH}/talk/start`, () => reply(ROLE_REFUSAL, 403));
     open();
     fireEvent.click((await row("Team talk")).getByRole("button", { name: "Connect Team talk" }));
     expect(await within(await page()).findByRole("alert")).toHaveTextContent("Your role does not allow this. An administrator can change that.");

@@ -3,6 +3,7 @@ import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
+import { ROLE_REFUSAL } from "./real-answers";
 import { A, B, NEW, chat, fakeServer, refuse, reply, said } from "./server";
 
 vi.mock("@/hooks/use-throttle", () => ({ useThrottle: <T,>(value: T) => value }));
@@ -104,7 +105,7 @@ describe("the opening screen", () => {
   });
 
   it("says why to somebody whose role only reads", async () => {
-    server.on("POST /chats", () => reply({ error: "insufficient scope" }, 403));
+    server.on("POST /chats", () => reply(ROLE_REFUSAL, 403));
     open();
     write("Hello");
     fireEvent.click(sendButton());

@@ -1,0 +1,64 @@
+/**
+ * What the server's routes really answer, field for field, copied from the
+ * server's own tests and `docs/ASSISTANT.md` / `docs/CONNECTIONS.md`. The
+ * stand-in server and the screens' tests build on these, so a field renamed
+ * there is renamed here, and the screens that still read the old name fail.
+ */
+const AT = "2026-01-05T09:30:00+00:00";
+
+/** crm/bridge/tests/test_assistant_router.py: `test_a_persons_own_chats`. */
+export const CHAT = {
+  id: "aaaaaaaa-1111-4111-8111-111111111111", title: "Late orders", projectId: null, archived: false,
+  lastMessageAt: AT, createdAt: AT, updatedAt: AT,
+};
+/** robothor/engine/chat_store.py: `load_history_page`. */
+export const ASKED = { role: "user" as const, content: "Which orders are late?", id: 1, timestamp: AT };
+export const ANSWERED = { role: "assistant" as const, content: "**Three** are late.", id: 2, timestamp: AT };
+/** robothor/engine/tests/test_assistant_chat.py, and "The API" in the guide for the two that carry more. */
+export const DONE = { text: "Three are late.", status: "completed", messageId: 2, runId: "run-1" };
+export const NOT_FINISHED = "I could not finish this answer. Please try again.";
+
+/** crm/bridge/tests/test_assistant_router.py: `test_projects_prompts_and_preferences`. */
+export const PROJECT = { id: "dddddddd-1111-4111-8111-111111111111", name: "Move", instructions: "The budget is 900", createdAt: AT, updatedAt: AT };
+export const PROMPT = { id: "99999999-1111-4111-8111-111111111111", title: "Weekly", body: "Be brief", createdAt: AT, updatedAt: AT };
+export const PREFERENCES = { instructions: "", confirmChanges: true };
+
+/** robothor/assistant/tests/test_files.py: `test_a_file_comes_back_as_it_went_in`. */
+export const FILE = {
+  id: "77777777-1111-4111-8111-111111111111", name: "late.xlsx", type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  size: 5120, state: "ready" as const, detail: "2 sheets", projectId: null, createdAt: AT,
+  preview: { kind: "table" as const, columns: ["Order", "Cost"], rows: [["A-1", "3.50"]], more: false },
+};
+export const MADE_FILE = { kind: "file", id: FILE.id, title: FILE.name };
+
+/** robothor/assistant/tests/test_shown.py: `test_a_set_says_what_would_be_done`. */
+export const CHANGES = {
+  kind: "changes" as const, id: "s1", title: "Create 1 task", app: "Tracker", verb: "Create", noun: { one: "task", many: "tasks" },
+  columns: ["for", "due"], status: "waiting" as const,
+  items: [{ id: "i1", title: "Print label", detail: "", values: ["Alice", "Tomorrow"] }],
+};
+/** The same file: `test_the_activity_list_says_what_was_done_and_how_it_went`. */
+export const DEED = { id: "s1", at: AT, text: "Created 1 task in Tracker. 1 did not work" };
+
+/** robothor/assistant/tests/test_handoff.py: `test_the_agent_gets_the_page_and_no_way_to_the_chat`. */
+export const HAND_OFF = {
+  kind: "handoff" as const, id: "88888888-1111-4111-8111-111111111111", title: "For Shipping agent", agentId: "shipping",
+  text: "Chase order 1042.", files: [], status: "sent" as const, taskId: "t1",
+};
+export const AGENT = { id: "shipping", name: "Shipping agent" };
+
+/** crm/bridge/routers/connections.py: `_json`. */
+export const CONNECTION = { connector: "notes", name: "Notes", state: "connected" as const, accountLabel: "alice@example.com", scopes: ["read"], connectedAt: AT };
+
+/** Said by the routes, and by what stands before them. */
+export const REFUSAL = { detail: { error: "not_found", message: "That is not here, or you don't have access to it.", field: null } };
+export const ROLE_REFUSAL = { error: "insufficient scope" };
+
+/** robothor/engine/assistant_steps.py `label`: each as it begins, as it ends, and as it ends when it did not work. */
+export const STEPS = [
+  ["Looking at tasks", "Looked at tasks", "Could not look at tasks"],
+  ["Looking at shared knowledge", "Looked at shared knowledge", "Could not look at shared knowledge"],
+  ["Looking at what is there", "Looked at what is there", "Could not look at what is there"],
+  ["Using Tracker", "Used Tracker", "Could not use Tracker"],
+  ["Using Tracker", "Prepared a change in Tracker", "Could not use Tracker"],
+] as const;

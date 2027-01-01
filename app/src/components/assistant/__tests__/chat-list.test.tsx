@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
+import { ROLE_REFUSAL } from "./real-answers";
 import { A, B, P, chat, fakeServer, reply, said } from "./server";
 
 let server: ReturnType<typeof fakeServer>;
@@ -134,7 +135,7 @@ describe("renaming", () => {
 
 describe("a role that only reads", () => {
   it("is told why nothing changed", async () => {
-    server.on(`PATCH /chats/${A}`, () => reply({ error: "insufficient scope" }, 403));
+    server.on(`PATCH /chats/${A}`, () => reply(ROLE_REFUSAL, 403));
     open();
     await row("Late orders");
     await choose("Late orders", "Archive");

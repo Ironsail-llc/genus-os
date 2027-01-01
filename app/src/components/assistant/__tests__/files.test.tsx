@@ -4,10 +4,11 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 
 import type { StoredFile } from "@/lib/assistant/files";
 import { AssistantPlace } from "../assistant-place";
+import { FILE } from "./real-answers";
 import { A, B, P, chat, fakeServer, refuse, reply, said } from "./server";
 
 const file = (id: string, name: string, extra: Partial<StoredFile> = {}): StoredFile => ({
-  id, name, type: "application/pdf", size: 10, state: "ready", detail: "12 pages", projectId: null, preview: null, ...extra,
+  ...FILE, id, name, type: "application/pdf", size: 10, detail: "12 pages", preview: null, ...extra,
 });
 let server: ReturnType<typeof fakeServer>;
 let kept: StoredFile[];
