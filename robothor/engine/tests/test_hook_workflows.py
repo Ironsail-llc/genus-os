@@ -137,6 +137,27 @@ class TestEventReachesTheWorkflow:
         assert all(seen) and len(set(seen)) == 2
 
     @pytest.mark.asyncio
+    async def test_an_entry_an_older_engine_queued_is_known_by_its_own_id(self, engine_config):
+        hooks = _hooks(engine_config, _wf())
+        old = {"payload": "{}", "type": EVENT}
+        await hooks.backlog._execute(_wf(), "platform", EVENT, old, None, msg_id="5-0")
+        kwargs = hooks.workflow_engine.execute.call_args.kwargs
+        assert kwargs["initial_context"]["_event_entry"] == "5-0"
+
+    @pytest.mark.asyncio
+    async def test_a_webhook_event_is_known_by_its_delivery_id_only(self, engine_config):
+        """A sender that gives none may send one event twice, as two entries."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b"{}", b"source": b"webhook", b"id": b"u1"}
+        seen = []
+        for entry, more in ((b"1-1", {}), (b"1-2", {b"delivery_id": b"d1"})):
+            await _fire(hooks, {**data, **more}, entry=entry)
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert seen == ["", "delivery:d1"]
+
+    @pytest.mark.asyncio
     async def test_an_event_keeps_its_identity_when_it_ran_beside_the_backlog(self, engine_config):
         """Redis refused the write, the run was cut short, and the event is read again."""
         hooks = _hooks(engine_config, _wf())

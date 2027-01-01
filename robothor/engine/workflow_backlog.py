@@ -976,7 +976,10 @@ class WorkflowBacklog:
                         "event": workflow_event(stream, fields),
                         # Where it was first read: the same whether it ran from
                         # the backlog or, with Redis away, beside it.
-                        EVENT_ENTRY: source or msg_id or "",
+                        # Not for a webhook: its sender's retry is a new entry.
+                        EVENT_ENTRY: ""
+                        if fields.get("source") == "webhook"
+                        else source or msg_id or "",
                     },
                     user_id=f"service:workflow:{wf.id}",
                     user_role="service",

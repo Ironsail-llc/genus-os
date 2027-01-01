@@ -257,6 +257,15 @@ def _stored(result: Any) -> Any:
 NEVER_REPLAYED_TOOLS = frozenset({"git_push"})
 
 
+#: Whether a row's target holds a new call: the whole tool, a row with no key or
+#: of the other kind, the same target, the same event, or the same call for a
+#: record as another event made (``effect_tools.event_key`` has the last two apart).
+_SAME_TARGET = """(%s OR target_key IS NULL OR target_key=%s
+                       OR starts_with(target_key,'event:')<>%s
+                       OR split_part(target_key,':',2)=NULLIF(split_part(%s,':',2),'')
+                       OR split_part(target_key,':',3)=NULLIF(split_part(%s,':',3),''))"""
+
+
 def fingerprint(tool_name: str, arguments: Any) -> str:
     if tool_name == "create_task" and isinstance(arguments, dict):
         # Presentation does not change the business action or its retry identity.
@@ -284,7 +293,7 @@ def begin(
     arguments: Any,
     *,
     standing_pass: bool = False,
-    event: str = "",
+    event: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Reserve one dispatch or return an already reconciled result for this request.
 
@@ -293,7 +302,8 @@ def begin(
     unknown does not hold it, and is closed as ``superseded``; a live one, and
     its own request's, still hold it.
 
-    ``event``: the event a workflow step makes this call for. A plugin tool that
+    ``event``: the event a workflow step makes this call for, and what the call
+    says apart from naming that event ("" when it names no record). A plugin tool that
     declares nothing about its writes is then fenced per event instead of as a
     whole (``effect_tools.event_key``).
     """
@@ -302,8 +312,10 @@ def begin(
     digest = fingerprint(tool_name, arguments)
     target = effect_tools.target_of(tool_name, arguments)
     per_event = effect_tools.event_key(tool_name, event)
+    by_event = per_event is not None
     key = per_event or effect_tools.target_key(tool_name, target)
-    whole_tool = per_event is None and effect_tools.fences_whole_tool(tool_name)
+    whole_tool = not by_event and effect_tools.fences_whole_tool(tool_name)
+    same_target = (whole_tool, key, by_event, key, key)
     refresh = effect_tools.refreshes(tool_name, arguments)
     with (
         tenant_scope(context.tenant_id),
@@ -345,7 +357,9 @@ def begin(
         #    target), fences the whole tool, as all of them did before.
         #    A workflow step's call for an event is keyed by that event instead
         #    (effect_tools.event_key): another event is other work, and one
-        #    interrupted run must not hold every later event for a day.
+        #    interrupted run must not hold every later event for a day. Keys of
+        #    the two kinds say nothing about each other, so a row of the other
+        #    kind (the plugin changed what it declares) holds as an unkeyed one.
         # A row of a verified tool that its read-back cannot look up (see
         # effect_tools.READBACK_NEEDS) keeps the window like any unverifiable one.
         unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
@@ -355,9 +369,9 @@ def begin(
                AND (NOT %s OR state<>'uncertain' OR request_id=%s)
                AND (state IN ('prepared','dispatching','uncertain') AND fingerprint=%s
                  OR state='uncertain' AND (((request_id=%s OR goal_id=%s OR budget_id=%s)
-                     AND (NOT %s OR (tool_name=%s AND (%s OR target_key IS NULL OR target_key=%s))))
+                     AND (NOT %s OR (tool_name=%s AND {_SAME_TARGET})))
                    OR (goal_id IS NULL AND budget_id IS NULL AND tool_name=%s AND NOT %s
-                       AND (%s OR target_key IS NULL OR target_key=%s)
+                       AND {_SAME_TARGET}
                        AND ((%s AND NOT {unreadable})
                             OR updated_at > now() - %s::interval))))
                ORDER BY created_at LIMIT 1""",  # noqa: S608 - constant SQL fragment
@@ -372,12 +386,10 @@ def begin(
                 context.budget_id,
                 is_report(tool_name, arguments),
                 tool_name,
-                whole_tool,
-                key,
+                *same_target,
                 tool_name,
                 tool_name in HOST_LOCAL_TOOLS,
-                whole_tool,
-                key,
+                *same_target,
                 effect_tools.has_verifier(tool_name),
                 *unreadable_params,
                 UNCERTAIN_FENCE_WINDOW,

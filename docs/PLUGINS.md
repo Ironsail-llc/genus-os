@@ -522,7 +522,10 @@ PLUGIN = {
 - A tool you run as a workflow step for an event is not held by another event's
   run that was cut short, as long as the step's `tool_args` use `event` only:
   another event is then other work. The same event again still waits, and so does
-  any call with the same arguments. A step that uses an earlier step's output
+  another event's call that says the same of the same record (its delivery id
+  aside). A webhook's event is told apart only by its
+  delivery id, so set `delivery_id_header` on the channel; without one, and for a
+  write your tool makes through another tool, the whole tool still waits. A step that uses an earlier step's output
   (`steps.…`) still waits for the whole tool, because a model may have worded it;
   declare a `target` for such a tool. What the interrupted run left undone is not run again, so keep a
   sweep for it. This too holds only while you declare no `effects` for the tool.

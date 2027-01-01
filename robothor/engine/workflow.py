@@ -2034,7 +2034,7 @@ class WorkflowEngine:
             else None
         )
         event_token = scheduled_workflow_event.set(
-            _event_identity(run) if scheduled and _from_event_alone(step) else ""
+            (step.tool_name, event) if scheduled and (event := _event_call(step, run)) else None
         )
         try:
             with run_id_scope(run.id):
@@ -3214,31 +3214,54 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     )
 
 
-def _from_event_alone(step: WorkflowStepDef) -> bool:
-    """Whether the step's arguments are filled in from the event and nothing else.
+def _event_fields(step: WorkflowStepDef) -> set[str] | None:
+    """The event's fields the step's arguments are filled in from ("" for the whole
+    event), or None when something else goes into them.
 
     An earlier step's output may be a model's wording, which differs when the
     same work is done again: such a call is not known by its event.
     """
-    try:
-        names = {
-            node.id
-            for value in (step.tool_args or {}).values()
-            if isinstance(value, str)
-            for expr in _TEMPLATE_RE.findall(value)
-            for node in _ast.walk(_ast.parse(expr, mode="eval"))
-            if isinstance(node, _ast.Name)
-        }
-    except SyntaxError:
-        return False
-    return names <= {"event", *_SAFE_FUNCS}
+    fields: set[str] = set()
+    for value in (step.tool_args or {}).values():
+        for expr in _TEMPLATE_RE.findall(value) if isinstance(value, str) else ():
+            try:
+                nodes = list(_ast.walk(_ast.parse(expr, mode="eval")))
+            except SyntaxError:
+                return None
+            named = {id(n.value): n.attr for n in nodes if isinstance(n, _ast.Attribute)}
+            for node in nodes:
+                if not isinstance(node, _ast.Name) or node.id in _SAFE_FUNCS:
+                    continue
+                if node.id != "event":
+                    return None
+                fields.add(named.get(id(node), ""))
+    return fields
+
+
+def _event_call(step: WorkflowStepDef, run: WorkflowRun) -> tuple[str, str] | None:
+    """The event the step's call is made for, and what the call says apart from
+    naming that event: another event that says the same of the same record asks
+    for the same work. "" when it names no record. None: not known by its event.
+    """
+    identity, fields = _event_identity(run), _event_fields(step)
+    if not identity or fields is None:
+        return None
+    if fields <= {"id", "delivery_id", "type", "stream"}:
+        return identity, ""
+    unnamed = {"event": {**run.context["event"], "id": "", "delivery_id": ""}}
+    args = {
+        k: _render_template(v, unnamed) if isinstance(v, str) else v
+        for k, v in (step.tool_args or {}).items()
+    }
+    return identity, json.dumps(args, sort_keys=True, default=str)
 
 
 def _event_identity(run: WorkflowRun) -> str:
     """What tells this run's event from every other one; "" when nothing does.
 
     The sender's delivery id survives a redelivery. An event from inside Genus
-    carries none and is known by the stream entry it was taken from.
+    carries none and is known by the stream entry it was taken from. A webhook's
+    event without one has no identity: its sender's retry is a new entry.
     """
     from robothor.engine.workflow_backlog import EVENT_ENTRY
 
