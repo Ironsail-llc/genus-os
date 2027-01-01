@@ -3253,7 +3253,9 @@ def _event_call(step: WorkflowStepDef, run: WorkflowRun) -> tuple[str, str] | No
         k: _render_template(v, unnamed) if isinstance(v, str) else v
         for k, v in (step.tool_args or {}).items()
     }
-    return identity, json.dumps(args, sort_keys=True, default=str)
+    # Compared only with the same step's own: the order its author wrote is enough,
+    # and sorting would refuse a mapping whose keys are not all text.
+    return identity, json.dumps(args, default=str)
 
 
 def _event_identity(run: WorkflowRun) -> str:

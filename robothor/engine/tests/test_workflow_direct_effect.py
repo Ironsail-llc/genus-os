@@ -1119,6 +1119,27 @@ async def test_a_call_that_names_its_event_is_compared_without_it(
         _forget(effect_db, tenant)
 
 
+async def test_arguments_with_keys_that_are_not_text_still_reach_the_tool(engine_config):
+    """YAML reads an unquoted ``on:`` or ``1:`` as something other than text."""
+    args = {"rules": {1: "a", "b": "c"}, "record": "{{ event.payload.record }}"}
+    engine, run = _scheduled_tool(engine_config, str(uuid4()), None)
+    run.trigger_type, seen = "hook", []
+    run.context["event"] = {"delivery_id": "event-1", "payload": {"record": "one"}}
+
+    async def read(name, got, **kwargs):
+        seen.append(got)
+        return {"rows": []}
+
+    engine.runner.registry.execute = read
+    step = WorkflowStepDef(
+        id="look", type=WorkflowStepType.TOOL, tool_name="synthetic_read", tool_args=args
+    )
+    result = WorkflowStepResult(step_id="look", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    assert result.tool_output == {"rows": []}
+    assert seen[0]["record"] == "one"
+
+
 async def test_another_event_with_the_very_same_call_is_held(effect_db, engine_config, monkeypatch):
     """A relay that names one record again in a new event repeats the call."""
     _plugin_tool(monkeypatch, "synthetic_work")
