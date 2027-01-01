@@ -33,6 +33,7 @@ beforeEach(() => {
   ];
   preferences = { instructions: "", confirmChanges: true };
   server.on(`GET ${PATH}`, () => reply({ connections: apps }));
+  server.on("GET /activity", () => reply({ activity: [] }));
   server.on("GET /preferences", () => reply(preferences));
   server.on("PATCH /preferences", (body) => reply(Object.assign(preferences, body)));
   vi.stubGlobal("fetch", server.fetchMock);

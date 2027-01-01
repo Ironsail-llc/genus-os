@@ -17,6 +17,7 @@ import {
 import { leaveFor } from "@/lib/assistant/leave";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
+import { Activity } from "./activity";
 import { Notice } from "./notice";
 
 const reason = (error: unknown, otherwise: string) => (error instanceof AssistantError && error.said) || otherwise;
@@ -37,6 +38,7 @@ export function AccountsPage({ active }: { active: boolean }) {
             <Apps active={active} />
             <AskFirst active={active} />
           </div>
+          <Activity active={active} />
         </div>
       </div>
     </div>
