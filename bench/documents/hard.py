@@ -951,3 +951,14 @@ def slides_with_parts_that_cannot_be_read() -> bytes:
         frame(4, "Diagram 4", "diagram", "relIds"),
         _box(5, _said("After")),
     )
+
+
+@case("dates.pptx", row("2026-05-04", "40%"), row("2026-05-11", "55%"))
+def slides_chart_over_dates() -> bytes:
+    """A chart stores days as numbers, and says in which format they are shown."""
+    from pptx.chart.data import CategoryChartData
+
+    data: Any = CategoryChartData(number_format="0%")  # type: ignore[no-untyped-call]
+    data.categories = [dt.date(2026, 5, 4), dt.date(2026, 5, 11)]
+    data.add_series("Done", (0.4, 0.55))
+    return _charts(("LINE", data, None))
