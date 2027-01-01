@@ -101,6 +101,12 @@ async def _owned(auth: Any, chat_id: str) -> str:
     return str(found["id"])
 
 
+def _done(
+    text: str, status: str, message_id: int | None = None, run_id: str | None = None
+) -> dict[str, Any]:
+    return {"text": text, "status": status, "messageId": message_id, "runId": run_id}
+
+
 def _for_model(context: dict[str, str], message: str) -> str:
     """The message with the instructions it is answered under. Stored nowhere."""
     parts = []
@@ -169,14 +175,17 @@ async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.
     }
 
     async def answer() -> None:
-        try:
-            await _answer(turn, auth, key, asked)
-        finally:
-            _turns.pop(chat_id, None)
-            turn.end()
+        await _answer(turn, auth, key, asked)
+
+    def over(_task: asyncio.Task[Any]) -> None:
+        _turns.pop(chat_id, None)
+        if turn.events[-1]["event"] != "done":  # stopped before its first step
+            turn.tell("done", _done(STOPPED, "stopped"))
+        turn.end()
 
     with private_chat(), tenant_scope(auth.tenant_id):  # the turn's task copies both
         task = start(turn, answer, auth, key)
+    task.add_done_callback(over)  # however it ends, a task cancelled unstarted included
     outlive_stream(task)
     return task
 
@@ -230,7 +239,7 @@ async def _answer(turn: _Turn, auth: Any, key: str, asked: dict[str, Any]) -> No
         message_id = await _keep(auth, key, "assistant", text)
     except Exception as exc:  # noqa: BLE001 - the person still gets the answer
         logger.error("A private chat's answer could not be kept: %s", type(exc).__name__)
-    turn.tell("done", {"text": text, "status": status, "messageId": message_id, "runId": run_id})
+    turn.tell("done", _done(text, status, message_id, run_id))
 
 
 @router.get("/{chat_id}/stream", response_model=None)
