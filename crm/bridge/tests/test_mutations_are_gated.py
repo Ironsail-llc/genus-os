@@ -420,9 +420,10 @@ def test_the_app_actually_exposes_mutation_routes() -> None:
     # it whenever routes are added, the same way the module ratchets are kept
     # tight. -> 73 with the memory forget preview and the forget itself. -> 74 with
     # the memory edit. -> 79 with the views routes (query, action and the three
-    # saved-view writes). -> 91 with the private chat routes. -> 209 with their files and the hand-off.
+    # saved-view writes). -> 91 with the private chat routes. -> 94 with their
+    # files and the hand-off.
     routes = _mutation_routes()
-    assert len(routes) >= 209, f"route enumeration collapsed — only found {len(routes)}"
+    assert len(routes) >= 94, f"route enumeration collapsed — only found {len(routes)}"
 
     seen = {route.endpoint.__module__ for route in routes}
     missing = EXPECTED_ROUTER_MODULES - seen
