@@ -112,10 +112,10 @@ PAIRING_CODE_LENGTH = identities.PAIRING_CODE_LENGTH
 #: this assistant" is deliberately a role and not an identity.
 PAIRING_REPLY_TEMPLATE = "Share this code with the operator of this assistant to be paired: {code}"
 
-#: What somebody is told whose account is disabled. They were let in once, so
-#: unlike a stranger they may know that there is something here.
+#: What somebody is told whose account is disabled or whose pairing was revoked.
+#: They were let in once, so unlike a stranger they may know something is here.
 ACCESS_ENDED_REPLY = (
-    "Your account here is disabled, so I can't act on this. An administrator can enable it again."
+    "Your access here is turned off, so I can't act on this. An administrator can turn it back on."
 )
 
 #: At most three replies per sender per hour, the shape
@@ -318,17 +318,22 @@ async def ended(
     native_id: str,
     *,
     tenant_id: str = DEFAULT_TENANT,
+    display_name: str = "",
     surface: str = DIRECT_SURFACE,
 ) -> AccessDecision | None:
     """The refusal for somebody whose access here ended, or None for anyone else.
 
     No mode lets them in: every mode is about people nobody has decided on yet.
+    Somebody revoked may be paired again, so ``pairing`` still offers a code.
     """
     from robothor.identity.resolvers import access_ended
 
-    if not await asyncio.to_thread(access_ended, channel, native_id, tenant_id):
+    why = await asyncio.to_thread(access_ended, channel, native_id, tenant_id)
+    if not why:
         return None
-    logger.info("channel %s refused a sender whose account is disabled", channel)
+    logger.info("channel %s refused a sender whose access is %s", channel, why)
+    if why == "revoked" and access_mode(channel) == "pairing":
+        return await _offer_pairing(channel, native_id, tenant_id, display_name, surface)
     if surface == GROUP_SURFACE or not _may_reply(channel, native_id):
         return AccessDecision(allowed=False)
     return AccessDecision(allowed=False, refusal=ACCESS_ENDED_REPLY)
@@ -400,7 +405,13 @@ async def evaluate(
             logger.info("channel %s refused an unlisted sender", channel)
         return AccessDecision(allowed=listed)
 
-    # ── pairing ──
+    return await _offer_pairing(channel, native_id, tenant_id, display_name, surface)
+
+
+async def _offer_pairing(
+    channel: str, native_id: str, tenant_id: str, display_name: str, surface: str
+) -> AccessDecision:
+    """Refuse, with a code to take to the operator where one may be sent."""
     if surface == GROUP_SURFACE:
         logger.info("channel %s ignored 1 unknown sender on a group surface", channel)
         return AccessDecision(allowed=False)

@@ -3,7 +3,7 @@
 One gate in front of the dispatcher, because there are two dozen ways in: a
 message, a command, a button, a file, a reaction. Each handler decides for
 itself what a stranger gets, and several give one a run. Somebody whose account
-was disabled is not a stranger, and gets nothing.
+was disabled, or whose pairing was revoked, is not a stranger, and gets nothing.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ class TelegramGate(BaseMiddleware):
         sender = data.get("event_from_user")
         if sender is None:
             return await handler(event, data)
-        chat = data.get("event_chat")
-        private = getattr(chat, "type", "private") == "private"
+        message = getattr(event, "message", None)
+        direct = message is not None and message.chat.type == "private"
         # Polling handles updates at once. A person's checks take turns, so the
         # parts of a long message reach their handler in the order they came.
         async with self._turns.setdefault(sender.id, asyncio.Lock()):
@@ -47,12 +47,12 @@ class TelegramGate(BaseMiddleware):
                 "telegram",
                 str(sender.id),
                 tenant_id=self._tenant_id,
-                surface=access.DIRECT_SURFACE if private else access.GROUP_SURFACE,
+                display_name=sender.first_name or "",
+                surface=access.DIRECT_SURFACE if direct else access.GROUP_SURFACE,
             )
         if refused is None:
             return await handler(event, data)
         button = getattr(event, "callback_query", None)
-        message = getattr(event, "message", None)
         if button is not None:  # only the person who pressed it sees this
             await button.answer(access.ACCESS_ENDED_REPLY, show_alert=True)
         elif message is not None and refused.refusal:

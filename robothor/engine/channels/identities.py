@@ -459,16 +459,27 @@ def revoke(identity_id: str, *, tenant_id: str = DEFAULT_TENANT, actor: str) -> 
     A soft delete, so the record of who granted it survives the ungranting —
     and because the live-row uniqueness is partial, the same native id can pair
     again afterwards.
+
+    On Telegram the ``tenant_users`` row the approval wrote goes with it: that
+    is the one its bot reads. Not when it has since been given to somebody else.
     """
     _require_settling_actor(actor)
     with get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
             "UPDATE user_channel_identities SET revoked_at = NOW() "
-            "WHERE id = %s AND tenant_id = %s AND revoked_at IS NULL",
+            "WHERE id = %s AND tenant_id = %s AND revoked_at IS NULL "
+            "RETURNING channel, native_id, user_id",
             (identity_id, tenant_id),
         )
-        revoked = bool(cur.rowcount > 0)
+        binding = cur.fetchone()
+        revoked = binding is not None
+        if binding is not None and binding[0] == "telegram":
+            cur.execute(
+                "UPDATE tenant_users SET is_active = FALSE, updated_at = NOW() "
+                "WHERE telegram_user_id = %s AND user_id = %s AND tenant_id = %s",
+                (binding[1], binding[2], tenant_id),
+            )
         conn.commit()
     if revoked:
         _forget_caches()

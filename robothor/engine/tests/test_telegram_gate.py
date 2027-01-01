@@ -82,8 +82,14 @@ class Chatting:
         await self.bot.dp.feed_update(self.bot.bot, update)
 
     async def settled(self) -> int:
-        """How many runs started, once the coalescing window has passed."""
-        await asyncio.sleep(0.4)
+        """How many runs started, once nothing received is still on its way to one."""
+        before = self.runs.await_count
+        async with asyncio.timeout(20):
+            while any(self.bot._drain_scheduled.values()) or (
+                self.runs.await_count == before
+                and any(not task.done() for task in self.bot._active_tasks.values())
+            ):
+                await asyncio.sleep(0.02)
         return int(self.runs.await_count)
 
     def said(self) -> list[str]:

@@ -206,7 +206,7 @@ _shut_out: dict[tuple[str, str, str], str] = {}
 
 
 def access_ended(channel: str, identifier: str, tenant_id: str) -> str:
-    """Why somebody known on ``channel`` may not use it any more, or ``""``.
+    """``"disabled"``, ``"revoked"``, or ``""`` for somebody who may use ``channel``.
 
     ``resolve_identity`` answers None for them and for a stranger alike, and a
     stranger may be let in: by an ``open`` channel, or by a Telegram group.
@@ -236,13 +236,13 @@ def _read_access_ended(channel: str, identifier: str, tenant_id: str) -> str:
         cur = conn.cursor()
         if channel == "telegram":
             cur.execute(
-                "SELECT user_id, person_id::TEXT FROM tenant_users "
+                "SELECT user_id, person_id::TEXT, is_active FROM tenant_users "
                 "WHERE telegram_user_id = %s AND tenant_id = %s",
                 (identifier, tenant_id),
             )
         else:
             cur.execute(
-                "SELECT uci.user_id, tu.person_id::TEXT FROM user_channel_identities uci "
+                "SELECT uci.user_id, tu.person_id::TEXT, TRUE FROM user_channel_identities uci "
                 "LEFT JOIN tenant_users tu "
                 "  ON tu.tenant_id = uci.tenant_id AND tu.user_id = uci.user_id "
                 "WHERE uci.native_id = %s AND uci.tenant_id = %s AND uci.channel = %s "
@@ -253,7 +253,9 @@ def _read_access_ended(channel: str, identifier: str, tenant_id: str) -> str:
     if row is None:
         return ""
     account = _account_of(row[0], row[1], tenant_id) or {}
-    return "disabled" if account.get("status") == "disabled" else ""
+    if account.get("status") == "disabled":
+        return "disabled"
+    return "" if row[2] else "revoked"
 
 
 def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None:
