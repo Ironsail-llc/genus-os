@@ -24,7 +24,7 @@ def connections_dsn():
     from tests.conftest_integration import scratch_database
 
     with scratch_database() as migrate:
-        _, dsn = migrate(through="216_user_connections")
+        _, dsn = migrate(through="217_assistant_actions")
         yield dsn
 
 

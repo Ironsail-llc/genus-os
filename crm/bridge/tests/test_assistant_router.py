@@ -6,6 +6,7 @@ middleware. The engine is a stand-in that says what it was sent.
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -44,6 +45,8 @@ def engine(monkeypatch) -> list[httpx.Request]:
 
     def answer(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if "/changes/" in request.url.path:
+            return httpx.Response(200, json={"kind": "changes", "status": "cancelled"})
         if request.url.path.endswith("/stop"):
             return httpx.Response(200, json={"stopped": True})
         if b"busy" in request.content:
@@ -92,7 +95,12 @@ def mine(as_role, firms) -> dict[str, str]:  # noqa: F811
         chat_store.save_message(
             assistant_session_key(chat["id"]), "user", SECRET, tenant_id=firms.ours.tenant
         )
-    return {"chat": chat["id"], "project": project["id"], "prompt": prompt["id"]}
+    return {
+        "chat": chat["id"],
+        "project": project["id"],
+        "prompt": prompt["id"],
+        "change": str(uuid.uuid4()),
+    }
 
 
 def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
@@ -109,6 +117,7 @@ def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
         ("POST", f"{chat}/messages", {"content": "hi"}),
         ("GET", f"{chat}/stream", None),
         ("POST", f"{chat}/stop", None),
+        ("POST", f"{chat}/changes/{ids['change']}", {"decision": "cancel"}),
         ("DELETE", chat, None),
         ("GET", project, None),
         ("PATCH", project, {"name": "Mine now"}),
@@ -256,6 +265,32 @@ def test_a_message_and_its_answer_go_through_as_the_person(as_role, engine, mine
     assert b"Plan my week" in sent.content
     assert "event: done" in me.get(f"{chat}/stream").text
     assert me.post(f"{chat}/stop").json() == {"stopped": True}
+
+
+def test_a_decision_goes_through_as_the_person(as_role, engine, mine) -> None:
+    me = as_role("member")
+    path = f"{API}/chats/{mine['chat']}/changes/{mine['change']}"
+    body = {"decision": "approve", "itemIds": [str(uuid.uuid4())]}
+    assert me.post(path, json=body).json()["kind"] == "changes"
+    (sent,) = engine
+    assert sent.url.path == f"/chat/assistant/{mine['chat']}/changes/{mine['change']}"
+    assert sent.headers["authorization"] == me.headers["authorization"]
+    assert json.loads(sent.content) == body
+    assert me.post(path.replace(mine["change"], "nope"), json=body).status_code == 404
+
+
+def test_what_was_done_under_a_persons_name_is_read_by_them_alone(as_role, firms, mine) -> None:  # noqa: F811
+    from robothor.assistant import actions
+
+    member = firms.ours.people["member"]
+    asked = actions.Asked(firms.ours.tenant, member, mine["chat"], "a-run")
+    looked = actions.begin(asked, "notes", "Notes", "list_notes", "", {}, reads=True)
+    actions.finish(firms.ours.tenant, looked, "done", "")
+    (deed,) = as_role("member").get(f"{API}/activity").json()["activity"]
+    assert set(deed) == {"id", "at", "text"} and deed["text"] == "Looked something up in Notes"
+    for role in ("owner", "admin", "user", "viewer"):
+        assert as_role(role).get(f"{API}/activity").json() == {"activity": []}
+    assert as_role("owner", firms.theirs).get(f"{API}/activity").json() == {"activity": []}
 
 
 def test_what_the_engine_refuses_is_refused_the_same(as_role, mine) -> None:
