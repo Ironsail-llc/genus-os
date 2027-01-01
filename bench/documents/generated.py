@@ -29,6 +29,7 @@ class Statement(NamedTuple):
 class Form(NamedTuple):
     raw: bytes
     questions: list[dict[str, Any]]
+    blanks: list[tuple[str, tuple[float, ...]]]  # the words of each and its place
 
 
 def _pdf(draw: Any) -> bytes:
@@ -167,8 +168,11 @@ _QUESTIONS = (
 )
 
 
+_BLANKS = ("Surname", "Town", "Employer", "Telephone", "Birthday", "Bank", "Street", "Postcode")
+
+
 def form(seed: int) -> Form:
-    """Questions whose boxes have their words to the left, to the right or above."""
+    """Questions whose boxes, and blanks that, have their words to the left, to the right or above."""
     import pypdf
     from pypdf.generic import (
         ArrayObject,
@@ -185,6 +189,7 @@ def form(seed: int) -> Form:
     near = rng.uniform(0.1, 0.8) * size  # from a box to its own words
     far = near * rng.uniform(1.05, 6) + size * 0.3  # and to those of the next one
     questions: list[dict[str, Any]] = []
+    blanks: list[tuple[str, tuple[float, ...]]] = []
 
     def draw(c: Any) -> None:
         c.setFont("Helvetica", size)
@@ -216,6 +221,27 @@ def form(seed: int) -> Form:
                 "chosen": rng.choice((None, *range(len(options)), *range(len(options)))),
             })  # fmt: skip
             y -= rng.uniform(2.5, 5) * size + box
+        if rng.random() < 0.5:
+            c.drawString(50, y, "About you")
+            y -= rng.uniform(1.5, 3) * size
+        words_of = iter(rng.sample(_BLANKS, 8))
+        for _ in range(rng.randint(0, 4)):
+            at = 50.0
+            for words in (next(words_of), next(words_of))[: rng.choice((1, 2))]:
+                wide = c.stringWidth(words, "Helvetica", size)
+                long = rng.uniform(80, 140)
+                if side == "left":
+                    c.drawString(at, y, words)
+                    at += wide + near
+                blanks.append((words, (at, y - 0.3 * size, at + long, y + size)))
+                if side == "above":
+                    c.drawString(at, y + size + near, words)
+                at += long
+                if side == "right":
+                    c.drawString(at + near, y, words)
+                    at += near + wide
+                at += far
+            y -= rng.uniform(2.5, 4) * size
 
     writer = pypdf.PdfWriter(clone_from=io.BytesIO(_pdf(draw)))
     page = writer.pages[0]
@@ -257,9 +283,17 @@ def form(seed: int) -> Form:
             reference = writer._add_object(widget)
             annotations.append(reference)
             kids.append(reference)
+    for n, (_, place) in enumerate(blanks):
+        widget = DictionaryObject({
+            name("Type"): name("Annot"), name("Subtype"): name("Widget"),
+            name("Rect"): ArrayObject(FloatObject(v) for v in place),
+            name("FT"): name("Tx"), name("T"): TextStringObject(f"Blank{n}"),
+            name("V"): TextStringObject(f"answer{n}"),
+        })  # fmt: skip
+        annotations.append(writer._add_object(widget))
     out = io.BytesIO()
     writer.write(out)
-    return Form(out.getvalue(), questions)
+    return Form(out.getvalue(), questions, blanks)
 
 
 def check_form(case: Form, text: str) -> Found:
@@ -282,6 +316,17 @@ def check_form(case: Form, text: str) -> Found:
         ):
             counts["answer lost"] += 1
             wrong.append(f"{question['states'][chosen]} is not said: {lines}")
+    for n, (words, _) in enumerate(case.blanks):
+        line = next((x for x in text.splitlines() if x.endswith(f"answer{n}")), "")
+        others = [w for w, _ in case.blanks if w != words and w in line]
+        if f"Blank{n}" not in line:
+            counts["answer lost"] += 1
+            wrong.append(f"answer{n} is not said")
+        elif others or "About you" in line:
+            counts["wrong"] += 1
+            wrong.append(f"the answer to {words}: {line!r}")
+        else:
+            counts["with label" if words in line else "no label"] += 1
     return counts, wrong
 
 
