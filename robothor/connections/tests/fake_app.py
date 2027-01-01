@@ -15,7 +15,7 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, unquote_plus, urlsplit
+from urllib.parse import parse_qs, quote, unquote_plus, urlsplit
 
 import pytest
 
@@ -43,6 +43,8 @@ class FakeApp:
         self.resource_path = "/.well-known/oauth-protected-resource/mcp"
         #: (status, body) to answer /token with instead of working.
         self.token_answer: tuple[int, Any] | None = None
+        #: Where a redirect from /token points. Never taken from a request.
+        self.redirect_to = ""
         #: Cleared: /token does its work, then holds its answer until set.
         self.may_answer = threading.Event()
         self.may_answer.set()
@@ -201,7 +203,7 @@ class FakeApp:
             h.send_response(status)
             h.send_header("Content-Type", "application/json")
             if status in (301, 302, 307):
-                h.send_header("Location", json.loads(raw)["to"])
+                h.send_header("Location", quote(self.redirect_to, safe=":/"))
             if status == 401:
                 h.send_header(
                     "WWW-Authenticate",

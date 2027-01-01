@@ -339,7 +339,8 @@ def test_the_sign_in_server_cannot_send_a_token_elsewhere(world, notes, metadata
 
 def test_a_redirect_is_not_followed(world, notes):
     connect(world, notes)
-    notes.token_answer = (307, {"to": f"{notes.base}/elsewhere"})
+    notes.token_answer = (307, {})
+    notes.redirect_to = f"{notes.base}/elsewhere"
     with pytest.raises(TemporarilyUnavailable):
         use(world)
     assert [path for _, path, _ in notes.requests if path == "/elsewhere"] == []
