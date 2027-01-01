@@ -438,6 +438,22 @@ class TestSharedExtractor:
         part = docs().read_document(raw, "a.pdf")
         assert "(this page is damaged and could not be read: ValueError)" in part.text
 
+    def test_a_page_without_text_is_said_to_have_none(self) -> None:
+        """A page whose content cannot be unpacked comes back empty, not as an error."""
+        import pypdf
+        from pypdf.generic import NameObject, StreamObject
+
+        writer = pypdf.PdfWriter(clone_from=io.BytesIO(built("pdf_two_pages")[0]))
+        spoilt = StreamObject()
+        spoilt._data = b"\x00" * 200
+        spoilt[NameObject("/Filter")] = NameObject("/FlateDecode")
+        writer.pages[1][NameObject("/Contents")] = writer._add_object(spoilt)
+        out = io.BytesIO()
+        writer.write(out)
+        text = file_extract.extract_bytes(out.getvalue(), "pdf")
+        assert "Annual report" in text
+        assert text.endswith("[Page 2]\n(no text on this page)")
+
     def test_a_password_is_asked_for_not_called_damage(self) -> None:
         raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
         for kind in ("docx", "xlsx", "pptx"):
