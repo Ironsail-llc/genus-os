@@ -13,6 +13,7 @@ import io
 from bench.documents.corpus import (
     _W,
     _book,
+    _deck,
     _doc,
     _edit_zip,
     _save,
@@ -382,3 +383,150 @@ def word_struck_raised_and_maths() -> bytes:
         ).replace("</w:p>", _run(", the 1") + _run("st", raised) + "</w:p>")
         + _par(_run("Mix at "), half, _run(" strength, "), sums)
     )
+
+
+@case("memo.docx", line("Price 180 [hidden text: was 240] a month"))
+def word_hidden_text() -> bytes:
+    hidden = _run("was 240", "<w:vanish/>")
+    return _word(_par(_run("Price 180 "), hidden, _run(" a month")))
+
+
+# ── PowerPoint ───────────────────────────────────────────────────────
+
+_SPACES = (
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"'
+)
+
+
+def _box(i: int, *paragraphs: str, place: str = "") -> str:
+    return (
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{i}" name="Box {i}"/><p:cNvSpPr/><p:nvPr>{place}</p:nvPr>'
+        '</p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="9" cy="9"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+        f"<p:txBody><a:bodyPr/>{''.join(paragraphs)}</p:txBody></p:sp>"
+    )
+
+
+def _said(text: str, properties: str = "", look: str = "") -> str:
+    return f'<a:p>{properties}<a:r><a:rPr lang="en" {look}/><a:t>{text}</a:t></a:r></a:p>'
+
+
+def _step(text: str, level: int = 0, style: str = "arabicPeriod", start: str = "") -> str:
+    numbered = f'<a:buAutoNum type="{style}" {start}/>'
+    return _said(text, f'<a:pPr lvl="{level}">{numbered}</a:pPr>')
+
+
+def _slide(*shapes: str) -> bytes:
+    """One slide from raw DrawingML."""
+    p = _deck()
+    tree = p.slides.add_slide(p.slide_layouts[6]).shapes._spTree
+    for shape in _xml(f"<p:x {_SPACES}>{''.join(shapes)}</p:x>"):
+        tree.append(shape)
+    return _save(p)
+
+
+@case(
+    "steps.pptx",
+    line("1. Switch off", "2. Open the case", "  a. Remove four screws", "  b. Lift the lid"),
+    line("3. Replace the filter", "Later:", "5. Test the alarm", "6. Sign the log"),
+    line("(A) Keep", "(B) Return", "- Tools", "1. Wash", "iv) Dry"),
+)
+def slides_numbered_steps() -> bytes:
+    """Each level counts for itself, from where its list says it starts."""
+    from_five = 'startAt="5"'
+    return _slide(
+        _box(
+            2,
+            _step("Switch off"),
+            _step("Open the case"),
+            _step("Remove four screws", 1, "alphaLcPeriod"),
+            _step("Lift the lid", 1, "alphaLcPeriod"),
+            _step("Replace the filter"),
+            _said("Later:"),
+            _step("Test the alarm", 0, "arabicPeriod", from_five),
+            _step("Sign the log", 0, "arabicPeriod", from_five),
+            _step("Keep", 0, "alphaUcParenBoth"),
+            _step("Return", 0, "alphaUcParenBoth"),
+            _said("Tools", '<a:pPr><a:buChar char="•"/></a:pPr>'),
+            _step("Wash"),
+            _step("Dry", 0, "romanLcParenR", 'startAt="4"'),
+        )
+    )
+
+
+@case(
+    "safety.pptx",
+    line("# Safety rules", "No lone working after 20:00", "Wear a helmet"),
+    line("A shape without a shape"),
+    line("Margin must stay above 18 percent"),
+    absent("a picture of the formula"),
+)
+def slides_copied_and_wrapped_shapes() -> bytes:
+    """Copied shapes may share an id, and new kinds of shape come with an old twin."""
+    return _slide(
+        _box(2, _said("Safety rules"), place='<p:ph type="title"/>'),
+        _box(2, _said("No lone working after 20:00")),
+        _box(3, _said("Wear a helmet")),
+        _box(3, _said("A shape without a shape")).replace(
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>', ""
+        ),
+        '<mc:AlternateContent><mc:Choice Requires="a14">'
+        + _box(4, _said("Margin must stay above 18 percent"))
+        + "</mc:Choice><mc:Fallback>"
+        + _box(4, _said("a picture of the formula"))
+        + "</mc:Fallback></mc:AlternateContent>",
+    )
+
+
+@case(
+    "prices.pptx",
+    row("Region", "2026", "2027"),
+    row("North", "40", "55"),
+    row("South", "Closed", "Closed"),
+    row("South", "3", "4"),
+    line("Desk ~~240~~ 180, 24 m²"),
+)
+def slides_merged_cells_and_struck_text() -> bytes:
+    def cell(text: str, shape: str = "") -> str:
+        return f"<a:tc {shape}><a:txBody><a:bodyPr/>{_said(text)}</a:txBody><a:tcPr/></a:tc>"
+
+    rows = [
+        cell("Region") + cell("2026") + cell("2027"),
+        cell("North") + cell("40") + cell("55"),
+        cell("South", 'rowSpan="2"') + cell("Closed", 'gridSpan="2"') + cell("", 'hMerge="1"'),
+        cell("", 'vMerge="1"') + cell("3") + cell("4"),
+    ]
+    table = "".join(f'<a:tr h="1">{r}</a:tr>' for r in rows)
+    grid = '<a:gridCol w="1"/>' * 3
+    price = (
+        "<a:p><a:r><a:t>Desk </a:t></a:r><a:r><a:rPr strike='sngStrike'/><a:t>240</a:t></a:r>"
+        "<a:r><a:t> 180, 24 m</a:t></a:r><a:r><a:rPr baseline='30000'/><a:t>2</a:t></a:r></a:p>"
+    )
+    return _slide(
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="T"/><p:cNvGraphicFramePr/>'
+        '<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        f"<a:tbl><a:tblPr/><a:tblGrid>{grid}</a:tblGrid>{table}</a:tbl></a:graphicData></a:graphic>"
+        "</p:graphicFrame>",
+        _box(5, price),
+    )
+
+
+@case("talk.pptx", line("Year plan", "Notes: Pause here for questions"))
+def slides_notes_in_a_plain_box() -> bytes:
+    """Some programs write the notes as an ordinary text box."""
+    from pptx.util import Inches
+
+    p = _deck()
+    s = p.slides.add_slide(p.slide_layouts[6])
+    box = s.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1))
+    box.text_frame.text = "Year plan"
+    shapes = s.notes_slide.shapes
+    for shape in list(shapes):
+        shape._element.getparent().remove(shape._element)
+    written = _box(9, _said("Pause here for questions"))
+    shapes._spTree.append(_xml(written.replace("<p:sp>", f"<p:sp {_SPACES}>")))
+    return _save(p)
