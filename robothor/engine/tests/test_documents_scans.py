@@ -139,6 +139,12 @@ class TestReading:
         assert len(model.images) == 1
         assert model.images[0].size[1] > 500
 
+    async def test_pictures_too_large_to_open_are_not_opened(self, model, monkeypatch) -> None:
+        monkeypatch.setattr(scans(), "MAX_PIXELS", 1_000)
+        out = await scans().read_scanned_pages(BY_ID["scan_one_page"].build(), "a.pdf", pages=[1])
+        assert "too large to open" in out.pages[0].error
+        assert model.images == []
+
     async def test_a_page_stored_in_strips_is_read_whole(self, model) -> None:
         from reportlab.lib.utils import ImageReader
 

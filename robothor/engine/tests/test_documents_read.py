@@ -8,6 +8,8 @@ broken, hostile or too large.
 from __future__ import annotations
 
 import io
+import json
+import subprocess
 import time
 import tracemalloc
 import zipfile
@@ -109,6 +111,18 @@ class TestParts:
         assert "Big" in part.ends_at
         assert "row " in part.ends_at
         assert part.total == "2 sheets"
+
+    def test_the_row_it_names_is_the_row_of_the_sheet(self) -> None:
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        for n in range(1, 401):
+            wb.active.append([f"line-{n}"])
+        out = io.BytesIO()
+        wb.save(out)
+        part = docs().read_document(out.getvalue(), "a.xlsx", max_chars=1_000)
+        last = part.text.rstrip().split("\n")[-1]
+        assert part.ends_at.endswith(" row " + last.removeprefix("line-"))
 
     def test_one_paragraph_longer_than_a_part_is_split_not_cut(self) -> None:
         import docx
@@ -364,6 +378,33 @@ class TestWhatItIs:
         part = docs().read_document(raw, name)
         assert any("1 picture" in n for n in part.notes)
 
+    def test_comments_on_cells_are_said_to_be_missing(self) -> None:
+        import openpyxl
+        from openpyxl.comments import Comment
+
+        wb = openpyxl.Workbook()
+        wb.active.append(["Rent", 900])
+        plain = io.BytesIO()
+        wb.save(plain)
+        wb.active["B1"].comment = Comment("until May", "Alice")
+        out = io.BytesIO()
+        wb.save(out)
+        assert "cell comments not read" in docs().read_document(out.getvalue(), "a.xlsx").notes
+        assert docs().read_document(plain.getvalue(), "a.xlsx").notes == []
+
+    def test_a_guessed_encoding_is_said(self) -> None:
+        raw = "Name,Town\nJürgen,Köln\n"
+        guessed = docs().read_document(raw.encode("cp1252"), "a.csv")
+        assert "Jürgen\tKöln" in guessed.text
+        assert any("Windows" in n or "1252" in n for n in guessed.notes)
+        assert docs().read_document(raw.encode(), "a.csv").notes == []
+
+    def test_a_hidden_sheet_is_marked_in_its_heading(self) -> None:
+        raw, name = built("excel_hidden_sheet")
+        headings = [t for t in docs().read_document(raw, name).text.split("\n") if "Sheet:" in t]
+        assert [("Rates" in t, "(hidden)" in t) for t in headings].count((True, True)) == 1
+        assert sum("(hidden)" in t for t in headings) == 1
+
     def test_an_empty_document_says_so(self) -> None:
         import docx
 
@@ -392,6 +433,48 @@ class TestIsolated:
         with pytest.raises(docs().DocumentError) as err:
             docs().read_document_isolated(raw, name, max_seconds=0.01)
         assert err.value.code == "timeout"
+
+    def test_it_goes_on_from_a_cursor(self) -> None:
+        raw, name = built("csv_many_rows")
+        first = docs().read_document_isolated(raw, name, max_chars=500)
+        again = {"cursor": first.next_cursor, "max_chars": 500}
+        second = docs().read_document_isolated(raw, name, **again)
+        assert second == docs().read_document(raw, name, **again)
+        assert second.text != first.text
+
+    def test_the_child_is_killed_not_trusted_to_stop(self, monkeypatch) -> None:
+        """A parser that is stuck inside one page never looks at the clock."""
+        from robothor.engine.documents import isolated
+
+        seen: dict[str, Any] = {}
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired("reader", kwargs.get("timeout", 0))
+
+        monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
+        monkeypatch.setattr(isolated.subprocess, "run", run)
+        with pytest.raises(docs().DocumentError, match="was stopped"):
+            docs().read_document_isolated(b"a,b", "a.csv", max_seconds=7)
+        assert seen["timeout"] == 7
+        assert seen["env"] == isolated.child_env()
+
+    def test_the_child_limits_its_memory_before_it_reads(self, monkeypatch) -> None:
+        import resource
+
+        from robothor.engine.documents import isolated
+
+        done: list[Any] = []
+        monkeypatch.setattr(isolated.sys, "platform", "linux")
+        monkeypatch.setattr(resource, "setrlimit", lambda _, limit: done.append(limit))
+        monkeypatch.setattr(
+            isolated, "read_document", lambda *_, **__: done.append("read") or 1 / 0
+        )
+        request = json.dumps({"name": "a.csv"}).encode() + b"\na,b"
+        monkeypatch.setattr(isolated.sys, "stdin", io.TextIOWrapper(io.BytesIO(request)))
+        with pytest.raises(ZeroDivisionError):
+            isolated.main()
+        assert done == [(isolated.MAX_MEMORY_BYTES, isolated.MAX_MEMORY_BYTES), "read"]
 
     def test_it_gets_none_of_the_engines_secrets(self, monkeypatch) -> None:
         from robothor.engine.documents import isolated
@@ -480,6 +563,19 @@ class TestSharedExtractor:
                 file_extract.extract_bytes(raw, kind)
         with pytest.raises(file_extract.ExtractionError, match="old binary Office"):
             file_extract.extract_bytes(_OLE, "docx")
+
+    def test_a_cut_sheet_says_so(self, monkeypatch) -> None:
+        monkeypatch.setattr(file_extract, "XLSX_MAX_ROWS_PER_SHEET", 5)
+        text = file_extract.extract_bytes(built("excel_many_rows")[0], "xlsx")
+        assert "[... rows after 5 truncated]" in text
+
+    def test_a_package_is_checked_before_it_is_opened(self) -> None:
+        parts = {f"junk/{i}": b"" for i in range(20_001)}
+        parts["[Content_Types].xml"] = b"<Types/>"
+        for kind in ("docx", "xlsx", "pptx"):
+            with pytest.raises(docs().DocumentError) as err:
+                file_extract.extract_bytes(zip_bytes(parts), kind)
+            assert err.value.code == "too_large"
 
     def test_what_was_not_read_is_said_at_the_end(self) -> None:
         raw, _ = built("slides_picture_description")
