@@ -253,3 +253,30 @@ async def test_persistent_job_records_only_a_current_reply(
         assert raw[-1]["content"] == reply
     current = chat_store.load_model_session(key, tenant_id=tenant)["history"]
     assert any(row["content"] == reply for row in current) is (change == "keep")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False])
+async def test_key_reused_before_second_read_only_shows_new_session(migrated_chat, saved):
+    """Another reader can clear and reuse the key before this cache reads its first id."""
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":first"
+    history = chat_history.ChatHistory()
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+    history.append({"role": "user", "content": "old question"})
+    if saved:
+        history.append({"role": "assistant", "content": "old answer"})
+        assert chat_store.save_exchange(
+            key, "old question", "old answer", channel="webchat", tenant_id=tenant
+        )
+    else:
+        await chat_history.retain_local(history, 1, key, tenant, first_channel="webchat")
+    assert chat_store.clear_session(key, tenant_id=tenant)
+    assert chat_store.save_exchange(
+        key, "new question", "new answer", channel="webchat", tenant_id=tenant
+    )
+
+    for _ in range(2):
+        current = await chat_history.model_history(key, history, tenant_id=tenant)
+        assert [r["content"] for r in current] == ["new question", "new answer"]
+        assert current == list(history)
