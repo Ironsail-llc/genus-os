@@ -24,3 +24,8 @@ class AccountInactive(ConnectionsError):  # noqa: N818 - says what is so
 class CannotOpen(ConnectionsError):  # noqa: N818 - says what is so
     code = "sign_in_required"
     message = "This connection cannot be opened. Sign in to the app again."
+
+
+class UnknownConnector(ConnectionsError):  # noqa: N818 - says what is so
+    code = "unknown_connector"
+    message = "That app is not offered here."
