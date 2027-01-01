@@ -54,6 +54,7 @@ from robothor.engine.models import (
     AgentRun,
     DeliveryMode,
     RunStatus,
+    TriggerType,
 )
 from robothor.engine.reasoning_replay import same_model
 from robothor.engine.run_log import log_run_end
@@ -765,8 +766,9 @@ class RunFinalizationMixin:
             0 if cache_calls and cache_observed == cache_calls else None
         )
 
+        saved = False
         try:
-            update_run(
+            saved = update_run(
                 run.id,
                 status=run.status.value,
                 completed_at=run.completed_at,
@@ -816,6 +818,9 @@ class RunFinalizationMixin:
         except Exception as e:
             logger.warning("Failed to update run in database: %s", _sanitize(e))
 
+        # A missing scheduled completion cannot be evidence to close its task.
+        if not saved and run.trigger_type == TriggerType.CRON and run.status == RunStatus.COMPLETED:
+            return
         self._update_task_for_run(run)
 
     @staticmethod
