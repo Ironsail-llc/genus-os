@@ -662,3 +662,31 @@ def test_worker_failure_must_not_reopen_or_retag_the_parent_task(status):
     ):
         RunFinalizationMixin._update_task_for_run(child)
     update.assert_not_called()
+
+
+@pytest.mark.parametrize("resuming", [True, False])
+def test_failed_worker_verification_and_old_failure_cleanup_use_one_revision(resuming):
+    from dataclasses import replace
+
+    from robothor.engine.task_completion import keep_completed_task_open
+
+    session, context = _assigned_run()
+    child = AgentRun(
+        tenant_id="team", task_id="task", parent_run_id="parent", status=RunStatus.FAILED
+    )
+    capture_pending_items(child, None, replace(context, parent_task_id="task"))
+    task = {
+        "status": "IN_PROGRESS",
+        "assignedToAgent": "lead",
+        "updatedAt": "2026-01-01T00:00:00.123456+00:00",
+        "tags": ["keep", "failed", "lead"],
+    }
+    with patch("robothor.crm.dal.update_task", return_value=False) as update:
+        assert keep_completed_task_open(session.run, task, expected_rev=42 if resuming else None)
+    update.assert_called_once()
+    changes = update.call_args.kwargs
+    assert changes["expected_rev"] == (42 if resuming else 1767225600123456)
+    assert changes["tags"] == ["keep"]
+    assert changes["next_action_agent"] == "lead"
+    assert "verify" in changes["next_action"].lower()
+    assert "status" not in changes
