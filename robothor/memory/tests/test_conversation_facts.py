@@ -341,6 +341,29 @@ def test_current_text_cannot_keep_the_uncited_deadline_in_its_metadata() -> None
     assert "2027-03-05" not in json.dumps(fact)
 
 
+@pytest.mark.parametrize("other", ["tomorrow", "2023-05-21"])
+def test_another_event_in_the_turn_cannot_supply_the_old_deadline(other: str) -> None:
+    old = ConversationTurn(11, "user", "My deadline was 2023-05-21.", AT)
+    new = ConversationTurn(12, "user", f"My deadline is undecided. My meeting is {other}.", AT)
+    mixed = _fact(
+        "The user's deadline was 2023-05-21 and is now undecided.",
+        [2],
+        quote="My deadline is undecided.",
+        kind="state",
+    )
+    current = _fact("The user's deadline is undecided.", [2], quote="My deadline is undecided.")
+    meeting = _fact(
+        "The user's meeting is 2023-05-21.",
+        [2],
+        quote="My meeting",
+        event_time="2023-05-21",
+        date_phrase=other,
+    )
+    facts = parse_conversation_response(_answer(mixed, current, meeting), [new], context=[old])
+    assert [f["fact_text"] for f in facts] == [current["fact_text"], meeting["fact_text"]]
+    assert facts[1]["event_time"] == "2023-05-21"
+
+
 def test_a_relative_date_can_independently_support_the_same_day() -> None:
     old = ConversationTurn(11, "user", "My meeting is 2023-05-21.", AT)
     new = ConversationTurn(12, "user", "My deadline is tomorrow.", AT)
