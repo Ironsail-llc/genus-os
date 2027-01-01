@@ -355,3 +355,56 @@ async def test_windows_go_with_segments_past_retention(pg) -> None:
 
     assert _windows(pg.cur, A) == []
     assert _windows(pg.cur, B)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("append", [False, True])
+async def test_search_keeps_a_gap_when_a_middle_exchange_is_withdrawn(pg, append) -> None:
+    from robothor.memory import turn_windows
+    from robothor.memory.recall import pack_rows
+    from robothor.memory.source_withdrawal import TurnEvidence, withdraw_turns
+
+    start = _recent()
+    before = [
+        ("user", "Which amber folder holds the draft?"),
+        ("assistant", "The amber folder on the shelf."),
+        ("user", "Which amber folder holds the copy?"),
+        ("assistant", "The amber folder in the drawer."),
+    ]
+    after = [
+        ("user", "Which amber folder holds the notes?"),
+        ("assistant", "The amber folder on the desk."),
+    ]
+    for tenant in (A, B):
+        session = _session(pg.cur, tenant, MAIN)
+        first = _say(pg.cur, session, before, start)
+        last = _say(pg.cur, session, after, start + timedelta(hours=1))
+        await segments.index_conversation(MAIN, tenant_id=tenant, embed_batch=pg.embed)
+        if tenant == A:
+            sid, older, newer = session, first, last
+
+    untouched = _windows(pg.cur, B)
+    retained = [w["text"] for w in _windows(pg.cur) if w["exchange_ref"] != older[2]]
+    pg.seen.clear()
+    assert [w["segment_start"] for w in _windows(pg.cur)] == [older[0], older[0], newer[0]]
+    with pg.connect() as conn, conn.cursor() as cur:
+        withdraw_turns(cur, A, TurnEvidence(MAIN, sid, older[2:], {}))
+        conn.commit()
+
+    expected = [older[0], newer[0]]
+    if append:
+        extra = [("user", "And the amber folder for maps?"), ("assistant", "By the amber binder.")]
+        expected.extend(_say(pg.cur, sid, extra, start + timedelta(hours=1, minutes=2))[:1])
+        await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+
+    hits = await turn_windows.search_windows(
+        "amber", tenant_id=A, reader_person_id=pg.owner[A], embed_missing=False
+    )
+    ordered = sorted(hits, key=lambda r: r["conversation_seq"])
+    assert [r["exchange_ref"] for r in ordered] == expected
+    assert [r["text"] for r in ordered[:2]] == retained
+    packed = pack_rows(hits, None)
+    assert len(packed) == 2
+    assert retained[0] in {r["text"] for r in packed}
+    assert not set(retained).intersection(pg.seen)
+    assert _windows(pg.cur, B) == untouched
