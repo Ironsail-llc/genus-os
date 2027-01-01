@@ -463,8 +463,8 @@ def fleet(monkeypatch) -> dict[str, Any]:
         manifests = [{"id": i, "name": n} for i, n in names.items()]
         return SimpleNamespace(manifests=manifests, dir_readable=not seen["down"])
 
-    def publish(_stream: str, event: str, payload: dict[str, Any], **_: Any) -> str | None:
-        seen["events"].append((event, payload))
+    def publish(event_type: str, payload: dict[str, Any], **_: Any) -> str | None:
+        seen["events"].append((event_type, payload))
         return seen["bus"]
 
     monkeypatch.setattr("routers._manifest_backend.engine_scan_from_worker_thread", scan)

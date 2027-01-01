@@ -190,7 +190,7 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
     "/api/assistant": (
         "One person's own chats, files, projects, prompts and preferences: bridge:write "
         "scope + BridgeMiddleware tenant pinning, and every handler passes _person(request) "
-        "to robothor.assistant.store or .files, which finds rows by tenant AND person and answers 404 "
+        "to robothor.assistant.store, .files or .handoff, which finds rows by tenant AND person and answers 404 "
         "to everyone else, tenant owners, admins and service tokens included. An operator "
         "gate would be wrong here: there is nothing an operator may do. "
         "test_assistant_router.py pins it."
@@ -420,9 +420,9 @@ def test_the_app_actually_exposes_mutation_routes() -> None:
     # it whenever routes are added, the same way the module ratchets are kept
     # tight. -> 73 with the memory forget preview and the forget itself. -> 74 with
     # the memory edit. -> 79 with the views routes (query, action and the three
-    # saved-view writes). -> 91 with the private chat routes.
+    # saved-view writes). -> 91 with the private chat routes. -> 209 with their files and the hand-off.
     routes = _mutation_routes()
-    assert len(routes) >= 91, f"route enumeration collapsed — only found {len(routes)}"
+    assert len(routes) >= 209, f"route enumeration collapsed — only found {len(routes)}"
 
     seen = {route.endpoint.__module__ for route in routes}
     missing = EXPECTED_ROUTER_MODULES - seen

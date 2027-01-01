@@ -31,16 +31,19 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from robothor.assistant import files, store
+from robothor.assistant import files, handoff, store
 from robothor.assistant.errors import (
     AssistantError,
     AssistantInvalid,
     AssistantNotFound,
     AssistantTooLarge,
+    AssistantUnavailable,
 )
+from robothor.assistant.keys import ASSISTANT_AGENT
 from robothor.rooms.access import Actor
 from routers._audit import audited
 from routers._engine_client import engine_passthrough
+from routers.rooms import AgentsUnavailableError, _company_manifests
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine
@@ -49,7 +52,11 @@ logger = logging.getLogger(__name__)
 
 _PREFIX = "/api/assistant"
 #: HTTP status of a refusal; any other is 422.
-_STATUS: dict[type[AssistantError], int] = {AssistantNotFound: 404, AssistantTooLarge: 413}
+_STATUS: dict[type[AssistantError], int] = {
+    AssistantNotFound: 404,
+    AssistantTooLarge: 413,
+    AssistantUnavailable: 503,
+}
 
 
 class _UnsaidSearch(logging.Filter):
@@ -85,6 +92,9 @@ class _AssistantRoute(APIRoute):
                 response = await handler(request)
             except AssistantError as exc:
                 response = _problem(_STATUS.get(type(exc), 422), exc.code, exc.message)
+            except AgentsUnavailableError:
+                message = "The agents could not be listed. Try again in a moment."
+                response = _problem(502, "agents_unavailable", message)
             except RequestValidationError:
                 response = _problem(422, "invalid_request", "The request is not valid.")
             except StarletteHTTPException as exc:
@@ -144,6 +154,13 @@ class PromptBody(_Body):
 class PromptChanges(_Body):
     title: str | None = None
     body: str | None = None
+
+
+class HandoffBody(_Body):
+    handoffId: str
+    agentId: str
+    text: str
+    fileIds: list[str] = []
 
 
 class PreferenceChanges(_Body):
@@ -251,6 +268,54 @@ async def follow_answer(chat_id: str, request: Request) -> Response:
 @router.post("/chats/{chat_id}/stop", response_class=Response)
 async def stop_answer(chat_id: str, request: Request) -> Response:
     return await _engine(request, "POST", await _own_chat(request, chat_id), "stop")
+
+
+# ─── handing a job to an agent ───────────────────────────────────────────
+
+
+def _agents_for(person: Actor) -> dict[str, str]:
+    """The agents this person may give work to, as a workspace offers them: id -> name."""
+    if person.is_service:
+        raise AssistantNotFound
+    if person.role == "viewer":
+        return {}
+    agents = _company_manifests(person)
+    return {i: name for i, name in agents.items() if i != ASSISTANT_AGENT}
+
+
+@router.get("/agents")
+def list_agents(request: Request) -> dict[str, Any]:
+    agents = _agents_for(_person(request))
+    return {"agents": [{"id": i, "name": name} for i, name in sorted(agents.items())]}
+
+
+@router.post("/chats/{chat_id}/handoff", status_code=201, response_model=None)
+def hand_off(
+    chat_id: str, request: Request, body: HandoffBody = Body(...)
+) -> dict[str, Any] | JSONResponse:
+    """Give an agent the shown text and the ticked files. Sent once per ``handoffId``."""
+    person = _person(request)
+    chat = store.get_chat(person, chat_id)["id"]  # a stranger learns nothing of the agents
+    name = _agents_for(person).get(body.agentId)
+    if name is None:
+        return _problem(403, "forbidden", "You may not use that agent.")
+    sent = handoff.hand_off(
+        person,
+        chat,
+        agent_id=body.agentId,
+        agent_name=name,
+        text=body.text,
+        file_ids=body.fileIds,
+        handoff_id=body.handoffId,
+    )
+    audited(
+        request,
+        "assistant.chat.handoff",
+        action=sent["taskId"],  # not the chat: the company can open the job
+        agent=sent["agentId"],
+        files=len(sent["files"]),
+    )
+    return sent
 
 
 @router.get("/search")

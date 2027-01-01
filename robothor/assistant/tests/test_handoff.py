@@ -75,7 +75,7 @@ def finish(ours, task_id: str, resolution: str) -> None:
 
 def test_the_migration_is_registered() -> None:
     manifest = (REPO / "robothor" / "migrations" / "manifest.txt").read_text().split()
-    assert "crm/219_assistant_handoffs.sql" in manifest
+    assert "crm/220_assistant_handoffs.sql" in manifest
     for table in ("assistant_handoffs", "assistant_handoff_files"):
         assert "person" in UNTOUCHED_TABLES[table]
 

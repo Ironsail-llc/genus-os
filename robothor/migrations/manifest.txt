@@ -226,4 +226,4 @@ crm/211_decision_owners.sql
 crm/212_chat_memory_withdrawal.sql
 crm/214_assistant_chats.sql
 crm/218_assistant_files.sql
-crm/219_assistant_handoffs.sql
+crm/220_assistant_handoffs.sql

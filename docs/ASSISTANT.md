@@ -2,7 +2,8 @@
 
 The Assistant answers one signed-in person in chats only they can open. It acts
 when asked, as that person. Today it looks things up, reads the files it is given
-and makes new ones; it changes no record.
+and makes new ones; it changes no record. A person can also hand a job to another
+agent from a chat.
 
 ## Who can read a chat
 
@@ -77,6 +78,30 @@ it, as with a chat. Shared memory never gets its words.
 file that was added and never sent is deleted a day later, when somebody next
 adds one.
 
+## Handing a job to an agent
+
+A person looks over a text, ticks files and sends both to one of the company's
+agents. Nothing else goes: the agent is not told of the chat, cannot open it and
+gets none of the person's connections. Any agent a workspace can be started with
+can be chosen; a viewer can choose none.
+
+- The job is a CRM task, so the team sees its text in Work, and an admin sees the
+  agent's run as any other. What is sent is no longer private.
+- The engine starts the agent on `crm:task.assigned`, whether or not its manifest
+  hooks that event, under the agent's own account. The usual retries apply.
+- The files are copied when the job is sent, and the engine puts the copies in the
+  workspace under `inbox/handoff/`, where the agent reads them as it does any file
+  it is sent. Other agents with a file tool can read them there too. The copies go
+  when the job is done or deleted, on another machine with the next daily clean-up.
+  `ROBOTHOR_INBOX_RETENTION_DAYS` applies as well.
+- A file that is not the chat's or its project's, or was deleted meanwhile, stops
+  the whole job (404).
+- The answer comes back to the chat with a link to the job. So does word that the
+  agent gave up, which leaves the job open, or that the job was deleted. The
+  Assistant reads an agent's answer as data, not as instructions.
+
+Deleting the chat does not stop a job that was sent.
+
 ## The agent
 
 `assistant`, from `templates/agents/core/assistant`. Every preset includes it,
@@ -112,6 +137,8 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `POST /files`, a form with `file` and `projectId?` | Keeps a file (201). Without a project it waits for the message that sends it. Over the limit is 413 |
 | `GET /files?chatId=` or `?projectId=` | `{files}`, the oldest first, without `preview` |
 | `GET /files/{id}`, `?download=1`, `DELETE` | The file's description, its bytes, or 204 |
+| `GET /agents` | `{agents: [{id, name}]}` a job can go to. 502 `agents_unavailable` when the engine does not say |
+| `POST /chats/{id}/handoff` `{handoffId, agentId, text, fileIds?}` | Sends the job (201). `handoffId` is a UUID the caller makes; sent again it changes nothing and answers the same. 403 `forbidden` for an agent that is not in the list, 503 `unavailable` when nothing was sent |
 | `GET /search?q=&limit=` | `{results: [{chat, snippet}]}` over titles and words |
 | `/projects`, `/projects/{id}` | `{name, instructions}`. Deleting one deletes its files and keeps its chats |
 | `/prompts`, `/prompts/{id}` | `{title, body}` |
@@ -130,6 +157,11 @@ text, more}`, `{kind: "table", columns, rows, more}` or null. A kept message has
 `files` (`[{id, name}]`), an answer that made files has `items` (`[{kind: "file",
 id, title}]`), and so has its `done`.
 
+A job that was sent is `{kind: "handoff", id, title, agentId, text, files:
+[{id, name}], status: "sent", taskId}`, and is in the `items` of the message that
+says so. The agent's answer is a message of its own with `kind`
+`handoff_answer`.
+
 The answer belongs to the chat, not to the page: closing the page does not stop
 it, and `stream` picks it up. A second message while one is being answered is
 409 `busy`.
@@ -143,6 +175,8 @@ it, and `stream` picks it up. A second message while one is being answered is
   `owner_of_session_key(key, tenant_id)` says whose a live chat is.
 - `robothor/assistant/files.py` does the same for files, and `reading.py` turns one
   into text through `robothor.engine.documents`.
+- `robothor/assistant/handoff.py` sends a job and brings its answer back;
+  `robothor/engine/handed_over.py` starts the agent.
 - A new place that stores, logs or shows what a run said asks
   `robothor.assistant.privacy.is_private_run(run)` or `in_private_chat()` first.
   One that reads `chat_messages` adds `not_private_sql(...)`.
