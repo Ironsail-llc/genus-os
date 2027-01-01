@@ -167,6 +167,21 @@ describe("a conversation", () => {
     expect(sent.map((c) => c.body)).toEqual([{ content: "And the rest?" }, { content: "And the rest?" }]);
   });
 
+  it("ticks a step once it has worked, and only then", async () => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const live = await stream(A);
+    const step = (label: string) => within(main()).findByText(label).then((words) => words.closest("li")!);
+    act(() => live.say("step", { id: "s1", label: "Looking at tasks" }));
+    expect((await step("Looking at tasks")).dataset.state).toBe("running");
+    act(() => live.say("step", { id: "s1", label: "Looked at tasks" }));
+    expect((await step("Looked at tasks")).dataset.state).toBe("done");
+    expect(within(main()).queryByText("Looking at tasks")).toBeNull();
+    act(() => live.say("step", { id: "s2", label: "Using Tracker" }));
+    act(() => live.say("step", { id: "s2", label: "Could not use Tracker" }));
+    expect((await step("Could not use Tracker")).dataset.state).toBe("failed");
+  });
+
   it("says an answer did not finish, and asks again", async () => {
     server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
