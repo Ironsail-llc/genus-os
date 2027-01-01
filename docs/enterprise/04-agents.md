@@ -287,17 +287,17 @@ review worker, intake poll and sales queue driver keep their own records
 of pending work. Each tick checks the queue again instead of relying on
 the previous tick's tool reply.
 
-**Who acts after approval.** A workflow keeps its own service account
-and recorded service role across the wait. Genus checks current grants
-when it calls a tool. Revoking a grant while the workflow waits takes
-effect even if the operator approves. The person who approves grants
-no additional permissions.
+**Who acts after approval.** When a workflow starts under its own
+service account, Genus keeps that account and its recorded service role
+across the wait. Genus checks current grants when it calls a tool.
+Revoking a grant while the workflow waits takes effect even if the
+operator approves. The person who approves grants no additional permissions.
 
-An older wait may lack a record of the service account. This can happen
-with manual, agent and fleet runs saved before the upgrade. A simple
-sequence of local transforms or no-ops can still finish. If the next
-step needs a tool, an agent or a routing decision, check the run and
-any earlier actions before starting a replacement.
+A direct caller may lack a recorded service role. Older manual, agent and
+fleet runs can also lack an account record. A simple sequence of local
+transforms or no-ops can still finish. If the next step needs a tool, an
+agent or a routing decision, check the run and any earlier actions before
+starting a replacement.
 
 **When a source changes while you decide.** Before using saved results
 after approval, Genus checks the memory rows, team articles, standing
