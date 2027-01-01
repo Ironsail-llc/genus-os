@@ -311,19 +311,18 @@ class CheckpointManager:
                     return None
                 result = dict(row)
                 if tenant_id is not None:
+                    # A legacy run can still identify its delegates by correlation.
+                    # Explicit runtime metadata takes precedence over that fallback.
                     cur.execute(
-                        "SELECT tenant_id,runtime_context,correlation_id FROM agent_runs WHERE id=%s",
+                        """SELECT tenant_id, jsonb_build_object('request_id', correlation_id)
+                                      || runtime_context AS runtime_context
+                           FROM agent_runs WHERE id=%s""",
                         (run_id,),
                     )
                     owner = cur.fetchone()
                     if not owner or owner["tenant_id"] != tenant_id:
                         return None
-                    metadata = dict(owner.get("runtime_context") or {})
-                    # Runs from before request attribution still recorded the correlation
-                    # shared with their delegates. Only use the trusted run row.
-                    if owner.get("correlation_id"):
-                        metadata.setdefault("request_id", str(owner["correlation_id"]))
-                    result["runtime_context"] = metadata
+                    result["runtime_context"] = owner.get("runtime_context") or {}
                 # Skip resume if schema version doesn't match
                 saved_version = result.get("schema_version", 0)
                 if saved_version != CHECKPOINT_SCHEMA_VERSION:

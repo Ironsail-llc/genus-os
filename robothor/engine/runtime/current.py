@@ -131,8 +131,9 @@ class CurrentRuntime:
             from robothor.engine.runtime.resume_deadline import restore
             from robothor.engine.runtime.resume_effects import continuation
 
-            context = continuation(restore(context, saved), request.resume_from, saved)
+            context = restore(context, saved)
             options["resume_from_run_id"] = request.resume_from
+            context = continuation(context, request.resume_from, saved)
         elif "resume_from_run_id" in options:
             raise ValueError("use the explicit resume contract")
         started = time.monotonic()
