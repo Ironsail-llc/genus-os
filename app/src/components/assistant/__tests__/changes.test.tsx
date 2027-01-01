@@ -155,8 +155,8 @@ describe("proposed changes", () => {
   });
 
   it("are not offered again by an older copy of the chat", async () => {
-    // The chat still reads as it was before the decision.
-    server.on(ROUTE, () => reply({ ...CHANGES, status: "running" }));
+    // So does the reply, from a server that was not yet done.
+    server.on(ROUTE, () => reply(CHANGES));
     const sheet = await openSheet();
     fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
     await sheet.findByText("Working on it");
