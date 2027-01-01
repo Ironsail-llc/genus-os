@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import csv
 import io
+import re
 from typing import TYPE_CHECKING
 
 from robothor.engine.documents.blocks import Block, Section, Source, table_row
@@ -15,6 +16,10 @@ if TYPE_CHECKING:
 
 _DELIMITERS = (",", ";", "\t", "|")
 _SAMPLE_CHARS = 20_000
+#: A comma that is neither a decimal mark nor followed by a blank.
+_COMMA_BETWEEN_CELLS = re.compile(r"(?<!\d),(?!\s)|,(?![\s\d])")
+#: A first line that only tells Excel what the separator is.
+_NAMED = re.compile(r'"?sep=(.)"?\r?\n', re.IGNORECASE)
 
 
 def _decode(raw: bytes) -> tuple[str, str]:
@@ -42,7 +47,7 @@ def _decode(raw: bytes) -> tuple[str, str]:
 def _delimiter(text: str) -> str:
     """The delimiter that splits the first lines into the most even table."""
     sample = text[:_SAMPLE_CHARS]
-    best, best_score = ",", (0.0, 0)
+    best, best_score = ",", (0.0, False, 0)
     for candidate in _DELIMITERS:
         try:
             widths = [len(r) for r in csv.reader(io.StringIO(sample), delimiter=candidate) if r]
@@ -54,7 +59,9 @@ def _delimiter(text: str) -> str:
         common = max(set(widths), key=widths.count)
         if common < 2:
             continue
-        score = (widths.count(common) / len(widths), common)
+        # Semicolons part the cells where commas are decimal marks: both split evenly.
+        real = candidate != "," or bool(_COMMA_BETWEEN_CELLS.search(sample))
+        score = (widths.count(common) / len(widths), real, common)
         if score > best_score:
             best, best_score = candidate, score
     return best
@@ -62,12 +69,15 @@ def _delimiter(text: str) -> str:
 
 def open_csv(raw: bytes) -> Source:
     text, note = _decode(raw)
-    delimiter = _delimiter(text)
+    named = _NAMED.match(text)
+    delimiter = named.group(1) if named else _delimiter(text)
+    rows = text[named.end() :] if named else text
 
     def blocks() -> Iterator[Block]:
         try:
             for n, cells in enumerate(
-                csv.reader(io.StringIO(text, newline=""), delimiter=delimiter), start=1
+                csv.reader(io.StringIO(rows, newline=""), delimiter=delimiter),
+                start=2 if named else 1,
             ):
                 yield Block(table_row(cells), where=f"row {n}")
         except csv.Error as exc:
