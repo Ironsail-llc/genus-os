@@ -256,7 +256,12 @@ def test_text_and_file_names_are_kept_out_of_any_line(logged, said) -> None:
 
 
 def test_what_an_operator_looks_for_is_still_in_the_line(logged) -> None:
-    known = ("e3d35ae1-2978-4457-bfed-6736c47ff093", "openrouter/test/model-5.2", "list_tasks", 95)
+    known = (
+        "e3d35ae1-2978-4457-bfed-6736c47ff093",
+        ["openrouter/test/model-5.2", "openrouter/test/second"],
+        "503: ProviderError (status 503)",
+        95,
+    )
     with private_chat():
         logging.getLogger("robothor.engine.anything").warning("run %s: %s, %s, %d%%", *known)
         line = kv_line("run_end", agent="assistant", outcome="completed")

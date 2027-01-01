@@ -15,7 +15,9 @@ database itself keeps the words out of run records (migration 214), whoever
 writes them, a sub-agent's run included. An audit row names ids and fields, and
 a log line, a trace or an alert names the kind of error and its status (such as
 `RateLimitError (status 429)`), not its text, because a provider or a tool quotes
-what it was asked. No CRM task is opened for the run, even with `auto_task` on.
+what it was asked. Text, file names, paths and addresses are replaced in every
+log line of a private chat, whichever part of the engine writes it; run ids, tool,
+agent and model names and numbers stay. No CRM task is opened for the run, even with `auto_task` on.
 
 An admin can stop a running answer through the engine's API
 (`/api/runs/{run_id}/interrupt`), as with any run, and sees nothing that was
@@ -91,4 +93,6 @@ it, and `stream` picks it up. A second message while one is being answered is
   `owner_of_session_key(key, tenant_id)` says whose a live chat is.
 - A new place that stores, logs or shows what a run said asks
   `robothor.assistant.privacy.is_private_run(run)` or `in_private_chat()` first.
+  A log line filled in with `%s` needs nothing; one built before the call (an
+  f-string) is not covered, nor is a single plain word.
   One that reads `chat_messages` adds `not_private_sql(...)`.
