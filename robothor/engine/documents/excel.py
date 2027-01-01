@@ -19,6 +19,7 @@ from robothor.engine.documents.blocks import (
     struck,
     table_row,
 )
+from robothor.engine.documents.symbols import raised
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -194,9 +195,15 @@ def show(value: Any, number_format: str = "General") -> str:
     if isinstance(value, int | float):
         return _show_number(value, number_format or "General")
     if isinstance(value, list):  # text in several fonts
-        parts = ((str(p), getattr(getattr(p, "font", None), "strike", False)) for p in value)
-        return "".join(struck(text) if off else text for text, off in parts)
+        return "".join(map(_rich, value)).replace("~~~~", "")
     return str(value)
+
+
+def _rich(part: Any) -> str:
+    text, font = str(part), getattr(part, "font", None)
+    if font is not None and font.vertAlign == "superscript":
+        text = raised(text)
+    return struck(text) if font is not None and font.strike else text
 
 
 # ── Sheets ───────────────────────────────────────────────────────────
