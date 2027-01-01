@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from psycopg2.extras import RealDictCursor
 
-from robothor.assistant.keys import is_private_key, parse_assistant_key
+from robothor.assistant.keys import is_private_key, not_private_sql, parse_assistant_key
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
 from robothor.engine.sanitize import sanitize_log
@@ -39,6 +39,10 @@ logger = logging.getLogger(__name__)
 #: How long an un-pinned, unreferenced chat turn is kept (lifecycle step 10).
 #: Conversation segments, which copy the turns, are kept no longer.
 CHAT_TURN_TTL_DAYS = 90
+
+#: Leaves private chats out of everything here that expires, shares or searches
+#: turns. ``s`` is ``chat_sessions``.
+_NOT_PRIVATE = not_private_sql("s.session_key")
 
 
 # ── Sync functions (called from async wrappers via run_in_executor) ──
@@ -590,18 +594,20 @@ def load_all_sessions(
     Returns {session_key: {"history": [...], "model_override": str|None}}.
     Used at startup to populate in-memory caches. ``id`` breaks ``created_at``
     ties: a turn and its reply are written in one transaction and share it.
+    A private chat is read from the store when its person opens it, never here.
     """
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
         # Get active sessions within TTL
         cur.execute(
-            """
-            SELECT id, session_key, model_override, plan_state
-            FROM chat_sessions
-            WHERE tenant_id = %s
-              AND last_active_at >= NOW() - INTERVAL '%s days'
-            ORDER BY last_active_at DESC
+            f"""
+            SELECT s.id, s.session_key, s.model_override, s.plan_state
+            FROM chat_sessions s
+            WHERE s.tenant_id = %s
+              AND s.last_active_at >= NOW() - INTERVAL '%s days'
+              AND {_NOT_PRIVATE}
+            ORDER BY s.last_active_at DESC
             """,
             (tenant_id, ttl_days),
         )
@@ -751,14 +757,16 @@ def cleanup_stale_sessions(ttl_days: int = 7) -> int:
     """Delete sessions idle longer than the TTL. Returns how many were deleted.
 
     A session that backs a room (a shared thread, ``robothor.rooms``) is never
-    deleted: the thread is company-owned and people come back to it.
+    deleted: the thread is company-owned and people come back to it. Nor is a
+    private chat (``robothor.assistant``): only its person deletes it.
     """
     with get_connection() as conn:
         cur = conn.cursor()
         cur.execute(
-            """
+            f"""
             DELETE FROM chat_sessions s
             WHERE s.last_active_at < NOW() - INTERVAL '%s days'
+              AND {_NOT_PRIVATE}
               AND NOT EXISTS (
                   SELECT 1 FROM rooms r
                   WHERE r.tenant_id = s.tenant_id AND r.session_key = s.session_key
@@ -961,10 +969,11 @@ async def backfill_chat_embeddings(limit: int = 100) -> int:
         with get_connection() as conn:
             cur = conn.cursor(cursor_factory=RealDictCursor)
             cur.execute(
-                """
+                f"""
                 SELECT id, message
                 FROM chat_messages
                 WHERE embedded_at IS NULL
+                  AND session_id IN (SELECT s.id FROM chat_sessions s WHERE {_NOT_PRIVATE})
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
@@ -1036,7 +1045,8 @@ def search_chat_turns(
     only when its room id is in ``room_ids``, the workspaces the caller can
     access; with none passed, no workspace is searched. Fails closed: the
     room is read from the key's shape, so a session whose room is gone is
-    still left out.
+    still left out. A private chat is never searched here, its person's own
+    included: this answers an agent, and only the Assistant's pages show one.
 
     Returns list of {id, role, content, similarity, created_at, session_key}.
     """
@@ -1047,7 +1057,7 @@ def search_chat_turns(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         apply_hnsw_session(cur)
         cur.execute(
-            """
+            f"""
             SELECT m.id, m.message, m.created_at,
                    s.session_key,
                    1 - (m.embedding <=> %s::vector) AS similarity
@@ -1055,6 +1065,7 @@ def search_chat_turns(
             JOIN chat_sessions s ON s.id = m.session_id
             WHERE s.tenant_id = %s
               AND m.embedding IS NOT NULL
+              AND {_NOT_PRIVATE}
               AND (split_part(s.session_key, ':', 3) <> 'room'
                    OR split_part(s.session_key, ':', 4) = ANY(%s::text[]))
             ORDER BY m.embedding <=> %s::vector
@@ -1084,7 +1095,8 @@ def search_chat_turns(
 def cleanup_stale_chat_turns(days: int = 90, tenant_id: str | None = None) -> int:
     """Delete chat turns older than N days that are (a) not pinned and
     (b) not referenced by any memory_facts.source_content (distilled facts
-    always survive). Returns number of turns deleted.
+    always survive). Returns number of turns deleted. A private chat's turns
+    never expire.
 
     ``tenant_id`` bounds the sweep to one tenant — nightly maintenance MUST
     pass it explicitly so multi-tenant instances don't delete every tenant's
@@ -1104,9 +1116,10 @@ def cleanup_stale_chat_turns(days: int = 90, tenant_id: str | None = None) -> in
         cur = conn.cursor()
         if tenant_id is None:
             cur.execute(
-                """
+                f"""
                 DELETE FROM chat_messages
-                WHERE created_at < NOW() - make_interval(days := %s)
+                WHERE session_id IN (SELECT s.id FROM chat_sessions s WHERE {_NOT_PRIVATE})
+                  AND created_at < NOW() - make_interval(days := %s)
                   AND pinned = FALSE
                   AND length(message->>'content') > 0
                   AND NOT EXISTS (
@@ -1120,10 +1133,11 @@ def cleanup_stale_chat_turns(days: int = 90, tenant_id: str | None = None) -> in
             )
         else:
             cur.execute(
-                """
+                f"""
                 DELETE FROM chat_messages
                 WHERE session_id IN (
-                          SELECT id FROM chat_sessions WHERE tenant_id = %s
+                          SELECT s.id FROM chat_sessions s
+                          WHERE s.tenant_id = %s AND {_NOT_PRIVATE}
                       )
                   AND created_at < NOW() - make_interval(days := %s)
                   AND pinned = FALSE

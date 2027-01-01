@@ -37,6 +37,7 @@ import psycopg2.extensions
 from psycopg2 import sql
 from psycopg2.extras import Json, RealDictCursor
 
+from robothor.assistant.keys import not_private_sql
 from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 from robothor.tenancy.root_shell import root_shell_refusal, tenant_ancestry
 
@@ -474,10 +475,12 @@ def _select(cur: Any, params: dict[str, Any]) -> None:
              ON r.id = tree.id AND r.tenant_id = %(source)s""",
         params,
     )
+    # Never a person's private chats: assistant_chats stays, so its words do.
     cur.execute(
-        """CREATE TEMP TABLE _mw_sessions ON COMMIT DROP AS
+        f"""CREATE TEMP TABLE _mw_sessions ON COMMIT DROP AS
            SELECT id, session_key FROM chat_sessions
            WHERE tenant_id = %(source)s
+             AND {not_private_sql("session_key")}
              AND split_part(session_key, ':', 1) = 'agent'
              AND split_part(session_key, ':', 2) = ANY(%(agents)s::text[])""",
         params,

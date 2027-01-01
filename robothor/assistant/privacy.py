@@ -1,0 +1,43 @@
+"""Whether the code running now answers a private chat.
+
+The turn binds it (:func:`private_chat`); every task and worker thread the turn
+starts through asyncio inherits it, a sub-agent's run included. What reads it
+keeps the chat's words out of a log, a trace, shared memory or someone else's
+page. The run records themselves are kept wordless by the database
+(migration 214), whoever writes them.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+from robothor.assistant.keys import names_private_chat
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+_private: ContextVar[bool] = ContextVar("assistant_private_chat", default=False)
+
+#: What stands in for text that may quote the chat.
+WITHHELD = "private chat: details are not recorded"
+
+
+@contextmanager
+def private_chat() -> Iterator[None]:
+    """Everything started inside answers a private chat."""
+    token = _private.set(True)
+    try:
+        yield
+    finally:
+        _private.reset(token)
+
+
+def in_private_chat() -> bool:
+    return _private.get()
+
+
+def is_private_run(run: Any) -> bool:
+    """Whether ``run`` answers a private chat, or was started by one that does."""
+    return in_private_chat() or names_private_chat(getattr(run, "trigger_detail", None))

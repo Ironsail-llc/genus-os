@@ -160,7 +160,7 @@ def test_the_nightly_judge_reads_no_private_chat(chats, ours, db_conn) -> None:
     said = context["operator_messages"]
     assert any(chats.ordinary in text for text in said)
     assert not any(chats.private in text for text in said)
-    picked = buddy_critic.pick_candidate_runs("assistant", tenant_id=ours.tenant)
+    picked = buddy_critic.sample_runs_to_review("assistant", tenant_id=ours.tenant)
     assert [str(p) for p in picked] == [ordinary]
 
 
