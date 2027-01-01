@@ -129,6 +129,10 @@ ARRIVED_FIELD = "_backlog_arrived_at"
 # Which event it is (``Waiting.source``), for one that was put aside.
 SOURCE_FIELD = "_backlog_source"
 
+#: A run's context key for the stream entry its event was taken from. Beside the
+#: event and not in it: an event a step passes on to its tool reads as it was sent.
+EVENT_ENTRY = "_event_entry"
+
 # Retry bookkeeping an older engine put on a requeued copy; not part of the event.
 _INTERNAL_FIELDS = frozenset(
     {"_retry_agents", "_retry_workflows", "_rate_deferred", "_busy_requeue_count", "_retry_count"}
@@ -963,7 +967,10 @@ class WorkflowBacklog:
                     workflow_id=wf.id,
                     trigger_type="hook",
                     trigger_detail=f"{stream}:{event_type}",
-                    initial_context={"event": workflow_event(stream, fields)},
+                    initial_context={
+                        "event": workflow_event(stream, fields),
+                        EVENT_ENTRY: msg_id or source,
+                    },
                     user_id=f"service:workflow:{wf.id}",
                     user_role="service",
                     rate_slot=stamp,

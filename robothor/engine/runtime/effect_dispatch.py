@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 scheduled_workflow_call: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
     "scheduled_workflow_call", default=None
 )
+# The identity of the event that run was started for, "" for any other run.
+scheduled_workflow_event: ContextVar[str] = ContextVar("scheduled_workflow_event", default="")
 
 
 def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
@@ -315,7 +317,8 @@ def _begin_outcome(
     try:
         if scheduled and is_standing_pass(name, args):
             return effects.begin(context, run_id, agent_id, name, args, standing_pass=True)
-        return effects.begin(context, run_id, agent_id, name, args)
+        event = scheduled_workflow_event.get() if scheduled else ""
+        return effects.begin(context, run_id, agent_id, name, args, event=event)
     except effects.EffectPendingError as exc:
         return exc
 

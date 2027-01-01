@@ -289,6 +289,23 @@ def fences_whole_tool(tool_name: str) -> bool:
     return declared is None or not declared.target or declared.fence == "tool"
 
 
+def event_key(tool_name: str, event: str) -> str | None:
+    """The fence key of a workflow step's call made for one event, or None to fence as usual.
+
+    The step's arguments are filled in from the event, never by a model, so a
+    call for another event is other work and not a reworded retry of this one.
+    Only the same event again, however its arguments read, waits for a call
+    whose outcome is unknown. An event with no identity keeps the whole-tool
+    fence, and so does every tool but a plugin's that declares nothing about
+    its writes: a declared target or scope is the plugin's own word, and a core
+    or MCP tool's calls are not told apart here.
+    """
+    if not event or tool_name not in undeclared_plugin_tools():
+        return None
+    payload = json.dumps([tool_name, "event", event], separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 #: Arguments that only bound how much one pass takes on; they name no record.
 _PASS_SIZE_KEYS: frozenset[str] = frozenset({"limit", "batch_size"})
 

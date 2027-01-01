@@ -284,6 +284,7 @@ def begin(
     arguments: Any,
     *,
     standing_pass: bool = False,
+    event: str = "",
 ) -> dict[str, Any]:
     """Reserve one dispatch or return an already reconciled result for this request.
 
@@ -291,12 +292,18 @@ def begin(
     (``effect_tools.is_standing_pass``). An earlier tick whose outcome is
     unknown does not hold it, and is closed as ``superseded``; a live one, and
     its own request's, still hold it.
+
+    ``event``: the event a workflow step makes this call for. A plugin tool that
+    declares nothing about its writes is then fenced per event instead of as a
+    whole (``effect_tools.event_key``).
     """
     from robothor.engine.runtime import effect_tools
 
     digest = fingerprint(tool_name, arguments)
     target = effect_tools.target_of(tool_name, arguments)
-    key = effect_tools.target_key(tool_name, target)
+    per_event = effect_tools.event_key(tool_name, event)
+    key = per_event or effect_tools.target_key(tool_name, target)
+    whole_tool = per_event is None and effect_tools.fences_whole_tool(tool_name)
     refresh = effect_tools.refreshes(tool_name, arguments)
     with (
         tenant_scope(context.tenant_id),
@@ -336,6 +343,9 @@ def begin(
         #    argument through. Every other tool, and any row with no target_key
         #    (recorded before targets were, or for a tool with no declared
         #    target), fences the whole tool, as all of them did before.
+        #    A workflow step's call for an event is keyed by that event instead
+        #    (effect_tools.event_key): another event is other work, and one
+        #    interrupted run must not hold every later event for a day.
         # A row of a verified tool that its read-back cannot look up (see
         # effect_tools.READBACK_NEEDS) keeps the window like any unverifiable one.
         unreadable, unreadable_params = effect_tools.unreadable_rows_sql()
@@ -362,11 +372,11 @@ def begin(
                 context.budget_id,
                 is_report(tool_name, arguments),
                 tool_name,
-                effect_tools.fences_whole_tool(tool_name),
+                whole_tool,
                 key,
                 tool_name,
                 tool_name in HOST_LOCAL_TOOLS,
-                effect_tools.fences_whole_tool(tool_name),
+                whole_tool,
                 key,
                 effect_tools.has_verifier(tool_name),
                 *unreadable_params,

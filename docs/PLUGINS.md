@@ -519,6 +519,11 @@ PLUGIN = {
   per tick: a second call gets the first answer back, so pass what differs, or
   declare the tool read-only if it only reads. Declare `effects` for the tool, even just
   `{"fence": "tool"}`, if an interrupted tick must hold the next one instead.
+- A tool you run as a workflow step for an event is not held by another event's
+  run that was cut short: the arguments come from the event, so another event is
+  other work. The same event again still waits, and so does any call with the same
+  arguments. What the interrupted run left undone is not run again, so keep a
+  sweep for it. This too holds only while you declare no `effects` for the tool.
 - A tool that knows nothing was written (the provider refused the input) can
   say so in its result: an `error` with `"outcome_unknown": false` and
   `"applied": false`. The engine then records the call as not applied, which

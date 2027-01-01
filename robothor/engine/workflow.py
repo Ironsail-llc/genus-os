@@ -2012,7 +2012,10 @@ class WorkflowEngine:
 
         from robothor.engine.runtime import ExecutionContext
         from robothor.engine.runtime.current import active_context
-        from robothor.engine.runtime.effect_dispatch import scheduled_workflow_call
+        from robothor.engine.runtime.effect_dispatch import (
+            scheduled_workflow_call,
+            scheduled_workflow_event,
+        )
         from robothor.engine.tool_call_log import run_id_scope
 
         # The handler still receives no AgentRun id. Effect admission alone
@@ -2030,6 +2033,7 @@ class WorkflowEngine:
             if scheduled
             else None
         )
+        event_token = scheduled_workflow_event.set(_event_identity(run) if scheduled else "")
         try:
             with run_id_scope(run.id):
                 tool_result = await self.runner.registry.execute(
@@ -2045,6 +2049,7 @@ class WorkflowEngine:
                     person_driven=False,
                 )
         finally:
+            scheduled_workflow_event.reset(event_token)
             if workflow_token is not None:
                 scheduled_workflow_call.reset(workflow_token)
             if token is not None:
@@ -3205,6 +3210,24 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
         "fleet:"
     )
+
+
+def _event_identity(run: WorkflowRun) -> str:
+    """What tells this run's event from every other one; "" when nothing does.
+
+    The sender's delivery id survives a redelivery. An event from inside Genus
+    carries none and is known by the stream entry it was taken from.
+    """
+    from robothor.engine.workflow_backlog import EVENT_ENTRY
+
+    if run.trigger_type != "hook":
+        return ""
+    event = run.context.get("event")
+    delivery = event.get("delivery_id") if isinstance(event, dict) else None
+    for kind, value in (("delivery", delivery), ("entry", run.context.get(EVENT_ENTRY))):
+        if isinstance(value, str) and value.strip():
+            return f"{kind}:{value.strip()}"
+    return ""
 
 
 def _saved_service_role(run: WorkflowRun) -> str:
