@@ -2159,22 +2159,31 @@ def _source_keys(text: str) -> frozenset[str]:
     }
 
 
+def _numbers(text: str) -> set[str]:
+    return {k for k in _source_keys(text) if k[:1].isdigit()}
+
+
 def _value_evidence(
-    turn: ConversationTurn, quote: Any = None, dates: set[str] | None = None
+    turn: ConversationTurn,
+    quote: Any,
+    claim: frozenset[str],
+    dates: set[str],
+    earlier: set[str],
 ) -> set[str]:
-    """A date on another event in the same message cannot confirm this one."""
+    """A short quote anchors one statement. A later echo cannot shorten it."""
     text = turn.text
     if isinstance(quote, str) and quote.strip():
         matches = [m[0] for m in _SENTENCE.finditer(text) if quote.strip() in m[0]]
         if len(matches) == 1:
             text = matches[0]
-    values = {key for key in _source_keys(text) if key[:1].isdigit()}
+    values = _numbers(text)
     if dates:
         values.update(day.isoformat() for day in relative_days(text, turn.at))
-        # A spoken month and day may omit the year, but an explicit year wins.
         years = {k for k in values if len(k) == 4 and k.isdigit()}
         for stamp in dates - values:
-            if years and stamp[:4] not in years:
+            # A later reply may spell out an omitted year. An earlier
+            # event cannot supply one, or override the stated year.
+            if stamp[:4] not in years and (years or stamp in earlier):
                 continue
             try:
                 day = date.fromisoformat(stamp)
@@ -2183,9 +2192,14 @@ def _value_evidence(
             if states_day(text, day):
                 values.add(stamp)
     if text != turn.text:
-        # A short quote anchors the event date. The speaker may have
-        # supplied a seat number or a clock time in the next sentence.
-        values.update(k for k in _source_keys(turn.text) if k[:1].isdigit() and "-" not in k)
+        # A seat can be given in a second sentence. If a number also
+        # occurred earlier, require a detail of the claim beside it.
+        details = {k for k in claim - _source_keys(text) if not k[0].isdigit()}
+        for sentence in _SENTENCE.findall(turn.text):
+            if sentence != text:
+                keys = _source_keys(sentence)
+                related = not details.isdisjoint(keys)
+                values.update(k for k in keys if k[0].isdigit() and (related or k not in earlier))
     return values
 
 
@@ -2203,7 +2217,10 @@ def _cited_values(
         return True
     dates = {key for key in other if "-" in key}
     anchor = quote if len(cited) == 1 else None
-    cited_keys = {k for t in cited for k in _value_evidence(t, anchor, dates)}
+    earlier = {k for ref, keys in numbers.items() if ref < cited[0].ref for k in keys}
+    text = fact["fact_text"]
+    claim = _source_keys(text)
+    cited_keys = {k for t in cited for k in _value_evidence(t, anchor, claim, dates, earlier)}
     uncited = other - cited_keys
     if not uncited:
         return True
@@ -2218,8 +2235,6 @@ def _cited_values(
     fact["relations"] = [
         r for r in fact["relations"] if uncited.isdisjoint(_source_keys(" ".join(r.values())))
     ]
-    text = fact["fact_text"]
-    claim = _source_keys(text)
     if claim.isdisjoint(uncited):
         return True
     if fact["kind"] == "recommendation" and len(cited) == 1 and cited[0].role == "assistant":
@@ -2298,7 +2313,7 @@ def parse_conversation_response(
     offset = len(context)
     turns = [*context, *window]
     read = _read_turns(turns)
-    numbers = {turn.ref: _value_evidence(turn) for turn in turns}
+    numbers = {turn.ref: _numbers(turn.text) for turn in turns}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
