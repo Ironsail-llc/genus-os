@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import re
 from functools import partial
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.documents.blocks import (
@@ -26,7 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-
+#: Points of one chart series that are read: three times what Excel draws.
+_MAX_POINTS = 100_000
 
 #: Numbered list styles: the numbers, then what stands around them.
 _NUMBERS = {
@@ -109,14 +111,59 @@ def _table_rows(table: Any) -> Iterator[str]:
 def _chart_rows(chart: Any) -> Iterator[str]:
     if chart.has_title and chart.chart_title.has_text_frame:
         yield one_line(chart.chart_title.text_frame.text)
-    for plot in chart.plots:
-        series = list(plot.series)
-        yield table_row(["", *(s.name or "" for s in series)])
-        categories = [str(c) for c in plot.categories]
-        values = [list(s.values) for s in series]
-        for i in range(max([len(categories), *map(len, values)], default=0)):
-            label = categories[i] if i < len(categories) else str(i + 1)
-            yield table_row([label, *(show(v[i]) if i < len(v) else "" for v in values)])
+    # From the markup: the library knows neither every kind of chart nor X values.
+    for plot in chart._chartSpace.chart.plotArea:
+        series = [e for e in plot if tag_of(e) == "ser"]
+        if any(child_of(s, "xVal") is not None for s in series):
+            for s in series:
+                points = [_points(s, "xVal"), _points(s, "yVal"), _points(s, "bubbleSize")]
+                columns = points if points[2] else points[:2]
+                yield table_row(["X", _name(s), "Size" if points[2] else ""])
+                yield from _columns(columns)
+        elif series:
+            yield table_row(["", *(_name(s) for s in series)])
+            names = next(filter(None, (_points(s, "cat") for s in series)), [])
+            values = [_points(s, "val") for s in series]
+            names += [str(n + 1) for n in range(len(names), max(map(len, values)))]
+            yield from _columns([names, *values])
+
+
+def _points(series: Any, tag: str) -> list[str]:
+    """What a chart keeps of one series: its categories or its numbers."""
+    found = child_of(series, tag)
+    if found is None:
+        return []
+    # Names in several levels: the first holds those next to the values.
+    level = next((e for e in found.iter() if tag_of(e) == "lvl"), found)
+    numbers = any(tag_of(e) in {"numCache", "numLit"} for e in found.iter())
+    code = next((e.text or "" for e in found.iter() if tag_of(e) == "formatCode"), "General")
+    points = {}
+    for point in level.iter():
+        if tag_of(point) == "pt" and int_of(point.get("idx")) < _MAX_POINTS:
+            text = child_of(point, "v").text or ""
+            points[int_of(point.get("idx"))] = _number(text, code) if numbers and text else text
+    return [points.get(i, "") for i in range(max(points, default=-1) + 1)]
+
+
+def _number(text: str, code: str) -> str:
+    from openpyxl.styles.numbers import is_date_format
+    from openpyxl.utils.datetime import from_excel
+
+    try:
+        value = float(text)
+    except ValueError:
+        return text  # #N/A and the like
+    return show(from_excel(value) if is_date_format(code) else value, code)
+
+
+def _name(series: Any) -> str:
+    found = child_of(series, "tx")
+    parts = found.iter() if found is not None else []
+    return " ".join(e.text or "" for e in parts if tag_of(e) == "v")
+
+
+def _columns(columns: list[list[str]]) -> Iterator[str]:
+    return (table_row(cells) for cells in zip_longest(*columns, fillvalue=""))
 
 
 def _diagram_text(shape: Any) -> Iterator[str]:
@@ -138,6 +185,16 @@ def _diagram_text(shape: Any) -> Iterator[str]:
 
 
 def _shape_text(shape: Any) -> Iterator[str]:
+    """The shape's words, or its name when it cannot be read: the others can."""
+    try:
+        yield from _read_shape(shape)
+    except Exception:  # noqa: BLE001 - a damaged drawing raises anything
+        named = next((e for e in shape._element.iter() if tag_of(e) == "cNvPr"), None)
+        name = one_line(named.get("name") or "") if named is not None else ""
+        yield f"[Not read: {name or 'a shape'}]"
+
+
+def _read_shape(shape: Any) -> Iterator[str]:
     from pptx.enum.shapes import PP_PLACEHOLDER
 
     tag = tag_of(shape._element)
