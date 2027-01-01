@@ -806,7 +806,9 @@ and the workflow engine take the slot before starting their own clocks (a cron r
 `timeout_seconds`), so a run queued behind a burst is never timed out, or
 counted toward its circuit breaker, for waiting. A whole workflow holds one
 background slot and its steps share it. `ROBOTHOR_MAX_CONCURRENT_BACKGROUND`
-never goes below 1. A sub-agent a run waits on shares its parent's slot.
+never goes below 1. A sub-agent a run waits on shares its parent's slot. While the parent has
+given its slot up to wait on another agent, or after such a wait ran out of
+time, the sub-agent takes a slot of its own in the parent's lane.
 Work a turn leaves running after it ends, such as the background review fork,
 is background: its thread calls go to background workers, and a run it starts
 takes its own background slot. Hook runs also still share the fleet's

@@ -17,6 +17,9 @@ differs from someone waiting:
 * a channel wake, which holds an interactive slot but reads what the fleet
   posted: nobody asked for it.
 
+A task continued after a repair marks itself: it carries the owner's trigger,
+and the owner is not waiting.
+
 Work that never said which lane it is in counts as background, as it does for
 the lanes. Nearly all of it is maintenance (memory extraction, consolidation,
 the curator), and calling that interactive would silently keep it level with

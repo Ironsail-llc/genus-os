@@ -188,10 +188,12 @@ Every chat-model call to that endpoint then carries the header, on any
 - **Interactive** is a turn a person is waiting on: web chat, Telegram, Slack,
   plugin channels, the IDE, and runs started by hand. The sub-agents, plan
   steps, compaction and retries inside that turn are interactive too, and so
-  are dashboard completions and the doctor's one-token probe.
+  are the description of a photo sent in Telegram, dashboard completions and
+  the doctor's one-token probe.
 - **Background** is everything else: scheduled, hook, event and workflow runs,
-  a room's scheduled updates, channel wakes, maintenance, memory extraction,
-  and benchmark runs, even one started from a chat. Work left running after a
+  a room's scheduled updates, channel wakes, a task continued after a repair,
+  maintenance, memory extraction (also when a chat asked for it and was told it
+  is queued), and benchmark runs, even one started from a chat. Work left running after a
   turn has ended is background, and so is any call that does not say.
 - A fallback to another endpoint sends what that endpoint declares. An endpoint
   without `service_class` is sent nothing new.
