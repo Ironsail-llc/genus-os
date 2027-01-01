@@ -19,7 +19,7 @@ class Block:
     #: Where it is, for a person: ``page 3``, ``sheet 'Sales' row 12``.
     where: str = ""
     #: ``scan`` marks a page that is a picture of text, ``blank`` an empty page.
-    kind: Literal["text", "scan", "blank"] = "text"
+    kind: Literal["text", "scan", "blank", "damaged"] = "text"
     page: int = 0
 
 

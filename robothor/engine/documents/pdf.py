@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 #: A page with less text than this and a large picture is a scan.
 _SCAN_MAX_CHARS = 100
+#: The same for a picture in the shape of the page: a scan with a stamp or a fax header.
+_FULL_PAGE_MAX_CHARS = 600
 #: Pixels that make a picture large: a page at 72 dots per inch.
 _SCAN_MIN_PIXELS = 400_000
 #: Words per cell above which columns are newspaper columns, not a table.
@@ -38,72 +40,107 @@ _GAP = re.compile(r"\S(?: ?\S)*")
 # ── Tables ───────────────────────────────────────────────────────────
 
 
-def _columns(lines: list[str]) -> list[tuple[int, int]]:
-    """The spans of text left between gaps that run through every line."""
-    width = max(map(len, lines))
-    used = [any(i < len(text) and text[i] != " " for text in lines) for i in range(width)]
-    spans: list[tuple[int, int]] = []
-    start = None
-    for i, on in enumerate([*used, False, False]):
-        if on and start is None:
-            start = i
-        elif not on and start is not None and not any(used[i : i + 2]):
-            spans.append((start, i))
-            start = None
-    return spans
+Spans = list[tuple[int, int]]
 
 
-def _segments(text: str) -> list[tuple[int, int]]:
-    """Runs of text separated by two or more spaces."""
-    return [m.span() for m in _GAP.finditer(text)]
+class _Line:
+    """A line of the layout and where its cells are: runs of text two blanks apart."""
 
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.spans: Spans = [m.span() for m in _GAP.finditer(text)]
 
-def _rows_by_order(lines: list[str]) -> list[list[str]] | None:
-    """Cells by their place in the line, for columns whose edges overlap.
+    def cells(self, columns: Spans, *, across: bool = True) -> list[str] | None:
+        """The cells, each in the column it overlaps most or is nearest to.
 
-    A number set to the right often starts after its heading has ended. The
-    lines with the most cells say where the columns are; a shorter line puts
-    each of its cells in the nearest one.
-    """
-    found = [_segments(text) for text in lines]
-    width = max(map(len, found))
-    full = [s for s in found if len(s) == width]
-    if len(full) < 2:
-        return None
-    columns = [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(width)]
-    rows = []
-    for text, segments in zip(lines, found, strict=True):
-        cells = [""] * width
+        None when two of them want one column, or, without ``across``, when one
+        runs over several.
+        """
+        cells = [""] * len(columns)
         at = -1
-        for start, end in segments:
-            # Most overlap wins; without any, the smallest distance.
-            best = max(
-                range(width),
-                key=lambda k: min(end, columns[k][1]) - max(start, columns[k][0]),
-            )
-            if best <= at:
+        for start, end in self.spans:
+            shared = [min(end, b) - max(start, a) for a, b in columns]
+            best = max(range(len(columns)), key=shared.__getitem__)
+            if best <= at or (not across and sum(n > 0 for n in shared) > 1):
                 return None
-            cells[best], at = text[start:end], best
-        rows.append(cells)
-    return rows
+            cells[best], at = self.text[start:end], best
+        return cells
 
 
-def _as_rows(lines: list[str]) -> list[list[str]] | None:
-    """Aligned lines as table cells; None when they are not a table."""
+def _columns(lines: list[_Line]) -> Spans | None:
+    """Where the columns of these lines are; None when they are not a table."""
     if len(lines) < 2:
         return None
-    spans = _columns(lines)
-    widest = max(len(_segments(text)) for text in lines)
-    by_gaps = [[text[a:b].strip() for a, b in spans] for text in lines]
-    if len(spans) == widest:
-        return by_gaps
-    # More gaps than cells: headings and numbers set to different sides.
-    return _rows_by_order(lines) or (by_gaps if len(spans) > widest else None)
+    # The spans of text left between gaps that run through every line.
+    gaps: Spans = []
+    for start, end in sorted(span for line in lines for span in line.spans):
+        if gaps and start - gaps[-1][1] < 2:
+            gaps[-1] = gaps[-1][0], max(end, gaps[-1][1])
+        else:
+            gaps.append((start, end))
+    widest = max(len(line.spans) for line in lines)
+    if len(gaps) == widest:
+        return gaps
+    # Headings and numbers set to different sides leave no gap through every line,
+    # or too many. The lines with the most cells say where the columns are.
+    full = [line.spans for line in lines if len(line.spans) == widest]
+    if len(full) > 1:
+        return [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(widest)]
+    return gaps if len(gaps) > widest else None
+
+
+class _Table:
+    """Lines of one table, in page order; a wrapped cell makes a line of its own."""
+
+    def __init__(self, line: _Line) -> None:
+        self.lines = [line]
+        self._full = [line]  # those with two cells or more
+        #: Single lines after the last row: nothing says yet that they belong to it.
+        self.left_over: list[_Line] = []
+
+    def _fits(self, line: _Line) -> bool:
+        near = [self._full[0], *self._full[1:][-20:]]  # enough to know the columns
+        return line.cells(_columns(near) or near[0].spans, across=False) is not None
+
+    def add(self, line: _Line) -> bool:
+        """Take the line, or say that it does not belong to this table."""
+        if len(line.spans) < 2:
+            if not self._fits(line):
+                return False
+            self.left_over.append(line)
+            return True
+        if self.left_over and not self._fits(line):
+            return False
+        self.lines += [*self.left_over, line]
+        self._full.append(line)
+        self.left_over = []
+        return True
+
+    def rows(self) -> list[str] | None:
+        """Tab-separated rows, or None when the lines are only lines."""
+        columns = _columns(self._full)
+        if columns is None:
+            return None
+        rows = [r for r in (line.cells(columns) for line in self._full) if r]
+        if len(rows) * 2 <= len(self._full):
+            return None
+        if all(len(r) == 2 and _LABEL.fullmatch(r[0]) for r in rows):
+            return None  # a numbered list
+        if _is_prose(rows):
+            raise _NewspaperError
+        return [table_row(line.cells(columns) or [line.text]) for line in self.lines]
+
+
+class _NewspaperError(Exception):
+    """The page is set in columns of prose, to be read one after the other."""
 
 
 def _is_prose(rows: list[list[str]]) -> bool:
-    words = [len(c.split()) for row in rows for c in row if c]
-    return len(rows) >= 3 and sum(words) / len(words) > _PROSE_WORDS
+    """Sentences in every column. A table has a column of names or numbers."""
+    words = [[len(c.split()) for c in column if c] for column in zip(*rows, strict=True)]
+    every = [n for column in words for n in column]
+    shortest = min(sum(column) / len(column) for column in words if column)
+    return len(rows) >= 3 and sum(every) / len(every) > _PROSE_WORDS and shortest > 2
 
 
 def tables_from_layout(plain: str, layout: str) -> str | None:
@@ -116,35 +153,29 @@ def tables_from_layout(plain: str, layout: str) -> str | None:
     if missing:
         return None
     out: list[str] = []
-    group: list[str] = []
+    table: _Table | None = None
     found = False
 
-    def close() -> bool:
-        """Write the open group. False when it turns out to be prose."""
+    def close() -> None:
         nonlocal found
-        rows = _as_rows(group) if group else None
-        if rows and all(len(r) == 2 and _LABEL.fullmatch(r[0]) for r in rows):
-            rows = None  # a numbered list
-        if rows and _is_prose(rows):
-            return False
-        if rows:
-            found = True
-            out.extend(table_row(r) for r in rows)
-        else:
-            out.extend(one_line(text) for text in group)
-        group.clear()
-        return True
+        if table is not None:
+            rows = table.rows()
+            found = found or rows is not None
+            out.extend(rows or [one_line(line.text) for line in table.lines])
+            out.extend(one_line(line.text) for line in table.left_over)
 
-    for text in layout.split("\n"):
-        if not text.strip():
-            continue
-        if len(_segments(text)) >= 2:
-            group.append(text)
-            continue
-        if not close():
-            return None
-        out.append(one_line(text))
-    return "\n".join(out) if close() and found else None
+    try:
+        for line in map(_Line, filter(str.strip, layout.split("\n"))):
+            if table is not None and table.add(line):
+                continue
+            close()
+            table = _Table(line) if len(line.spans) > 1 else None
+            if table is None:
+                out.append(one_line(line.text))
+        close()
+    except _NewspaperError:
+        return None
+    return "\n".join(out) if found else None
 
 
 def _page_text(page: Any) -> str:
@@ -166,14 +197,17 @@ def _page_text(page: Any) -> str:
 
 def _inherited(field: Any, key: str) -> Any:
     """A form field's value, which may be stored on a parent."""
+    return next((f[key] for f in _lineage(field) if key in f), None)
+
+
+def _lineage(field: Any) -> Iterator[Any]:
+    """A form field and the groups it is in."""
     for _ in range(20):
         if field is None:
-            return None
-        if key in field:
-            return field[key]
+            return
+        yield field
         parent = field.get("/Parent")
         field = parent.get_object() if parent is not None else None
-    return None
 
 
 def _annotations(page: Any) -> Iterator[str]:
@@ -182,16 +216,18 @@ def _annotations(page: Any) -> Iterator[str]:
     for reference in page.get("/Annots") or ():
         item = reference.get_object()
         if item.get("/Subtype") == "/Widget":
-            name, value = _inherited(item, "/T"), _inherited(item, "/V")
+            # Rows of a form repeat the short names: only the whole one is unique.
+            name = ".".join(reversed([one_line(str(f["/T"])) for f in _lineage(item) if "/T" in f]))
+            value = _inherited(item, "/V")
             if hasattr(value, "get_object"):
                 value = value.get_object()
-            if not name or value is None or hasattr(value, "get_data") or str(name) in seen:
+            if not name or value is None or hasattr(value, "get_data") or name in seen:
                 continue
-            seen.add(str(name))
+            seen.add(name)
             values = value if isinstance(value, list) else [value]
             shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
             if shown:
-                yield f"{one_line(str(name))}: {shown}"
+                yield f"{name}: {shown}"
         elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
             yield f"[Comment] {one_line(str(item['/Contents']))}"
 
@@ -223,6 +259,21 @@ def picture_pixels(resources: Any) -> int:
     return sum(int(p.get("/Width", 0)) * int(p.get("/Height", 0)) for p in page_pictures(resources))
 
 
+def _is_scan(page: Any, text: str) -> bool:
+    pictures = [
+        (int(p.get("/Width", 0)), int(p.get("/Height", 0)))
+        for p in page_pictures(page.get("/Resources"))
+    ]
+    if sum(w * h for w, h in pictures) < _SCAN_MIN_PIXELS:
+        return False
+    if len(text) < _SCAN_MAX_CHARS:
+        return True
+    shape = float(page.mediabox.width / page.mediabox.height)
+    return len(text) < _FULL_PAGE_MAX_CHARS and any(
+        w * h >= _SCAN_MIN_PIXELS and 0.85 < w / h / shape < 1.18 for w, h in pictures
+    )
+
+
 def _page_block(page: Any, number: int) -> Block:
     from pypdf.errors import LimitReachedError
 
@@ -231,18 +282,18 @@ def _page_block(page: Any, number: int) -> Block:
     except LimitReachedError as exc:
         raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
     where = f"page {number}"
-    pixels = 0
+    scanned = False
     if hasattr(page, "get"):
         try:
             extra = "\n".join(_annotations(page))
-            pixels = picture_pixels(page.get("/Resources"))
+            scanned = _is_scan(page, text)
         except LimitReachedError as exc:
             raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
         except Exception as exc:  # noqa: BLE001 - a broken annotation must not cost the page text
             logger.debug("pdf page %d extras not read: %s", number, type(exc).__name__)
             extra = ""
         text = f"{text}\n{extra}".strip() if extra else text
-    if len(text) < _SCAN_MAX_CHARS and pixels >= _SCAN_MIN_PIXELS:
+    if scanned:
         return scan_block(number, text)
     if not text:
         return Block(f"[Page {number}]\n(blank page)", sep="\n\n", where=where, kind="blank")
@@ -282,7 +333,7 @@ def open_pdf(raw: bytes) -> Source:
                 f"{type(exc).__name__})",
                 sep="\n\n",
                 where=f"page {number}",
-                kind="blank",
+                kind="damaged",
             )
 
     return Source([Section(partial(blocks, i)) for i in range(total)], count(total, "page"))

@@ -619,15 +619,15 @@ def pdf_form_with_repeated_field_names() -> bytes:
     from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
 
     writer = pypdf.PdfWriter()
-    page = writer.add_blank_page(612, 792)
-    page[NameObject("/Annots")] = ArrayObject()
+    fields = ArrayObject()
+    writer.add_blank_page(612, 792)[NameObject("/Annots")] = fields
     for trip, place, cost in (("trip1", "Leeds", "42.10"), ("trip2", "York", "18.75")):
         parent = writer._add_object(DictionaryObject({NameObject("/T"): TextStringObject(trip)}))
         for name, value in (("place", place), ("cost", cost)):
             field = {"/Subtype": NameObject("/Widget"), "/Parent": parent}
             field |= {"/T": TextStringObject(name), "/V": TextStringObject(value)}
             entry = DictionaryObject({NameObject(k): v for k, v in field.items()})
-            page["/Annots"].append(writer._add_object(entry))
+            fields.append(writer._add_object(entry))
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()

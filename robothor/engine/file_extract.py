@@ -214,13 +214,14 @@ def _pdf(raw: bytes, max_chars: int | None) -> str:
     from robothor.engine.documents.package import DocumentError
     from robothor.engine.documents.pdf import open_pdf
 
-    typed = False
+    typed = damaged = False
 
     def pages() -> Iterator[Block]:
-        nonlocal typed
+        nonlocal typed, damaged
         for section in open_pdf(raw).sections:
             for block in section.blocks():
                 typed = typed or block.kind == "text"
+                damaged = damaged or block.kind == "damaged"
                 if block.kind != "blank":
                     yield block
 
@@ -243,7 +244,7 @@ def _pdf(raw: bytes, max_chars: int | None) -> str:
             return _pdf_via_pdftotext(raw, max_chars)
         except ExtractionError:
             pass
-    return _PDF_NO_TEXT
+    return text if damaged else _PDF_NO_TEXT
 
 
 def _pdf_via_pdftotext(raw: bytes, max_chars: int | None) -> str:
@@ -279,10 +280,13 @@ def _office(kind: str) -> Callable[[bytes, int | None], str]:
     def extract(raw: bytes, max_chars: int | None) -> str:
         _need(kind)
         from robothor.engine.documents.excel import open_xlsx
+        from robothor.engine.documents.package import detect_format
         from robothor.engine.documents.powerpoint import open_pptx
         from robothor.engine.documents.reader import check_package
         from robothor.engine.documents.word import open_docx
 
+        if not raw.startswith(b"PK"):
+            detect_format(raw, f"file.{kind}")  # says what it is: encrypted, or an old format
         check_package(raw)
         if kind == "docx":
             source = open_docx(raw)
@@ -290,7 +294,9 @@ def _office(kind: str) -> Callable[[bytes, int | None], str]:
             source = open_xlsx(raw, max_rows=XLSX_MAX_ROWS_PER_SHEET)
         else:
             source = open_pptx(raw)
-        return _render((b for s in source.sections for b in s.blocks()), max_chars)
+        text = _render((b for s in source.sections for b in s.blocks()), max_chars)
+        notes = f"[Note: {'; '.join(source.notes)}]" if source.notes else ""
+        return "\n\n".join(filter(None, (text, notes)))
 
     return extract
 
