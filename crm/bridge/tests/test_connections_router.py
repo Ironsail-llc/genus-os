@@ -216,6 +216,22 @@ def test_an_app_that_is_not_offered_is_not_found(signed_in):
     assert missing.json()["detail"]["error"] == "unknown_connector"
 
 
+def test_a_wrong_client_secret_sends_the_person_to_their_administrator(
+    signed_in,
+    world,  # noqa: F811
+    notes,
+):
+    from robothor.connections import catalog
+
+    notes.client_secret = notes.secret("client")
+    catalog.set_client_secret(world.ours, "notes", "last-years-secret")
+    refused = connect(signed_in(), notes)
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "app_setup_problem"
+    assert "administrator" in refused.json()["detail"]["message"]
+    assert "last-years-secret" not in refused.text
+
+
 def test_a_disabled_account_is_refused(signed_in, world, notes):  # noqa: F811
     alice = signed_in()
     connect(alice, notes)

@@ -3,6 +3,7 @@
 It behaves like a strict one. A code works once, for the client, redirect
 address, resource and PKCE verifier it was given for. Every refresh replaces the
 refresh token, and using a spent one ends the whole sign-in, with no grace.
+With ``client_secret`` set it also wants that secret, sent one way only.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 import pytest
 
@@ -30,6 +31,10 @@ class FakeApp:
         self.secrets: list[str] = []
         self.expires_in: int | None = 3600
         self.give_refresh = True
+        #: Set: every token and revocation request must prove it knows this.
+        self.client_secret: str | None = None
+        #: (path, how the client proved itself) for each such request.
+        self.proofs: list[tuple[str, str]] = []
         self.extra_token_fields: dict[str, Any] = {}
         #: Changes to what the discovery documents say.
         self.metadata: dict[str, Any] = {}
@@ -134,6 +139,9 @@ class FakeApp:
         form = {k: v[0] for k, v in parse_qs(raw).items()}
         path = urlsplit(h.path).path
         self.requests.append(("POST", path, form))
+        if path in ("/token", "/revoke") and not self._knows_the_client(h, path, form):
+            # Echoes what it was sent, as some servers do.
+            return self._send(h, 401, {"error": "invalid_client", "error_description": raw})
         if path == "/revoke":
             self.revoked.append(form["token"])
             return self._send(h, 200, {})
@@ -144,6 +152,19 @@ class FakeApp:
         self.token_arrived.set()
         self.may_answer.wait(20)
         return self._send(h, status, body)
+
+    def _knows_the_client(self, h: BaseHTTPRequestHandler, path: str, form: dict[str, str]) -> bool:
+        header, posted = h.headers.get("Authorization"), form.get("client_secret")
+        given, how = posted, "client_secret_post" if posted else "none"
+        if header:
+            pair = base64.b64decode(header.removeprefix("Basic ")).decode()
+            name, given = (unquote_plus(part) for part in pair.split(":", 1))
+            how = "client_secret_basic" if posted is None else "both"
+            form.setdefault("client_id", name)
+        self.proofs.append((path, how))
+        methods = self.metadata.get("token_endpoint_auth_methods_supported")
+        allowed = methods or ["client_secret_basic", "client_secret_post", "none"]
+        return how in allowed and given == self.client_secret
 
     def _grant(self, form: dict[str, str]) -> tuple[int, Any]:
         refused = (400, {"error": "invalid_grant", "error_description": str(form)})
