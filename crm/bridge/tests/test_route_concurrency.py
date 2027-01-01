@@ -224,6 +224,8 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("GET", "/api/assistant/chats/{chat_id}/stream"),
         ("POST", "/api/assistant/chats/{chat_id}/stop"),
         ("DELETE", "/api/assistant/chats/{chat_id}"),
+        # Reads the upload as it arrives; keeping it is run_in_threadpool.
+        ("POST", "/api/assistant/files"),
         ("GET", "/api/installed-agents/{agent_id}/export/plan"),
         # Answering a waiting question. One of its three kinds — a permission
         # escalation — is an asyncio.Event inside the ENGINE process, so the

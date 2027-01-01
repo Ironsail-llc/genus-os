@@ -88,21 +88,37 @@ def mine(as_role, firms) -> dict[str, str]:  # noqa: F811
     project = me.post(f"{API}/projects", json={"name": "Move"}).json()
     chat = me.post(f"{API}/chats", json={"projectId": project["id"]}).json()
     prompt = me.post(f"{API}/prompts", json={"title": "Weekly", "body": "Sum up"}).json()
+    file = added(me, "plan.txt", SECRET.encode()).json()
     with tenant_scope(firms.ours.tenant):
         chat_store.save_message(
             assistant_session_key(chat["id"]), "user", SECRET, tenant_id=firms.ours.tenant
         )
-    return {"chat": chat["id"], "project": project["id"], "prompt": prompt["id"]}
+    return {
+        "chat": chat["id"],
+        "project": project["id"],
+        "prompt": prompt["id"],
+        "file": file["id"],
+    }
+
+
+def added(client: Any, name: str, data: bytes, **fields: str) -> httpx.Response:
+    return client.post(f"{API}/files", files={"file": (name, data, "text/plain")}, data=fields)
 
 
 def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
     """Every route that names something by its id."""
-    chat, project, prompt = (
+    chat, project, prompt, file = (
         f"{API}/chats/{ids['chat']}",
         f"{API}/projects/{ids['project']}",
         f"{API}/prompts/{ids['prompt']}",
+        f"{API}/files/{ids['file']}",
     )
     return [
+        ("GET", file, None),
+        ("GET", f"{file}?download=1", None),
+        ("GET", f"{API}/files?projectId={ids['project']}", None),
+        ("GET", f"{API}/files?chatId={ids['chat']}", None),
+        ("DELETE", file, None),
         ("GET", chat, None),
         ("PATCH", chat, {"title": "Mine now"}),
         ("GET", f"{chat}/messages", None),
@@ -132,7 +148,9 @@ def test_every_route_with_an_id_is_listed_here(mine) -> None:
     }
     ids = "|".join(mine.values())
     assert named == {
-        (method, re.sub(ids, "ID", path)) for method, path, _ in routes(mine) if "-" in path
+        (method, re.sub(ids, "ID", path))
+        for method, path, _ in routes(mine)
+        if "-" in path and "?" not in path
     }
 
 
@@ -351,3 +369,74 @@ def test_the_access_log_does_not_say_what_was_searched_for(caplog) -> None:
         log.removeHandler(caplog.handler)
     assert SECRET not in caplog.text
     assert f"{API}/search" in caplog.text and "/api/runs?status=failed" in caplog.text
+
+
+def test_a_file_is_added_listed_opened_saved_and_deleted(as_role, mine, audits) -> None:
+    me = as_role("member")
+    data = bytes(range(256)) * 9000  # more than one read, and no text
+    made = added(me, "Plan \u00e9t\u00e9.bin", data, projectId=mine["project"])
+    assert made.status_code == 201, made.text
+    file = made.json()
+    assert (file["name"], file["size"], file["type"]) == (
+        "Plan \u00e9t\u00e9.bin",
+        len(data),
+        "text/plain",
+    )
+    assert (file["state"], file["projectId"]) == ("failed", mine["project"])
+    listed = me.get(f"{API}/files", params={"projectId": mine["project"]})
+    assert listed.json() == {"files": [{**file, "preview": None}]}
+    path = f"{API}/files/{file['id']}"
+    assert me.get(path).json() == file
+    saved = me.get(path, params={"download": "1"})
+    assert saved.content == data
+    assert saved.headers["content-disposition"] == (
+        "attachment; filename*=utf-8''Plan%20%C3%A9t%C3%A9.bin"
+    )
+    assert saved.headers["content-type"] == "application/octet-stream"
+    assert saved.headers["x-content-type-options"] == "nosniff"
+    assert saved.headers["cache-control"] == "no-store"
+    assert me.delete(path).status_code == 204
+    assert me.get(path).status_code == 404
+    events = [a for a in audits if a["event"].startswith("assistant.file")]
+    assert [(a["event"], a["action"]) for a in events][-2:] == [
+        ("assistant.file.add", file["id"]),
+        ("assistant.file.delete", file["id"]),
+    ]
+    assert "Plan" not in str(audits)
+
+
+def test_a_file_shows_how_it_starts(as_role, mine) -> None:
+    file = as_role("member").get(f"{API}/files/{mine['file']}").json()
+    assert file["preview"] == {"kind": "text", "text": SECRET, "more": False}
+
+
+def test_a_file_that_is_too_large_or_not_a_file_is_refused(as_role, monkeypatch) -> None:
+    from robothor.assistant import files
+
+    monkeypatch.setattr(files, "MAX_FILE_BYTES", 2 * 1024 * 1024)
+    me = as_role("member")
+    for size in (2 * 1024 * 1024 + 1, 9 * 1024 * 1024):  # just over, and far over
+        refused = added(me, "big.txt", b"x" * size)
+        assert refused.status_code == 413
+        assert refused.json()["detail"] == {
+            "error": "too_large", "message": "A file can be 2 MB at most.", "field": None,
+        }  # fmt: skip
+    for answer in (
+        me.post(f"{API}/files", json={"file": "x"}),
+        me.post(f"{API}/files", data={"file": "only words"}),
+        me.post(f"{API}/files", files=[("file", ("a", b"1")), ("file", ("b", b"2"))]),
+        me.post(f"{API}/files", content=b"x", headers={"Content-Type": "multipart/form-data"}),
+        me.get(f"{API}/files"),
+        added(me, "empty.txt", b""),
+    ):
+        assert answer.status_code == 422, answer.text
+        assert answer.json()["detail"]["error"] == "invalid_request"
+
+
+def test_a_message_takes_its_files_along(as_role, engine, mine) -> None:
+    import json
+
+    chat = f"{API}/chats/{mine['chat']}/messages"
+    body = {"content": "Sum this up", "fileIds": [mine["file"]]}
+    assert as_role("member").post(chat, json=body).status_code == 200
+    assert json.loads(engine[-1].content) == body
