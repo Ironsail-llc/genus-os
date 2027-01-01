@@ -22,7 +22,7 @@ from robothor.engine.telegram import TelegramBot
 
 
 @pytest.fixture
-def bot(engine_config):
+def bot(engine_config, current_chat_cache):
     _sessions.clear()
     with (
         patch("robothor.engine.telegram.Bot") as mock_bot_cls,

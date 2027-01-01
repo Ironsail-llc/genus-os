@@ -55,7 +55,7 @@ class _Runner:
 
 
 @pytest.fixture(autouse=True)
-def _no_session(monkeypatch):
+def _no_session(monkeypatch, current_chat_cache):
     """The shared session store talks to the database; the pipeline's use of it
     is one line and is not what these tests are about."""
 
@@ -284,6 +284,7 @@ class _Sessions:
 @pytest.fixture
 def sessions(monkeypatch, current_chat_cache) -> _Sessions:
     store = _Sessions()
+    store.by_key = current_chat_cache
     monkeypatch.setattr(inbound, "get_shared_session", store.get)
     return store
 

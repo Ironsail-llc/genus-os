@@ -19,7 +19,7 @@ from robothor.engine.telegram import MAX_MESSAGE_LENGTH, TelegramBot
 
 
 @pytest.fixture
-def bot(engine_config):
+def bot(engine_config, current_chat_cache):
     """Create a TelegramBot with mocked dependencies."""
     _sessions.clear()
     with patch("robothor.engine.telegram.Bot") as mock_bot_cls:

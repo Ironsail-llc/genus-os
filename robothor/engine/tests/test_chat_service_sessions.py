@@ -101,7 +101,7 @@ def mock_runner(engine_config):
 
 
 @pytest.fixture
-async def client(engine_config, mock_runner, isolated_plan_claims):
+async def client(engine_config, mock_runner, isolated_plan_claims, current_chat_cache):
     from fastapi import FastAPI
 
     _sessions.clear()

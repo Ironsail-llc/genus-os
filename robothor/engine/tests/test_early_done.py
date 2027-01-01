@@ -326,7 +326,7 @@ async def _stream_chat(app, body: dict[str, Any], timeline: _Timeline) -> list[d
 
 
 @pytest.fixture
-def chat_app_with(engine_config):
+def chat_app_with(engine_config, current_chat_cache):
     from fastapi import FastAPI
 
     from robothor.engine.chat import _sessions, init_chat, router
@@ -395,7 +395,7 @@ class TestWebchatDoneEvent:
 
 
 @pytest.fixture
-def telegram_bot(engine_config):
+def telegram_bot(engine_config, current_chat_cache):
     from robothor.engine.chat import _sessions
     from robothor.engine.telegram import TelegramBot
 

@@ -366,6 +366,7 @@ class TestAnInboundRunIsTheConversations:
     """Every channel's run is steerable and reports progress, whatever the env says."""
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("current_chat_cache")
     async def test_the_run_starts_inside_the_conversations_scope_with_progress(self, monkeypatch):
         from robothor.engine.channels import access, inbound
         from robothor.engine.channels.access import AccessDecision

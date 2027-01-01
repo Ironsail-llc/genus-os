@@ -25,7 +25,7 @@ from robothor.engine.telegram import TelegramBot
 
 
 @pytest.fixture
-def bot(engine_config):
+def bot(engine_config, current_chat_cache):
     """A TelegramBot with mocked aiogram Bot/Dispatcher."""
     _sessions.clear()
     with (

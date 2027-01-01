@@ -352,7 +352,7 @@ class TestPlanApproveDeepBranch:
         return runner
 
     @pytest.fixture
-    def app(self, mock_runner):
+    def app(self, mock_runner, current_chat_cache):
         """Create a minimal FastAPI test app with chat endpoints."""
         from fastapi import FastAPI
 

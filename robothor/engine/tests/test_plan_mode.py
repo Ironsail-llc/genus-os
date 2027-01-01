@@ -225,7 +225,7 @@ def mock_runner(engine_config):
 
 
 @pytest.fixture
-def chat_app(engine_config, mock_runner, isolated_plan_claims):
+def chat_app(engine_config, mock_runner, isolated_plan_claims, current_chat_cache):
     from fastapi import FastAPI
 
     _sessions.clear()

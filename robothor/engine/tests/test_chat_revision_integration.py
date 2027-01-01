@@ -142,14 +142,16 @@ async def test_unsaved_attempt_uses_the_allocated_session_and_stays_out_of_stora
     db, tenant, other, prior_id, _old_id = migrated_chat
     key = other + ":retry"
     history = chat_history.ChatHistory()
-    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+    assert (
+        await chat_history.model_history(key, history, tenant_id=tenant, channel="telegram") == []
+    )
     history.extend(
         [
             {"role": "user", "content": "Check the count"},
             {"role": "assistant", "content": "Count unavailable"},
         ]
     )
-    await chat_history.retain_local(history, 2, key, tenant, first_channel="telegram")
+    await chat_history.retain_local(history, 2, key, tenant)
     assert await chat_history.model_history(key, history, tenant_id=tenant) == list(history)
     read = chat_history.history_read(tenant, key)
     assert read is not None and read.session_id != prior_id
@@ -258,11 +260,11 @@ async def test_persistent_job_records_only_a_current_reply(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved", [True, False])
 async def test_key_reused_before_second_read_only_shows_new_session(migrated_chat, saved):
-    """Another reader can clear and reuse the key before this cache reads its first id."""
+    """Another reader can clear and reuse the key before a saved turn is reloaded."""
     _db, tenant, other, _prior_id, _old_id = migrated_chat
     key = other + ":first"
     history = chat_history.ChatHistory()
-    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+    assert await chat_history.model_history(key, history, tenant_id=tenant, channel="webchat") == []
     history.append({"role": "user", "content": "old question"})
     if saved:
         history.append({"role": "assistant", "content": "old answer"})
@@ -270,13 +272,256 @@ async def test_key_reused_before_second_read_only_shows_new_session(migrated_cha
             key, "old question", "old answer", channel="webchat", tenant_id=tenant
         )
     else:
-        await chat_history.retain_local(history, 1, key, tenant, first_channel="webchat")
+        await chat_history.retain_local(history, 1, key, tenant)
     assert chat_store.clear_session(key, tenant_id=tenant)
-    assert chat_store.save_exchange(
-        key, "new question", "new answer", channel="webchat", tenant_id=tenant
+    from contextvars import Context
+
+    assert Context().run(
+        chat_store.save_exchange,
+        key,
+        "new question",
+        "new answer",
+        channel="webchat",
+        tenant_id=tenant,
     )
 
     for _ in range(2):
         current = await chat_history.model_history(key, history, tenant_id=tenant)
         assert [r["content"] for r in current] == ["new question", "new answer"]
         assert current == list(history)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_failure", [True, False])
+async def test_clear_during_turn_does_not_poison_future_exchanges(migrated_chat, late_failure):
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":reset"
+    assert chat_store.save_exchange(key, "start", "started", tenant_id=tenant)
+    session = chat_store.load_session(key, tenant_id=tenant)
+    history = chat_history.as_history(session["history"])
+    assert await chat_history.model_history(key, history, tenant_id=tenant)
+    history.clear()
+    assert chat_store.clear_session(key, tenant_id=tenant)
+
+    history.append({"role": "user", "content": "old request"})
+    if late_failure:
+        await chat_history.retain_local(history, 1, key, tenant)
+    else:
+        history.append({"role": "assistant", "content": "old reply"})
+        assert chat_store.save_exchange(key, "old request", "old reply", tenant_id=tenant) == []
+    assert await chat_history.model_history(key, history, tenant_id=tenant) == []
+
+    history.extend(
+        [{"role": "user", "content": "current request"}, {"role": "assistant", "content": "done"}]
+    )
+    assert chat_store.save_exchange(key, "current request", "done", tenant_id=tenant)
+    for _ in range(2):
+        rows = await chat_history.model_history(key, history, tenant_id=tenant)
+        assert [r["content"] for r in rows] == ["current request", "done"]
+
+
+@pytest.mark.asyncio
+async def test_unstamped_rows_cannot_be_adopted_by_another_session(migrated_chat):
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":unbound"
+    history = chat_history.ChatHistory([{"role": "user", "content": "not in the new session"}])
+    assert chat_store.save_exchange(key, "new prompt", "current reply", tenant_id=tenant)
+    rows = await chat_history.model_history(key, history, tenant_id=tenant)
+    assert [r["content"] for r in rows] == ["new prompt", "current reply"]
+    assert history == rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [False, True])
+async def test_first_run_finishing_after_local_clear_cannot_populate_another_session(
+    migrated_chat, reply
+):
+    """The first turn carries its opening id even before any transcript is saved."""
+    import asyncio
+
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":initial-clear"
+    history = chat_history.ChatHistory()
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def delayed_turn():
+        assert (
+            await chat_history.model_history(key, history, tenant_id=tenant, channel="telegram")
+            == []
+        )
+        ready.set()
+        await finish.wait()
+        history.append({"role": "user", "content": "cancelled question"})
+        if reply:
+            history.append({"role": "assistant", "content": "late answer"})
+            return await asyncio.to_thread(
+                chat_store.save_exchange, key, "cancelled question", "late answer", tenant_id=tenant
+            )
+        await chat_history.retain_local(history, 1, key, tenant)
+        return []
+
+    run = asyncio.create_task(delayed_turn())
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        history.clear()
+        chat_store.clear_session(key, tenant_id=tenant)
+        assert chat_store.save_exchange(key, "new question", "new answer", tenant_id=tenant)
+    finally:
+        finish.set()
+        inserted = await run
+    current = await chat_history.model_history(key, history, tenant_id=tenant)
+    assert [r["content"] for r in current] == ["new question", "new answer"]
+    assert not inserted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [True, False])
+@pytest.mark.parametrize("present", [True, False])
+async def test_first_turn_cannot_cross_a_clear_by_another_reader(migrated_chat, reply, present):
+    """The worker clearing the key cannot signal the original worker's cache."""
+    import asyncio
+
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":independent"
+    if present:
+        chat_store.upsert_session(key, tenant_id=tenant)
+    local = chat_history.ChatHistory()
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def original():
+        assert (
+            await chat_history.model_history(key, local, tenant_id=tenant, channel="telegram") == []
+        )
+        started.set()
+        await finish.wait()
+        local.append({"role": "user", "content": "previous question"})
+        if reply:
+            local.append({"role": "assistant", "content": "previous answer"})
+            return await asyncio.to_thread(
+                chat_store.save_exchange,
+                key,
+                "previous question",
+                "previous answer",
+                tenant_id=tenant,
+            )
+        await chat_history.retain_local(local, 1, key, tenant)
+        return []
+
+    pending = asyncio.create_task(original())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        chat_store.clear_session(key, tenant_id=tenant)
+        assert chat_store.save_exchange(key, "replacement", "current", tenant_id=tenant)
+    finally:
+        finish.set()
+        saved = await pending
+
+    expected = ["replacement", "current"]
+    for _ in range(2):
+        rows = await chat_history.model_history(key, local, tenant_id=tenant)
+        assert [row["content"] for row in rows] == expected
+    assert not saved
+    assert [
+        row["content"] for row in chat_store.load_session(key, tenant_id=tenant)["history"]
+    ] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_withdrawal", [True, False])
+async def test_empty_context_does_not_request_stored_messages(migrated_chat, prior_withdrawal):
+    """Checking a generation must not populate an intentionally empty context."""
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other if prior_withdrawal else other + ":empty"
+    assert chat_store.save_exchange(key, "earlier", "older reply", tenant_id=tenant)
+    empty = chat_history.ChatHistory()
+    assert await chat_history.model_history(key, empty, tenant_id=tenant) == []
+    assert not empty
+    assert chat_store.clear_session(key, tenant_id=tenant)
+    assert not chat_store.save_exchange(key, "old", "late", tenant_id=tenant)
+    assert not chat_store.load_session(key, tenant_id=tenant)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [True, False])
+async def test_clear_an_open_first_turn_before_any_transcript_exists(
+    migrated_chat, monkeypatch, reply
+):
+    """A worker clears a new chat and leaves it empty while another worker answers."""
+    import asyncio
+
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":clear-only"
+    local = chat_history.ChatHistory()
+    started, finish = asyncio.Event(), asyncio.Event()
+    indexed = []
+
+    async def unexpected_index(*args):
+        indexed.append(True)
+
+    monkeypatch.setattr(chat_store, "_embed_turns", unexpected_index)
+    monkeypatch.setattr(chat_store, "_index_segments", unexpected_index)
+
+    async def original():
+        assert (
+            await chat_history.model_history(key, local, tenant_id=tenant, channel="telegram") == []
+        )
+        started.set()
+        await finish.wait()
+        local.append({"role": "user", "content": "previous question"})
+        if reply:
+            local.append({"role": "assistant", "content": "previous answer"})
+            return await chat_store.save_exchange_async(
+                key, "previous question", "previous answer", tenant_id=tenant
+            )
+        await chat_history.retain_local(local, 1, key, tenant)
+        return []
+
+    pending = asyncio.create_task(original())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not chat_store.load_session(key, tenant_id=tenant).get("history")
+        chat_store.clear_session(key, tenant_id=tenant)
+    finally:
+        finish.set()
+        saved = await pending
+    assert saved == []
+    assert not chat_store.load_session(key, tenant_id=tenant)
+    assert await chat_history.model_history(key, local, tenant_id=tenant) == []
+    assert not indexed
+
+
+@pytest.mark.asyncio
+async def test_restored_empty_session_does_not_authorize_unseen_first_attempt(migrated_chat):
+    """After restart an empty id alone cannot vouch for local text."""
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":unseen"
+    chat_store.upsert_session(key, tenant_id=tenant)
+    cached = chat_history.as_history(chat_store.load_session(key, tenant_id=tenant)["history"])
+    assert not cached and cached.session_id is not None
+    assert await chat_history.model_history(key, cached, tenant_id=tenant, channel="telegram") == []
+    cached.extend(
+        [{"role": "user", "content": "unseen"}, {"role": "assistant", "content": "undelivered"}]
+    )
+    assert await chat_history.model_history(key, cached, tenant_id=tenant, channel="telegram") == []
+    assert not cached
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_writer_cannot_lend_its_session(migrated_chat, monkeypatch):
+    """A reply committed during opening wins without adopting the losing turn."""
+    _db, tenant, other, _prior_id, _old_id = migrated_chat
+    key = other + ":concurrent"
+    original = chat_store.open_chat_session
+
+    def open_late(*args, **kwargs):
+        assert chat_store.save_exchange(key, "other", "first", tenant_id=tenant)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(chat_store, "open_chat_session", open_late)
+    with pytest.raises(RuntimeError, match="Conversation changed"):
+        await chat_history.model_history(
+            key, chat_history.ChatHistory(), tenant_id=tenant, channel="webchat"
+        )
+    assert chat_history.history_read(tenant, key) is None
+    actual = chat_store.load_session(key, tenant_id=tenant)["history"]
+    assert [r["content"] for r in actual] == ["other", "first"]

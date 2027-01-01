@@ -491,7 +491,7 @@ class TelegramBot(
             try:
                 # Resolve the current sender before reading this conversation.
                 _user, _detail, _tenant = run_sender(self, chat_id, sender_info)
-                from robothor.engine.chat_history import model_history
+                from robothor.engine.chat_history import telegram_history
 
                 async with _lock:
                     if compress_idle:
@@ -508,8 +508,11 @@ class TelegramBot(
                                 len(history),
                             )
                     else:
-                        history = await model_history(
-                            session_key, session.history, tenant_id=_tenant, limit=self._max_history
+                        history = await telegram_history(
+                            session_key,
+                            session.history,
+                            tenant_id=_tenant,
+                            limit=self._max_history,
                         )
 
                 # Unified identity context (robothor.identity) — built from the

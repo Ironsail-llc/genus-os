@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from robothor.engine import chat
-from robothor.engine.chat_history import ChatHistory, HistoryRead, model_history
+from robothor.engine.chat_history import ChatHistory, HistoryRead, StoredHistory, model_history
 from robothor.engine.models import AgentRun, RunStatus
 
 
@@ -43,9 +43,9 @@ async def test_rapid_followup_waits_for_valid_prior_exchange(
         persisted = True
         return [1, 2]
 
-    def eligible_rows(session_key, *, limit, tenant_id):
+    def eligible_rows(session_key, *, limit, tenant_id, refresh=False):
         read_started.set()
-        if first_save:
+        if first_save and not refresh:
             # The first exchange creates the session in the same transaction.
             return (HistoryRead(tenant_id, session_key, 7, 0), None) if persisted else None
         rows = (
@@ -56,9 +56,10 @@ async def test_rapid_followup_waits_for_valid_prior_exchange(
             if persisted
             else []
         )
-        return HistoryRead(tenant_id, session_key, 7, 1), rows
+        return HistoryRead(tenant_id, session_key, 7, 0 if first_save else 1), rows
 
     monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", eligible_rows)
+    monkeypatch.setattr("robothor.engine.chat_store.open_chat_session", lambda *a, **kw: 7)
     with (
         patch("robothor.engine.chat.save_exchange_async", side_effect=delayed_save),
         patch("robothor.engine.chat.remember_exchange"),
@@ -69,6 +70,7 @@ async def test_rapid_followup_waits_for_valid_prior_exchange(
             )
             assert first.status_code == 200
             assert len(chat._sessions["agent:main:primary"].history) == 2
+            read_started.clear()  # Only a read on the second turn may release the save.
             second_call = asyncio.create_task(
                 client.post(
                     "/chat/send", json={"session_key": "agent:main:primary", "message": "second"}
@@ -100,7 +102,8 @@ async def test_failed_first_save_cannot_restore_missing_history(monkeypatch):
 async def test_unwithdrawn_cache_does_not_wait_for_save(monkeypatch):
     release = asyncio.Event()
     pending = asyncio.create_task(release.wait())
-    cached = ChatHistory([{"role": "user", "content": "valid unsaved turn"}])
+    cached = ChatHistory(StoredHistory(7, []))
+    cached.append({"role": "user", "content": "valid unsaved turn"})
     cached.track_save(pending)
     monkeypatch.setattr(
         "robothor.engine.chat_store.load_model_history_if_withdrawn",

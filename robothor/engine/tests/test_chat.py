@@ -23,7 +23,7 @@ def mock_runner(engine_config):
 
 
 @pytest.fixture
-def chat_app(engine_config, mock_runner):
+def chat_app(engine_config, mock_runner, current_chat_cache):
     """Create a FastAPI app with chat router mounted."""
     from fastapi import FastAPI
 
@@ -1108,7 +1108,7 @@ async def test_webchat_retry_uses_only_the_current_attempt(
         exists = True
         return 31
 
-    monkeypatch.setattr(chat_store, "upsert_session", upsert)
+    monkeypatch.setattr(chat_store, "open_chat_session", upsert)
     monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", current)
     monkeypatch.setattr(chat, "remember_exchange", lambda **kwargs: None)
     monkeypatch.setattr(chat, "deliver_interruption", AsyncMock(return_value=False))

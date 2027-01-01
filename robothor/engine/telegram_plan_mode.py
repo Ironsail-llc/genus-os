@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from aiogram import Bot
     from aiogram.types import Message
 
-from robothor.engine.chat_history import model_exploration_output, model_history, retain_local
+from robothor.engine.chat_history import model_exploration_output, retain_local, telegram_history
 from robothor.engine.chat_plan_helpers import _extract_plan_text, _plan_is_expired
 from robothor.engine.chat_store import (
     clear_plan_state_async,
@@ -183,7 +183,7 @@ class PlanModeMixin:
         run_for_delivery: Any = None
         try:
             model = self._model_override.get(chat_id)
-            history = await model_history(session_key, session.history, tenant_id=tenant_id)
+            history = await telegram_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute(
                 agent_id=self.config.default_chat_agent,
@@ -321,7 +321,7 @@ class PlanModeMixin:
 
         run_for_delivery: Any = None
         try:
-            history = await model_history(session_key, session.history, tenant_id=tenant_id)
+            history = await telegram_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute_deep(
                 query=query,
@@ -803,7 +803,7 @@ class PlanModeMixin:
                 "End with [PLAN_READY]."
             )
 
-            history = await model_history(session_key, session.history, tenant_id=tenant_id)
+            history = await telegram_history(session_key, session.history, tenant_id=tenant_id)
 
             run = await self.runner.execute(
                 agent_id=self.config.default_chat_agent,

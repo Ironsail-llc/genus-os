@@ -416,7 +416,9 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 on_status=on_status,
                 model_override=session.model_override,
                 conversation_history=target.for_model(
-                    await model_history(session_key, session.history, tenant_id=auth.tenant_id)
+                    await model_history(
+                        session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                    )
                 ),
                 tenant_id=auth.tenant_id,
                 user_id=auth.user_id,
@@ -465,9 +467,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                     await chat_rooms.saved(target, saving)
 
             elif not final_text and target.room is None:
-                await retain_local(
-                    session.history, 1, session_key, auth.tenant_id, first_channel="webchat"
-                )
+                await retain_local(session.history, 1, session_key, auth.tenant_id)
 
             if _config:  # conversation memory (fire-and-forget), every exchange
                 remember_exchange(
@@ -495,9 +495,7 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 assistant_text=f"[Internal error — run failed: {e}]",
             )
             if target.room is None:
-                await retain_local(
-                    session.history, 2, session_key, auth.tenant_id, first_channel="webchat"
-                )
+                await retain_local(session.history, 2, session_key, auth.tenant_id)
             await queue.put({"event": "error", "data": {"error": str(e)}})
         finally:
             pending.extend(seal_live_inbox(session, inbox))
@@ -756,7 +754,9 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 # Limit history for plan exploration to avoid anchoring on
                 # rejected plans. Keep only the last 4 messages for context.
                 conversation_history=(
-                    await model_history(session_key, session.history, tenant_id=auth.tenant_id)
+                    await model_history(
+                        session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                    )
                 )[-4:]
                 or None,
                 readonly_mode=True,
@@ -1174,7 +1174,7 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
                 on_status=on_status,
                 model_override=session.model_override,
                 conversation_history=await model_history(
-                    session_key, session.history, tenant_id=auth.tenant_id
+                    session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
                 ),
                 readonly_mode=True,
                 tenant_id=auth.tenant_id,
@@ -1304,7 +1304,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                 query=query,
                 on_progress=on_progress,
                 conversation_history=await model_history(
-                    session_key, session.history, tenant_id=auth.tenant_id
+                    session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
                 ),
                 trigger_type=TriggerType.WEBCHAT,
                 tenant_id=auth.tenant_id,

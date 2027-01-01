@@ -38,7 +38,7 @@ async def event(lines, wanted):
 
 
 @pytest.mark.timeout(60)
-@pytest.mark.usefixtures("_mock_run_persistence")
+@pytest.mark.usefixtures("_mock_run_persistence", "current_chat_cache")
 async def test_native_http_acceptance_progress_and_durable_stop(
     request,
     runtime_db,  # noqa: F811

@@ -1068,6 +1068,14 @@ conversation with no withdrawals needs a database read before the
 engine can reuse its cache. An edit cannot recall an already delivered
 prompt.
 
+When an interactive turn starts a new conversation, it reserves a
+session id before calling the model. This can leave an empty session
+if no reply is delivered. No message text is saved by the reservation.
+Clearing that session invalidates the turn even when a different worker
+finishes the reply. If two workers try to open the same conversation
+at once, the second writer must retry. Reading an empty context does
+not load a transcript.
+
 A failed history read stops an interactive turn. Persistent scheduled
 jobs can continue without prior messages. When they use prior messages,
 the engine checks the session and revision again at save time. A reply

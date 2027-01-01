@@ -70,6 +70,24 @@ def upsert_session(
         return int(row["id"])
 
 
+def open_chat_session(session_key: str, *, channel: str, tenant_id: str) -> int | None:
+    """Reserve an empty session before starting a turn. A competing opener wins."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO chat_sessions (tenant_id, session_key, channel)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (tenant_id, session_key) DO NOTHING
+                RETURNING id
+                """,
+                (tenant_id, session_key, channel),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return int(row[0]) if row else None
+
+
 #: The fields on an attachment row the OPERATOR authors. They are the same
 #: class as the message body and get the same treatment.
 #:

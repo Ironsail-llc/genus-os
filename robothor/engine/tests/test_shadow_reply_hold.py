@@ -128,6 +128,7 @@ async def test_a_shadow_heartbeat_sends_no_status_ping(monkeypatch: pytest.Monke
 # ─── a messaging channel's reply ─────────────────────────────────────
 
 
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_a_channel_reply_is_held_and_not_remembered(monkeypatch: pytest.MonkeyPatch):
     from robothor.engine import chat_store
     from robothor.engine.channels import inbound
@@ -406,6 +407,7 @@ async def test_an_off_agent_posts_nothing_to_telegram(monkeypatch: pytest.Monkey
     assert run.delivery_status == agent_mode.OFF_DELIVERY_STATUS
 
 
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_an_off_agent_answers_nothing_on_a_channel(monkeypatch: pytest.MonkeyPatch):
     from robothor.engine import chat_store
     from robothor.engine.channels import inbound

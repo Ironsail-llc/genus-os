@@ -98,6 +98,16 @@ class ChatHistory(list):  # type: ignore[type-arg]
         self.session_id = None
         super().clear()
 
+    def needs_reload(self, read: HistoryRead) -> bool:
+        """Reuse a warm cache only if it belongs to this stored conversation."""
+        if self._local and self._local[0] != read:
+            return True
+        if self.session_id is None:
+            # A first failure can be entirely local, with its own read stamp.
+            # Otherwise only committed messages may populate this cache.
+            return len(self.local_rows(read)) != len(self)
+        return self.session_id != read.session_id
+
     def track_save(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         """Keep an ordered save visible to the next model read."""
         self._pending_saves = [job for job in self._pending_saves if not job.done()]
@@ -196,11 +206,10 @@ async def retain_local(
     key: str,
     tenant_id: str,
     *,
-    first_channel: str | None = None,
     feedback: bool = False,
 ) -> None:
     """Keep a retry or feedback in this process. Never index it as a fact."""
-    from robothor.engine.chat_store import load_model_history_if_withdrawn, upsert_session
+    from robothor.engine.chat_store import load_model_history_if_withdrawn
 
     if not isinstance(history, ChatHistory) or not history:
         return
@@ -213,13 +222,6 @@ async def retain_local(
                 load_model_history_if_withdrawn, key, tenant_id=tenant_id, limit=0
             )
             read = stamp[0] if stamp else None
-        elif read is None and first_channel and len(history) == count:
-            # A first failed turn has no saved exchange. Anchor the retry to
-            # a session id so a later clear cannot bring a local attempt back.
-            sid = await asyncio.to_thread(
-                upsert_session, key, channel=first_channel, tenant_id=tenant_id
-            )
-            read = HistoryRead(tenant_id, key, sid, 0)
     except Exception as exc:
         logger.warning("Unable to retain unsaved chat context: %s", type(exc).__name__)
         return
@@ -233,14 +235,15 @@ async def model_history(
     *,
     tenant_id: str,
     limit: int = MAX_HISTORY,
+    channel: str | None = None,
 ) -> list[dict[str, Any]]:
     """Use durable, nonwithdrawn rows after a source change, including for hot caches."""
     _history_read.set(None)
-    if not history:
+    if not history and channel is None and not isinstance(history, ChatHistory):
         return []
     from psycopg2 import Error as DatabaseError
 
-    from robothor.engine.chat_store import load_model_history_if_withdrawn
+    from robothor.engine.chat_store import load_model_history_if_withdrawn, open_chat_session
 
     async def checked(
         *, refresh: bool = False
@@ -255,18 +258,21 @@ async def model_history(
                     refresh=True,
                 )
             return await asyncio.to_thread(
-                load_model_history_if_withdrawn, session_key, limit=limit, tenant_id=tenant_id
+                load_model_history_if_withdrawn,
+                session_key,
+                limit=limit if history else 0,
+                tenant_id=tenant_id,
             )
         except (ConnectionError, DatabaseError) as exc:
             # Both interactive channels display the exception message.
             raise RuntimeError("Cannot verify chat history. Please try again.") from exc
 
     safe = await checked()
-    # The very first exchange also creates the session. A concurrent read
-    # can see no row until that write commits.
+    # A first save may not have committed its messages yet.
     pending = (
         list(history._pending_saves)
-        if isinstance(history, ChatHistory) and (safe is None or safe[1] is not None)
+        if isinstance(history, ChatHistory)
+        and (safe is None or safe[1] is not None or history.needs_reload(safe[0]))
         else []
     )
     if pending:
@@ -282,24 +288,47 @@ async def model_history(
         safe = await checked()
         if isinstance(history, ChatHistory):
             history._pending_saves = [job for job in history._pending_saves if job not in pending]
+    if safe and isinstance(history, ChatHistory) and not history:
+        # An empty context still needs a generation for its eventual save.
+        # The id alone does not authorize unsaved text appended later.
+        history.session_id = None
+        _history_read.set(safe[0])
+        return []
+    if safe and isinstance(history, ChatHistory) and history.needs_reload(safe[0]):
+        # Another worker can recreate a key at revision zero between turns.
+        if safe[1] is None:
+            safe = await checked(refresh=True)
+        if safe:
+            local = history.local_rows(safe[0])
+            history.clear()
+            history.extend(safe[1] or [])
+            if local:
+                history.extend(local)
+                history.keep_local(safe[0], len(local))
+            history.session_id = safe[0].session_id
+            _history_read.set(safe[0])
+            return list(history[-limit:]) if limit else []
     if safe is None:
+        if isinstance(history, ChatHistory):
+            history.clear()
+        if channel is not None:
+            # A clear on another worker must invalidate even a first turn.
+            # Claim just the id. No prompt, draft or retry text is persisted.
+            try:
+                sid = await asyncio.to_thread(
+                    open_chat_session, session_key, channel=channel, tenant_id=tenant_id
+                )
+            except (ConnectionError, DatabaseError) as exc:
+                raise RuntimeError("Cannot verify chat history. Please try again.") from exc
+            if sid is None:
+                raise RuntimeError("Conversation changed. Please try again.")
+            _history_read.set(HistoryRead(tenant_id, session_key, sid, 0))
         return []
     read, rows = safe
     if isinstance(history, ChatHistory):
-        if history.session_id is not None and history.session_id != read.session_id:
-            # Another worker cleared and recreated this key. A new revision zero
-            # says nothing about rows still held by the previous session.
-            replacement = await checked(refresh=True)
-            if replacement is None:
-                return []
-            read, rows = replacement
-            history.clear()
-            history.extend(rows or [])
         history.session_id = read.session_id
     _history_read.set(read)
     if rows is None:
-        if isinstance(history, ChatHistory) and history._local and history._local[0] != read:
-            return []  # Same key, different session.
         return list(history)
     local = history.local_rows(read) if isinstance(history, ChatHistory) else []
     return list(as_history((rows + local)[-limit:]))
@@ -320,13 +349,22 @@ async def model_exploration_output(
     )
 
 
+async def telegram_history(
+    session_key: str, history: list[dict[str, Any]], *, tenant_id: str, limit: int = MAX_HISTORY
+) -> list[dict[str, Any]]:
+    """Open the same turn for interactive messages, plans and idle resumption."""
+    return await model_history(
+        session_key, history, tenant_id=tenant_id, limit=limit, channel="telegram"
+    )
+
+
 async def compress_idle_history(
     session_key: str, cached: list[dict[str, Any]], *, tenant_id: str, limit: int = MAX_HISTORY
 ) -> tuple[list[dict[str, Any]], bool]:
     """Compact only model-eligible history and identify safe cache replacements."""
     from robothor.engine.context import maybe_compress
 
-    safe = await model_history(session_key, cached, tenant_id=tenant_id, limit=limit)
+    safe = await telegram_history(session_key, cached, tenant_id=tenant_id, limit=limit)
     if len(safe) <= 5:
         return safe, False
     try:

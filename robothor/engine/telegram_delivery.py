@@ -49,7 +49,7 @@ async def retain_failed_turn(
 
     if not sent or (run and (not run.error_message or kept_answer(run) or reply_held(run))):
         return
-    await retain_local(history, 2, key, tenant, first_channel="telegram")
+    await retain_local(history, 2, key, tenant)
 
 
 class TelegramDeliveryMixin:

@@ -69,7 +69,7 @@ def _event(text: str = "hello") -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def _no_session(monkeypatch):
+def _no_session(monkeypatch, current_chat_cache):
     class _Session:
         history: list[Any] = []
 

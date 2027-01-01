@@ -40,7 +40,7 @@ def mock_runner(engine_config):
 
 
 @pytest.fixture
-async def client(engine_config, mock_runner):
+async def client(engine_config, mock_runner, current_chat_cache):
     from fastapi import FastAPI
 
     _sessions.clear()
@@ -226,6 +226,7 @@ class TestHistory:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("current_chat_cache")
     async def test_the_persisted_turn_carries_the_rows(self, engine_config, mock_runner) -> None:
         from fastapi import FastAPI
 

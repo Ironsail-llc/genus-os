@@ -292,6 +292,7 @@ async def handle_message(
                 session.history,
                 tenant_id=resolved_tenant,
                 limit=max(len(session.history), MAX_HISTORY),
+                channel=channel,
             )
             if history_limit is not None:
                 history = _last_turns(history, history_limit)
