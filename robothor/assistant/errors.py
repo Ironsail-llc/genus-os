@@ -32,3 +32,9 @@ class AssistantTooLarge(AssistantInvalid):
     """A file over the size limit (413)."""
 
     code = "too_large"
+
+
+class AssistantUnavailable(AssistantError):  # noqa: N818 - reads as the refusal it is
+    """Something it needs did not answer (503). Nothing was done."""
+
+    code = "unavailable"

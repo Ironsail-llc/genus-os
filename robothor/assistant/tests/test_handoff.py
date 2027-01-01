@@ -15,7 +15,7 @@ import pytest
 from robothor.assistant import handoff, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound, AssistantUnavailable
 from robothor.crm import dal
-from robothor.db.connection import tenant_scope
+from robothor.db.connection import get_connection, tenant_scope
 from robothor.tenancy.move_workload import UNTOUCHED_TABLES
 
 pytestmark = pytest.mark.integration
@@ -187,12 +187,13 @@ def test_the_answer_is_the_whole_of_what_the_agent_said(ours, db_conn, chat) -> 
     assert answer.strip() in said(ours, chat)[-1]["content"]
 
 
-def test_a_cancelled_job_and_one_nobody_could_finish_are_said_too(ours, db_conn, chat) -> None:
+def test_a_job_that_failed_and_one_that_was_deleted_are_said_too(ours, db_conn, chat) -> None:
     sent = send(ours.actor("member"), chat)
     handoff.could_not_finish(ours.tenant, sent["taskId"])
     assert "could not finish" in said(ours, chat)[-1]["content"]
-    assert dal.update_task(sent["taskId"], status="CANCELED", tenant_id=ours.tenant)
-    assert "cancelled" in said(ours, chat)[-1]["content"]
+    assert dal.delete_task(sent["taskId"], tenant_id=ours.tenant)
+    assert "was deleted" in said(ours, chat)[-1]["content"]
+    assert handoff.job_for(ours.tenant, sent["taskId"], "shipping") is None
 
 
 def test_work_goes_on_when_the_chat_is_deleted(ours, db_conn, chat) -> None:
@@ -220,7 +221,6 @@ def test_only_a_job_that_was_handed_over_starts_its_agent(ours, firms, db_conn, 
 
 def test_another_company_sees_no_hand_off(ours, firms, db_conn, chat) -> None:
     send(ours.actor("member"), chat)
-    with tenant_scope(firms.theirs.tenant), db_conn.cursor() as cur:
-        cur.execute("SET LOCAL app.tenant_id = %s", (firms.theirs.tenant,))
+    with tenant_scope(firms.theirs.tenant), get_connection() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM assistant_handoffs")
         assert cur.fetchone()[0] == 0
