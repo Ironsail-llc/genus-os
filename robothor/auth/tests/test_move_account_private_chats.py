@@ -47,9 +47,8 @@ def test_what_stays_is_counted_and_comes_back_with_the_person(world, alice) -> N
     assert len(store.list_chats(alice)["chats"]) == 2
 
 
-def test_connected_apps_and_what_was_done_in_them_stay_too(world, alice) -> None:  # noqa: F811
+def test_connected_apps_are_deleted_and_what_was_done_in_them_stays(world, alice) -> None:  # noqa: F811
     cur, mine = world["cur"], (alice.tenant_id, alice.user_id)
-    tables = ("user_connections", "assistant_actions")
     cur.execute(
         "INSERT INTO user_connections (tenant_id, user_id, connector, state) "
         "VALUES (%s, %s, 'notes', 'needs_sign_in')",
@@ -61,17 +60,20 @@ def test_connected_apps_and_what_was_done_in_them_stay_too(world, alice) -> None
         "VALUES (%s, %s, gen_random_uuid(), 'notes', 'Notes', 'list_notes', TRUE, 'done')",
         mine,
     )
+
+    def left(table: str) -> int:
+        cur.execute(f"SELECT 1 FROM {table} WHERE user_id = %s", mine[1:])  # noqa: S608
+        return len(cur.fetchall())
+
     try:
         moved = accounts.move_account(alice.user_id, world["child"], actor="cli:test")
-        assert [moved.left_behind.get(table) for table in tables] == [1, 1]
-        for table in tables:
-            cur.execute(f"SELECT tenant_id FROM {table} WHERE user_id = %s", mine[1:])  # noqa: S608
-            assert [
-                tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in cur.fetchall()
-            ] == [(alice.tenant_id,)]
+        assert moved.left_behind["assistant_actions"] == 1
+        assert "user_connections" not in moved.left_behind
+        assert (left("assistant_actions"), left("user_connections")) == (1, 0)
+        cur.execute("SELECT 1 FROM assistant_actions WHERE tenant_id = %s", (world["child"],))
+        assert cur.fetchall() == []
     finally:
-        for table in tables:
-            cur.execute(f"DELETE FROM {table} WHERE user_id = %s", mine[1:])  # noqa: S608
+        cur.execute("DELETE FROM assistant_actions WHERE user_id = %s", mine[1:])
 
 
 def test_the_command_says_it(world, alice, capsys) -> None:  # noqa: F811

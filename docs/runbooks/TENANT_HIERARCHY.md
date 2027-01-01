@@ -428,8 +428,9 @@ audit log. If any step fails, none of it happened.
 
 **Private Assistant chats stay behind.** So do the person's chat projects, saved
 prompts and personal instructions: the answers quote the source tenant's records.
-The apps they connected stay too, with the record of what the Assistant did in them:
-in the new tenant they sign in again, to the apps it offers.
+The record of what the Assistant did in their connected apps stays too. The
+connections themselves are deleted: in the new tenant they sign in again, to the
+apps it offers.
 The report, the dry run included, counts them (`left_behind` in `--json`) and never
 names one. After the move the person cannot open them and neither can anyone else,
 so ask them to copy or delete what they need to **before** it. Moving the account
