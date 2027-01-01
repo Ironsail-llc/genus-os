@@ -2150,7 +2150,7 @@ def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
 
 
 def _cited_values(
-    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], read: _Turns
+    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: set[str]
 ) -> bool:
     """A new number can arrive in a sentence that also repeats an older one.
 
@@ -2158,14 +2158,23 @@ def _cited_values(
     Keep only a complete, independently supported statement in that case.
     A quote can narrow an already trusted claim, never raise its authority.
     """
+    if not numbers:
+        return True
+    cited_keys = _keys(" ".join(t.text for t in cited))
+    uncited = numbers - cited_keys
+    if not uncited:
+        return True
+    # Even a current-only sentence can still name the older value in its graph.
+    fact["mentions"] = [m for m in fact["mentions"] if uncited.isdisjoint(_keys(m["surface_form"]))]
+    fact["entities"] = [m["surface_form"] for m in fact["mentions"]]
+    fact["relations"] = [
+        r for r in fact["relations"] if uncited.isdisjoint(_keys(" ".join(r.values())))
+    ]
     text = fact["fact_text"]
-    values = {k for k in _specifics(text)[0] if k.isdigit()}
-    if len(values) < 2:
+    values = _specifics(text)[0] & numbers
+    direct = values & cited_keys
+    if not direct or values.isdisjoint(uncited):
         return True
-    direct = values & _keys(" ".join(t.text for t in cited))
-    if not direct or not (values - direct) & _keys(" ".join(read.own_text)):
-        return True
-
     if fact["speaker_role"] != "user" or len(cited) != 1 or not isinstance(quote, str):
         return False
     quote = quote.strip()
@@ -2209,7 +2218,9 @@ def parse_conversation_response(
     that no named entity is required.
     """
     offset = len(context)
-    read = _read_turns([*context, *window])
+    turns = [*context, *window]
+    read = _read_turns(turns)
+    numbers = {k for turn in turns for k in _keys(turn.text) if k.isdigit()}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
@@ -2289,7 +2300,7 @@ def parse_conversation_response(
             and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
         ):
             fact["unconfirmed_statement"] = True
-        if not _cited_values(fact, item.get("quote"), cited, read):
+        if not _cited_values(fact, item.get("quote"), cited, numbers):
             continue
         if passes_quality_filter(fact, require_entities=False):
             out.append(fact)
