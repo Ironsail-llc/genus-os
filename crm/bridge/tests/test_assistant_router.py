@@ -24,7 +24,7 @@ from tests.rls_app_role import app_role  # noqa: E402, F401 - pytest fixture
 pytestmark = pytest.mark.integration
 
 API = "/api/assistant"
-SECRET = "the-word-only-alice-knows"
+WORD = "the-word-only-alice-knows"
 
 
 @pytest.fixture
@@ -90,7 +90,7 @@ def mine(as_role, firms) -> dict[str, str]:  # noqa: F811
     prompt = me.post(f"{API}/prompts", json={"title": "Weekly", "body": "Sum up"}).json()
     with tenant_scope(firms.ours.tenant):
         chat_store.save_message(
-            assistant_session_key(chat["id"]), "user", SECRET, tenant_id=firms.ours.tenant
+            assistant_session_key(chat["id"]), "user", WORD, tenant_id=firms.ours.tenant
         )
     return {"chat": chat["id"], "project": project["id"], "prompt": prompt["id"]}
 
@@ -152,7 +152,7 @@ def test_nobody_else_can_tell_it_is_there(as_role, firms, engine, mine, who) -> 
     assert other.get(f"{API}/chats").json() == {"chats": [], "hasMore": False}
     assert other.get(f"{API}/projects").json() == {"projects": []}
     assert other.get(f"{API}/prompts").json() == {"prompts": []}
-    assert other.get(f"{API}/search", params={"q": SECRET}).json() == {"results": []}
+    assert other.get(f"{API}/search", params={"q": WORD}).json() == {"results": []}
     assert as_role("member").get(f"{API}/chats/{mine['chat']}").status_code == 200
 
 
@@ -196,12 +196,12 @@ def test_a_persons_own_chats(as_role, mine) -> None:
     me = as_role("member")
     chat = f"{API}/chats/{mine['chat']}"
     first = me.get(chat).json()
-    assert first["title"] == SECRET and first["projectId"] == mine["project"]
+    assert first["title"] == WORD and first["projectId"] == mine["project"]
     assert set(first) == {
         "id", "title", "projectId", "archived", "lastMessageAt", "createdAt", "updatedAt",
     }  # fmt: skip
     page = me.get(f"{chat}/messages").json()
-    assert [(m["role"], m["content"]) for m in page["messages"]] == [("user", SECRET)]
+    assert [(m["role"], m["content"]) for m in page["messages"]] == [("user", WORD)]
     assert page["hasMore"] is False
     assert me.get(f"{chat}/messages", params={"before": page["messages"][0]["id"]}).json() == {
         "messages": [],
@@ -293,13 +293,13 @@ def test_what_is_not_in_the_contract_is_422_in_the_one_shape(as_role, method, pa
 
 def test_the_audit_log_has_ids_and_no_words(as_role, audits, mine) -> None:
     me = as_role("member")
-    me.patch(f"{API}/chats/{mine['chat']}", json={"title": SECRET})
-    me.patch(f"{API}/preferences", json={"instructions": SECRET})
-    me.get(f"{API}/search", params={"q": SECRET})
+    me.patch(f"{API}/chats/{mine['chat']}", json={"title": WORD})
+    me.patch(f"{API}/preferences", json={"instructions": WORD})
+    me.get(f"{API}/search", params={"q": WORD})
     me.delete(f"{API}/chats/{mine['chat']}")
     assert mine["chat"] in str(audits)
     assert {"assistant.chat.update", "assistant.chat.delete"} <= {a["event"] for a in audits}
-    assert SECRET not in str(audits)
+    assert WORD not in str(audits)
 
 
 def test_an_admin_reads_that_a_private_run_happened_and_no_more(
@@ -315,18 +315,18 @@ def test_an_admin_reads_that_a_private_run_happened_and_no_more(
             "INSERT INTO agent_runs (id, tenant_id, agent_id, trigger_type, trigger_detail, "
             "status, task_text, output_text, error_message) "
             "VALUES (%s, %s, 'assistant', 'webchat', %s, 'failed', %s, %s, %s)",
-            (run, firms.ours.tenant, f"webchat:{key}", SECRET, SECRET, SECRET),
+            (run, firms.ours.tenant, f"webchat:{key}", WORD, WORD, WORD),
         )
         cur.execute(
             "INSERT INTO agent_run_steps (id, run_id, step_number, step_type, tool_name, "
             "tool_input, tool_output) VALUES (%s, %s, 1, 'tool_call', 'search_records', %s, %s)",
-            (str(uuid.uuid4()), run, f'{{"q": "{SECRET}"}}', f'{{"found": "{SECRET}"}}'),
+            (str(uuid.uuid4()), run, f'{{"q": "{WORD}"}}', f'{{"found": "{WORD}"}}'),
         )
     for role in ("admin", "owner"):
         listed = as_role(role).get("/api/runs", params={"agent": "assistant"})
         detail = as_role(role).get(f"/api/runs/{run}")
         assert listed.status_code == detail.status_code == 200
-        assert SECRET not in listed.text + detail.text
+        assert WORD not in listed.text + detail.text
         assert "search_records" in detail.text
         assert detail.json()["run"]["private"] is True
     assert as_role("member").get(f"/api/runs/{run}").status_code == 403
@@ -345,9 +345,9 @@ def test_the_access_log_does_not_say_what_was_searched_for(caplog) -> None:
     log.addHandler(caplog.handler)
     line = '%s - "%s %s HTTP/%s" %d'
     try:
-        log.info(line, "1.2.3.4", "GET", f"{API}/search?q={SECRET}", "1.1", 200)
+        log.info(line, "1.2.3.4", "GET", f"{API}/search?q={WORD}", "1.1", 200)
         log.info(line, "1.2.3.4", "GET", "/api/runs?status=failed", "1.1", 200)
     finally:
         log.removeHandler(caplog.handler)
-    assert SECRET not in caplog.text
+    assert WORD not in caplog.text
     assert f"{API}/search" in caplog.text and "/api/runs?status=failed" in caplog.text

@@ -29,7 +29,7 @@ CALLERS = {
 
 
 @pytest.fixture
-async def client(engine_config, current_chat_cache):
+async def client(engine_config):
     from fastapi import FastAPI
 
     _sessions.clear()
