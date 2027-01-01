@@ -662,7 +662,7 @@ Tasks tagged `thread` in `crm_tasks`. Lives across heartbeats. Every main heartb
 By default, `todo_escalation.py` writes the first unfinished item to the parent task's `next_action` and adds the `thread` tag. This write runs separately from the decision to keep the task open. The main heartbeat can see eligible threads by ID and title. It needs permission to read the task to fetch the next step. A completed run does not automatically trigger a new run on the owning agent.
 
 **Resuming an interrupted assignment.**
-When checkpointing is enabled, the first pending handoff requests a save before the usual interval. On restart the runtime checks the recorded root run, tenant, task and agent against the current assignment. A missing or conflicting binding requires reconciliation. A resumed run checks again for a handoff or closure at finalization. No worker text in the checkpoint grants authority. A crash before the save commits can still leave the earlier checkpoint as the last one available.
+When checkpointing is enabled, the first pending handoff requests a save before the usual interval. On restart the runtime checks the recorded root run, tenant, task and agent against the current assignment. A missing or conflicting binding requires reconciliation. A closed task that was reopened after the saved run began is a new assignment, even if its ID and owner are unchanged. At finalization the resumed run checks the assignment again and records progress or failure only if the task revision still matches. A newer edit wins. No worker text in the checkpoint grants authority. A crash before the save commits can still leave the earlier checkpoint as the last one available.
 
 **Flags.**
 | Env var | Default | Controls |
