@@ -290,6 +290,22 @@ and report `kind: "own"` — they degrade honestly rather than pretending.
 
 ---
 
+## Resuming an interrupted action
+
+A checkpoint can predate the last successful tool call. When you resume
+a run, the engine checks the action journal before repeating an identical
+write. A new request ID does not erase the earlier result. The current
+permissions still apply. Only the same agent, principal, goal and budget
+can recover a direct receipt in the same tenant. A reported result remains
+a report, even after recovery. Only a verified result counts as confirmed.
+
+If another continuation or a delegated agent already acted, the engine can
+return `not_sent` and ask for reconciliation without exposing that run's
+result. Check the destination and the run record before deciding what remains
+to do. Do not reword the write to get past this check. A separate job can
+still do new work. Fresh reads and tools such as `git_push` that operate on
+changing local state retain their existing behavior.
+
 ## Writes whose outcome is unknown
 
 Every write a tool makes is recorded before it is sent. When the answer never
