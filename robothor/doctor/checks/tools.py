@@ -305,6 +305,15 @@ def _read_instruction_text(workspace: Path, manifest: dict[str, Any]) -> str:
     return "\n".join(chunks)
 
 
+def given_by_the_engine(agent_id: str) -> frozenset[str]:
+    """What the engine hands this agent itself, which its manifest cannot grant:
+    the Assistant's tools for a person's own connected apps."""
+    from robothor.assistant.keys import ASSISTANT_AGENT
+    from robothor.engine.tools.constants import PERSONAL_APP_TOOLS
+
+    return PERSONAL_APP_TOOLS if agent_id == ASSISTANT_AGENT else frozenset()
+
+
 def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
     """Every tool this manifest actually grants at runtime.
 
@@ -318,10 +327,13 @@ def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
     * ``SPAWN_TOOLS`` are stripped without ``can_spawn_agents``, ``TODO_TOOLS``
       without ``todo_list_enabled``, and the meta-tools always — so a manifest
       listing ``spawn_agent`` without the flag does NOT have it, which the
-      check used to get backwards.
+      check used to get backwards;
+    * ``PERSONAL_APP_TOOLS`` come from the engine or not at all
+      (:func:`given_by_the_engine`).
     """
     from robothor.engine.tools.constants import (
         GOAL_TOOLS,
+        PERSONAL_APP_TOOLS,
         SPAWN_TOOLS,
         TODO_TOOLS,
         TOOLSEARCH_TOOLS,
@@ -340,7 +352,8 @@ def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
     v2 = manifest.get("v2") or {}
     if not isinstance(v2, dict):
         v2 = {}
-    stripped: set[str] = set(TOOLSEARCH_TOOLS)
+    given = given_by_the_engine(str(manifest.get("id"))) & registered
+    stripped: set[str] = set(TOOLSEARCH_TOOLS) | (PERSONAL_APP_TOOLS - given)
     if not v2.get("can_spawn_agents"):
         stripped |= set(SPAWN_TOOLS)
     if not v2.get("todo_list_enabled"):
@@ -360,7 +373,7 @@ def _granted(manifest: dict[str, Any], registered: set[str]) -> set[str]:
         if isinstance(block, dict) and block.get(list_key):
             granted |= {str(n) for n in block[list_key]}
     # GOAL_TOOLS are appended unconditionally by the registry filter.
-    granted |= set(GOAL_TOOLS) & registered
+    granted |= (set(GOAL_TOOLS) & registered) | given
     return _with_meta_tools(granted - stripped)
 
 
