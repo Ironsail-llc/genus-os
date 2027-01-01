@@ -309,6 +309,13 @@ def test_a_narrowed_correction_needs_both_the_day_and_the_clock(when: str, keep:
             "My deadline",
             "2027-05-03",
         ),
+        (
+            "My $2500 rent is due May 3.",
+            "Your rent is due 2027-05-03.",
+            "The user's $2500 rent is due 2027-05-03.",
+            "My $2500 rent",
+            "2027-05-03",
+        ),
     ],
 )
 def test_an_echo_cannot_remove_a_supported_fact(
@@ -323,9 +330,17 @@ def test_an_echo_cannot_remove_a_supported_fact(
     assert parse_conversation_response(answer, [owner, echo]) == original
 
 
-def test_a_recommendation_can_count_the_list_in_a_cited_reply() -> None:
+@pytest.mark.parametrize(
+    "items",
+    [
+        "- Alpha\n- Beta\n- Gamma",
+        "1. Alpha\n2. Beta\n3. Gamma",
+        "1) Alpha\n2) Beta\n3) Gamma",
+    ],
+)
+def test_a_recommendation_can_count_the_list_in_a_cited_reply(items: str) -> None:
     request = ConversationTurn(31, "user", "Give me 3 quiet cafes.", AT)
-    response = ConversationTurn(32, "assistant", "Try these:\n- Alpha\n- Beta\n- Gamma", AT)
+    response = ConversationTurn(32, "assistant", f"Try these:\n{items}", AT)
     claim = _fact(
         "The assistant recommended 3 cafes: Alpha, Beta, Gamma.",
         [2],
@@ -338,7 +353,7 @@ def test_a_recommendation_can_count_the_list_in_a_cited_reply() -> None:
     assert fact["speaker_role"] == "assistant" and fact["turn_refs"] == [32]
     assert fact["fact_text"] == claim["fact_text"]
 
-    shorter = ConversationTurn(33, "assistant", "Try these:\n- Alpha\n- Beta", AT)
+    shorter = ConversationTurn(33, "assistant", response.text.rsplit("\n", 1)[0], AT)
     assert not parse_conversation_response(_answer(claim), [request, shorter])
 
 
@@ -402,6 +417,11 @@ def test_a_shared_attribute_of_another_object_cannot_confirm_an_old_value() -> N
     ("words", "day", "expected"),
     [
         ("My deadline is next Monday.", "2027-04-05", True),
+        ("My deadline is Fri.", "2027-04-09", True),
+        ("My deadline is Tues.", "2027-04-06", True),
+        ("My deadline is Thurs.", "2027-04-06", False),
+        ("My deadline is Fri., May 7.", "2027-04-09", False),
+        ("My deadline is May 3, 2025.", "2027-05-03", False),
         ("My deadline is Friday.", "2027-04-05", False),
         ("My deadline is Monday, May 3.", "2027-04-05", False),
     ],
