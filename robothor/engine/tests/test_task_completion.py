@@ -136,3 +136,49 @@ def test_unrelated_work_or_old_note_does_not_hold_the_assigned_task(other):
     assert not keep_completed_task_open(
         session.run, {"status": "IN_PROGRESS", "nextAction": "Continue: Check reply"}
     )
+
+
+@pytest.mark.parametrize(
+    "mode", ["same", "new-task", "other-tenant", "another-owner", "other-run", "unbound"]
+)
+async def test_checkpoint_respects_the_original_pending_assignment(mode):
+    import json
+    from unittest.mock import Mock
+
+    from robothor.engine.checkpoint import save_iteration
+    from robothor.engine.run_lifecycle import RunLifecycleMixin
+    from robothor.engine.session import AgentSession
+    from robothor.engine.task_completion import keep_completed_task_open
+
+    source, context = _assigned_run()
+    _finish_child(context)
+    source.messages = [{"role": "user", "content": "Continue the checks"}]
+    source._step_counter = 2
+    checkpoint = Mock()
+    checkpoint.should_checkpoint.return_value = True
+    await save_iteration(
+        checkpoint, source, agent_config=None, scratchpad=None, plan_result=None, hook_registry=None
+    )
+    stored = json.dumps(checkpoint.save.call_args.kwargs)
+    assert "Check reply" not in stored
+
+    prior = "other" if mode == "other-run" else source.run.id
+    resumed = AgentSession(
+        "operator" if mode == "another-owner" else "lead",
+        tenant_id="elsewhere" if mode == "other-tenant" else source.run.tenant_id,
+    )
+    resumed.originating_message = "Resume"
+    resumed.run.task_id = {"new-task": "other", "unbound": None}.get(mode, source.run.task_id)
+    target = resumed.run.task_id
+    with patch(
+        "robothor.engine.checkpoint.CheckpointManager.load_latest", return_value=json.loads(stored)
+    ):
+        restore = RunLifecycleMixin()._resume_from_checkpoint
+        if mode != "same":
+            with pytest.raises(RuntimeError, match="reconcile"):
+                restore(prior, resumed)
+            assert resumed.run.task_id == target
+            return
+        restore(prior, resumed)
+    capture_pending_items(resumed.run, resumed)
+    assert keep_completed_task_open(resumed.run, {"status": "IN_PROGRESS"})
