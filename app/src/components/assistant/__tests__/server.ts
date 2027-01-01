@@ -45,13 +45,11 @@ export function fakeServer() {
   const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   const overrides: Record<string, Handler> = {};
 
-  const detail = (id: string, before: string | null) => {
-    const found = state.chats.find((c) => c.id === id);
-    if (!found) return null;
+  const page = (id: string, before: string | null) => {
     const earlier = state.earlier[id] ?? [];
     return before
-      ? { chat: found, messages: earlier, hasMore: false }
-      : { chat: found, messages: [...(state.messages[id] ?? [])], hasMore: earlier.length > 0 };
+      ? { messages: earlier, hasMore: false }
+      : { messages: [...(state.messages[id] ?? [])], hasMore: earlier.length > 0 };
   };
   const event = (name: string, data: unknown) => new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
 
@@ -107,7 +105,7 @@ export function fakeServer() {
       return reply(made, 201);
     }
     if (kind === "chats" && rest === "stream") return openAnswer(id, init.signal);
-    if (kind === "chats" && rest === "messages") {
+    if (kind === "chats" && rest === "messages" && method === "POST") {
       const message = said(1000 + calls.length, "user", String(body.content));
       (state.messages[id] ??= []).push(message);
       state.running[id] = true;
@@ -128,8 +126,9 @@ export function fakeServer() {
       return reply(state.chats.find((c) => c.id === id));
     }
     if (kind === "chats") {
-      const found = detail(id, url.searchParams.get("before"));
-      return found ? reply(found) : refuse(404, "not_found", "That is not here, or you don't have access to it.");
+      const found = state.chats.find((c) => c.id === id);
+      if (found) return reply(rest === "messages" ? page(id, url.searchParams.get("before")) : found);
+      return refuse(404, "not_found", "That is not here, or you don't have access to it.");
     }
     if (kind === "projects" && method === "GET") return reply({ projects: state.projects });
     if (kind === "projects" && method === "POST") {

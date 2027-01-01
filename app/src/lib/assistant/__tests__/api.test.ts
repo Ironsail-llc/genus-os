@@ -6,6 +6,7 @@ import {
   createChat,
   createProject,
   fetchChat,
+  fetchMessages,
   fetchChats,
   fetchProjects,
   fetchPrompts,
@@ -52,11 +53,16 @@ describe("chats", () => {
     answer({ id: CHAT });
     await createChat(PROJECT);
     expect(sent()).toEqual({ url: `${BASE}/chats`, method: "POST", body: { projectId: PROJECT } });
-    answer({ chat: { id: CHAT }, messages: [], hasMore: true });
-    expect((await fetchChat(CHAT)).hasMore).toBe(true);
-    answer({ chat: { id: CHAT }, messages: [], hasMore: false });
-    await fetchChat(CHAT, 12);
-    expect(sent().url).toBe(`${BASE}/chats/${CHAT}?before=12`);
+    answer({ id: CHAT });
+    answer({ messages: [], hasMore: true });
+    expect(await fetchChat(CHAT)).toEqual({ chat: { id: CHAT }, messages: [], hasMore: true });
+    expect(fetchMock.mock.calls.slice(-2).map(([url]) => url)).toEqual([`${BASE}/chats/${CHAT}`, `${BASE}/chats/${CHAT}/messages`]);
+    answer({ messages: [], hasMore: false });
+    await fetchMessages(CHAT, 12);
+    expect(sent().url).toBe(`${BASE}/chats/${CHAT}/messages?before=12`);
+    answer({ id: CHAT });
+    answer({});
+    await expect(fetchChat(CHAT)).rejects.toMatchObject({ status: 0 });
     answer({ id: CHAT, title: "New" });
     await patchChat(CHAT, { title: "New" });
     expect(sent()).toEqual({ url: `${BASE}/chats/${CHAT}`, method: "PATCH", body: { title: "New" } });

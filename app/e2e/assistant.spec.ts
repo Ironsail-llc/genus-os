@@ -19,6 +19,9 @@ const events = (route: Route, ...all: Array<[string, unknown]>) =>
     body: all.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(""),
   });
 
+/** The dashboard's own streamed routes; the bridge has others that end the same way. */
+const own = (what: string) => (url: URL) => new RegExp(`^/api/assistant/chats/[^/]+/${what}$`).test(url.pathname);
+
 interface Said {
   id: number;
   role: "user" | "assistant";
@@ -48,7 +51,7 @@ async function open(page: Page, path: string) {
   await page.route("**/api/bridge/**", (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const [, kind, id] = url.pathname.replace("/api/bridge/api/assistant", "").split("/");
+    const [, kind, id, rest] = url.pathname.replace("/api/bridge/api/assistant", "").split("/");
     if (!url.pathname.includes("/api/assistant/")) return json(route, {}, 404);
     if (kind === "projects") return json(route, { projects: [{ id: PROJECT, name: "Handbook", instructions: "Be brief." }] });
     if (kind === "prompts") return json(route, { prompts: [] });
@@ -61,16 +64,16 @@ async function open(page: Page, path: string) {
     if (kind === "chats" && !id) return json(route, { chats: url.searchParams.has("projectId") ? [] : chats, hasMore: false });
     const chat = chats.find((c) => c.id === id);
     return chat
-      ? json(route, { chat, messages: messages[id], hasMore: false })
+      ? json(route, rest === "messages" ? { messages: messages[id], hasMore: false } : chat)
       : json(route, { detail: { error: "not_found", message: "That is not here.", field: null } }, 404);
   });
-  await page.route("**/api/assistant/chats/*/messages", (route) => {
+  await page.route(own("messages"), (route) => {
     const id = new URL(route.request().url()).pathname.split("/")[4];
     asked = { id: 10, role: "user", content: (route.request().postDataJSON() as { content: string }).content };
     messages[id].push(asked);
     return events(route, ["turn", { chatId: id, message: asked }]);
   });
-  await page.route("**/api/assistant/chats/*/stream", (route) => {
+  await page.route(own("stream"), (route) => {
     if (!asked) return events(route, ["idle", {}]);
     const id = new URL(route.request().url()).pathname.split("/")[4];
     const message = asked;

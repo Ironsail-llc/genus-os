@@ -163,7 +163,7 @@ describe("a conversation", () => {
     down = false;
     fireEvent.click(sendButton());
     await stream(A);
-    const sent = server.calls.filter((c) => c.path.endsWith("/messages"));
+    const sent = server.calls.filter((c) => c.method === "POST" && c.path.endsWith("/messages"));
     expect(sent.map((c) => c.body)).toEqual([{ content: "And the rest?" }, { content: "And the rest?" }]);
   });
 
@@ -176,7 +176,7 @@ describe("a conversation", () => {
     expect(alert).toHaveTextContent("I could not finish this answer.");
     fireEvent.click(await within(main()).findByRole("button", { name: "Ask again" }));
     await stream(A, 2);
-    expect(server.calls.find((c) => c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");
+    expect(server.calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");
   });
 });
 
