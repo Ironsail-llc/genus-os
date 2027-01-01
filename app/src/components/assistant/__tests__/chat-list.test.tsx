@@ -90,7 +90,7 @@ describe("renaming", () => {
     fireEvent.change(box, { target: { value: "  Overdue orders " } });
     fireEvent.keyDown(box, { key: "Enter" });
     expect(await row("Overdue orders")).toHaveFocus();
-    expect(server.calls.at(-1)).toMatchObject({ method: "PATCH", path: `/chats/${A}`, body: { title: "Overdue orders" } });
+    expect(server.calls.find((c) => c.method === "PATCH")).toMatchObject({ path: `/chats/${A}`, body: { title: "Overdue orders" } });
   });
 
   it("changes nothing on Escape, or for an empty name", async () => {

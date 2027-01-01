@@ -1,0 +1,44 @@
+"use client";
+
+/** The Assistant's reads, through the dashboard's one cache, and the writes that change them. */
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { useAppQueryClient } from "@/lib/query/query-client";
+import { fetchChats, fetchProjects, patchChat, patchProject } from "./api";
+import type { Chat, ChatDetail, Project } from "./types";
+
+const CHATS = ["assistant", "chats"] as const;
+const PROJECTS = ["assistant", "projects"] as const;
+export const chatKey = (id: string) => ["assistant", "chat", id] as const;
+
+const STALE_MS = 30_000;
+
+export function useChats(active: boolean, of: { projectId?: string; archived?: boolean } = {}) {
+  const key = of.projectId ?? (of.archived ? "archived" : "mine");
+  return useQuery<Chat[]>(
+    { queryKey: [...CHATS, key], queryFn: ({ signal }) => fetchChats(of, signal), enabled: active, staleTime: STALE_MS },
+    useAppQueryClient(),
+  );
+}
+
+export function useProjects(active: boolean) {
+  return useQuery<Project[]>(
+    { queryKey: PROJECTS, queryFn: ({ signal }) => fetchProjects(signal), enabled: active, staleTime: STALE_MS },
+    useAppQueryClient(),
+  );
+}
+
+/** Every list of chats is read again; resolves when the ones on screen have been. */
+export const refreshChats = (client: QueryClient) => client.invalidateQueries({ queryKey: CHATS });
+
+export const refreshProjects = (client: QueryClient) => client.invalidateQueries({ queryKey: PROJECTS });
+
+export async function changeChat(client: QueryClient, id: string, changes: { title?: string; archived?: boolean }) {
+  const chat = await patchChat(id, changes);
+  client.setQueryData<ChatDetail>(chatKey(id), (held) => held && { ...held, chat: { ...held.chat, ...chat } });
+  await refreshChats(client);
+}
+
+export async function changeProject(client: QueryClient, id: string, changes: { name?: string; instructions?: string }) {
+  await patchProject(id, changes);
+  await refreshProjects(client);
+}
