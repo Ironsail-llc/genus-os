@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg2.extras import RealDictCursor
 
 from robothor.autonomy.store import AutonomyStore
-from robothor.connections.errors import AccountInactive, CannotOpen
+from robothor.connections.errors import AccountInactive, CannotOpen, NotConnected
 from robothor.connections.seal import Keyring, connection_record, seal, unseal
 from robothor.db import connection
 
@@ -24,6 +24,13 @@ if TYPE_CHECKING:
     from datetime import datetime
 
 logger = logging.getLogger(__name__)
+
+
+#: A token with less than this left is renewed before it is used.
+RENEW_BEFORE_SECONDS = 30
+#: How long a renewal may take, its requests and save included. Past this the
+#: process that claimed it is taken for dead and another may try.
+RENEWAL_SECONDS = 90
 
 
 @dataclass(frozen=True)
@@ -56,11 +63,22 @@ class Row:
     state: str
     connected_at: datetime
     rev: int
+    #: The access token has not ended (as far as the app said).
+    live: bool
+    #: Some process is renewing it now.
+    renewing: bool
     sealed: bytes | None = field(repr=False)
 
 
+_RENEWING = (
+    "(refresh_started_at IS NOT NULL AND "
+    f"refresh_started_at > clock_timestamp() - interval '{RENEWAL_SECONDS} seconds')"
+)
 _COLUMNS = (
-    "connector, account_label AS label, scopes, state, connected_at, rev, sealed_tokens AS sealed"
+    "connector, account_label AS label, scopes, state, connected_at, rev, sealed_tokens AS sealed, "
+    "(expires_at IS NULL OR "
+    f"expires_at > clock_timestamp() + interval '{RENEW_BEFORE_SECONDS} seconds') AS live, "
+    f"{_RENEWING} AS renewing"
 )
 _MINE = "tenant_id = %s AND user_id = %s::uuid AND connector = %s"
 
@@ -118,6 +136,77 @@ def load(owner: Owner) -> Row | None:
         cur.execute(f"SELECT {_COLUMNS} FROM user_connections WHERE {_MINE}", _key(owner))
         found = cur.fetchone()
     return _row(found) if found else None
+
+
+def current(owner: Owner) -> Row:
+    """The connection as it is now, for an account that is active now."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            "SELECT 1 FROM user_accounts WHERE tenant_id = %s AND id = %s::uuid "
+            "AND status = 'active'",
+            (owner.tenant_id, owner.user_id),
+        )
+        if cur.fetchone() is None:
+            raise AccountInactive
+        cur.execute(f"SELECT {_COLUMNS} FROM user_connections WHERE {_MINE}", _key(owner))
+        found = cur.fetchone()
+    if not found:
+        raise NotConnected
+    return _row(found)
+
+
+def claim(owner: Owner, rev: int) -> int | None:
+    """Claim the one renewal of revision ``rev``. Returns the claim, or None when
+    the row has changed or somebody else holds it."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            "UPDATE user_connections SET refresh_started_at = clock_timestamp(), rev = rev + 1 "
+            f"WHERE {_MINE} AND rev = %s AND state = 'connected' AND NOT {_RENEWING} "
+            "RETURNING rev",
+            (*_key(owner), rev),
+        )
+        found = cur.fetchone()
+    return int(found["rev"]) if found else None
+
+
+def renewed(
+    owner: Owner,
+    claimed: int,
+    tokens: Tokens,
+    *,
+    scopes: list[str] | None,
+    expires_at: datetime | None,
+) -> bool:
+    """Keep the new pair. False when the claim is no longer ours: the person
+    disconnected or signed in again meanwhile."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            "UPDATE user_connections SET sealed_tokens = %s, expires_at = %s, "
+            "scopes = COALESCE(%s, scopes), refresh_started_at = NULL, rev = rev + 1, "
+            f"updated_at = now() WHERE {_MINE} AND rev = %s",
+            (_seal(owner, tokens), expires_at, scopes, *_key(owner), claimed),
+        )
+        return bool(cur.rowcount)
+
+
+def release(owner: Owner, claimed: int) -> None:
+    """Give the claim up: the refresh token was not spent."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            f"UPDATE user_connections SET refresh_started_at = NULL WHERE {_MINE} AND rev = %s",
+            (*_key(owner), claimed),
+        )
+
+
+def lost(owner: Owner, rev: int) -> None:
+    """These tokens are no good any more: drop them and ask for a new sign-in."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            "UPDATE user_connections SET state = 'needs_sign_in', sealed_tokens = NULL, "
+            "expires_at = NULL, refresh_started_at = NULL, rev = rev + 1, updated_at = now() "
+            f"WHERE {_MINE} AND rev = %s",
+            (*_key(owner), rev),
+        )
 
 
 def for_person(tenant_id: str, user_id: str) -> list[Row]:

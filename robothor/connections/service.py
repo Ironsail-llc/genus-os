@@ -1,0 +1,183 @@
+"""A person's connections, as the rest of Genus uses them.
+
+``usable_token`` is the one way to a token. It is for exactly the person named,
+checks their account and the catalogue every time, and when there is no working
+connection it raises: there is no shared account to fall back to. Call it for
+each use and do not keep the answer, or disabling an account and disconnecting
+stop working at once.
+
+**One renewal at a time.** The other app replaces the refresh token on every use
+and a second use of the old one ends the sign-in. So a renewal is claimed in the
+row first, and every other caller, in any process, waits for its result.
+
+**If the process dies** after the app answered and before the new pair is saved,
+that pair is gone. The claim lapses after ``store.RENEWAL_SECONDS``; the next
+caller then tries the stored refresh token once. If the app never got the first
+request it works. If it did, the app refuses, the tokens are dropped and the
+person is asked to sign in again. The same happens when the app's answer was
+lost on the way.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from robothor.connections import catalog, oauth, store
+from robothor.connections.errors import (
+    AccountInactive,
+    SignInRequired,
+    TemporarilyUnavailable,
+)
+from robothor.connections.store import Owner, Tokens
+from robothor.rooms.keys import canonical_uuid
+
+if TYPE_CHECKING:
+    from robothor.connections.catalog import Connector
+
+logger = logging.getLogger(__name__)
+
+#: How long a caller waits for another caller's renewal.
+WAIT_SECONDS = 25.0
+SAVE_TRIES = 5
+SAVE_PAUSE_SECONDS = 0.5
+
+#: Renewals under way in this process, held so that none is garbage collected.
+_renewals: set[asyncio.Task[None]] = set()
+
+
+@dataclass(frozen=True)
+class UsableToken:
+    """A bearer token and the only address it may be sent to."""
+
+    access_token: str = field(repr=False)
+    mcp_url: str
+    connector: str
+
+
+def _owner(tenant_id: str, user_id: str, connector_id: str) -> Owner:
+    person = canonical_uuid(user_id)
+    if not tenant_id or person is None:
+        raise AccountInactive
+    return Owner(tenant_id, person, connector_id)
+
+
+def _look(owner: Owner) -> tuple[Connector, store.Row, Tokens]:
+    """The connection if it may be used at all, right now."""
+    row = store.current(owner)
+    connector = catalog.get(owner.tenant_id, owner.connector)
+    if row.state != "connected":
+        raise SignInRequired
+    held = store.open_tokens(owner, row)
+    if (held.mcp_url, held.client_id) != (connector.mcp_url, connector.client_id) or (
+        held.issuer not in connector.authorization_servers
+    ):
+        # Given for other addresses than the catalogue has now.
+        store.lost(owner, row.rev)
+        raise SignInRequired
+    return connector, row, held
+
+
+async def usable_token(
+    tenant_id: str, user_id: str, connector_id: str, *, rejected: str | None = None
+) -> UsableToken:
+    """A token that works now, renewed first if it has ended.
+
+    ``rejected`` is a token the app just answered 401 to. If it is still the
+    stored one it is renewed; pass it once per call, not in a loop.
+
+    Raises a :class:`~robothor.connections.errors.ConnectionsError` whose
+    ``message`` can be shown to the person.
+    """
+    owner = _owner(tenant_id, user_id, connector_id)
+    give_up = time.monotonic() + WAIT_SECONDS
+    pause = 0.05
+    renewed_here = False
+    while True:
+        connector, row, held = await asyncio.to_thread(_look, owner)
+        if renewed_here or (row.live and held.access != rejected):
+            return UsableToken(held.access, connector.mcp_url, connector.id)
+        if not row.renewing:
+            if held.refresh is None:
+                await asyncio.to_thread(store.lost, owner, row.rev)
+                raise SignInRequired
+            claimed = await asyncio.to_thread(store.claim, owner, row.rev)
+            if claimed is not None:
+                await _renew(owner, connector, held, claimed)
+                renewed_here = True
+                continue
+        if time.monotonic() > give_up:
+            raise TemporarilyUnavailable
+        await asyncio.sleep(pause)
+        pause = min(pause * 2, 0.5)
+
+
+async def _renew(owner: Owner, connector: Connector, held: Tokens, claimed: int) -> None:
+    """Run the renewal to its end even if the caller is stopped half way: a new
+    pair that nobody saves is a lost connection."""
+    task = asyncio.create_task(_renewal(owner, connector, held, claimed))
+    _renewals.add(task)
+    task.add_done_callback(_renewed)
+    await asyncio.shield(task)
+
+
+def _renewed(task: asyncio.Task[None]) -> None:
+    _renewals.discard(task)
+    if not task.cancelled():
+        task.exception()  # seen here, in case the caller has gone
+
+
+async def _renewal(owner: Owner, connector: Connector, held: Tokens, claimed: int) -> None:
+    try:
+        grant = await oauth.refresh(connector, held)
+    except oauth.GrantRefused:
+        logger.warning("connections: a sign-in to %s has ended", connector.id)
+        await asyncio.to_thread(store.lost, owner, claimed)
+        raise SignInRequired from None
+    except oauth.NoAnswer:
+        # The refresh token may be spent. Leave the claim to lapse, so that
+        # nobody sends it again while the app may still be working on it.
+        raise
+    except TemporarilyUnavailable:
+        await asyncio.to_thread(store.release, owner, claimed)
+        raise
+    await _keep(
+        owner,
+        replace(held, access=grant.access, refresh=grant.refresh or held.refresh),
+        claimed,
+        grant,
+    )
+
+
+async def _keep(owner: Owner, tokens: Tokens, claimed: int, grant: oauth.Grant) -> None:
+    for attempt in range(1, SAVE_TRIES + 1):
+        try:
+            await asyncio.to_thread(
+                store.renewed,
+                owner,
+                claimed,
+                tokens,
+                scopes=grant.scopes,
+                expires_at=ends_at(grant),
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - this pair exists nowhere else: try again
+            logger.warning(
+                "connections: could not save a renewed sign-in to %s (%s), try %d of %d",
+                owner.connector,
+                type(exc).__name__,
+                attempt,
+                SAVE_TRIES,
+            )
+        await asyncio.sleep(SAVE_PAUSE_SECONDS * attempt)
+    raise TemporarilyUnavailable
+
+
+def ends_at(grant: oauth.Grant) -> datetime | None:
+    if grant.expires_in is None:
+        return None
+    return datetime.now(UTC) + timedelta(seconds=grant.expires_in)

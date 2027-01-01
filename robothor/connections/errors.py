@@ -21,11 +21,25 @@ class AccountInactive(ConnectionsError):  # noqa: N818 - says what is so
     message = "This account cannot use connections here."
 
 
-class CannotOpen(ConnectionsError):  # noqa: N818 - says what is so
-    code = "sign_in_required"
-    message = "This connection cannot be opened. Sign in to the app again."
-
-
 class UnknownConnector(ConnectionsError):  # noqa: N818 - says what is so
     code = "unknown_connector"
     message = "That app is not offered here."
+
+
+class NotConnected(ConnectionsError):  # noqa: N818 - says what is so
+    code = "not_connected"
+    message = "You have not connected this app."
+
+
+class SignInRequired(ConnectionsError):  # noqa: N818 - says what is so
+    code = "sign_in_required"
+    message = "Your sign-in to this app has ended. Sign in to it again."
+
+
+class TemporarilyUnavailable(ConnectionsError):  # noqa: N818 - says what is so
+    code = "temporarily_unavailable"
+    message = "That app's sign-in service did not answer as expected. Try again in a minute."
+
+
+class CannotOpen(SignInRequired):
+    """The stored bytes were not sealed for this row, or are damaged."""
