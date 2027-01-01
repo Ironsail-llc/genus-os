@@ -15,7 +15,15 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from robothor.engine.documents.blocks import Block, Section, Source, count, one_line, table_row
+from robothor.engine.documents.blocks import (
+    Block,
+    Section,
+    Source,
+    count,
+    one_line,
+    or_else,
+    table_row,
+)
 from robothor.engine.documents.package import DocumentError
 from robothor.engine.documents.pictures import scan_block
 
@@ -326,22 +334,37 @@ def _annotations(page: Any) -> Iterator[str]:
     """What people typed into form fields or wrote on top of the page."""
     seen: set[str] = set()
     for reference in page.get("/Annots") or ():
-        item = reference.get_object()
-        if item.get("/Subtype") == "/Widget":
-            # Rows of a form repeat the short names: only the whole one is unique.
-            name = ".".join(reversed([one_line(str(f["/T"])) for f in _lineage(item) if "/T" in f]))
-            value = _inherited(item, "/V")
-            if hasattr(value, "get_object"):
-                value = value.get_object()
-            if not name or value is None or hasattr(value, "get_data") or name in seen:
-                continue
-            seen.add(name)
-            values = value if isinstance(value, list) else [value]
-            shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
-            if shown:
-                yield f"{name}: {shown}"
-        elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
-            yield f"[Comment] {one_line(str(item['/Contents']))}"
+        yield from or_else(_annotation(reference, seen), "[Not read: a form field or comment]")
+
+
+def _annotation(reference: Any, seen: set[str]) -> Iterator[str]:
+    item = reference.get_object()
+    if item.get("/Subtype") == "/Widget":
+        # Rows of a form repeat the short names: only the whole one is unique.
+        name = ".".join(reversed([one_line(str(f["/T"])) for f in _lineage(item) if "/T" in f]))
+        value = _inherited(item, "/V")
+        if hasattr(value, "get_object"):
+            value = value.get_object()
+        if not name or value is None or hasattr(value, "get_data") or name in seen:
+            return
+        seen.add(name)
+        if hasattr(value, "keys"):
+            # A signature: a certificate, and who signed when.
+            if value.get("/Type") == "/Sig" or "/ByteRange" in value:
+                yield f"{name}: {_signature(value)}"
+            return
+        values = value if isinstance(value, list) else [value]
+        shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
+        if shown:
+            yield f"{name}: {shown}"
+    elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
+        yield f"[Comment] {one_line(str(item['/Contents']))}"
+
+
+def _signature(value: Any) -> str:
+    day = re.match(r"D:(\d{4})(\d\d)(\d\d)", str(value.get("/M", "")))
+    by = f" by {one_line(str(value['/Name']))}" if value.get("/Name") else ""
+    return f"signed{by}" + (f" on {'-'.join(day.groups())}" if day else "")
 
 
 def page_pictures(resources: Any) -> Iterator[Any]:

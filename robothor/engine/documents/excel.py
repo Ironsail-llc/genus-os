@@ -16,6 +16,7 @@ from robothor.engine.documents.blocks import (
     Source,
     count,
     merged_row,
+    or_else,
     struck,
     table_row,
 )
@@ -240,11 +241,16 @@ def _sheet_rows(sheet: Any) -> Iterator[tuple[int, list[Any], dict[str, Any], An
     which a damaged file can have a billion, and keeps hidden rows to itself.
     """
     from openpyxl.cell.read_only import ReadOnlyCell
-    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+    from openpyxl.worksheet._reader import FORMULA_TAG, VALUE_TAG, WorkSheetParser
 
     class Parser(WorkSheetParser):
         def parse_cell(self, element: Any) -> dict[str, Any]:
-            cell: dict[str, Any] = super().parse_cell(element)
+            try:
+                cell: dict[str, Any] = super().parse_cell(element)
+            except (ValueError, IndexError):  # a number that is none, a text that is not there
+                element.set("t", "str")
+                element.find(VALUE_TAG).text = "[not read]"
+                cell = super().parse_cell(element)
             formula = element.find(FORMULA_TAG)
             # A shared formula is written once, in a cell that may have its result.
             if formula is not None and (cell["value"] is None or formula.text):
@@ -282,7 +288,10 @@ def _cell_text(cell: Any) -> str:
         return ""
     if cell.data_type == "f":
         return str(cell.value)
-    text = show(cell.value, cell.number_format)
+    try:
+        text = show(cell.value, cell.number_format)
+    except IndexError:  # a style that is not in the file
+        return f"{show(cell.value)} [format not read]"
     return struck(text) if cell.font.strike and "~~" not in text else text
 
 
@@ -314,6 +323,11 @@ def open_xlsx(raw: bytes, *, max_rows: int | None = None) -> Source:
         hidden = "" if sheet.sheet_state == "visible" else " (hidden)"
         where = f"sheet '{sheet.title}'"
         yield Block(f"## Sheet: {sheet.title}{hidden}", sep="\n\n" if index else "", where=where)
+        yield from or_else(
+            rows(sheet, where), Block("[Not read: the rest of the sheet]", where=where)
+        )
+
+    def rows(sheet: Any, where: str) -> Iterator[Block]:
         waiting = _merges(package, sheet._worksheet_path)
         if waiting:
             yield Block("(merged cells: the value is repeated in each cell)", where=where)

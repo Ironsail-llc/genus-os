@@ -15,6 +15,7 @@ from robothor.engine.documents.blocks import (
     count,
     merged_row,
     one_line,
+    or_else,
     struck,
     table_row,
 )
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+#: What the library can open; pen ink, for one, it cannot.
+_SHAPES = {"sp", "grpSp", "graphicFrame", "cxnSp", "pic"}
 #: Points of one chart series that are read: three times what Excel draws.
 _MAX_POINTS = 100_000
 
@@ -185,18 +188,19 @@ def _diagram_text(shape: Any) -> Iterator[str]:
 
 
 def _shape_text(shape: Any) -> Iterator[str]:
-    """The shape's words, or its name when it cannot be read: the others can."""
-    try:
-        yield from _read_shape(shape)
-    except Exception:  # noqa: BLE001 - a damaged drawing raises anything
-        named = next((e for e in shape._element.iter() if tag_of(e) == "cNvPr"), None)
-        name = one_line(named.get("name") or "") if named is not None else ""
-        yield f"[Not read: {name or 'a shape'}]"
+    """The shape's words, or its name when it cannot be read."""
+    named = next((e for e in shape._element.iter() if tag_of(e) == "cNvPr"), None)
+    name = one_line(named.get("name") or "") if named is not None else ""
+    return or_else(_read_shape(shape), f"[Not read: {name or 'a shape'}]")
 
 
 def _read_shape(shape: Any) -> Iterator[str]:
     from pptx.enum.shapes import PP_PLACEHOLDER
 
+    if shape.is_placeholder and shape.placeholder_format.type in {
+        PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.DATE,
+    }:  # fmt: skip
+        return
     tag = tag_of(shape._element)
     if tag == "grpSp":
         for inner in shape.shapes:
@@ -221,11 +225,15 @@ def _read_shape(shape: Any) -> Iterator[str]:
 def _prefer_new_shapes(root: Any) -> None:
     """A shape that old programs cannot draw is stored twice: keep the real one."""
     for both in [e for e in root.iter() if tag_of(e) == "AlternateContent"]:
-        parent, choice = both.getparent(), child_of(both, "Choice")
-        if parent is not None and choice is not None:
-            for shape in list(choice):
-                both.addprevious(shape)
-            parent.remove(both)
+        parent = both.getparent()
+        for version in ("Choice", "Fallback"):
+            found = child_of(both, version)
+            shapes = [e for e in found if tag_of(e) in _SHAPES] if found is not None else []
+            if shapes and parent is not None:
+                for shape in shapes:
+                    both.addprevious(shape)
+                parent.remove(both)
+                break
 
 
 def _notes(slide: Any) -> str:
@@ -238,39 +246,43 @@ def _notes(slide: Any) -> str:
     }  # fmt: skip
     if not slide.has_notes_slide:
         return ""
-    return "\n".join(
-        text
-        for shape in slide.notes_slide.shapes
-        if not (shape.is_placeholder and shape.placeholder_format.type in page)
-        and getattr(shape, "has_text_frame", False)
-        for text in _paragraphs(shape, bulleted=False)
-    )
+
+    def read() -> Iterator[str]:
+        for shape in slide.notes_slide.shapes:
+            if shape.is_placeholder and shape.placeholder_format.type in page:
+                continue
+            if getattr(shape, "has_text_frame", False):
+                yield from or_else(_paragraphs(shape, bulleted=False), "[Not read: a note]")
+
+    return "\n".join(or_else(read(), "[Not read: the rest of the notes]"))
 
 
 def open_pptx(raw: bytes) -> Source:
     import pptx
-    from pptx.enum.shapes import PP_PLACEHOLDER
 
     deck = pptx.Presentation(io.BytesIO(relabel_as_plain(raw, "pptx")))
     slides = list(deck.slides)
     for slide in slides:
         _prefer_new_shapes(slide._element)
-    furniture = {PP_PLACEHOLDER.SLIDE_NUMBER, PP_PLACEHOLDER.DATE}
 
     def blocks(index: int) -> Iterator[Block]:
         slide, n = slides[index], index + 1
         where = f"slide {n}"
         hidden = " (hidden)" if slide._element.get("show") in {"0", "false"} else ""
         yield Block(f"[Slide {n}{hidden}]", sep="\n\n" if index else "", where=where)
+        yield from or_else(
+            content(slide, where), Block(f"[Not read: the rest of {where}]", where=where)
+        )
+
+    def content(slide: Any, where: str) -> Iterator[Block]:
         title = slide.shapes.title
-        heading = " ".join(_paragraphs(title, bulleted=False)) if title is not None else ""
+        words = _paragraphs(title, bulleted=False) if title is not None else ()
+        heading = " ".join(or_else(words, "[Not read: the title]"))
         if heading:
             yield Block(f"# {heading}", where=where)
         for shape in slide.shapes:
             # By the element: a copied shape may carry the title's id.
             if title is not None and shape._element is title._element:
-                continue
-            if shape.is_placeholder and shape.placeholder_format.type in furniture:
                 continue
             for text in _shape_text(shape):
                 yield Block(text, where=where)

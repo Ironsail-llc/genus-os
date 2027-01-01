@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
+
+from robothor.engine.documents.package import DocumentError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+
+T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,20 @@ class Source:
 
 def count(n: int, thing: str) -> str:
     return f"{n} {thing}" if n == 1 else f"{n} {thing}s"
+
+
+def or_else(read: Iterable[T], failed: T) -> Iterator[T]:
+    """What ``read`` yields, and ``failed`` from where it raises.
+
+    Around each part of a file, so that a broken one costs itself and is named.
+    """
+    try:
+        yield from read
+    except (DocumentError, MemoryError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - every parser has its own error types
+        logger.debug("part of a document not read: %s", type(exc).__name__)
+        yield failed
 
 
 def one_line(text: str) -> str:

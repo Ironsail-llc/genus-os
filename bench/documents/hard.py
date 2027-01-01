@@ -1053,8 +1053,8 @@ def slides_with_pen_ink() -> bytes:
 
 @case(
     "linked-note.docx",
-    has("the site (https://example.com/body)", "the rules (https://example.com/note)"),
     has("the page (https://example.com/header)"),
+    has("the site (https://example.com/body)", "the rules (https://example.com/note)"),
     absent("the rules (https://example.com/body)"),
 )
 def word_links_outside_the_body() -> bytes:

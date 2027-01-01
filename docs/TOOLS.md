@@ -2997,8 +2997,9 @@ table cell is repeated in each cell it covers, struck-out text stands between
 columns are marked. A PDF page whose words line up in columns comes back as
 tab-separated rows; the second line of a wrapped cell is a row of its own, under
 its column. Filled-in form fields are listed by their full name. A page that is
-scanned, damaged or without text is named instead of left out. What was not read
-(pictures, cell comments) is said in a `[Note: ...]` at the end. A
+scanned, damaged or without text is named instead of left out. A damaged part
+(a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is
+still read. What was not read (pictures, cell comments) is said in a `[Note: ...]` at the end. A
 password-protected file, or one that unpacks to an unreasonable size, is an
 error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an
