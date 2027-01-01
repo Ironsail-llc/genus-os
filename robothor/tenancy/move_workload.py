@@ -313,6 +313,15 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "timeline_activity": _CRM,
     "user_accounts": _IDENTITY,
     "user_channel_identities": _IDENTITY,
+    "user_connections": (
+        "a person's own sign-ins to other apps; the tokens are sealed to that person in the "
+        "source tenant and never move"
+    ),
+    "connection_sign_ins": "a person's sign-in under way in the source tenant; it lasts minutes",
+    "connector_catalog": (
+        "the apps the source tenant's admin offers its people, with client secrets sealed to "
+        "that tenant"
+    ),
     "user_permissions": _IDENTITY,
     "vault_access_log": "an access record of the source tenant's vault; it stays with the vault",
     "vault_resources": _SECRETS,

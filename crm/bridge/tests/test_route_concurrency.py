@@ -62,6 +62,11 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("POST", "/api/autonomy/operations/{operation_id}/verification"),
         # The owner's route out of an operation no check can ever resolve.
         ("POST", "/api/autonomy/operations/{operation_id}/abandon"),
+        # Signing in to another app awaits that app over HTTP; every database
+        # call goes through asyncio.to_thread. The listing stays synchronous.
+        ("POST", "/api/connections/{connector}/start"),
+        ("GET", "/api/connections/callback"),
+        ("DELETE", "/api/connections/{connector}"),
         ("GET", "/health"),
         ("GET", "/ready"),
         ("GET", "/api/memory/entity/{name}"),

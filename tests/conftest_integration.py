@@ -193,8 +193,8 @@ def mock_get_connection(db_conn):
     _current_holder["wrapper"] = None
 
 
-@pytest.fixture
-def scratch_db():
+@contextlib.contextmanager
+def scratch_database():
     """Factory for a throwaway database migrated to a chosen point in the chain.
 
     Migration tests need the schema at a *specific point* — 088 asserts on the
@@ -250,11 +250,19 @@ def scratch_db():
                     break
         return db, dsn
 
-    yield _apply
+    try:
+        yield _apply
+    finally:
+        db.close()
+        root = psycopg2.connect(admin)
+        root.autocommit = True
+        with root.cursor() as cur:
+            cur.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        root.close()
 
-    db.close()
-    root = psycopg2.connect(admin)
-    root.autocommit = True
-    with root.cursor() as cur:
-        cur.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-    root.close()
+
+@pytest.fixture
+def scratch_db():
+    """:func:`scratch_database` for one test."""
+    with scratch_database() as apply:
+        yield apply

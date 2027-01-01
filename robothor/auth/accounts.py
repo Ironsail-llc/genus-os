@@ -1495,6 +1495,16 @@ def move_account(
                 )
                 report.counts["crm_people"] = 1
 
+            # Sealed to the source tenant, so useless in the target: the person
+            # signs in to their apps again there. The tables are migration
+            # 216's; a database without them has nothing to remove.
+            cur.execute("SELECT 1 AS present WHERE to_regclass('user_connections') IS NOT NULL")
+            if cur.fetchone():
+                for table in ("user_connections", "connection_sign_ins"):
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE user_id = %s",  # noqa: S608
+                        (report.user_id,),
+                    )
             report.sessions_revoked = _revoke_sessions(cur, report.user_id)
             report.room_memberships_removed = _room_memberships(
                 cur, source, report.user_id, remove=True

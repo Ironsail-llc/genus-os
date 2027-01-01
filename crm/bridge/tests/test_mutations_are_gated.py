@@ -195,6 +195,13 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
         "gate would be wrong here: there is nothing an operator may do. "
         "test_assistant_router.py pins it."
     ),
+    "/api/connections": (
+        "A person's own sign-ins to other apps, so no operator gate fits: bridge:write "
+        "scope, and every handler opens with _person(request), which refuses service tokens "
+        "and anyone acting outside their own company and takes the tenant and the person "
+        "from the verified token. An admin has no route to anybody else's. "
+        "test_connections_router.py pins it."
+    ),
     "/api/tasks": (
         "Tenant CRM data under bridge:write; the authority-bearing actions "
         "(approve|reject|answer) are separately scope-gated by _authorization_denial() "

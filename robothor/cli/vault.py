@@ -28,7 +28,7 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
         count = AutonomyStore().rotate_resource_keyring()
         print(
-            f"Rotated {count} personal vault resources. Preserve the vault master key and database backup."
+            f"Rotated {count} personal vault resources and connected accounts. Preserve the vault master key and database backup."
         )
         return 0
 

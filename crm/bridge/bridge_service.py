@@ -53,6 +53,7 @@ from routers.auth import router as auth_router
 from routers.auth import sso_secret_present
 from routers.automations import router as automations_router
 from routers.channel_access import router as channel_access_router
+from routers.connections import router as connections_router
 from routers.controls import router as controls_router
 from routers.conversations import router as conversations_router
 from routers.decisions import router as decisions_router
@@ -324,6 +325,9 @@ app.include_router(views_router)
 # A person's private chats with the Assistant. robothor.assistant.store answers
 # 404 to everyone but that person, admins and service tokens included.
 app.include_router(assistant_router)
+# A person's own sign-ins to other apps. Decided in robothor.connections; a
+# service token and an admin acting elsewhere are refused.
+app.include_router(connections_router)
 
 # A 422 on the provider/vault routes must not reflect the request body:
 # on those routes the body is a credential.
