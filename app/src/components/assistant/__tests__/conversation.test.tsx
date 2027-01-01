@@ -322,6 +322,64 @@ describe("an answer with other things going on", () => {
   });
 });
 
+describe("what is typed while a message is on its way", () => {
+  const FILE = { id: "f1", name: "notes.txt", type: "text/plain", size: 5, state: "ready", detail: "", projectId: null, preview: null };
+  /** Holds the reply to a route until the test gives it. */
+  const held = (route: string) => {
+    let give: ((answer: Response) => void) | undefined;
+    server.on(route, () => new Promise<Response>((done) => (give = done)));
+    return async (answer: Response) => {
+      await waitFor(() => expect(give).toBeDefined());
+      await act(async () => give!(answer));
+    };
+  };
+
+  it("is kept after the words that were refused, with their file", async () => {
+    server.on("POST /files", () => reply(FILE, 201));
+    const answer = held(`POST /chats/${A}/messages`);
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText("Which orders are late?");
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [new File(["words"], "notes.txt")] } });
+    await within(main()).findByRole("button", { name: "Remove notes.txt" });
+    write("Sum this up");
+    fireEvent.click(sendButton());
+    write("And be brief");
+    await answer(refuse(503, "unavailable", "Try again."));
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("was not sent");
+    expect(box()).toHaveValue("Sum this up\n\nAnd be brief");
+    expect(within(main()).getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+  });
+
+  it("stays in the box when the message was taken", async () => {
+    const answer = held(`POST /chats/${A}/messages`);
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText("Which orders are late?");
+    write("And the rest?");
+    fireEvent.click(sendButton());
+    write("Next question");
+    const message = said(5, "user", "And the rest?");
+    server.state.messages[A].push(message);
+    server.state.running[A] = true;
+    await answer(new Response(`event: turn\ndata: ${JSON.stringify({ chatId: A, message })}\n\n`));
+    expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
+    expect(box()).toHaveValue("Next question");
+  });
+
+  it("goes along to a chat that is being started", async () => {
+    const answer = held("POST /chats");
+    open();
+    write("Hello");
+    fireEvent.click(sendButton());
+    write("Hello and one more thing");
+    server.state.chats.push(chat(NEW, ""));
+    await answer(reply(chat(NEW, ""), 201));
+    await waitFor(() => expect(window.location.search).toBe(`?v=assistant&chat=${NEW}`));
+    await stream(NEW);
+    expect(server.calls.find((c) => c.path === `/chats/${NEW}/messages`)?.body).toEqual({ content: "Hello" });
+    expect(box()).toHaveValue("and one more thing");
+  });
+});
+
 describe("a message whose reply was lost", () => {
   const lose = (kept: boolean) =>
     server.on(`POST /chats/${A}/messages`, (body) => {
