@@ -106,11 +106,13 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
   const [reads, setReads] = useState(0);
 
   const settle = useStableCallback(async (data: Record<string, unknown>) => {
+    // One cut off by the end of the answer went nowhere.
+    const steps = live?.steps.filter((s) => s.state !== "running") ?? [];
     const message: Message = {
       id: (data.messageId as number | null) ?? `local-${crypto.randomUUID()}`,
       role: "assistant",
       content: String(data.text ?? ""),
-      ...(live?.steps.length && { steps: live.steps }),
+      ...(steps.length && { steps }),
       ...(Array.isArray(data.items) && { items: data.items as SheetItem[] }),
       ...(data.status === "failed" && { failed: true }),
     };
@@ -142,8 +144,11 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
         if (event === "turn" && data.message) await amend(client, chatId, adding(data.message as Message));
         else if (event === "delta") answer = { ...answer, text: answer.text + String(data.text ?? "") };
         else if (event === "step") {
-          const step = { id: String(data.id), label: String(data.label ?? "") };
-          answer = { ...answer, steps: [...answer.steps.filter((s) => s.id !== step.id), step] };
+          // Told once when it begins and once when it ends, when its words say how it went.
+          const [id, label] = [String(data.id), String(data.label ?? "")];
+          const ended = answer.steps.some((s) => s.id === id);
+          const step: Step = { id, label, state: !ended ? "running" : label.startsWith("Could not") ? "failed" : "done" };
+          answer = { ...answer, steps: ended ? answer.steps.map((s) => (s.id === id ? step : s)) : [...answer.steps, step] };
         }
         if (signal.aborted) return true;
         setLive(answer);

@@ -15,6 +15,7 @@ export interface Chat {
 export interface Step {
   id: string;
   label: string;
+  state: "running" | "done" | "failed";
 }
 
 /** Something an answer made that opens on the sheet beside the chat. Each kind adds its own fields. */

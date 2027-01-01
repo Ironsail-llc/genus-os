@@ -1,7 +1,7 @@
 "use client";
 
 import { memo } from "react";
-import { Check, Paperclip } from "lucide-react";
+import { Check, LoaderCircle, Paperclip, X } from "lucide-react";
 import { ChatMarkdown } from "@/components/chat/chat-markdown";
 import { MessageActions } from "@/components/chat/message-actions";
 import { TypingDots } from "@/components/chat/typing-dots";
@@ -17,8 +17,14 @@ function Steps({ steps }: { steps?: Step[] }) {
   return (
     <ul className="mb-3 space-y-1.5">
       {steps.map((step) => (
-        <li key={step.id} className="flex gap-2 text-[13px] leading-5 text-muted-foreground">
-          <Check aria-hidden className="mt-[3px] size-3.5 shrink-0 text-success" />
+        <li key={step.id} data-state={step.state} className="flex gap-2 text-[13px] leading-5 text-muted-foreground">
+          {step.state === "running" ? (
+            <LoaderCircle aria-hidden className="mt-[3px] size-3.5 shrink-0 motion-safe:animate-spin" />
+          ) : step.state === "failed" ? (
+            <X aria-hidden className="mt-[3px] size-3.5 shrink-0" />
+          ) : (
+            <Check aria-hidden className="mt-[3px] size-3.5 shrink-0 text-success" />
+          )}
           {step.label}
         </li>
       ))}
