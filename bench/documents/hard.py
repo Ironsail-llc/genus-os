@@ -10,7 +10,19 @@ from __future__ import annotations
 import datetime as dt
 import io
 
-from bench.documents.corpus import _book, _edit_zip, _save, absent, case, has, line, row
+from bench.documents.corpus import (
+    _W,
+    _book,
+    _doc,
+    _edit_zip,
+    _save,
+    _xml,
+    absent,
+    case,
+    has,
+    line,
+    row,
+)
 
 # ── Excel ────────────────────────────────────────────────────────────
 
@@ -196,3 +208,177 @@ def csv_that_names_its_separator() -> bytes:
 @case("names.csv", row("Alice; Bob", "3"), row("Carol; Dan", "4"))
 def csv_semicolons_inside_the_cells() -> bytes:
     return b"Team,Count\nAlice; Bob,3\nCarol; Dan,4\n"
+
+
+# ── Word ─────────────────────────────────────────────────────────────
+
+_MATH = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def _word(body: str, numbering: str = "", styles: str = "") -> bytes:
+    """A document from raw WordprocessingML, with list definitions of its own."""
+    d = _doc()
+    for definition in _xml(f"<w:x {_W}>{numbering}</w:x>"):
+        root = d.part.numbering_part.element
+        if definition.tag.endswith("}abstractNum"):
+            root.insert(0, definition)  # Word wants these before the lists that use them
+        else:
+            root.append(definition)
+    for style in _xml(f"<w:x {_W}>{styles}</w:x>"):
+        d.styles.element.append(style)
+    for block in _xml(f"<w:x {_W} {_MATH}>{body}</w:x>"):
+        d.element.body.sectPr.addprevious(block)
+    return _save(d)
+
+
+def _run(text: str, look: str = "") -> str:
+    return f'<w:r><w:rPr>{look}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>'
+
+
+def _par(*runs: str, properties: str = "") -> str:
+    return f"<w:p><w:pPr>{properties}</w:pPr>{''.join(runs)}</w:p>"
+
+
+def _clause(level: int, text: str, extra: str = "") -> str:
+    number = f'<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="71"/></w:numPr>{extra}'
+    return _par(_run(text) if text else "", properties=number)
+
+
+def _level(i: int, style: str, text: str, more: str = "") -> str:
+    return (
+        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{style}"/>{more}'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+    )
+
+
+def _list(levels: str) -> str:
+    return (
+        f'<w:abstractNum w:abstractNumId="71">{levels}</w:abstractNum>'
+        '<w:num w:numId="71"><w:abstractNumId w:val="71"/></w:num>'
+    )
+
+
+@case(
+    "rules.docx",
+    line("Part I General", "1. Definitions", "2. Notices"),
+    line("Part II Payment", "3. Invoices", "4. Interest"),
+)
+def word_clauses_that_never_restart() -> bytes:
+    levels = _level(0, "upperRoman", "Part %1")
+    levels += _level(1, "decimal", "%2.", '<w:lvlRestart w:val="0"/>')
+    clauses = ((0, "General"), (1, "Definitions"), (1, "Notices"))
+    clauses += ((0, "Payment"), (1, "Invoices"), (1, "Interest"))
+    return _word("".join(_clause(*c) for c in clauses), _list(levels))
+
+
+@case("access.docx", line("1. Access", "2. Keys", "4. Alarms", "5. Visitors"))
+def word_empty_clause() -> bytes:
+    """An empty numbered paragraph takes a number; a deleted one does not."""
+    gone = "<w:rPr><w:del w:id='8' w:author='Bob'/></w:rPr>"
+    body = _clause(0, "Access") + _clause(0, "Keys") + _clause(0, "")
+    body += _clause(0, "", gone) + _clause(0, "Alarms") + _clause(0, "Visitors")
+    return _word(body, _list(_level(0, "decimal", "%1.")))
+
+
+@case("lease.docx", line("Article II. Term", "Section 2.01 Two years", "Section 2.02 Renewal"))
+def word_legal_style_numbers() -> bytes:
+    levels = _level(0, "upperRoman", "Article %1.")
+    levels += _level(1, "decimalZero", "Section %1.%2", "<w:isLgl/>")
+    clauses = ((0, "Parties"), (0, "Term"), (1, "Two years"), (1, "Renewal"))
+    return _word("".join(_clause(*c) for c in clauses), _list(levels))
+
+
+@case("house.docx", line("1. Purpose", "2. Expenses", "2.1 Receipts"))
+def word_numbers_from_a_list_style() -> bytes:
+    """What Word writes for "Define New List Style": the list points at the style."""
+    levels = _level(0, "decimal", "%1.") + _level(1, "decimal", "%1.%2")
+    numbering = (
+        f'<w:abstractNum w:abstractNumId="72"><w:styleLink w:val="House"/>{levels}</w:abstractNum>'
+        '<w:num w:numId="72"><w:abstractNumId w:val="72"/></w:num>'
+    )
+    style = (
+        '<w:style w:type="numbering" w:styleId="House"><w:name w:val="House"/><w:pPr><w:numPr>'
+        '<w:numId w:val="72"/></w:numPr></w:pPr></w:style>'
+    )
+    clauses = ((0, "Purpose"), (0, "Expenses"), (1, "Receipts"))
+    body = "".join(_clause(*c) for c in clauses)
+    return _word(body, _list('<w:numStyleLink w:val="House"/>') + numbering, style)
+
+
+def _old_box(ticked: bool) -> str:
+    state = "<w:checked/>" if ticked else '<w:default w:val="0"/>'
+    return (
+        '<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="Box"/>'
+        f"<w:checkBox><w:sizeAuto/>{state}</w:checkBox></w:ffData></w:fldChar></w:r>"
+        "<w:r><w:instrText> FORMCHECKBOX </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    )
+
+
+def _symbol(font: str, code: str) -> str:
+    return f'<w:r><w:sym w:font="{font}" w:char="{code}"/></w:r>'
+
+
+@case(
+    "starter.docx",
+    line("Parking: ☒ Yes ☐ No", "Payment: Bank transfer"),
+    line("Fit for work: ☑ Yes ☐ No", "Trained: ☑ Yes ☐ No", "Agreed: ☐ Yes ☑ No"),
+    line("Dose 5 μg, ≤ 3 a day"),
+)
+def word_boxes_and_choices() -> bytes:
+    """Three ways to draw a tick box, and a choice kept outside the text."""
+    choice = (
+        '<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:ddList><w:result w:val="1"/>'
+        '<w:listEntry w:val="Cash"/><w:listEntry w:val="Bank transfer"/></w:ddList></w:ffData>'
+        '</w:fldChar></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    )
+    wingdings = '<w:rFonts w:ascii="Wingdings" w:hAnsi="Wingdings"/>'
+    yes, no = _run(" Yes "), _run(" No")
+    return _word(
+        _par(_run("Parking: "), _old_box(True), yes, _old_box(False), no)
+        + _par(_run("Payment: "), choice)
+        + _par(
+            _run("Fit for work: "),
+            _symbol("Wingdings", "F0FE"),
+            yes,
+            _symbol("Wingdings", "F0A8"),
+            no,
+        )
+        + _par(_run("Trained: "), _run("\uf0fe", wingdings), yes, _run("\uf0a8", wingdings), no)
+        + _par(
+            _run("Agreed: "),
+            _symbol("Wingdings 2", "F0A3"),
+            yes,
+            _symbol("Wingdings 2", "F052"),
+            no,
+        )
+        + _par(
+            _run("Dose 5 "), _symbol("Symbol", "F06D"), _run("g, "), _symbol("Symbol", "F0A3")
+        ).replace("</w:p>", _run(" 3 a day") + "</w:p>")
+    )
+
+
+@case(
+    "offer.docx",
+    line("Desk: ~~240~~ 180", "Limit 10⁶ cells, 24 m², the 1st"),
+    line("Mix at 1/2 strength, x² + y_1 = √(a+b)"),
+    absent("240 180"),
+)
+def word_struck_raised_and_maths() -> bytes:
+    def m(text: str) -> str:
+        return f"<m:r><m:t>{text}</m:t></m:r>"
+
+    raised = '<w:vertAlign w:val="superscript"/>'
+    half = f"<m:oMath><m:f><m:num>{m('1')}</m:num><m:den>{m('2')}</m:den></m:f></m:oMath>"
+    sums = (
+        f"<m:oMath><m:sSup><m:e>{m('x')}</m:e><m:sup>{m('2')}</m:sup></m:sSup>{m(' + ')}"
+        f"<m:sSub><m:e>{m('y')}</m:e><m:sub>{m('1')}</m:sub></m:sSub>{m(' = ')}"
+        f"<m:rad><m:deg/><m:e>{m('a+b')}</m:e></m:rad></m:oMath>"
+    )
+    return _word(
+        _par(_run("Desk: "), _run("24", "<w:strike/>"), _run("0", "<w:strike/>"), _run(" 180"))
+        + _par(
+            _run("Limit 10"), _run("6", raised), _run(" cells, 24 m"), _run("2", raised)
+        ).replace("</w:p>", _run(", the 1") + _run("st", raised) + "</w:p>")
+        + _par(_run("Mix at "), half, _run(" strength, "), sums)
+    )

@@ -177,8 +177,8 @@ def word_table() -> bytes:
 
 @case(
     "merged.docx",
-    row("Name", "Contact", ""),
-    row("", "Phone", "Mail"),
+    row("Name", "Contact", "Contact"),
+    row("Name", "Phone", "Mail"),
     row("Alice", "555-0100", "alice@example.com"),
 )
 def word_merged_cells() -> bytes:
