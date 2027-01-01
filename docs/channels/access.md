@@ -244,15 +244,18 @@ allowed tools a `viewer` is denied. So they are refused in every mode, by
 turn it on; in a shared room they get silence. Approving a new pairing does not
 help; enabling the account does.
 
-A **revoked Telegram pairing** is refused the same way. Revoking also
-deactivates the `tenant_users` row the approval wrote, which is the one the bot
-reads. Under `pairing` the person is offered a new code. In the other modes no
-code is ever sent, so pairing them again means turning `pairing` on first.
+A **revoked pairing** is refused the same way on every channel, even for
+somebody the channel's allowlist names, unless they have been paired again since.
+Under `pairing` the person is offered a new code. In the other modes no code is
+ever sent, so pairing them again means turning `pairing` on first. On Telegram,
+revoking also deactivates the `tenant_users` row the approval wrote, which is the
+one the bot reads; migration 219 does that for pairings revoked before it did.
 
 - **Telegram** asks before any handler runs (`engine/telegram_gate.py`), so it
   covers commands, buttons, files, reactions and messages into a live run as well
   as plain messages. The instance owner cannot approve a pending plan whose
-  author was disabled either, because a plan runs as its author.
+  author's access ended either, because a plan runs as its author. When the
+  author's account cannot be read, the owner is asked to try again.
 - **Slack and plugin channels** ask in `access.evaluate`, which decides `/steer`
   and `/stop` too.
 

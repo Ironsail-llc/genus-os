@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
 from aiogram import BaseMiddleware
 
 from robothor.engine.channels import access
+from robothor.engine.users import remembered_user
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -52,9 +53,12 @@ class TelegramGate(BaseMiddleware):
             )
         # An account that cannot be read is let through in a private chat: a
         # stranger gets nothing there, and the operator must not lose the bot to a
-        # database fault. In a group a stranger gets a role.
+        # database fault. In a group a stranger gets a role, so there it takes
+        # somebody the handlers will still know.
         private = getattr(data.get("event_chat"), "type", "") == "private"
-        if refused is None or (refused.unread and private):
+        if refused is None or (
+            refused.unread and (private or remembered_user(str(sender.id), self._tenant_id))
+        ):
             return await handler(event, data)
         button = getattr(event, "callback_query", None)
         if button is not None:  # only the person who pressed it sees this

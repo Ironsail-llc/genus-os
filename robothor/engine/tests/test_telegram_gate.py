@@ -398,6 +398,25 @@ async def test_a_database_fault_locks_nobody_out(chatting, people, monkeypatch):
     assert await chatting.settled() == 2
 
 
+async def test_two_quick_taps_start_the_plan_once(chatting, waiting_plan, monkeypatch):
+    owner, author, _, started = waiting_plan
+    real, both = resolvers._read_access_ended, threading.Barrier(2)
+
+    def read(channel: str, identifier: str, tenant_id: str) -> str:
+        if identifier == author:
+            both.wait(5)
+            return ""
+        return real(channel, identifier, tenant_id)
+
+    monkeypatch.setattr(resolvers, "_read_access_ended", read)
+    async with asyncio.TaskGroup() as taps:
+        for _ in range(2):
+            taps.create_task(chatting.send(owner, GROUP, data="plan:approve:p"))
+    await asyncio.sleep(0)
+    assert started.await_count == 1
+    assert sorted(chatting.said()) == ["Executing plan...", "Plan is already being executed"]
+
+
 def take_the_database_away(monkeypatch: pytest.MonkeyPatch) -> None:
     down = MagicMock(side_effect=ConnectionError("no database"))
     monkeypatch.setattr(resolvers, "get_connection", down)

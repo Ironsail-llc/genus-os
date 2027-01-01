@@ -240,11 +240,12 @@ def _read_access_ended(channel: str, identifier: str, tenant_id: str) -> str:
             )
         else:
             cur.execute(
-                "SELECT uci.user_id, tu.person_id::TEXT, TRUE FROM user_channel_identities uci "
+                "SELECT uci.user_id, tu.person_id::TEXT, uci.revoked_at IS NULL "
+                "FROM user_channel_identities uci "
                 "LEFT JOIN tenant_users tu "
                 "  ON tu.tenant_id = uci.tenant_id AND tu.user_id = uci.user_id "
                 "WHERE uci.native_id = %s AND uci.tenant_id = %s AND uci.channel = %s "
-                "  AND uci.revoked_at IS NULL LIMIT 1",
+                "ORDER BY uci.revoked_at DESC NULLS FIRST LIMIT 1",  # a live one, else the last
                 (identifier, tenant_id, channel),
             )
         row = cur.fetchone()

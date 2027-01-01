@@ -570,9 +570,9 @@ class TelegramHandlersMixin:
             return
 
         if action == "approve":
-            from robothor.engine.telegram_plan_admission import approval_error
+            from robothor.engine.telegram_plan_admission import admission_error
 
-            error = approval_error(self, callback, session.active_plan)
+            error = await admission_error(self, callback, session)
             if error:
                 await callback.answer(error)
                 return

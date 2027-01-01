@@ -322,11 +322,13 @@ async def ended(
     tenant_id: str = DEFAULT_TENANT,
     display_name: str = "",
     surface: str = DIRECT_SURFACE,
+    mode: str | None = None,
 ) -> AccessDecision | None:
     """The refusal for somebody whose access here ended, or None for anyone else.
 
     No mode lets them in: every mode is about people nobody has decided on yet.
     Somebody revoked may be paired again, so ``pairing`` still offers a code.
+    ``mode`` is as for :func:`evaluate`.
     """
     from robothor.identity.resolvers import access_ended
 
@@ -337,7 +339,7 @@ async def ended(
     if why == "unread":
         # Silent: they may be a stranger, who must not learn that the database is down.
         return AccessDecision(allowed=False, unread=True)
-    if why == "revoked" and access_mode(channel) == "pairing":
+    if why == "revoked" and (mode or access_mode(channel)) == "pairing":
         return await _offer_pairing(channel, native_id, tenant_id, display_name, surface)
     if surface == GROUP_SURFACE or not _may_reply(channel, native_id):
         return AccessDecision(allowed=False)
@@ -378,7 +380,14 @@ async def evaluate(
 
     # Before the identity: a disabled account resolves to nobody, and nobody is a
     # stranger, who runs as `user` where the mode lets them -- more than a viewer.
-    refused = await ended(channel, native_id, tenant_id=tenant_id, surface=surface)
+    refused = await ended(
+        channel,
+        native_id,
+        tenant_id=tenant_id,
+        display_name=display_name,
+        surface=surface,
+        mode=resolved_mode,
+    )
     if refused is not None and not refused.unread:
         return refused
 
