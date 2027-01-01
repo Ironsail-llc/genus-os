@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AssistantError } from "@/lib/assistant/api";
-import { decide, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
+import { decide, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { Notice } from "./notice";
@@ -92,7 +92,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
                       <input
                         id={label}
                         type="checkbox"
-                        aria-label={[change.title, change.detail].filter(Boolean).join(", ")}
+                        aria-label={[change.title, change.detail, ...valuesOf(set.columns, change)].filter(Boolean).join(", ")}
                         checked={!left.has(change.id)}
                         disabled={deciding}
                         onChange={() => flip(change.id)}
@@ -106,9 +106,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
                     <label htmlFor={label} className="block break-words font-medium">{change.title}</label>
                     <div className="whitespace-pre-line break-words text-xs leading-[17px] text-muted-foreground">
                       {change.detail}
-                      <span className="md:hidden">
-                        {change.values.filter(Boolean).map((value, n) => `${change.detail || n ? ", " : ""}${value}`).join("")}
-                      </span>
+                      {valuesOf(set.columns, change).map((value, n) => <div key={n} className="md:hidden">{value}</div>)}
                     </div>
                     {change.error && <div className="text-xs leading-[17px] text-destructive">{change.error}</div>}
                   </td>

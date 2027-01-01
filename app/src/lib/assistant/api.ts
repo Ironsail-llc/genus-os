@@ -25,7 +25,9 @@ export class AssistantError extends FetchRefused {
 async function wordsOf(res: Response): Promise<string | null> {
   const body = (await res.json().catch(() => null)) as { detail?: { message?: unknown } } | null;
   const words = body?.detail?.message;
-  return typeof words === "string" && words.trim() ? words.trim() : null;
+  if (typeof words === "string" && words.trim()) return words.trim();
+  // Refused for the role before it reached a route: that reply has no words for a person.
+  return res.status === 403 ? "Your role does not allow this. An administrator can change that." : null;
 }
 
 export async function ask(endpoint: string, init?: RequestInit): Promise<Response> {

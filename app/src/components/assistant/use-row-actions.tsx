@@ -4,6 +4,7 @@ import { useState, type ReactNode, type RefObject } from "react";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { AssistantError } from "@/lib/assistant/api";
 import { changeChat, changeProject, removeChat, removeProject } from "@/lib/assistant/queries";
 import type { Chat, Project } from "@/lib/assistant/types";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -42,8 +43,9 @@ export function useRowActions({ open, go, rest }: {
     try {
       await work;
       return true;
-    } catch {
-      setProblem(failure);
+    } catch (error) {
+      const why = error instanceof AssistantError && error.status === 403 ? error.said : null;
+      setProblem(why ? `${failure} ${why}` : failure);
       return false;
     }
   };

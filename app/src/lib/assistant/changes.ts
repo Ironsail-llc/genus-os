@@ -31,6 +31,10 @@ export interface ChangeSet extends SheetItem {
   items: Change[];
 }
 
+/** A change's values, each with the name of its column. Empty ones say nothing. */
+export const valuesOf = (columns: string[], { values }: Pick<Change, "values">) =>
+  columns.flatMap((column, n) => (values[n] ? [`${column}: ${values[n]}`] : []));
+
 export type Decision = { decision: "approve"; itemIds: string[] } | { decision: "cancel" };
 
 /**

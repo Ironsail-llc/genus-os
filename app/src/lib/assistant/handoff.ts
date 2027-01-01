@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ASSISTANT_API, call, chatUrl, list } from "./api";
+import { valuesOf, type ChangeSet } from "./changes";
 import type { SheetItem } from "./types";
 
 /** A job for an agent: everything it would be given. */
@@ -32,13 +33,17 @@ export function useAgents() {
 
 /** A hand-off that starts from what is on the sheet. */
 export function handOffFrom(item: SheetItem): HandOff {
-  const lines = (item as { items?: Array<{ title: string; detail?: string }> }).items;
+  const { items, columns } = item as Partial<ChangeSet>;
+  const line = (change: ChangeSet["items"][number]) => {
+    const rest = [change.detail, ...valuesOf(columns ?? [], change)].filter(Boolean).join(", ");
+    return `- ${change.title}${rest ? `: ${rest}` : ""}`;
+  };
   return {
     kind: "handoff",
     id: crypto.randomUUID(),
     title: "For an agent",
     agentId: "",
-    text: lines ? [item.title, ...lines.map((l) => `- ${l.title}${l.detail ? `: ${l.detail}` : ""}`)].join("\n") : "",
+    text: items ? [item.title, ...items.map(line)].join("\n") : "",
     files: item.kind === "file" ? [{ id: item.id, name: item.title }] : [],
     status: "draft",
   };

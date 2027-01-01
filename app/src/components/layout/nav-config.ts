@@ -318,7 +318,9 @@ export function hasDecisions(role: string | null | undefined): boolean {
 export function visiblePlaces(role: string | null | undefined, context: NavContext = {}): Place[] {
   return places
     .map((place) => ({ ...place, tabs: place.tabs.filter((tab) => isTabVisible(tab, role, context)) }))
-    .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0);
+    .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0)
+    // The bridge lets these roles write nothing, and a chat they cannot write in is no use to them.
+    .filter((place) => place.id !== "assistant" || (role !== "viewer" && role !== "auditor"));
 }
 
 /** Whether a holder of `role` is offered this tab: a link to one that refuses them helps nobody. */

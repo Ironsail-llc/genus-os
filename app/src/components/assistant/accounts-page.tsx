@@ -150,7 +150,12 @@ function AppButton({ app, busy, onSignIn, onEnd }: {
 }) {
   const look = "h-11 rounded-[9px] px-[15px]";
   if (app.state === "needs_sign_in") {
-    return <Button aria-label={`Sign in to ${app.name} again`} disabled={busy} onClick={onSignIn} className={look}>Sign in again</Button>;
+    return (
+      <div className="flex flex-wrap gap-2">
+        <Button aria-label={`Sign in to ${app.name} again`} disabled={busy} onClick={onSignIn} className={look}>Sign in again</Button>
+        <Button variant="ghost" aria-label={`Disconnect ${app.name}`} disabled={busy} onClick={onEnd} className={look}>Disconnect</Button>
+      </div>
+    );
   }
   const connect = app.state === "not_connected";
   return (
