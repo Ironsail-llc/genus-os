@@ -1076,11 +1076,16 @@ finishes the reply. If two workers try to open the same conversation
 at once, the second writer must retry. Reading an empty context does
 not load a transcript.
 
-A failed history read stops an interactive turn. Persistent scheduled
-jobs can continue without prior messages. When they use prior messages,
-the engine checks the session and revision again at save time. A reply
-based on withdrawn messages stays out of subsequent model history.
-A job cannot save a reply into a replacement session.
+A failed history read stops an interactive turn. A persistent scheduled
+job can still run and deliver its result. If the read fails or another
+worker opens the conversation first, the job cannot save that reply
+to history.
+
+On its first turn, a persistent scheduled job reserves an empty session
+just as an interactive turn does. The engine checks the session id and
+revision again before saving. If someone clears the conversation or
+withdraws a message during the run, the reply stays out of future
+history, even if another worker has reopened the same conversation.
 
 A failed attempt with no saved reply can give a retry its context.
 Rejection feedback and plan revisions can also inform a follow-up.
