@@ -126,7 +126,10 @@ async def test_it_answers_and_leaves_no_words_behind(
     assert told.count(IN_FILE) >= 400, "it read the whole file"
     assert list(spill.iterdir()) == [], "and no copy is on the disk"
     (made,) = (f for f in files.list_files(alice, chat_id=chat) if f["id"] != file)
-    assert made["name"] == "Sum.docx" and made["preview"]["text"] == IN_FILE
+    assert (
+        made["name"] == "Sum.docx"
+        and files.get_file(alice, made["id"])["preview"]["text"] == IN_FILE
+    )
     assert {table: rows(table) for table in SHARED} == before
 
     with db_conn.cursor() as cur:
