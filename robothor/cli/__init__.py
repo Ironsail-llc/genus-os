@@ -1299,7 +1299,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Pin the bundle's exported_at timestamp (ISO-8601) for a reproducible build",
     )
 
-    remove_parser = agent_sub.add_parser("remove", help="Remove an installed agent")
+    remove_parser = agent_sub.add_parser(
+        "remove",
+        help="Remove an installed agent",
+        description="Remove an installed agent. The engine installs `assistant` again at its "
+        "next start; docs/ASSISTANT.md says how to retire it.",
+    )
     remove_parser.add_argument("agent_id", help="Agent ID to remove")
     remove_parser.add_argument("--archive", action="store_true", help="Archive instead of delete")
 

@@ -23,6 +23,10 @@ def ensure_assistant_agent(workspace: Path, manifest_dir: Path) -> bool:
     if (manifest_dir / f"{ASSISTANT_AGENT}.yaml").exists():
         return False
     try:
+        from robothor.engine.config import load_all_manifests
+
+        if any(m.get("id") == ASSISTANT_AGENT for m in load_all_manifests(manifest_dir)):
+            return False
         if manifest_dir.resolve() != (workspace / "docs" / "agents").resolve():
             raise ValueError("the manifests are not in the workspace")
         from robothor.templates.catalog import Catalog

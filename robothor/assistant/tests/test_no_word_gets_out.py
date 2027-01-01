@@ -4,6 +4,7 @@ table and every log record for a word that was in them."""
 from __future__ import annotations
 
 import logging
+import random
 import traceback
 from dataclasses import replace
 from typing import Any
@@ -24,7 +25,8 @@ from robothor.identity import resolve_identity
 
 pytestmark = pytest.mark.integration
 
-WORD = "zanzibarite"
+#: A new one each time: the audit trail is written outside the test's transaction.
+WORD = "zanzibar" + "".join(random.choices("bcdfghjklm", k=8))
 #: The chat itself, which is where the words belong.
 THE_CHAT = {"assistant_chats", "chat_messages"}
 

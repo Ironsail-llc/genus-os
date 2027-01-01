@@ -13,7 +13,12 @@ What others can see is that a run happened: on the Runs page it has an agent, a
 time, a status, the tools it used and its cost, and `private: true`. The
 database itself keeps the words out of run records (migration 214), whoever
 writes them, a sub-agent's run included. An audit row names ids and fields, and
-the log says what kind of error it was, not its text.
+a log line, a trace or an alert names the kind of error and its status (such as
+`RateLimitError (status 429)`), not its text, because a provider or a tool quotes
+what it was asked. No CRM task is opened for the run, even with `auto_task` on.
+
+An admin can stop a run from the Runs page, as with any run. That shows them
+nothing that was said.
 
 Whoever can read the database or a backup of it can read the words, as with any
 other chat. They are in `chat_messages`, and masked for credentials like the rest.
@@ -40,6 +45,12 @@ and an instance that does not have it gets it when the engine starts. Its tools
 are listed one by one and are all named `search_*`, `get_*` or `list_*`, which is
 what an ordinary member may run. A tool with another name needs a
 `role_permissions` rule for members as well as a line in the manifest.
+
+An instance's own agent with `id: assistant` is left alone, whatever its file is
+called. `genus agent remove assistant` lasts until the engine next starts, which
+installs it again. To retire it, remove it and leave an empty file in its place
+(`docs/agents/assistant.yaml`) before the restart. People then keep their chats
+and can read and delete them, but get no new answers.
 
 ## The API
 

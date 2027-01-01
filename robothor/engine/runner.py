@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 import litellm
 
+from robothor.assistant.privacy import in_private_chat
 from robothor.db.connection import current_tenant_scope
 from robothor.engine import budget_stops
 from robothor.engine.cancel_outcome import _cancel_outcome, terminal_run
@@ -416,8 +417,8 @@ def should_create_auto_task(config: AgentConfig, spawn_context: SpawnContext | N
     met that guard. 6,887 "<Agent>: sub_agent run" rows reached the operator's
     task queue that way, and the failed/timed-out ones sat there as TODO.
     """
-    if not config.auto_task or spawn_context is not None:
-        return False
+    if not config.auto_task or spawn_context is not None or in_private_chat():
+        return False  # a private chat's answer is not for the task list
     return not getattr(config, "is_benchmark", False)
 
 

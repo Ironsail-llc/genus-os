@@ -79,6 +79,13 @@ def test_an_assistant_kept_under_another_file_name_is_the_instances_own(workspac
     assert [f.name for f in mine.parent.glob("*.yaml") if "assistant" in f.name] == []
 
 
+def test_an_empty_file_in_its_place_retires_it(workspace) -> None:
+    empty = workspace / "docs" / "agents" / "assistant.yaml"
+    empty.write_text("")
+    assert ensure_assistant_agent(workspace, empty.parent) is False
+    assert load_agent_config(ASSISTANT_AGENT, empty.parent) is None
+
+
 def test_a_failed_install_does_not_stop_the_engine(workspace, monkeypatch, caplog) -> None:
     def broken(*_a, **_k):
         raise PermissionError("read-only")

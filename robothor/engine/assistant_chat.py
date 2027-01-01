@@ -270,5 +270,7 @@ async def stop_answer(chat_id: str, request: Request) -> dict[str, bool] | JSONR
     turn = _turns.get(chat_id)
     if turn is None or turn.active_task is None:
         return {"stopped": False}
+    if turn.active_task.cancelling():  # its words are being saved: leave it to finish
+        return {"stopped": True}
     result = await stop(turn, auth, assistant_session_key(chat_id))
     return {"stopped": bool(result["aborted"])}
