@@ -263,6 +263,7 @@ def form(seed: int) -> Form:
         if chosen is not None:
             parent[name("V")] = name(states[chosen])
         group = writer._add_object(parent)
+        redrawn = rng.random() < 0.85  # some programs store the answer and leave the tick
         for n, ((x, y), state) in enumerate(zip(question["places"], states, strict=True)):
             ticked = n == chosen
             looks = DictionaryObject(
@@ -271,13 +272,13 @@ def form(seed: int) -> Form:
             widget = DictionaryObject({
                 name("Type"): name("Annot"), name("Subtype"): name("Widget"),
                 name("Rect"): ArrayObject(FloatObject(v) for v in (x, y, x + box, y + box)),
-                name("AS"): name(state if ticked else "Off"),
+                name("AS"): name(state if ticked and redrawn else "Off"),
                 name("AP"): DictionaryObject({name("N"): looks}),
             })  # fmt: skip
             if alone:
                 widget[name("FT")] = name("Btn")
                 widget[name("T")] = TextStringObject(f"{question['name']}.{n}")
-                widget[name("V")] = widget[name("AS")]
+                widget[name("V")] = name(state if ticked else "Off")
             else:
                 widget[name("Parent")] = group
             reference = writer._add_object(widget)

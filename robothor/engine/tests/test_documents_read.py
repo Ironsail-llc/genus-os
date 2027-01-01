@@ -483,6 +483,32 @@ def test_a_page_in_arabic_letters_says_that_columns_may_be_lost() -> None:
     assert pdf._page_text(Page()) == Page.text
 
 
+def test_an_answer_that_no_option_shows_is_still_said() -> None:
+    from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+
+    from robothor.engine.documents import pdf
+
+    def name(text: str) -> Any:
+        return NameObject(f"/{text}")
+
+    group = {name("T"): TextStringObject("status"), name("TU"): TextStringObject("Marital status")}
+    parent = DictionaryObject({**group, name("V"): name("Married")})
+    option = DictionaryObject(
+        {name("Subtype"): name("Widget"), name("AS"): name("Off"), name("Parent"): parent}
+    )
+    lines = list(pdf._annotation(option, set(), dict))
+    assert lines == ["Marital status (status): Married", "☐ status: Off"]
+
+
+def test_a_number_between_two_columns_is_in_neither() -> None:
+    from robothor.engine.documents.pdf import _nearest
+
+    columns = [(0.0, 50.0), (100.0, 150.0)]
+    assert _nearest((60, 90), "12.50", columns) is None
+    assert _nearest((110, 140), "12.50", columns) == 1
+    assert _nearest((60, 90), "see below", columns) is not None
+
+
 @pytest.mark.parametrize("kind", ["statements", "forms"])
 def test_nothing_is_wrong_in_generated_files(generated, kind) -> None:
     """No amount under another heading, no tick given to another option, no answer lost."""
