@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+from typing import Any
 
 from bench.documents.corpus import (
     _W,
+    SCAN_LINES,
     _book,
+    _canvas,
     _deck,
     _doc,
     _edit_zip,
+    _page_image,
     _save,
     _xml,
     absent,
@@ -533,3 +537,122 @@ def slides_notes_in_a_plain_box() -> bytes:
     written = _box(9, _said("Pause here for questions"))
     shapes._spTree.append(_xml(written.replace("<p:sp>", f"<p:sp {_SPACES}>")))
     return _save(p)
+
+
+# ── PDF ──────────────────────────────────────────────────────────────
+
+
+def _grid(c: Any, top: int, columns: list[int], rows: list[list[str]]) -> int:
+    """Rows of cells; ``columns`` are left edges, negative for a right edge. The next y."""
+    for cells in rows:
+        for at, text in zip(columns, cells, strict=True):
+            lines = text.split("\n")
+            for n, part in enumerate(lines):
+                draw = c.drawString if at > 0 else c.drawRightString
+                draw(abs(at), top - 12 * n, part)
+        top -= 20 + 12 * max(text.count("\n") for text in cells)
+    return top
+
+
+@case(
+    "statement-wrapped.pdf",
+    row("Date", "Details", "Paid out", "Paid in", "Balance"),
+    row("04 Jan", "Card payment", "62.40", "", "937.60"),
+    row("", "Garden Centre"),
+    row("05 Jan", "Transfer from Bob", "", "250.00", "1,187.60"),
+    row("09 Jan", "Rent", "900.00", "", "287.60"),
+    line("Questions? Call 555-0100 on any working day before five."),
+    line("Fees"),
+    row("Card", "2.00"),
+    row("Cash", "0.50"),
+)
+def pdf_wrapped_cells_keep_the_columns() -> bytes:
+    """A second line in one cell must not move the amounts of the rows below."""
+
+    def draw(c: Any) -> None:
+        rows = [
+            ["Date", "Details", "Paid out", "Paid in", "Balance"],
+            ["04 Jan", "Card payment\nGarden Centre", "62.40", "", "937.60"],
+            ["05 Jan", "Transfer from Bob", "", "250.00", "1,187.60"],
+            ["09 Jan", "Rent", "900.00", "", "287.60"],
+        ]
+        y = _grid(c, 740, [72, 130, -330, -420, -520], rows)
+        c.drawString(72, y, "Questions? Call 555-0100 on any working day before five.")
+        c.drawString(72, y - 30, "Fees")
+        _grid(c, y - 50, [72, -200], [["Card", "2.00"], ["Cash", "0.50"]])
+
+    return _canvas(draw)
+
+
+@case(
+    "services.pdf",
+    row("Service", "What it covers", "Fee"),
+    row("Basic", "A yearly visit by an engineer who checks the boiler and", "90.00"),
+    row("", "every radiator, with a written note afterwards."),
+    row("Full", "Everything in basic and all spare parts.", "240.00"),
+)
+def pdf_table_with_long_descriptions() -> bytes:
+    """One column of sentences does not make the page a newspaper."""
+
+    def draw(c: Any) -> None:
+        text = (
+            "A yearly visit by an engineer who checks the boiler and\n"
+            "every radiator, with a written note afterwards."
+        )
+        rows = [
+            ["Service", "What it covers", "Fee"],
+            ["Basic", text, "90.00"],
+            ["Full", "Everything in basic and all spare parts.", "240.00"],
+        ]
+        _grid(c, 740, [72, 140, -540], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "claim.pdf",
+    line("trip1.place: Leeds", "trip1.cost: 42.10", "trip2.place: York", "trip2.cost: 18.75"),
+)
+def pdf_form_with_repeated_field_names() -> bytes:
+    """Form builders name the fields of every row alike, under a different parent."""
+    import pypdf
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(612, 792)
+    page[NameObject("/Annots")] = ArrayObject()
+    for trip, place, cost in (("trip1", "Leeds", "42.10"), ("trip2", "York", "18.75")):
+        parent = writer._add_object(DictionaryObject({NameObject("/T"): TextStringObject(trip)}))
+        for name, value in (("place", place), ("cost", cost)):
+            field = {"/Subtype": NameObject("/Widget"), "/Parent": parent}
+            field |= {"/T": TextStringObject(name), "/V": TextStringObject(value)}
+            entry = DictionaryObject({NameObject(k): v for k, v in field.items()})
+            page["/Annots"].append(writer._add_object(entry))
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@case(
+    "fax.pdf",
+    has("Received by fax", "page 1 of 1"),
+    has("scanned"),
+    line("[Page 2]", "Caption: the front door in May, taken from the other side of the road"),
+    scanned_pages=[1],
+)
+def scan_under_a_long_fax_header() -> bytes:
+    """A picture shaped like the page is the page, whatever a machine typed over it."""
+    from reportlab.lib.utils import ImageReader
+
+    def draw(c: Any) -> None:
+        c.drawImage(ImageReader(_page_image(SCAN_LINES)), 26, 20, 560, 740)
+        c.setFont("Helvetica", 7)
+        header = "Received by fax 04 Jan 2027 08:14 from 555-0100 to Example Office, page 1 of 1, "
+        c.drawString(40, 775, header + "job 88213, resolution fine, status OK")
+        c.showPage()
+        c.drawImage(ImageReader(_page_image(["x"], 1200, 500)), 72, 500, 400, 166)
+        for i in range(3):
+            words = "Caption: the front door in May, taken from the other side of the road"
+            c.drawString(72, 480 - 20 * i, words)
+
+    return _canvas(draw)

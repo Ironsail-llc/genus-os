@@ -419,3 +419,41 @@ class TestSharedExtractor:
         text = file_extract.extract_bytes(raw, "pdf")
         assert "[Page 2" in text
         assert "scanned" in text
+
+    def test_a_damaged_page_is_named_not_skipped(self, monkeypatch) -> None:
+        from robothor.engine.documents import pdf
+
+        real = pdf._page_block
+
+        def broken(page: Any, number: int) -> Any:
+            if number == 2:
+                raise ValueError("bad stream")
+            return real(page, number)
+
+        monkeypatch.setattr(pdf, "_page_block", broken)
+        raw, _ = built("pdf_two_pages")
+        text = file_extract.extract_bytes(raw, "pdf")
+        assert "Annual report" in text
+        assert "[Page 2]\n(this page is damaged and could not be read: ValueError)" in text
+        part = docs().read_document(raw, "a.pdf")
+        assert "(this page is damaged and could not be read: ValueError)" in part.text
+
+    def test_a_password_is_asked_for_not_called_damage(self) -> None:
+        raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
+        for kind in ("docx", "xlsx", "pptx"):
+            with pytest.raises(file_extract.ExtractionError, match="password-protected"):
+                file_extract.extract_bytes(raw, kind)
+        with pytest.raises(file_extract.ExtractionError, match="old binary Office"):
+            file_extract.extract_bytes(_OLE, "docx")
+
+    def test_what_was_not_read_is_said_at_the_end(self) -> None:
+        raw, _ = built("slides_picture_description")
+        text = file_extract.extract_bytes(raw, "pptx")
+        assert text.endswith("\n\n[Note: 1 picture not read]")
+        assert "[Note:" not in file_extract.extract_bytes(built("word_table")[0], "docx")
+
+    def test_a_note_is_not_lost_when_the_text_is_cut(self) -> None:
+        raw, _ = built("slides_picture_description")
+        text = file_extract.extract_bytes(raw, "pptx", max_chars=20)
+        assert file_extract.STOPPED_EARLY in text
+        assert "1 picture not read" in text
