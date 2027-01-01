@@ -16,7 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from robothor.assistant import store
+from robothor.assistant import files, store
 from robothor.assistant.keys import assistant_session_key
 from robothor.assistant.privacy import in_private_chat
 from robothor.auth import tokens
@@ -171,6 +171,69 @@ async def test_the_model_gets_the_instructions_and_the_chat_does_not(
     assert told.endswith("What is left?")
     assert model.calls[0]["typed_message"] == "What is left?"
     assert kept(ours, chat_id)[0] == ("user", "What is left?")
+
+
+async def test_a_messages_files_go_with_it(as_role, model, ours, chat_id) -> None:  # noqa: F811
+    alice = ours.actor("member")
+    first = files.add_file(alice, name="late.txt", data=b"the-words-of-the-file")
+    broken = files.add_file(alice, name="old.pdf", data=b"%PDF-1.7 broken")
+    asked = {"content": "Sum this up", "fileIds": [first["id"], broken["id"]]}
+    path = f"/chat/assistant/{chat_id}/messages"
+    said = events(await as_role().post(path, json=asked))
+    shown = [{"id": first["id"], "name": "late.txt"}, {"id": broken["id"], "name": "old.pdf"}]
+    assert said[0][1]["message"]["files"] == shown
+    assert store.list_messages(alice, chat_id)["messages"][0]["files"] == shown
+    told = model.calls[0]["message"]
+    assert first["id"] in told and "late.txt" in told and told.endswith("Sum this up")
+    assert "old.pdf" in told and "cannot be read: Damaged" in told
+    assert "the-words-of-the-file" not in told, "it reads the file with its tool"
+
+    events(await send(as_role(), chat_id, "And now?"))
+    again = model.calls[1]["message"]
+    assert "2 files" in again and "list_chat_files" in again
+
+
+async def test_files_that_are_not_there_stop_the_message(as_role, model, ours, chat_id) -> None:  # noqa: F811
+    theirs = files.add_file(ours.actor("admin"), name="a.txt", data=b"1")["id"]
+    for ids in ([theirs], [str(uuid.uuid4())], "abc", [str(uuid.uuid4())] * 1 + ["x"]):
+        refused = await as_role().post(
+            f"/chat/assistant/{chat_id}/messages", json={"content": "hi", "fileIds": ids}
+        )
+        assert refused.status_code == 422
+        assert "no longer there" in refused.json()["detail"]["message"]
+    assert kept(ours, chat_id) == [] and model.calls == []
+    assert (await send(as_role(), chat_id)).status_code == 200, "the chat is free again"
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_a_file_made_for_an_answer_is_shown_with_it(
+    as_role,
+    model,
+    ours,  # noqa: F811
+    chat_id,
+    monkeypatch,
+    stopped,
+) -> None:
+    alice = ours.actor("member")
+    real = model.execute
+
+    async def makes_a_file(**asked: Any) -> AgentRun:
+        if len(model.calls) == 0:
+            files.add_made_file(alice, chat_id, name="Late.txt", mime="text/plain", data=b"1")
+            if stopped:
+                await real(**asked)
+                raise asyncio.CancelledError
+        return await real(**asked)
+
+    monkeypatch.setattr(model, "execute", makes_a_file)
+    _, done = events(await send(as_role(), chat_id, "Make a list"))[-1]
+    (item,) = done["items"]
+    assert (item["kind"], item["title"]) == ("file", "Late.txt")
+    assert files.get_file(alice, item["id"])["name"] == "Late.txt"
+    assert store.list_messages(alice, chat_id)["messages"][-1]["items"] == [item]
+    _, done = events(await send(as_role(), chat_id, "Thanks"))[-1]
+    assert "items" not in done
+    assert "items" not in store.list_messages(alice, chat_id)["messages"][-1]
 
 
 async def test_two_chats_never_mix(as_role, model, ours, chat_id) -> None:  # noqa: F811

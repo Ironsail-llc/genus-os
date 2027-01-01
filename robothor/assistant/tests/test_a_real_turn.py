@@ -1,7 +1,7 @@
 """One private turn through the real runner, tools, permissions and database.
 
 Only the model is a stand-in: it tries to remember something, looks someone up,
-then answers.
+reads a file and makes one, then answers.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from robothor.assistant import store
+from robothor.assistant import files, store
 from robothor.assistant.agent import ensure_assistant_agent
 from robothor.assistant.keys import assistant_session_key
 from robothor.assistant.privacy import private_chat
@@ -26,6 +26,7 @@ from robothor.identity import resolve_identity
 pytestmark = pytest.mark.integration
 
 SECRET = "the-word-only-alice-knows"
+IN_FILE = "the-word-in-her-file"
 #: Where a finished turn of any other chat may leave something behind.
 SHARED = (
     "agent_memory_blocks",
@@ -62,6 +63,8 @@ async def test_it_answers_and_leaves_no_words_behind(
     db_conn,
     engine_config,  # noqa: F811
     role,  # noqa: F811
+    tmp_path_factory,
+    monkeypatch,
 ) -> None:
     def rows(table: str) -> int:
         with db_conn.cursor() as cur:
@@ -74,13 +77,31 @@ async def test_it_answers_and_leaves_no_words_behind(
     )
     assert ensure_assistant_agent(engine_config.workspace, engine_config.manifest_dir)
     alice = ours.actor(role)
-    key = assistant_session_key(store.create_chat(alice)["id"])
+    chat = store.create_chat(alice)["id"]
+    key = assistant_session_key(chat)
+    file = files.add_file(alice, name="plan.txt", data=f"{IN_FILE} ".encode() * 400)["id"]
+    files.attach(alice, chat, [file])
+    spill = tmp_path_factory.mktemp("spill")  # where an instance may have long results put
+    monkeypatch.setenv("ROBOTHOR_TOOL_OFFLOAD_THRESHOLD", "100")
+    monkeypatch.setattr("tempfile.tempdir", str(spill))
     before = {table: rows(table) for table in SHARED}
 
     model = AsyncMock(
         side_effect=[
             _reply("", ("store_memory", {"content": SECRET, "content_type": "conversation"})),
             _reply("", ("search_records", {"query": "Alice"})),
+            _reply("", ("get_chat_file", {"file_id": file})),
+            _reply(
+                "",
+                (
+                    "create_chat_document",
+                    {
+                        "kind": "docx",
+                        "file_name": "Sum",
+                        "blocks": [{"type": "paragraph", "text": IN_FILE}],
+                    },
+                ),
+            ),
             _reply(f"Done: {SECRET}"),
         ]
     )
@@ -102,6 +123,10 @@ async def test_it_answers_and_leaves_no_words_behind(
     assert (run.status, run.output_text) == (RunStatus.COMPLETED, f"Done: {SECRET}")
     told = json.dumps(model.call_args_list[-1].kwargs["messages"], default=str)
     assert "North" in told, "the lookup was allowed and answered"
+    assert told.count(IN_FILE) >= 400, "it read the whole file"
+    assert list(spill.iterdir()) == [], "and no copy is on the disk"
+    (made,) = (f for f in files.list_files(alice, chat_id=chat) if f["id"] != file)
+    assert made["name"] == "Sum.docx" and made["preview"]["text"] == IN_FILE
     assert {table: rows(table) for table in SHARED} == before
 
     with db_conn.cursor() as cur:
@@ -115,6 +140,11 @@ async def test_it_answers_and_leaves_no_words_behind(
         steps = [row[0] for row in cur.fetchall()]
         assert any("search_records" in step for step in steps)
         assert SECRET not in "".join(steps) and "North" not in "".join(steps)
+        assert IN_FILE not in "".join(steps)
+        cur.execute(
+            "SELECT count(*) FROM agent_runtime_effects WHERE tenant_id = %s", (ours.tenant,)
+        )
+        assert cur.fetchone() == (0,), "making a file is no outside effect"
     assert store.owner_of_session_key(run.trigger_detail.removeprefix("webchat:"), ours.tenant) == (
         alice.user_id
     )

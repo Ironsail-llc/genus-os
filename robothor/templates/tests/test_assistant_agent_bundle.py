@@ -1,4 +1,4 @@
-"""The shipped `assistant`: installs cleanly, reads, and can do nothing else."""
+"""The shipped `assistant`: installs cleanly, reads, and writes only files in its chat."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from robothor.templates.manifest_checks import load_schema, validate_agent
 
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = REPO / "docs" / "agents" / "schema.yaml"
-#: What migration 088 lets an ordinary member run.
-MEMBER_MAY = ("search_", "get_", "list_")
+#: What migrations 088 and 218 let an ordinary member run.
+MEMBER_MAY = ("search_", "get_", "list_", "create_chat_document")
 
 
 @pytest.fixture
@@ -56,12 +56,13 @@ def test_it_installs_and_passes_the_manifest_checks(workspace) -> None:
     assert "{{" not in words and len(words.split()) < 500
 
 
-def test_it_only_reads_and_a_member_may_run_all_of_it(workspace) -> None:
+def test_it_changes_no_record_and_a_member_may_run_all_of_it(workspace) -> None:
     ensure_assistant_agent(workspace, workspace / "docs" / "agents")
     manifest = yaml.safe_load((workspace / "docs" / "agents" / "assistant.yaml").read_text())
     tools = _tools(workspace)
     assert tools == set(manifest["tools_allowed"]), "nothing missing, nothing added"
     assert [t for t in sorted(tools) if not t.startswith(MEMBER_MAY)] == []
+    assert tools >= {"list_chat_files", "get_chat_file", "create_chat_document"}
     assert not manifest.get("heartbeat") and not manifest["schedule"].get("cron")
 
 
