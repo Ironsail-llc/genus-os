@@ -113,7 +113,8 @@ async def test_invalid_planning_reply_still_consumed_tokens_before_fallback():
     assert (run.input_tokens, run.output_tokens, run.cache_creation_tokens) == (207, 102, 9)
     assert run.total_cost_usd == pytest.approx(0.04)
     assert session.check_budget(max_cost_usd=0.035) == "exhausted"
-    assert session.project_next_call_cost() == pytest.approx(0.02)
+    # No answering-model price has been observed yet.
+    assert session.project_next_call_cost() == 0.0
     assert run.model_used == "answer-model" and run.models_attempted == ["answer-model"]
     _, discarded, accepted = run.steps
     assert discarded.model == "planning-model" and accepted.model == "served-planner"
@@ -122,6 +123,21 @@ async def test_invalid_planning_reply_still_consumed_tokens_before_fallback():
     assert all(step.duration_ms is not None for step in (discarded, accepted))
     assert len(session.messages) == 1
     assert "invalid plan" not in str(session.messages)
+
+
+@pytest.mark.asyncio
+async def test_cheap_replan_does_not_discount_the_next_answer_at_the_hard_limit():
+    session = AgentSession("accounting")
+    session.record_llm_call("answer-model", 600, 75)
+    session.record_step_cost(0.22)
+    session.run.total_cost_usd = 0.22
+    reply = _reply(PLAN)
+    reply.usage.cost = 0.01
+    await _revise(session, [reply])
+
+    assert session.run.total_cost_usd == pytest.approx(0.23)
+    assert session.project_next_call_cost() == pytest.approx(0.22)
+    assert session.run.total_cost_usd + session.project_next_call_cost() > 0.40
 
 
 @pytest.mark.asyncio
