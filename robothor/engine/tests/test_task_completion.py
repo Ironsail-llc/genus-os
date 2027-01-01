@@ -78,3 +78,61 @@ def test_loop_preparation_keeps_the_restored_checklist(status, sample_agent_conf
     capture_pending_items(session.run, session)
     expected = [] if status == "completed" else ["Check reply"]
     assert session.run.pending_task_items == expected
+
+
+def _assigned_run():
+    from robothor.engine.models import AgentConfig
+    from robothor.engine.spawn_context import make_spawn_context
+
+    run = AgentRun(
+        id="parent", task_id="task", agent_id="lead", tenant_id="team", status=RunStatus.COMPLETED
+    )
+    session = SimpleNamespace(run=run, todo_list=None)
+    context = make_spawn_context(
+        AgentConfig(id="lead", name="Lead", can_spawn_agents=True), session, None
+    )
+    return session, context
+
+
+def _finish_child(context, *, tenant="team", task="task", root="parent", status="pending"):
+    from dataclasses import replace
+
+    child = AgentRun(tenant_id=tenant, task_id=task, parent_run_id=root, status=RunStatus.COMPLETED)
+    todos = TodoList([TodoItem("Check reply", "Checking reply", status)])
+    capture_pending_items(
+        child, SimpleNamespace(todo_list=todos), replace(context, parent_task_id=task)
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "in_progress"])
+def test_later_completed_sibling_cannot_hide_a_pending_delegation(status):
+    from robothor.engine.task_completion import keep_completed_task_open
+
+    session, context = _assigned_run()
+    _finish_child(context, status=status)
+    _finish_child(context, status="completed")
+    # The parent does not need its own todo list to honor a worker's remaining work.
+    capture_pending_items(session.run, session)
+    assert keep_completed_task_open(session.run, {"status": "IN_PROGRESS"})
+    assert not session.run.pending_task_items
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"tenant": "other"},
+        {"root": "other"},
+        {"task": "elsewhere"},
+        {"task": None},
+        {"status": "completed"},
+    ],
+)
+def test_unrelated_work_or_old_note_does_not_hold_the_assigned_task(other):
+    from robothor.engine.task_completion import keep_completed_task_open
+
+    session, context = _assigned_run()
+    _finish_child(context, **other)
+    capture_pending_items(session.run, session)
+    assert not keep_completed_task_open(
+        session.run, {"status": "IN_PROGRESS", "nextAction": "Continue: Check reply"}
+    )
