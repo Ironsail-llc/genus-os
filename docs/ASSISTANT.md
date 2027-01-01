@@ -88,6 +88,14 @@ it, and `stream` picks it up. A second message while one is being answered is
   caller who sends one.
 - `robothor/assistant/store.py` takes the person with every call.
   `owner_of_session_key(key, tenant_id)` says whose a live chat is.
+- A tool that acts *as* the person, such as one using an account they connected,
+  asks `personal_run.check(ctx)` (`robothor/engine/personal_run.py`) before every
+  call, off the event loop. It answers their `user_accounts.id`, or one sentence
+  saying why not. Only a private chat is admitted, because nobody else can write
+  in one: the assistant itself, answering a message its owner sent there, in
+  their own tenant, with an account that is active at that moment. A sub-agent, a
+  resumed, scheduled or steered run, any other conversation, and a chat or
+  account that cannot be read are refused.
 - A new place that stores, logs or shows what a run said asks
   `robothor.assistant.privacy.is_private_run(run)` or `in_private_chat()` first.
   One that reads `chat_messages` adds `not_private_sql(...)`.

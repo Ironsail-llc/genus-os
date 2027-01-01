@@ -1035,6 +1035,9 @@ identity shape instead of one per channel:
   it is not that tenant's instance owner, so `config_get` / `config_set`, the
   masked `.env` read, host execution and owner-only writes in a descendant
   stay with the tenant's own owner.
+- **The identity on a run is attribution, not authority.** A tool that acts as the
+  person asks `personal_run.check(ctx)` first, which admits only their own
+  [private Assistant chat](ASSISTANT.md#for-code).
 - **The `--- ORGANISATION ---` block** (`robothor/engine/org_context.py`)
   travels with it on every interactive turn, first and follow-up, and is in
   the scheduled-run preamble: this tenant's id and display name, its parent,
