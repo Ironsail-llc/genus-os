@@ -79,6 +79,15 @@ class ReasoningDialect(StrEnum):
 
 
 @dataclass(frozen=True)
+class ServiceClassHeader:
+    """How one gateway is told whether a person is waiting on a request."""
+
+    header: str
+    interactive: str = "interactive"
+    background: str = "background"
+
+
+@dataclass(frozen=True)
 class EndpointSpec:
     """Declarative specification for one local, self-hosted, or commercial endpoint."""
 
@@ -101,6 +110,9 @@ class EndpointSpec:
     #: Request defaults per upstream model id, per mode (``thinking`` /
     #: ``thinking_off``). See :func:`apply_endpoint_kwargs`.
     model_defaults: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    #: The header this endpoint reads for a request's service class; None sends
+    #: nothing. See ``service_class.py``.
+    service_class: ServiceClassHeader | None = None
 
 
 #: The engine's own sampling temperature, used when neither the agent manifest
@@ -124,6 +136,25 @@ _NUMERIC_DEFAULTS = frozenset(
 #: Not OpenAI parameters: sent in ``extra_body`` so they reach the wire body
 #: of an OpenAI-compatible server as top-level fields.
 _EXTRA_BODY_DEFAULTS = frozenset({"top_k", "min_p", "repetition_penalty", "chat_template_kwargs"})
+
+
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_HEADER_VALUE = re.compile(r"[!-~]+")
+#: Headers the request itself depends on, which a service class must not replace.
+_RESERVED_HEADERS = frozenset(
+    {
+        "accept",
+        "api-key",
+        "authorization",
+        "connection",
+        "content-length",
+        "content-type",
+        "cookie",
+        "host",
+        "transfer-encoding",
+        "x-api-key",
+    }
+)
 
 
 _CACHE_LOCK = threading.RLock()
@@ -326,6 +357,28 @@ def _parse_model_defaults(raw: Any, ep_id: str) -> dict[str, dict[str, dict[str,
     return out
 
 
+def _parse_service_class(raw: Any, ep_id: str) -> ServiceClassHeader | None:
+    """Parse ``service_class``; an invalid one is warned about and ignored."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict) and not set(raw) - {"header", "interactive", "background"}:
+        header = raw.get("header")
+        values = [raw.get(name, name) for name in ("interactive", "background")]
+        if (
+            isinstance(header, str)
+            and _HEADER_NAME.fullmatch(header)
+            and header.lower() not in _RESERVED_HEADERS
+            and all(isinstance(v, str) and _HEADER_VALUE.fullmatch(v) for v in values)
+        ):
+            return ServiceClassHeader(header, *values)
+    logger.warning(
+        "Endpoint %s has an invalid service_class (expected a header name, and "
+        "optionally its interactive and background values); ignoring it",
+        ep_id,
+    )
+    return None
+
+
 def _infer_locality(
     protocol: EndpointProtocol,
     base_url: str,
@@ -460,6 +513,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         input_cost_per_token=input_cost,
         output_cost_per_token=output_cost,
         model_defaults=_parse_model_defaults(raw.get("model_defaults"), ep_id),
+        service_class=_parse_service_class(raw.get("service_class"), ep_id),
     )
 
 
@@ -838,6 +892,30 @@ def _wire_model_for_protocol(protocol: EndpointProtocol, upstream: str) -> str:
     return upstream
 
 
+def _service_class_headers(spec: EndpointSpec) -> dict[str, str]:
+    """The header telling ``spec`` whether a person is waiting, when it reads one."""
+    declared = spec.service_class
+    if declared is None:
+        return {}
+    from robothor.engine.service_class import ServiceClass, current_service_class
+
+    waiting = current_service_class() is ServiceClass.INTERACTIVE
+    return {declared.header: declared.interactive if waiting else declared.background}
+
+
+def service_class_headers_for_url(url: str) -> dict[str, str]:
+    """The same header for a caller that dials a base URL itself.
+
+    Memory generation and image description build their own HTTP request, so
+    the endpoint is found by its URL; one nobody declared is sent nothing.
+    """
+    target = url.rstrip("/") + "/"
+    for spec in get_endpoints().values():
+        if spec.service_class and spec.base_url and target.startswith(spec.base_url + "/"):
+            return _service_class_headers(spec)
+    return {}
+
+
 def apply_endpoint_kwargs(
     model: str,
     kwargs: dict[str, Any],
@@ -856,6 +934,9 @@ def apply_endpoint_kwargs(
         kwargs["api_base"] = spec.base_url
     else:
         kwargs.pop("api_base", None)
+
+    if headers := _service_class_headers(spec):
+        kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), **headers}
 
     is_ollama_wire = spec.protocol is EndpointProtocol.OLLAMA or (
         spec.protocol is EndpointProtocol.LITELLM

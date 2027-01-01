@@ -229,16 +229,19 @@ async def _completion(ctx: DoctorContext) -> Result:
         return skip("no provider credential and no fleet default model to test")
 
     from robothor.engine import llm_client
+    from robothor.engine.lanes import Lane, in_lane
 
     try:
-        await llm_client.llm_call(
-            [{"role": "user", "content": _PROBE_PROMPT}],
-            model=model,
-            max_tokens=1,
-            temperature=0.0,
-            timeout=ctx.timeout_s,
-            max_retries=1,
-        )
+        # Asked as a person's turn is: that is what the verdict is about.
+        with in_lane(Lane.INTERACTIVE):
+            await llm_client.llm_call(
+                [{"role": "user", "content": _PROBE_PROMPT}],
+                model=model,
+                max_tokens=1,
+                temperature=0.0,
+                timeout=ctx.timeout_s,
+                max_retries=1,
+            )
     except Exception as exc:  # noqa: BLE001 - the verdict is the point
         from robothor.engine.admin_providers import _classify
 

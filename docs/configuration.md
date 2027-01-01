@@ -795,7 +795,9 @@ lane is capped and a turn is waiting, a background run asking for a slot holds
 back for up to `ROBOTHOR_LANE_BACKGROUND_YIELD_MS` (default 200): this frees no
 interactive slot, but leaves the loop, the CPU and local inference to the turns
 already running. On a device with two or more local inference slots, one is kept for interactive requests, and a waiting
-interactive request is served first.
+interactive request is served first. A shared gateway can be told the same
+thing per request: see
+[Answering People First](INFERENCE_DEPLOYMENT.md#answering-people-first-service_class).
 
 A run waiting for its lane has not started: no timeout or budget is touched
 while it waits, and a queued workflow's run row is `pending`, with no start

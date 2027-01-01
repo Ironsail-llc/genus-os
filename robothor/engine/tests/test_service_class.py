@@ -12,6 +12,7 @@ The wire assertions read the headers a local stub server received.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from types import SimpleNamespace
@@ -193,6 +194,27 @@ async def test_a_fallback_sends_what_its_own_endpoint_declares(monkeypatch, stub
     await call([SECOND, PLAIN])
     assert _sent(stub)[0] == "batch"
     assert _sent(stub)[-1] is None
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic", "ollama", "gemini", "litellm"])
+async def test_every_protocol_carries_the_header(monkeypatch, stub, protocol):
+    # The stub answers chat completions only; the others are refused after it
+    # has recorded the request, which is all this needs.
+    model = "openai/example-model" if protocol == "litellm" else "example-model"
+    spec = {
+        "id": "gw",
+        "protocol": protocol,
+        "base_url": stub.base_url,
+        "locality": "local",
+        "models": [model],
+        "service_class": SETTING,
+    }
+    monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
+    reset_endpoints_cache()
+    with contextlib.suppress(Exception):
+        await pooled_acompletion(model=f"endpoint/gw/{model}", messages=MESSAGES)
+    assert stub.headers
+    assert set(_sent(stub)) == {"batch"}
 
 
 async def test_a_retry_of_the_same_model_keeps_the_class(monkeypatch, stub):

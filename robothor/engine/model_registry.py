@@ -1443,19 +1443,24 @@ def run_scoped(run: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     :func:`apply_run_model_settings` wrote over the parent's values and nothing
     put them back: for the rest of its run the parent reasoned at the child's
     effort and was billed for, or dropped out of, the child's service tier.
+    The mark of a run nobody waits for (``service_class``) goes back the same way.
     """
 
     @wraps(run)
     async def scoped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        from robothor.engine.service_class import unattended_run
+
         effort = _reasoning_effort_ctx.get()
         tier = _service_tier_ctx.get()
         cache_key = _prompt_cache_key_ctx.get()
+        unattended = unattended_run.get()
         try:
             return await run(*args, **kwargs)
         finally:
             _reasoning_effort_ctx.set(effort)
             _service_tier_ctx.set(tier)
             _prompt_cache_key_ctx.set(cache_key)
+            unattended_run.set(unattended)
 
     scoped.__run_scoped__ = True  # type: ignore[attr-defined]
     return scoped
