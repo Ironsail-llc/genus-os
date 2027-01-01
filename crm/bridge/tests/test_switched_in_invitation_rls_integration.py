@@ -313,6 +313,16 @@ async def test_an_invitation_without_sso_carries_no_sign_in_warning(
 # ─── a root invitation that cannot work ──────────────────────────────────
 
 
+def _runbook_delete(tenant: str, email: str) -> str:
+    """The SQL the runbook prints, so what is tested is what an operator runs."""
+    runbook = Path(__file__).resolve().parents[3] / "docs/runbooks/TENANT_HIERARCHY.md"
+    section = runbook.read_text(encoding="utf-8").split("**One person, two accounts.**", 1)[1]
+    sql = section.split("```sql\n", 1)[1].split("```", 1)[0]
+    assert sql.startswith("DELETE FROM user_accounts")
+    assert "'acme-child-a'" in sql and "'alice@example.com'" in sql
+    return sql.replace("acme-child-a", tenant).replace("alice@example.com", email)
+
+
 def _root_operator(db_conn, tenant: str) -> dict[str, str]:
     """A root admin, acting in ``tenant`` (or at home, when it is the root)."""
     return _bearer(_account(db_conn, ROOT, "admin"), tenant, "admin", home=ROOT)
@@ -400,15 +410,61 @@ async def test_a_root_re_arm_says_the_person_has_an_account_elsewhere(
     # The runbook's way out ("One person, two accounts"): delete the account
     # never used here, then move the other one in.
     with db_conn.cursor() as cur:
-        cur.execute(
-            "DELETE FROM user_accounts WHERE tenant_id = %s AND email = %s "
-            "AND idp_issuer IS NULL AND password_hash IS NULL AND last_login_at IS NULL",
-            (child, email),
-        )
+        cur.execute(_runbook_delete(child, email))
         assert cur.rowcount == 1
     from robothor.auth import accounts
 
     assert accounts.move_account(existing, child, actor="cli:test").to_tenant == child
+
+
+@pytest.mark.parametrize(
+    "used",
+    ["channel", "telegram", "telegram by contact", "channel by contact", "revoked channel"],
+)
+def test_the_runbook_never_deletes_an_account_used_through_a_channel(
+    db_conn,
+    child,
+    person,  # noqa: F811 - the imported fixture
+    used,
+):
+    """Someone who only ever wrote on a channel has no password, no identity
+    binding and no sign-in time, and is still a person using that account."""
+    email, _ = person
+    account = _account(db_conn, child, "member", email=email)
+    contact = str(uuid.uuid4())
+    native = str(uuid.uuid4().int % 10**12)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO crm_people (id, first_name, last_name, tenant_id) "
+            "VALUES (%s, 'Bob', 'Example', %s)",
+            (contact, child),
+        )
+        cur.execute("UPDATE user_accounts SET person_id = %s WHERE id = %s", (contact, account))
+        member = account
+        if "contact" in used:
+            # As `genus user add` writes it: its own user id, the same contact.
+            member = str(uuid.uuid4())
+        if used != "channel" and used != "revoked channel":
+            cur.execute(
+                "INSERT INTO tenant_users (user_id, person_id, telegram_user_id, display_name, "
+                "tenant_id, role) VALUES (%s, %s, %s, 'Bob', %s, 'member')",
+                (
+                    member,
+                    contact if "contact" in used else None,
+                    native if "telegram" in used else None,
+                    child,
+                ),
+            )
+        if "channel" in used:
+            cur.execute(
+                "INSERT INTO user_channel_identities (tenant_id, user_id, channel, native_id, "
+                "paired_by, revoked_at) VALUES (%s, %s, 'slack', %s, 'cli:test', "
+                "CASE WHEN %s THEN NOW() END)",
+                (child, member, native, used == "revoked channel"),
+            )
+        cur.execute(_runbook_delete(child, email))
+        # A revoked pairing no longer lets anyone in, so it does not count.
+        assert cur.rowcount == (1 if used == "revoked channel" else 0)
 
 
 @pytest.mark.asyncio

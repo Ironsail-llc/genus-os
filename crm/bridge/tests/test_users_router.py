@@ -27,6 +27,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import psycopg2
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -879,3 +880,63 @@ def test_a_root_operators_grant_is_recorded_as_root(operator, store):
     platform tenant is the root's, and sign-in may honour it off-route."""
     assert operator.post(f"/api/users/{MEMBER_ID}/binding-grant").status_code == 201
     assert store.grants[0]["created_by"].startswith("root:")
+
+
+# ── a root invitation whose outcome could not be checked ────────────────
+
+
+@pytest.fixture
+def audit_rows(monkeypatch):
+    from routers import users
+
+    rows: list[tuple[str, dict]] = []
+    monkeypatch.setattr(users, "audited", lambda _req, event, **kw: rows.append((event, kw)))
+    return rows
+
+
+def _obstacle_lookup(monkeypatch, *, fails_on_call: int) -> None:
+    from routers import users
+
+    calls = iter(range(1, 10))
+
+    def lookup(*_args):
+        if next(calls) == fails_on_call:
+            raise psycopg2.OperationalError("server closed the connection for bob@example.com")
+        return
+
+    monkeypatch.setattr(users.accounts, "root_invitation_obstacle", lookup)
+
+
+@pytest.mark.parametrize("route", ["invite", "re-arm"])
+def test_a_failed_check_after_the_grant_still_answers_with_the_grant(
+    operator, store, audit_rows, monkeypatch, caplog, route
+):
+    """The grant is committed by then. A 503 would report an invitation that
+    exists as one that failed, leave it unaudited, and a retry would be told
+    the account is a duplicate."""
+    if route == "invite":
+        _obstacle_lookup(monkeypatch, fails_on_call=2)
+        made = operator.post(
+            "/api/users", json={"email": "carol@example.com", "role": "member", "sso": True}
+        )
+    else:
+        _obstacle_lookup(monkeypatch, fails_on_call=1)
+        made = operator.post(f"/api/users/{MEMBER_ID}/binding-grant")
+
+    assert made.status_code == 201, made.text
+    grant = made.json()["grant"]
+    assert "could not check" in made.json()["warning"]
+    event = "user.invite" if route == "invite" else "user.binding_grant"
+    assert [(name, row["grant_id"]) for name, row in audit_rows] == [(event, grant["id"])]
+    assert "could not check" in caplog.text
+    assert "bob@example.com" not in caplog.text
+
+
+def test_a_failed_check_before_the_account_creates_nothing(operator, store, monkeypatch):
+    _obstacle_lookup(monkeypatch, fails_on_call=1)
+    made = operator.post(
+        "/api/users", json={"email": "carol@example.com", "role": "member", "sso": True}
+    )
+    assert made.status_code == 503
+    assert not store.created
+    assert not store.grants
