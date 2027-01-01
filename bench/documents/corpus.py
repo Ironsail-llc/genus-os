@@ -499,6 +499,7 @@ def excel_two_sheets() -> bytes:
     row("Share", "12.5%"),
     row("Price", "$1234.50"),
     row("Euro", "€99.00"),
+    row("Escaped", "$7.50"),
     row("Code", "00042"),
     row("Sum", "0.3"),
     row("Paid", "TRUE"),
@@ -514,6 +515,7 @@ def excel_number_formats() -> bytes:
             ("Share", 0.125, "0.0%"),
             ("Price", 1234.5, '"$"#,##0.00'),
             ("Euro", 99, "[$€-407]#,##0.00"),
+            ("Escaped", 7.5, r"\$#,##0.00"),
             ("Code", 42, "00000"),
             ("Sum", 0.1 + 0.2, "General"),
             ("Paid", True, "General"),
@@ -1053,6 +1055,52 @@ def pdf_table_with_gaps() -> bytes:
             c.drawRightString(440, y, cells[2])
 
     return _canvas(draw)
+
+
+@case(
+    "export.pdf",
+    row("Month", "Units", "Price"),
+    row("January", "10", "2.5"),
+    row("February", "", "13.25"),
+    has("Checked by Bob"),
+)
+def pdf_numbers_right_headers_left() -> bytes:
+    """How a spreadsheet prints: a number ends where its heading does not start."""
+
+    def draw(c: Any) -> None:
+        for r, cells in enumerate(
+            (("Month", "Units", "Price"), ("January", "10", "2.5"), ("February", "", "13.25"))
+        ):
+            y = 700 - 14 * r
+            c.drawString(72, y, cells[0])
+            for left, right, text in ((130, 190, cells[1]), (194, 254, cells[2])):
+                if r:
+                    c.drawRightString(right, y, text)
+                else:
+                    c.drawString(left, y, text)
+        c.drawString(72, 600, "Checked by Bob")
+
+    return _canvas(draw)
+
+
+@case(
+    "letter.pdf",
+    has("we are writing to tell you that the office moves in May and that every"),
+    has("visit booked before then stays at the old place."),
+    absent("office\tmoves"),
+)
+def pdf_justified_paragraph() -> bytes:
+    """Stretched spaces in justified text are not table columns."""
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+
+    style = ParagraphStyle("j", fontName="Helvetica", fontSize=12, leading=15, alignment=4)
+    text = (
+        "Dear Alice, we are writing to tell you that the office moves in May and that every "
+        "visit booked before then stays at the old place. Nothing else changes, and the "
+        "telephone number is the same as before."
+    )
+    return _pdf_flow(Paragraph(text, style), rightMargin=250)
 
 
 # ── Scans and pictures ───────────────────────────────────────────────
