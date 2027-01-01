@@ -629,6 +629,34 @@ describe("leaving and coming back", () => {
     expect(within(main()).queryByText("Three are")).toBeNull();
   });
 
+  it.each([401, 403])("stops and asks for a sign-in when that has ended (%i), and goes on after it", async (status) => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const first = await stream(A);
+    act(() => first.say("delta", { text: "Three are" }));
+    await within(main()).findByText("Three are");
+    let out = true;
+    let asked = 0;
+    server.on(`GET /chats/${A}/stream`, () => {
+      asked += 1;
+      return out ? reply({}, status) : undefined;
+    });
+    act(() => first.close());
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("You are signed out. Sign in again to see the answer.");
+    expect(screen.queryByTestId("live-answer")).toBeNull();
+    // Nothing goes on asking, and the box is free.
+    await act(() => new Promise((done) => setTimeout(done, 1_300)));
+    expect(asked).toBe(1);
+    write("Next question");
+    expect(sendButton()).toBeEnabled();
+    out = false;
+    fireEvent.click(within(main()).getByRole("button", { name: "Try again" }));
+    const second = await stream(A, 2);
+    act(() => second.say("delta", { text: "Three are late" }));
+    expect(await within(main()).findByText("Three are late")).toBeVisible();
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
   it("shows the stored answer when the line dropped at its very end", async () => {
     server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
