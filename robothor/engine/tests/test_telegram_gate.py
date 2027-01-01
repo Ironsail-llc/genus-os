@@ -26,14 +26,11 @@ from robothor.engine.channels import access, identities
 from robothor.engine.chat import _sessions, get_shared_session
 from robothor.engine.models import AgentRun, PlanState, RunStatus
 from robothor.identity import resolvers
-from robothor.identity.tests.test_disabled_accounts import (  # noqa: F401 - fixture
-    people,
-)
+from robothor.identity.tests.test_disabled_accounts import people  # noqa: F401 - fixture
+from robothor.settings import reset_settings
 
 if TYPE_CHECKING:
-    from robothor.identity.tests.test_disabled_accounts import (  # noqa: F401 - fixture
-        People,
-    )
+    from robothor.identity.tests.test_disabled_accounts import People
 
 pytestmark = pytest.mark.integration
 
@@ -101,6 +98,7 @@ def chatting(engine_config, people, monkeypatch) -> Any:  # noqa: F811
     identities.reset_code_memo()
     for name in ("ROBOTHOR_TELEGRAM_ACCESS", "ROBOTHOR_TELEGRAM_ROLE_GATES"):
         monkeypatch.delenv(name, raising=False)
+    reset_settings()
     session = AsyncMock(return_value=MagicMock(message_id=42))
     monkeypatch.setattr(telegram, "Bot", functools.partial(Bot, session=session))
     monkeypatch.setattr(telegram, "save_exchange_async", AsyncMock())
@@ -112,6 +110,7 @@ def chatting(engine_config, people, monkeypatch) -> Any:  # noqa: F811
         return_value=AgentRun(id=str(uuid.uuid4()), status=RunStatus.COMPLETED, output_text="Done.")
     )
     yield Chatting(telegram.TelegramBot(config, runner), session)
+    reset_settings()
     _sessions.clear()
     access.reset_reply_budget()
 
@@ -375,3 +374,66 @@ async def test_the_shared_gate_refuses_a_disabled_person_in_every_mode(
     assert (await decide(native, access.GROUP_SURFACE)) == access.AccessDecision(allowed=False)
     stranger = await decide("U0STRANGER")
     assert stranger.allowed is (mode != "pairing")
+
+
+# ── Revoking a Telegram pairing ──────────────────────────────────────────────
+
+CLI = "cli:test"
+
+
+def pair(people: People, native: str) -> dict[str, Any]:  # noqa: F811
+    code = identities.mint_code(channel="telegram", native_id=native, tenant_id=people.tenant)
+    return identities.approve_pairing(
+        code,
+        actor=CLI,
+        channel="telegram",
+        tenant_id=people.tenant,
+        user_id=people.account("active"),
+    )
+
+
+@pytest.mark.parametrize("text", ["hello", "/plan tidy up"])
+@pytest.mark.parametrize("chat", [None, GROUP])
+async def test_a_revoked_person_starts_no_run(chatting, people, text, chat):  # noqa: F811
+    """In a group as well, where a stranger's role is wider than a viewer's."""
+    native = str(uuid.uuid4().int)[:12]
+    bound = pair(people, native)
+    await chatting.send(native, chat, text="hello")
+    assert await chatting.settled() == 1
+    assert identities.revoke(bound["id"], tenant_id=people.tenant, actor=CLI)
+    await chatting.send(native, chat, text=text)
+    assert await chatting.settled() == 1
+
+
+async def test_a_revoked_person_can_be_paired_again(chatting, people, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ROBOTHOR_TELEGRAM_ACCESS", "pairing")
+    reset_settings()
+    native = str(uuid.uuid4().int)[:12]
+    identities.revoke(pair(people, native)["id"], tenant_id=people.tenant, actor=CLI)
+    await chatting.send(native, text="hello")
+    assert await chatting.settled() == 0
+    code = chatting.said()[-1].rsplit(" ", 1)[-1]
+    assert len(code) == access.PAIRING_CODE_LENGTH
+    identities.approve_pairing(
+        code,
+        actor=CLI,
+        channel="telegram",
+        tenant_id=people.tenant,
+        user_id=people.account("active"),
+    )
+    await chatting.send(native, text="hello again")
+    assert await chatting.settled() == 1
+
+
+async def test_revoking_leaves_a_row_that_was_since_given_to_somebody_else(
+    chatting,
+    people,  # noqa: F811
+):
+    native = str(uuid.uuid4().int)[:12]
+    bound = pair(people, native)
+    people.cur.execute(
+        "UPDATE tenant_users SET user_id = 'somebody-else' WHERE telegram_user_id = %s", (native,)
+    )
+    assert identities.revoke(bound["id"], tenant_id=people.tenant, actor=CLI)
+    await chatting.send(native, text="hello")
+    assert await chatting.settled() == 1
