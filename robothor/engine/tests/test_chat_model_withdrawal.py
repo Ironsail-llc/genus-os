@@ -18,17 +18,25 @@ class _Cursor:
     def execute(self, sql, params=None):
         self.queries.append((sql, params))
 
-    def fetchone(self):
-        return {
-            "id": 7,
+    def fetchall(self):
+        sql, params = self.queries[-1]
+        rows = list(reversed(self.rows))
+        if "memory_withdrawn_at IS NULL" in sql:
+            rows = [row for row in rows if row["memory_withdrawn_at"] is None]
+        if "s.id AS session_id" not in sql:
+            return rows
+
+        stamp = {
+            "session_id": 7,
             "memory_revision": int(any(row["memory_withdrawn_at"] for row in self.rows)),
         }
-
-    def fetchall(self):
-        rows = self.rows
-        if "memory_withdrawn_at IS NULL" in self.queries[-1][0]:
-            rows = [row for row in rows if row["memory_withdrawn_at"] is None]
-        return list(reversed(rows))
+        refresh, limit, _, _ = params
+        if not (stamp["memory_revision"] or refresh):
+            rows = []
+        # The lateral join retains the stamp even when the page is empty.
+        return [{**stamp, "id": index, **row} for index, row in enumerate(rows[:limit], 1)] or [
+            {**stamp, "id": None, "message": None}
+        ]
 
 
 class _Connection:
