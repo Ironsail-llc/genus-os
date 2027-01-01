@@ -2171,9 +2171,10 @@ def _value_evidence(
     values = {key for key in _source_keys(text) if key[:1].isdigit()}
     if dates:
         values.update(day.isoformat() for day in relative_days(text, turn.at))
-        # A written month and day match only with the explicitly stated year.
+        # A spoken month and day may omit the year, but an explicit year wins.
+        years = {k for k in values if len(k) == 4 and k.isdigit()}
         for stamp in dates - values:
-            if stamp[:4] not in values:
+            if years and stamp[:4] not in years:
                 continue
             try:
                 day = date.fromisoformat(stamp)
@@ -2181,6 +2182,10 @@ def _value_evidence(
                 continue
             if states_day(text, day):
                 values.add(stamp)
+    if text != turn.text:
+        # A short quote anchors the event date. The speaker may have
+        # supplied a seat number or a clock time in the next sentence.
+        values.update(k for k in _source_keys(turn.text) if k[:1].isdigit() and "-" not in k)
     return values
 
 
@@ -2217,6 +2222,15 @@ def _cited_values(
     claim = _source_keys(text)
     if claim.isdisjoint(uncited):
         return True
+    if fact["kind"] == "recommendation" and len(cited) == 1 and cited[0].role == "assistant":
+        # The prompt asks for a count even when the reply only lists the items.
+        items = [
+            line.strip()[2:]
+            for line in cited[0].text.splitlines()
+            if line.strip().startswith(("- ", "* ", "• "))
+        ]
+        if claim & uncited == {str(len(items))} and items and all(_keys(i) & claim for i in items):
+            return True
     direct = claim & cited_keys
     if not direct and fact["speaker_role"] == "assistant" and all(t.role == "user" for t in cited):
         # Preserve the parser's low-trust result. Without a cited assistant
@@ -2246,13 +2260,19 @@ def _cited_values(
     current = f'The user said, "{quote}"'
     if fact["about_user"] and quote[:3].lower() == "my ":
         current = f"The user's {quote[3:]}"
-    # Keep a date only if the narrower statement names it verbatim.
+    # A speaker can give the day and time separately, in either order.
+    if when and when not in quote:
+        clock = when[11:]
+        if when[:10] not in words or (
+            clock not in words and not (clock[5:] == ":00" and clock[:5] in words)
+        ):
+            when = None
     fact.update(
         fact_text=current,
         entities=[],
         mentions=[],
         relations=[],
-        event_time=when if when and when in quote else None,
+        event_time=when,
     )
     return True
 
