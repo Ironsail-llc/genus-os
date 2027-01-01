@@ -195,6 +195,17 @@ def test_search_reads_titles_and_words_and_takes_wildcards_literally(ours) -> No
     assert store.search(alice, "_") == []
 
 
+def test_search_finds_only_what_was_said_by_the_two_of_them(ours) -> None:
+    alice = ours.actor("member")
+    chat = store.create_chat(alice, title="Other")
+    key = assistant_session_key(chat["id"])
+    for role in ("tool", "system"):
+        chat_store.save_message(key, role, "internal plumbing", tenant_id=ours.tenant)
+    assert store.search(alice, "plumbing") == []
+    say(alice, chat, "the plumbing leaks")
+    assert [r["chat"]["id"] for r in store.search(alice, "plumbing")] == [chat["id"]]
+
+
 @pytest.mark.parametrize(
     "act",
     [

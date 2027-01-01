@@ -72,6 +72,13 @@ def test_an_instance_that_has_its_own_keeps_it(workspace) -> None:
     assert mine.read_text() == "id: assistant\n"
 
 
+def test_an_assistant_kept_under_another_file_name_is_the_instances_own(workspace) -> None:
+    mine = workspace / "docs" / "agents" / "our-helper.yaml"
+    mine.write_text("id: assistant\nname: Ours\n")
+    assert ensure_assistant_agent(workspace, mine.parent) is False
+    assert [f.name for f in mine.parent.glob("*.yaml") if "assistant" in f.name] == []
+
+
 def test_a_failed_install_does_not_stop_the_engine(workspace, monkeypatch, caplog) -> None:
     def broken(*_a, **_k):
         raise PermissionError("read-only")

@@ -311,6 +311,38 @@ async def test_a_failed_answer_says_so_and_logs_no_words(
     assert not any(r.exc_info for r in caplog.records)
 
 
+async def test_stop_pressed_twice_still_keeps_what_was_said(
+    as_role,
+    model,
+    ours,  # noqa: F811
+    chat_id,
+    monkeypatch,
+) -> None:
+    """The second press must not cancel the saving that the first one started."""
+    model.gate = asyncio.Event()
+    saving, go_on = asyncio.Event(), asyncio.Event()
+    keep = assistant_chat._keep
+
+    async def slowly(auth: Any, key: str, role: str, text: str) -> int | None:
+        if role == "assistant":
+            saving.set()
+            await go_on.wait()
+        return await keep(auth, key, role, text)
+
+    monkeypatch.setattr(assistant_chat, "_keep", slowly)
+    sending = asyncio.create_task(send(as_role(), chat_id))
+    await model.started.wait()
+    stop = f"/chat/assistant/{chat_id}/stop"
+    assert (await as_role().post(stop)).json() == {"stopped": True}
+    await saving.wait()
+    assert (await as_role().post(stop)).json() == {"stopped": True}
+    go_on.set()
+    name, done = events(await sending)[-1]
+    assert (name, done["status"], done["text"]) == ("done", "stopped", "Let me")
+    assert done["messageId"]
+    assert kept(ours, chat_id)[-1] == ("assistant", "Let me")
+
+
 async def test_an_answer_stopped_before_it_began_frees_the_chat(
     as_role, model, chat_id, monkeypatch
 ) -> None:
