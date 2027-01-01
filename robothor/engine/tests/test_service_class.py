@@ -182,17 +182,29 @@ class TestEveryRoute:
         assert set(stub.headers[0]) == set(stub.headers[1])
 
 
+#: Both classes: an unlabelled call is background, so a test of background
+#: alone would pass with the class lost on the way.
+BOTH = pytest.mark.parametrize(
+    ("lane", "expected"), [(Lane.BACKGROUND, "batch"), (Lane.INTERACTIVE, "people")]
+)
+
+
+@BOTH
 @pytest.mark.parametrize("call", [_blocking, _streamed, _chain])
-async def test_a_fallback_sends_what_its_own_endpoint_declares(monkeypatch, stub, call):
+async def test_a_fallback_sends_what_its_own_endpoint_declares(
+    monkeypatch, stub, call, lane, expected
+):
     _configure(monkeypatch, stub)
     stub.fail("second-model", 400)
-    await call([SECOND, CAPABLE])
-    assert set(_sent(stub)) == {"batch"}
-    assert stub.bodies[-1]["model"] == "example-model"
+    with in_lane(lane):
+        await call([SECOND, CAPABLE])
+        assert len(stub.headers) >= 2
+        assert set(_sent(stub)) == {expected}
+        assert stub.bodies[-1]["model"] == "example-model"
 
-    stub.headers.clear()
-    await call([SECOND, PLAIN])
-    assert _sent(stub)[0] == "batch"
+        stub.headers.clear()
+        await call([SECOND, PLAIN])
+    assert _sent(stub)[0] == expected
     assert _sent(stub)[-1] is None
 
 
@@ -217,12 +229,15 @@ async def test_every_protocol_carries_the_header(monkeypatch, stub, protocol):
     assert set(_sent(stub)) == {"batch"}
 
 
-async def test_a_retry_of_the_same_model_keeps_the_class(monkeypatch, stub):
+@BOTH
+@pytest.mark.parametrize("call", [_blocking, _streamed])
+async def test_a_retry_of_the_same_model_keeps_the_class(monkeypatch, stub, call, lane, expected):
     _configure(monkeypatch, stub)
     stub.queue(503)
-    await _blocking([CAPABLE])
+    with in_lane(lane):
+        await call([CAPABLE])
     assert len(stub.headers) >= 2
-    assert set(_sent(stub)) == {"batch"}
+    assert set(_sent(stub)) == {expected}
 
 
 async def test_headers_the_caller_already_set_are_kept(monkeypatch, stub):
@@ -357,6 +372,99 @@ class TestRuns:
         assert set(seen) == {"batch"}
         assert _sent(stub)[-1] == "people"
 
+    @pytest.mark.parametrize("wait", ["answered", "timed out", "still open"])
+    async def test_a_sub_agent_beside_a_wait_on_a_peer_is_interactive(self, stub, run_agent, wait):
+        """Waiting on a peer lends the turn's slot; the person waits all the same."""
+        from robothor.a2a.dispatcher import A2ADispatcher
+
+        seen: list[str | None] = []
+
+        async def message_then_spawn() -> None:
+            answered = asyncio.Event()
+            if wait == "answered":
+                answered.set()
+            peers = A2ADispatcher.__new__(A2ADispatcher)
+            peers._waiters = {"t": answered}
+            peers.get_task = AsyncMock(return_value=None)
+            waiting = asyncio.create_task(
+                peers._await_if_requested(
+                    SimpleNamespace(id="t"), 30 if wait == "still open" else 1, "test-tenant"
+                )
+            )
+            if wait == "still open":
+                await asyncio.sleep(0.01)  # the slot is lent now
+            else:
+                await waiting
+            before = len(stub.headers)
+            await run_agent(TriggerType.SUB_AGENT)
+            seen.extend(_sent(stub)[before:])
+            answered.set()
+            await waiting
+
+        await run_agent(TriggerType.WEBCHAT, during=message_then_spawn)
+        assert seen
+        assert set(seen) == {"people"}
+
+    async def test_memory_extraction_deferred_by_a_turn_is_background(
+        self, monkeypatch, stub, run_agent
+    ):
+        """The tool answers "queued" at once: the turn is not waiting for it."""
+        from robothor.engine.tools.handlers import memory
+        from robothor.memory import write_jobs
+
+        seen: list[str | None] = []
+        done = asyncio.Event()
+
+        async def extract(_job_id: int) -> None:
+            before = len(stub.headers)
+            await _pooled([CAPABLE])
+            seen.extend(_sent(stub)[before:])
+            done.set()
+
+        monkeypatch.setattr(write_jobs, "async_write_enabled", lambda: True)
+        monkeypatch.setattr(write_jobs, "enqueue_write", AsyncMock(return_value=1))
+        monkeypatch.setattr(write_jobs, "process_write_job", extract)
+
+        async def store() -> None:
+            ctx = SimpleNamespace(tenant_id="test-tenant", agent_id="test-agent", run_id="r")
+            assert (await memory._store_memory({"content": "x"}, ctx))["status"] == "queued"
+            await asyncio.wait_for(done.wait(), 30)
+
+        await run_agent(TriggerType.WEBCHAT, during=store)
+        assert seen == ["batch"]
+
+    async def test_remembering_an_exchange_is_background(self, monkeypatch, stub, run_agent):
+        """Capture starts as the answer goes out, which can be inside the turn."""
+        from robothor.engine.conversation_memory import remember_exchange
+
+        seen: list[str | None] = []
+        done = asyncio.Event()
+
+        async def ingest(**_kwargs: Any) -> None:
+            before = len(stub.headers)
+            await _pooled([CAPABLE])
+            seen.extend(_sent(stub)[before:])
+            done.set()
+
+        monkeypatch.setattr(
+            "robothor.memory.conversation_ingest.ingest_conversation_session", ingest
+        )
+
+        async def answer() -> None:
+            remember_exchange(
+                session_key="k",
+                history=[],
+                agent_id="test-agent",
+                channel="webchat",
+                run_id="r",
+                tenant_id="test-tenant",
+                name="capture",
+            )
+            await asyncio.wait_for(done.wait(), 30)
+
+        await run_agent(TriggerType.WEBCHAT, during=answer)
+        assert seen == ["batch"]
+
 
 # ─── Callers that build their own HTTP request ────────────────────────
 
@@ -463,6 +571,25 @@ async def test_compressing_an_idle_chat_before_its_turn_is_interactive(monkeypat
     bot._get_session_lock = lambda _chat: asyncio.Lock()
     with pytest.raises(Stop):
         await bot._run_interactive("1", "key", SimpleNamespace(history=[{}] * 6), "hi")
+    assert _sent(stub) == ["people"]
+
+
+async def test_describing_an_inbound_photo_is_interactive(monkeypatch, stub):
+    """It happens before the turn exists, while the sender waits for the turn."""
+    from robothor.engine import attachments
+    from robothor.engine.telegram import TelegramBot
+
+    _configure(monkeypatch, stub)
+    monkeypatch.setattr(
+        "robothor.engine.endpoints.vision_endpoint_config",
+        lambda _model="": (stub.base_url, "example-model", "not-needed"),
+    )
+    bot = TelegramBot.__new__(TelegramBot)
+    bot._model_override = {}
+    noted = attachments.NotedAttachment(row={})
+    photo = SimpleNamespace(name="p.png", mime="image/png", kind="image")
+    await bot._enrich_attachment(noted, b"\x89PNG", photo, "1")
+    assert noted.vision
     assert _sent(stub) == ["people"]
 
 
