@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { useSession } from "next-auth/react";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Square } from "lucide-react";
 import { ComposerTextarea } from "@/components/chat/composer-textarea";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -18,6 +18,8 @@ interface ComposerProps {
   large?: boolean;
   /** Why nothing can be sent just now; what is typed stays. */
   waiting?: string | null;
+  /** Given while an answer is being written: the button stops it. */
+  onStop?: () => void;
   /** Each new non-zero number puts the focus here. */
   focus?: number;
   /** Anything that goes with the message, beside the person's name. */
@@ -25,7 +27,7 @@ interface ComposerProps {
 }
 
 /** Where a message to the Assistant is written, and whose name it works under. */
-export function Composer({ text, onText, onSend, placeholder, rows, large, waiting, focus = 0, children }: ComposerProps) {
+export function Composer({ text, onText, onSend, placeholder, rows, large, waiting, onStop, focus = 0, children }: ComposerProps) {
   const box = useRef<HTMLTextAreaElement>(null);
   const name = useSession().data?.user?.name?.trim();
   useEffect(() => {
@@ -66,16 +68,22 @@ export function Composer({ text, onText, onSend, placeholder, rows, large, waiti
         {children}
         <span className="min-w-0 truncate text-[13px] text-muted-foreground">{name && `Working as ${name}`}</span>
         {waiting && <span className="sr-only" role="status">{waiting}</span>}
-        <Button
-          size="icon"
-          aria-label="Send"
-          title={waiting ?? undefined}
-          disabled={!ready}
-          onClick={send}
-          className="ml-auto size-11 rounded-[11px]"
-        >
-          <ArrowUp aria-hidden className="size-[18px]" />
-        </Button>
+        {onStop ? (
+          <Button size="icon" variant="outline" aria-label="Stop" title="Stop this answer" onClick={onStop} className="ml-auto size-11 rounded-[11px]">
+            <Square aria-hidden className="size-3.5 fill-current" />
+          </Button>
+        ) : (
+          <Button
+            size="icon"
+            aria-label="Send"
+            title={waiting ?? undefined}
+            disabled={!ready}
+            onClick={send}
+            className="ml-auto size-11 rounded-[11px]"
+          >
+            <ArrowUp aria-hidden className="size-[18px]" />
+          </Button>
+        )}
       </div>
     </div>
   );

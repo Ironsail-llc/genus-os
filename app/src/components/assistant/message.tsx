@@ -45,13 +45,12 @@ export const MessageRow = memo(function MessageRow({ message, onAskAgain }: {
     <div className="group [&_.prose]:text-foreground [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
       <span className="sr-only">Assistant: </span>
       <Steps steps={message.steps} />
-      {message.content && <ChatMarkdown content={message.content} />}
-      {message.failed && (
-        <Notice className="mt-2" onRetry={onAskAgain} retry="Ask again">
-          {message.error || "This answer did not finish."}
-        </Notice>
+      {message.failed ? (
+        <Notice onRetry={onAskAgain} retry="Ask again">{message.content}</Notice>
+      ) : (
+        <ChatMarkdown content={message.content} />
       )}
-      {message.content && (
+      {!message.failed && (
         <div className="mt-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
           <MessageActions role="assistant" content={message.content} busy={false} />
         </div>

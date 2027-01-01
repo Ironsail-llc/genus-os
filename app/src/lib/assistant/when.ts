@@ -18,9 +18,9 @@ export function when(iso: string, now = new Date()): string {
 /** The list beside the chat. A project's chats are on the project's own page. */
 export function groupChats(chats: Chat[], now = new Date()): Array<{ label: string; chats: Chat[] }> {
   const mine = chats
-    .filter((chat) => !chat.project_id && !chat.archived_at)
-    .sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
-  const isToday = (chat: Chat) => when(chat.last_message_at, now) === "Today";
+    .filter((chat) => !chat.projectId && !chat.archived)
+    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
+  const isToday = (chat: Chat) => when(chat.lastMessageAt, now) === "Today";
   return [
     { label: "Today", chats: mine.filter(isToday) },
     { label: "Earlier", chats: mine.filter((chat) => !isToday(chat)) },

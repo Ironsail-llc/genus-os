@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { useMessageWindow } from "@/components/chat/use-message-window";
 import { usePinnedScroll } from "@/components/chat/use-pinned-scroll";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -32,18 +31,18 @@ interface ConversationProps {
 /** One chat. Give it the chat's id as its key: nothing in it outlives a switch. */
 export function Conversation({ chatId, active, drafts, focus, title, titled, onNewChat }: ConversationProps) {
   const client = useAppQueryClient();
-  const { query, running, live, reconnecting } = useConversation(chatId, active);
+  const { query, live, reconnecting, follow, stop, loadEarlier } = useConversation(chatId, active);
   const [text, setText] = useDraftText(drafts, chatId);
   const [problem, setProblem] = useState(() => drafts.get(chatId)?.problem ?? null);
   const [sending, setSending] = useState(false);
   const [sentCount, setSentCount] = useState(0);
 
   const messages = query.data?.messages ?? NO_MESSAGES;
-  const { visible, hiddenCount, showEarlier } = useMessageWindow(messages);
+  const [earlier, setEarlier] = useState<"idle" | "loading" | "failed">("idle");
   const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([messages, live], sentCount, true);
 
   const send = async (words: string) => {
-    if (sending || running) return;
+    if (sending || live) return;
     setSending(true);
     setProblem(null);
     const typed = text;
@@ -54,7 +53,25 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     const failure = await delivery;
     setSending(false);
     setProblem(failure);
+    follow();
     if (failure) setText(drafts.get(chatId)?.text ?? "");
+  };
+  const showEarlier = async () => {
+    setEarlier("loading");
+    try {
+      await loadEarlier();
+      setEarlier("idle");
+    } catch {
+      setEarlier("failed");
+    }
+  };
+  const halt = async () => {
+    setProblem(null);
+    try {
+      await stop();
+    } catch {
+      setProblem("The answer could not be stopped.");
+    }
   };
   const askAgain = useStableCallback(() => {
     const last = messages.findLast((m) => m.role === "user");
@@ -86,16 +103,22 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
               <div className="h-4 w-3/5 animate-pulse rounded bg-muted" />
             </div>
           )}
-          {hiddenCount > 0 && (
-            <button type="button" onClick={showEarlier} className="min-h-9 self-center text-[13px] text-muted-foreground hover:text-foreground">
-              Show {hiddenCount} earlier {hiddenCount === 1 ? "message" : "messages"}
+          {query.data?.hasMore && (
+            <button
+              type="button"
+              disabled={earlier === "loading"}
+              onClick={() => void showEarlier()}
+              className="min-h-9 self-center rounded text-[13px] text-muted-foreground hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {earlier === "loading" ? "Loading earlier messages" : "Show earlier messages"}
             </button>
           )}
-          {visible.map((message) => (
+          {earlier === "failed" && <Notice className="self-center">Earlier messages could not be loaded.</Notice>}
+          {messages.map((message) => (
             <MessageRow
               key={message.id}
               message={message}
-              onAskAgain={message.failed && message === last && !running ? askAgain : undefined}
+              onAskAgain={message.failed && message === last && !live ? askAgain : undefined}
             />
           ))}
           {live && <LiveRow answer={live} reconnecting={reconnecting} />}
@@ -110,7 +133,8 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
             onText={setText}
             onSend={(words) => void send(words)}
             placeholder="Ask anything"
-            waiting={running ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
+            onStop={live ? () => void halt() : undefined}
+            waiting={live ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
             focus={focus}
           />
         </div>

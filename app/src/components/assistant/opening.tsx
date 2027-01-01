@@ -12,10 +12,10 @@ import { Composer } from "./composer";
 import { Notice } from "./notice";
 
 /** Offered until the person has prompts of their own. Each needs nothing but its text. */
-const STARTERS: Prompt[] = [
-  { id: "reply", text: "Draft a reply to this email: ", hint: "Paste the email" },
-  { id: "notes", text: "Turn these notes into a list of things to do: ", hint: "Paste the notes" },
-  { id: "table", text: "Put this into a table: ", hint: "Paste the text" },
+const STARTERS: Array<Prompt & { hint: string }> = [
+  { id: "reply", title: "Draft a reply to this email", body: "Draft a reply to this email: ", hint: "Paste the email" },
+  { id: "notes", title: "Turn these notes into a list of things to do", body: "Turn these notes into a list of things to do: ", hint: "Paste the notes" },
+  { id: "table", title: "Put this into a table", body: "Put this into a table: ", hint: "Paste the text" },
 ];
 
 export const OPENING = "opening";
@@ -40,7 +40,7 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
     useAppQueryClient(),
   );
   // Not there yet, none saved or not readable: the starters do.
-  const prompts = saved.data?.length ? saved.data.slice(0, 3) : saved.isPending ? [] : STARTERS;
+  const prompts: Array<Prompt & { hint?: string }> = saved.data?.length ? saved.data.slice(0, 3) : saved.isPending ? [] : STARTERS;
 
   const start = async (words: string) => {
     if (starting) return;
@@ -76,12 +76,12 @@ export function Opening({ active, drafts, focus, onFocus, onStart }: {
               <button
                 type="button"
                 onClick={() => {
-                  setText(prompt.text);
+                  setText(prompt.body);
                   onFocus();
                 }}
                 className="flex min-h-[52px] w-full flex-wrap items-baseline gap-x-3.5 gap-y-0.5 rounded px-1 py-3.5 text-left text-[15px] leading-[22px] hover:bg-accent/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <span className="min-w-0 flex-[1_1_240px]">{prompt.text.replace(/:\s*$/, "")}</span>
+                <span className="min-w-0 flex-[1_1_240px]">{prompt.title}</span>
                 {prompt.hint && <span className="text-[13px] text-muted-foreground">{prompt.hint}</span>}
               </button>
             </li>

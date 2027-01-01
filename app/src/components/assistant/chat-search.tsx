@@ -61,12 +61,12 @@ export function ChatSearch({ go, onClose }: { go: Go; onClose: () => void }) {
         ) : (
           <ul>
             {found.data?.map((result) => (
-              <li key={result.chat_id}>
+              <li key={result.chat.id}>
                 <a
-                  {...linkTo({ chat: result.chat_id }, go)}
+                  {...linkTo({ chat: result.chat.id }, go)}
                   className="block rounded-lg px-2.5 py-2 text-[13px] leading-[18px] hover:bg-sidebar-accent/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
-                  <span className="block truncate font-medium">{result.title || CHAT_NAME}</span>{" "}
+                  <span className="block truncate font-medium">{result.chat.title || CHAT_NAME}</span>{" "}
                   <span className="line-clamp-2 text-xs text-muted-foreground">{result.snippet}</span>
                 </a>
               </li>

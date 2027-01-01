@@ -12,11 +12,10 @@ import { useEffect, useState } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { FetchRefused } from "@/lib/query/fetch-refused";
-import { readAnswer, sendMessage } from "./api";
+import { AssistantError, fetchChat, readAnswer, sendMessage, stopAnswer } from "./api";
 import type { Drafts } from "./drafts";
 import { chatKey, chatQuery, refreshChats } from "./queries";
-import type { ChatDetail, Message, SentMessage, Step } from "./types";
+import type { ChatDetail, Message, Step } from "./types";
 import { notSent } from "./words";
 
 export interface LiveAnswer {
@@ -28,48 +27,59 @@ const NOTHING_YET: LiveAnswer = { text: "", steps: [] };
 /** How long to wait before the nth try to read an answer again. */
 const WAITS_MS = [0, 1_000, 2_000, 5_000, 10_000];
 
-const withMessage = (held: ChatDetail, message: Message, without?: string): Message[] => [
-  ...held.messages.filter((m) => m.id !== message.id && m.id !== without),
+/** Changes a chat as it is held, if it is. A read already on its way is older than the change. */
+async function amend(client: QueryClient, chatId: string, change: (messages: Message[]) => Message[]) {
+  await client.cancelQueries({ queryKey: chatKey(chatId) });
+  client.setQueryData<ChatDetail>(chatKey(chatId), (held) => held && { ...held, messages: change(held.messages) });
+}
+const adding = (message: Message, insteadOf?: string) => (messages: Message[]) => [
+  ...messages.filter((m) => m.id !== message.id && m.id !== insteadOf),
   message,
 ];
 
-/** Puts a message into a chat and waits for the server to take it. Any failure is the caller's. */
-export async function deliver(client: QueryClient, chatId: string, text: string, requestId: string): Promise<SentMessage> {
-  const key = chatKey(chatId);
-  const local: Message = { id: `local-${requestId}`, role: "user", content: text, created_at: new Date().toISOString() };
-  await client.cancelQueries({ queryKey: key });
-  client.setQueryData<ChatDetail>(key, (held) => held && { ...held, messages: withMessage(held, local) });
+/** Whether a message whose reply was lost arrived all the same. */
+async function arrived(chatId: string, content: string, known: ReadonlySet<Message["id"]>): Promise<Message | null> {
   try {
-    const sent = await sendMessage(chatId, { text, request_id: requestId });
-    await client.cancelQueries({ queryKey: key });
-    client.setQueryData<ChatDetail>(
-      key,
-      (held) => held && { ...held, messages: withMessage(held, sent.message, local.id), running: sent.running },
-    );
-    void refreshChats(client);
-    return sent;
-  } catch (error) {
-    client.setQueryData<ChatDetail>(
-      key,
-      (held) => held && { ...held, messages: held.messages.filter((m) => m.id !== local.id) },
-    );
-    throw error;
+    const { messages } = await fetchChat(chatId);
+    return messages.findLast((m) => m.role === "user" && m.content === content && !known.has(m.id)) ?? null;
+  } catch {
+    return null;
   }
 }
 
-/** Sends, and on failure leaves the words, the reason and the id for the next try in the chat's draft. */
+/** Puts a message into a chat and waits for the server to keep it. Any failure is the caller's. */
+async function deliver(client: QueryClient, chatId: string, content: string) {
+  const local = `local-${crypto.randomUUID()}`;
+  const before = client.getQueryData<ChatDetail>(chatKey(chatId))?.messages ?? [];
+  await amend(client, chatId, adding({ id: local, role: "user", content }));
+  let kept: Message | null = null;
+  try {
+    kept = await sendMessage(chatId, content);
+  } catch (error) {
+    if (error instanceof AssistantError && error.status === 0) {
+      kept = await arrived(chatId, content, new Set(before.map((m) => m.id)));
+    }
+    if (!kept) {
+      await amend(client, chatId, (messages) => messages.filter((m) => m.id !== local));
+      throw error;
+    }
+  }
+  await amend(client, chatId, adding(kept, local));
+  // The first message names its chat, and any message moves it up.
+  void refreshChats(client);
+}
+
+/** Sends, and on failure leaves the words and the reason in the chat's draft. */
 export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string): Promise<string | null> {
-  const before = drafts.get(chatId);
-  const requestId = before?.request_id && before.text === text ? before.request_id : crypto.randomUUID();
   drafts.set(chatId, { text: "" });
   try {
-    await deliver(client, chatId, text, requestId);
+    await deliver(client, chatId, text);
     return null;
   } catch (error) {
     const problem = notSent(error);
     // Something typed since is not overwritten.
-    drafts.set(chatId, drafts.get(chatId)?.text ? { text: drafts.get(chatId)!.text, problem } : { text, request_id: requestId, problem });
-    if (error instanceof FetchRefused && (error.status === 404 || error.status === 409)) {
+    drafts.set(chatId, { text: drafts.get(chatId)?.text || text, problem });
+    if (error instanceof AssistantError && error.status === 404) {
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
     }
     return problem;
@@ -79,24 +89,30 @@ export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: st
 export function useConversation(chatId: string, active: boolean) {
   const client = useAppQueryClient();
   const query = useQuery(chatQuery(chatId, active), client);
-  const running = query.data?.running ?? null;
-  const [live, setLive] = useState<{ turn: string | null; answer: LiveAnswer }>({ turn: null, answer: NOTHING_YET });
+  const loaded = query.data !== undefined;
+  /** The answer being written; null when none is, as far as is known. */
+  const [live, setLive] = useState<LiveAnswer | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
+  const [reads, setReads] = useState(0);
 
-  const finish = useStableCallback(async (message: Message | undefined) => {
-    const key = chatKey(chatId);
-    await client.cancelQueries({ queryKey: key });
-    if (message?.id) {
-      client.setQueryData<ChatDetail>(key, (held) => held && { ...held, messages: withMessage(held, message), running: null });
-    }
-    void client.invalidateQueries({ queryKey: key });
-    // The server names a new chat after its first answer.
+  const settle = useStableCallback(async (data: Record<string, unknown>) => {
+    const message: Message = {
+      id: (data.messageId as number | null) ?? `local-${crypto.randomUUID()}`,
+      role: "assistant",
+      content: String(data.text ?? ""),
+      ...(live?.steps.length && { steps: live.steps }),
+      ...(data.status === "failed" && { failed: true }),
+    };
+    await amend(client, chatId, adding(message));
     void refreshChats(client);
   });
-  const readAgain = useStableCallback(async () => (await query.refetch()).data?.running ?? null);
+  /** No answer is being written. One that ended since the chat was read is read now. */
+  const settled = useStableCallback(async () => {
+    if (query.data?.messages.at(-1)?.role === "user") await query.refetch();
+  });
 
   useEffect(() => {
-    if (!active || !running) return;
+    if (!active || !loaded) return;
     const leaving = new AbortController();
     const { signal } = leaving;
 
@@ -106,16 +122,19 @@ export function useConversation(chatId: string, active: boolean) {
       for await (const { event, data } of readAnswer(chatId, signal)) {
         if (signal.aborted) return true;
         heard();
-        if (event === "done") {
-          await finish(data.message as Message | undefined);
+        if (event === "idle" || event === "done") {
+          await (event === "done" ? settle(data) : settled());
+          if (!signal.aborted) setLive(null);
           return true;
         }
-        if (event === "delta") answer = { ...answer, text: answer.text + String(data.text ?? "") };
+        if (event === "turn" && data.message) await amend(client, chatId, adding(data.message as Message));
+        else if (event === "delta") answer = { ...answer, text: answer.text + String(data.text ?? "") };
         else if (event === "step") {
           const step = { id: String(data.id), label: String(data.label ?? "") };
           answer = { ...answer, steps: [...answer.steps.filter((s) => s.id !== step.id), step] };
-        } else continue;
-        setLive({ turn: running, answer });
+        }
+        if (signal.aborted) return true;
+        setLive(answer);
       }
       return false;
     };
@@ -129,27 +148,38 @@ export function useConversation(chatId: string, active: boolean) {
             setReconnecting(false);
           });
           if (done) return;
-        } catch {
-          // A refusal and a lost line are told apart by reading the chat again.
+        } catch (error) {
+          // The chat's own read says what is wrong with it.
+          if (error instanceof AssistantError && error.status === 404) return void query.refetch();
         }
         if (signal.aborted) return;
         if (drops > 0) setReconnecting(true);
         await new Promise((next) => setTimeout(next, WAITS_MS[Math.min(drops, WAITS_MS.length - 1)]));
         drops += 1;
-        if (signal.aborted || (await readAgain()) !== running) return;
       }
     })();
     return () => {
       leaving.abort();
       setReconnecting(false);
     };
-  }, [active, running, chatId, finish, readAgain]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `query` is new on every render; its refetch is not
+  }, [active, loaded, reads, chatId, client, settle, settled]);
 
   return {
     query,
-    running,
-    /** The answer being written; null when none is. */
-    live: running ? (live.turn === running ? live.answer : NOTHING_YET) : null,
+    live,
     reconnecting,
+    /** Look for an answer being written: a message has just been sent, or refused because one is. */
+    follow: () => setReads((n) => n + 1),
+    stop: () => stopAnswer(chatId),
+    /** Brings in the page before the first message held. */
+    loadEarlier: async () => {
+      const first = query.data?.messages.find((m) => typeof m.id === "number")?.id;
+      const page = await fetchChat(chatId, first);
+      client.setQueryData<ChatDetail>(
+        chatKey(chatId),
+        (held) => held && { ...held, messages: [...page.messages, ...held.messages], hasMore: page.hasMore },
+      );
+    },
   };
 }

@@ -1,16 +1,12 @@
-/**
- * What the Assistant's routes answer. Names follow the tables behind them, and
- * every time is an ISO 8601 string.
- */
+/** What the Assistant's routes answer. Every time is an ISO 8601 string. */
 
-/** `GET /api/assistant/chats` → `{ chats: Chat[] }`, newest first. */
 export interface Chat {
   id: string;
-  /** Empty until the server has named it. */
+  /** Empty until its first message names it. */
   title: string;
-  project_id: string | null;
-  archived_at: string | null;
-  last_message_at: string;
+  projectId: string | null;
+  archived: boolean;
+  lastMessageAt: string;
 }
 
 /** Something the Assistant did on the way to an answer: "Looked at 214 orders". */
@@ -20,36 +16,23 @@ export interface Step {
 }
 
 export interface Message {
-  id: string;
+  /** The server's number for it; a string for one that is not stored yet. */
+  id: number | string;
   role: "user" | "assistant";
   /** Markdown, for an answer. */
   content: string;
-  created_at: string;
   steps?: Step[];
-  /** An answer that did not finish; `content` holds what there was. */
+  /** An answer that did not finish. Known while the chat is open, not stored. */
   failed?: boolean;
-  /** Why, in words for the person. */
-  error?: string;
 }
 
 /** `GET /api/assistant/chats/{id}`. */
 export interface ChatDetail {
   chat: Chat;
-  /** Oldest first. */
+  /** One page, oldest first. */
   messages: Message[];
-  /** The answer being written, which `/stream` follows; null when there is none. */
-  running: string | null;
-}
-
-/** `POST /api/assistant/chats/{id}/messages`. */
-export interface NewMessage {
-  text: string;
-  /** The same id sent twice is one message. */
-  request_id: string;
-}
-export interface SentMessage {
-  message: Message;
-  running: string;
+  /** There are messages before these. */
+  hasMore: boolean;
 }
 
 export interface Project {
@@ -60,15 +43,13 @@ export interface Project {
 
 export interface Prompt {
   id: string;
-  text: string;
-  /** What it needs: "Paste the text", or the app it uses. */
-  hint?: string;
+  title: string;
+  /** What goes into the message box. */
+  body: string;
 }
 
 export interface SearchResult {
-  chat_id: string;
-  title: string;
+  chat: Chat;
   /** The words around the match, as plain text. */
   snippet: string;
-  last_message_at: string;
 }

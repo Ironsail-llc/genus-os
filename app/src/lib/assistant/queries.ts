@@ -10,10 +10,19 @@ const CHATS = ["assistant", "chats"] as const;
 const PROJECTS = ["assistant", "projects"] as const;
 export const chatKey = (id: string) => ["assistant", "chat", id] as const;
 
+/** The latest page put onto what was already read of the chat, when the two meet. */
+function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
+  const first = latest.messages[0]?.id;
+  const meets = held?.messages.findIndex((m) => m.id === first) ?? -1;
+  if (!held || meets < 1) return latest;
+  return { ...latest, messages: [...held.messages.slice(0, meets), ...latest.messages], hasMore: held.hasMore };
+}
+
 /** One chat's read. Always fresh when its screen opens. */
 export const chatQuery = (id: string, enabled: boolean) => ({
   queryKey: chatKey(id),
-  queryFn: ({ signal }: { signal: AbortSignal }): Promise<ChatDetail> => fetchChat(id, signal),
+  queryFn: async ({ client, signal }: { client: QueryClient; signal: AbortSignal }): Promise<ChatDetail> =>
+    joined(client.getQueryData<ChatDetail>(chatKey(id)), await fetchChat(id, undefined, signal)),
   enabled,
   staleTime: 0,
 });
@@ -38,7 +47,7 @@ export function useProjects(active: boolean) {
 /** The project the open chat is in, from the chat as the screen already holds it. */
 export function useOpenProject(chatId: string | undefined): string | null {
   const held = useQuery(chatQuery(chatId ?? "", false), useAppQueryClient());
-  return (chatId && held.data?.chat.project_id) || null;
+  return (chatId && held.data?.chat.projectId) || null;
 }
 
 /** What the open chat is called, from whichever read has it first; null while neither does. */

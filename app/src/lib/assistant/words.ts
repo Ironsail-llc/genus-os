@@ -4,7 +4,7 @@ import { AssistantError } from "./api";
 export function notSent(error: unknown): string {
   const status = error instanceof AssistantError ? error.status : -1;
   if (status === 0) {
-    return "There was no answer, so your message may not have been sent. Send it again; it will not arrive twice.";
+    return "There was no answer, and your message was not sent.";
   }
   if (status === 401) return "Your message was not sent. Sign in again, then send it.";
   // What a server says while failing is for its log, not for the reader; 503 is a refusal it chose.

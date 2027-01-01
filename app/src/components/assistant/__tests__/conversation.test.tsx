@@ -143,7 +143,7 @@ describe("a conversation", () => {
     open(`?v=assistant&chat=${A}`);
     await stream(A);
     write("And the rest?");
-    expect(sendButton()).toBeDisabled();
+    await within(main()).findByRole("button", { name: "Stop" });
     fireEvent.keyDown(box(), { key: "Enter" });
     expect(posts()).toEqual([]);
     expect(box()).toHaveValue("And the rest?");
