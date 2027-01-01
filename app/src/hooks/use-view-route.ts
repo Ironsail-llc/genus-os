@@ -37,6 +37,10 @@ export interface ViewRoute {
   room?: string;
   /** The run whose details are open: `?v=admin&tab=runs&run={id}`. */
   run?: string;
+  /** The Assistant chat that is open: `?v=assistant&chat={id}`. */
+  chat?: string;
+  /** The Assistant project that is open: `?v=assistant&project={id}`. */
+  project?: string;
   /** A saved view for the canvas: `?v=chat&view={id}`. The shell opens it and takes it out of the address. */
   view?: string;
   /** A search handed to Logs: `?v=admin&tab=logs&q={query}`. */
@@ -53,6 +57,8 @@ const TAB_PARAM = "tab";
 const SETTINGS_PARAM = "s";
 const ROOM_PARAM = "room";
 const RUN_PARAM = "run";
+const CHAT_PARAM = "chat";
+const PROJECT_PARAM = "project";
 const CANVAS_VIEW_PARAM = "view";
 const QUERY_PARAM = "q";
 const SINCE_PARAM = "since";
@@ -106,6 +112,13 @@ export function parseViewRoute(search: string): ViewRoute {
   const run = place === "admin" && (!tab || tab === "runs") && RUN_ID.test(rawRun) ? rawRun : undefined;
   if (run) tab = "runs";
 
+  const idOf = (name: string) => {
+    const value = place === "assistant" ? params.get(name) : null;
+    return isRoomId(value) ? value : undefined;
+  };
+  const chat = idOf(CHAT_PARAM);
+  const project = chat ? undefined : idOf(PROJECT_PARAM);
+
   const view = (place === "chat" && params.get(CANVAS_VIEW_PARAM)) || undefined;
 
   const rawSettings = params.get(SETTINGS_PARAM);
@@ -125,6 +138,8 @@ export function parseViewRoute(search: string): ViewRoute {
     settingsPage,
     ...(room && { room }),
     ...(run && { run }),
+    ...(chat && { chat }),
+    ...(project && { project }),
     ...(view && { view }),
     ...(query && { query }),
     ...(since && { since }),
@@ -146,6 +161,8 @@ export function formatViewRoute(route: ViewRoute, currentSearch = ""): string {
   write(SETTINGS_PARAM, route.tab === "settings" ? route.settingsPage : undefined);
   write(ROOM_PARAM, route.room);
   write(RUN_PARAM, route.run);
+  write(CHAT_PARAM, route.chat);
+  write(PROJECT_PARAM, route.project);
   write(QUERY_PARAM, route.query);
   write(SINCE_PARAM, route.query ? route.since : undefined);
   for (const [name, owners] of Object.entries(RECORD_PARAMS)) {
@@ -160,7 +177,7 @@ export function logsLink(query: string, since?: string): string {
 }
 
 /** What a navigation opens besides the place and the tab. */
-export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "query" | "since">>;
+export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "chat" | "project" | "query" | "since">>;
 
 export interface ViewRouteApi extends ViewRoute {
   navigate: (place: PlaceId, tab?: TabId, extra?: RouteExtra) => void;

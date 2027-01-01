@@ -71,7 +71,7 @@ describe("Sidebar", () => {
 
   it("sets the Assistant apart from the agents' side with a divider", () => {
     renderSidebar();
-    const divider = screen.getByTestId("nav-divider");
+    const divider = screen.getByTestId("sidebar-divider");
     expect(divider).toHaveAttribute("role", "separator");
     expect(screen.getByTestId("nav-assistant").compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(divider.compareDocumentPosition(screen.getByTestId("nav-chat"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);

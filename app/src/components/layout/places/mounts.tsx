@@ -14,6 +14,10 @@ export interface PlaceViewProps {
   visible: boolean;
 }
 
+const AssistantPlace = withSurfaceBoundary(
+  "Assistant",
+  dynamic(() => import("@/components/assistant/assistant-place").then((m) => m.AssistantPlace), { ssr: false, loading: ViewLoading }),
+);
 const InboxView = withSurfaceBoundary(
   "Inbox",
   dynamic(() => import("@/components/views/inbox-view").then((m) => m.InboxView), { ssr: false, loading: ViewLoading }),
@@ -35,6 +39,7 @@ const AdminPlace = dynamic(() => import("./admin-place").then((m) => m.AdminPlac
  * place is its own chunk, so the first load carries the opening screen only.
  */
 export const PLACE_MOUNTS: Record<Exclude<PlaceId, "chat">, ComponentType<PlaceViewProps>> = {
+  assistant: AssistantPlace,
   inbox: InboxView,
   work: WorkView,
   records: RecordsView,
