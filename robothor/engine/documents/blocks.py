@@ -18,7 +18,8 @@ class Block:
     sep: str = "\n"
     #: Where it is, for a person: ``page 3``, ``sheet 'Sales' row 12``.
     where: str = ""
-    #: ``scan`` marks a page that is a picture of text, ``blank`` an empty page.
+    #: ``scan`` marks a page that is a picture of text, ``blank`` one
+    #: without text, ``damaged`` one that could not be read.
     kind: Literal["text", "scan", "blank", "damaged"] = "text"
     page: int = 0
 

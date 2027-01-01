@@ -296,7 +296,9 @@ def _page_block(page: Any, number: int) -> Block:
     if scanned:
         return scan_block(number, text)
     if not text:
-        return Block(f"[Page {number}]\n(blank page)", sep="\n\n", where=where, kind="blank")
+        return Block(
+            f"[Page {number}]\n(no text on this page)", sep="\n\n", where=where, kind="blank"
+        )
     return Block(f"[Page {number}]\n{text}", sep="\n\n", where=where)
 
 

@@ -222,8 +222,7 @@ def _pdf(raw: bytes, max_chars: int | None) -> str:
             for block in section.blocks():
                 typed = typed or block.kind == "text"
                 damaged = damaged or block.kind == "damaged"
-                if block.kind != "blank":
-                    yield block
+                yield block
 
     has_poppler = shutil.which("pdftotext") is not None
     try:
