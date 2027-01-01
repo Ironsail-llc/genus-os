@@ -282,7 +282,7 @@ async def decide(
         rows = await asyncio.to_thread(actions.a_set, actor, chat_id, set_id)
         now = shown.change_set(rows)
         left = until - time.monotonic()
-        if now["status"] != "waiting" or left <= 0:
+        if now["status"] != "running" or left <= 0:
             return now
         if running := _working.get(set_id):
             await asyncio.wait({running}, timeout=left)

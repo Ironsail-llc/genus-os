@@ -120,8 +120,10 @@ replaces what the deltas built up.
 An answer that asks to change something has `items`, on `done` and on the message in
 `/messages`. Each is one set, the calls of one tool: `{kind: "changes", id, title, app,
 verb, noun: {one, many}, columns, status, items: [{id, title, detail, values, result?,
-error?}]}`. `status` is `waiting`, `done` or `cancelled`, and stays `waiting` while
-approved changes are being made; a decision waits up to 25 seconds for them. `result`
+error?}]}`. `status` is `waiting`, `running`, `done` or `cancelled`. `running`
+is a set that was decided and is still being made: an item without a `result` is
+still to come, and nothing is left to decide. A decision waits up to 25 seconds for
+its changes and then answers `running`; read the messages again to see them finish. `result`
 is `done`, `failed` or `skipped`, and `error` is a sentence for the person. Approving
 while the app is not connected is 409 `not_connected`, and the set goes on waiting.
 

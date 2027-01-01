@@ -32,7 +32,7 @@ _VERBS = {
     "update": "Updated", "upload": "Uploaded", "write": "Wrote",
 }  # fmt: skip
 _ARTICLES = {"a", "an", "the"}
-_UNDECIDED = {"waiting", "approved", "running"}
+_BEING_MADE = {"approved", "running"}
 
 
 def _plural(noun: str) -> str:
@@ -134,12 +134,19 @@ def _item(row: Mapping[str, Any], columns: Sequence[str]) -> dict[str, Any]:
     return item
 
 
+def _status(states: set[str]) -> str:
+    if "waiting" in states:
+        return "waiting"
+    if states & _BEING_MADE:
+        return "running"
+    return "cancelled" if states == {"cancelled"} else "done"
+
+
 def change_set(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The calls of one tool in one answer, as the chat shows them."""
     first = rows[0]
     verb, noun = _phrase(first)
     columns = _columns(rows)
-    states = {row["state"] for row in rows}
     return {
         "kind": "changes",
         "id": first["set_id"],
@@ -148,9 +155,7 @@ def change_set(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "verb": verb.capitalize(),
         "noun": {"one": noun, "many": _plural(noun)},
         "columns": columns,
-        "status": (
-            "waiting" if states & _UNDECIDED else "cancelled" if states == {"cancelled"} else "done"
-        ),
+        "status": _status({row["state"] for row in rows}),
         "items": [_item(row, columns) for row in rows],
     }
 
