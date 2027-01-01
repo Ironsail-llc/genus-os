@@ -430,6 +430,9 @@ budget-capped. Without the flag the tool calls `search_facts` directly.
 
 ## Conversation segments
 
+A [private Assistant chat](ASSISTANT.md) is never segmented, extracted, embedded or
+searched here, and its turns do not expire.
+
 A fact is what the extractor chose to keep, and extraction loses detail: the
 code someone read out, the exact wording of a decision. `memory_segments`
 (migration 187, `robothor/memory/segments.py`) keeps the conversation itself as

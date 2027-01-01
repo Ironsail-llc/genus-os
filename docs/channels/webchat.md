@@ -80,6 +80,8 @@ status a query cannot match exactly is not a status.
 
 ## Which session a delivery lands in
 
+Never a [private Assistant chat](../ASSISTANT.md): `/chat/*` answers 404 to its key.
+
 Per-user sessions are on by default (`ROBOTHOR_PER_USER_SESSIONS`, see
 `docs/runbooks/IDENTITY_ROLLOUT.md` in the repository for the ladder and the
 escape hatch), so:
