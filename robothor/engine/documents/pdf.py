@@ -286,6 +286,7 @@ class _Table:
         lead._full, self._full = self._full[:cut], self._full[cut:]
         at = self.lines.index(lead._full[-1]) + 1
         lead.lines, self.lines = self.lines[:at], self.lines[at:]
+        self._before = lead.headings()
         return lead
 
     def _after_a_space(self, line: _Line) -> bool:
