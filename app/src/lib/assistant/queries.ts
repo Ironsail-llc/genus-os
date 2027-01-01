@@ -33,6 +33,15 @@ export function useOpenProject(chatId: string | undefined): string | null {
   return (chatId && held.data?.chat.project_id) || null;
 }
 
+/** What the open chat is called, from whichever read has it first; null while neither does. */
+export function useOpenTitle(chatId: string | undefined): string | null {
+  const client = useAppQueryClient();
+  const held = useQuery<ChatDetail>({ queryKey: chatKey(chatId ?? ""), enabled: false }, client);
+  const mine = useQuery<Chat[]>({ queryKey: [...CHATS, "mine"], enabled: false }, client);
+  if (!chatId) return null;
+  return (mine.data?.find((c) => c.id === chatId) ?? held.data?.chat)?.title ?? null;
+}
+
 /** Every list of chats is read again; resolves when the ones on screen have been. */
 export const refreshChats = (client: QueryClient) => client.invalidateQueries({ queryKey: CHATS });
 

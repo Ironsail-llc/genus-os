@@ -23,11 +23,14 @@ interface ConversationProps {
   active: boolean;
   drafts: Drafts;
   focus: number;
+  title: string | null;
+  /** The screen around it already names the chat. */
+  titled: boolean;
   onNewChat: () => void;
 }
 
 /** One chat. Give it the chat's id as its key: nothing in it outlives a switch. */
-export function Conversation({ chatId, active, drafts, focus, onNewChat }: ConversationProps) {
+export function Conversation({ chatId, active, drafts, focus, title, titled, onNewChat }: ConversationProps) {
   const client = useAppQueryClient();
   const { query, running, live, reconnecting } = useConversation(chatId, active);
   const [text, setText] = useDraftText(drafts, chatId);
@@ -60,7 +63,7 @@ export function Conversation({ chatId, active, drafts, focus, onNewChat }: Conve
 
   if (query.isError && !query.data) {
     return query.error instanceof FetchRefused && query.error.status === 404 ? (
-      <Missing onNewChat={onNewChat} />
+      <Missing titled={titled} onNewChat={onNewChat} />
     ) : (
       <div className={`${COLUMN} p-6`}>
         <Notice onRetry={() => void query.refetch()}>This chat could not be loaded.</Notice>
@@ -68,14 +71,14 @@ export function Conversation({ chatId, active, drafts, focus, onNewChat }: Conve
     );
   }
   // Gone since it was opened: what is still held is not shown as if it were there.
-  if (query.error instanceof FetchRefused && query.error.status === 404) return <Missing onNewChat={onNewChat} />;
+  if (query.error instanceof FetchRefused && query.error.status === 404) return <Missing titled={titled} onNewChat={onNewChat} />;
 
   const last = messages.at(-1);
   return (
     <div className="flex h-full flex-col">
       <div ref={containerRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 pt-6 md:px-6">
         <div className={`${COLUMN} flex flex-col gap-4 pb-6 text-[15px] leading-[22px] md:text-sm md:leading-[21px]`}>
-          <h1 className="hidden truncate text-[15px] font-semibold md:block">{query.data?.chat.title || CHAT_NAME}</h1>
+          {!titled && <h1 className="truncate text-[15px] font-semibold">{title || CHAT_NAME}</h1>}
           {query.isPending && (
             <div role="status" aria-label="Loading this chat" className="space-y-4 pt-2">
               <div className="ml-auto h-11 w-2/5 animate-pulse rounded-[14px] bg-muted" />
@@ -117,10 +120,11 @@ export function Conversation({ chatId, active, drafts, focus, onNewChat }: Conve
 }
 
 /** The same words for a chat that is gone, never was, or is somebody else's. */
-function Missing({ onNewChat }: { onNewChat: () => void }) {
+function Missing({ titled, onNewChat }: { titled: boolean; onNewChat: () => void }) {
+  const Heading = titled ? "h2" : "h1";
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-      <h1 className="text-lg font-medium">This chat is not here</h1>
+      <Heading className="text-lg font-medium">This chat is not here</Heading>
       <p className="max-w-[44ch] text-sm text-muted-foreground">
         It may have been deleted, or the link may belong to somebody else. Nobody can open another person&apos;s chats.
       </p>
