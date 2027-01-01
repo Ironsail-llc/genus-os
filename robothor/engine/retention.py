@@ -282,6 +282,13 @@ def run_retention_cleanup() -> dict[str, int]:
     except Exception as e:
         logger.warning("Retention cleanup failed for the channel inbox: %s", e)
         results["inbox"] = -1
+    try:
+        from robothor.assistant.handoff import drop_old_copies
+
+        results["handoff_copies"] = drop_old_copies()
+    except Exception as e:
+        logger.warning("Retention cleanup failed for handed-over files: %s", e)
+        results["handoff_copies"] = -1
 
     # The other file-shaped target: `analyze_image` writes a batch's full
     # per-image table to `<workspace>/.robothor/analyze_image/` whenever the

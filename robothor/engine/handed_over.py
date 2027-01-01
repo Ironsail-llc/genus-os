@@ -2,28 +2,65 @@
 
 An agent is started on a task assigned to it when its manifest hooks
 ``crm:task.assigned``. A job a person handed over starts its agent either way,
-in the same lane, with the same retries, and its answer goes back to the
-person's chat instead of the agent's own channel.
+with the job and its files instead of the manifest's own words for assignments.
+The lane and the retries are the same, and the answer goes back to the person's
+chat instead of the agent's own channel.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from robothor.engine import attachments
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
-async def trigger_for(tenant_id: str, task_id: str, agent_id: str) -> dict[str, Any] | None:
+async def trigger_for(
+    tenant_id: str, task_id: str, agent_id: str, workspace: Path
+) -> dict[str, Any] | None:
     """The trigger of a handed-over job; None when the task is not one. Raises
-    when that cannot be read."""
+    when that cannot be read, or its files cannot be kept."""
     from robothor.assistant.handoff import job_for
 
     job = await asyncio.to_thread(job_for, tenant_id, task_id, agent_id)
     if job is None:
         return None
-    return {"agent_id": agent_id, "message": job, "deliver": False}
+    files = await _put_in_inbox(tenant_id, task_id, workspace)
+    message = attachments.format_attachment_note(job, files)
+    return {"agent_id": agent_id, "message": message, "deliver": False}
+
+
+async def _put_in_inbox(
+    tenant_id: str, task_id: str, workspace: Path
+) -> list[attachments.NotedAttachment]:
+    """The job's files where the agent finds every file it is sent."""
+    from robothor.assistant.handoff import TAG, files_for
+    from robothor.engine.chat_attachments import Incoming, enrich
+
+    noted = []
+    copies = files_for(tenant_id, task_id)
+    while file := await asyncio.to_thread(next, copies, None):
+        row = await asyncio.to_thread(
+            attachments.save_attachment,
+            chat_id=task_id,
+            file_id="",
+            file_unique_id=file.id,
+            name=file.name,
+            data=file.data,
+            kind=attachments.kind_for(file.type, file.name),
+            mime=file.type,
+            workspace=workspace,
+            channel=TAG,
+        )
+        noted.append(attachments.NotedAttachment(row=row))
+        await enrich(noted[-1], Incoming(name=file.name, mime=file.type, data=file.data))
+    return noted
 
 
 async def given_up(tenant_id: str, task_id: str) -> None:

@@ -1077,14 +1077,16 @@ class EventHooks:
         ]
         if _is_task_assigned(bare_stream, event_type):
             task_id, assignee = _assignment(decoded)
-            if (not addressed or assignee in retry_agents) and not any(
-                trigger["agent_id"] == assignee for trigger in matched
-            ):
+            if not addressed or assignee in retry_agents:
+                others = [t for t in matched if t["agent_id"] != assignee]
                 try:
-                    handed = await handed_over.trigger_for(self.config.tenant_id, task_id, assignee)
-                    matched += [handed] if handed else []
+                    handed = await handed_over.trigger_for(
+                        self.config.tenant_id, task_id, assignee, self.config.workspace
+                    )
+                    matched = [*others, handed] if handed else matched
                 except Exception as e:
                     logger.warning("Could not read who assigned a task: %s", type(e).__name__)
+                    matched = others
                     failed_agents.append(assignee)
             matched = await self._task_assigned_runs(
                 matched, decoded, redis_client, msg_id, addressed

@@ -41,7 +41,9 @@ __all__ = [
     "MAX_FILES",
     "MAX_FILE_BYTES",
     "AttachmentRefusal",
+    "Incoming",
     "WebchatTurn",
+    "enrich",
     "parse_attachments",
     "prepare_turn",
 ]
@@ -117,7 +119,7 @@ class AttachmentRefusal(Exception):  # noqa: N818 - a refusal, not a failure
 
 
 @dataclass
-class _Incoming:
+class Incoming:
     name: str
     mime: str
     data: bytes
@@ -145,7 +147,7 @@ def _limit_words() -> str:
     return f"{MAX_FILE_BYTES // (1024 * 1024)} MB"
 
 
-def parse_attachments(raw: Any) -> list[_Incoming]:
+def parse_attachments(raw: Any) -> list[Incoming]:
     """Every attachment decoded and checked, or :class:`AttachmentRefusal`."""
     if raw is None:
         return []
@@ -153,7 +155,7 @@ def parse_attachments(raw: Any) -> list[_Incoming]:
         raise AttachmentRefusal(422, "attachments must be a list")
     if len(raw) > MAX_FILES:
         raise AttachmentRefusal(413, f"at most {MAX_FILES} files per message")
-    out: list[_Incoming] = []
+    out: list[Incoming] = []
     for item in raw:
         if not isinstance(item, dict):
             raise AttachmentRefusal(422, "each attachment must be an object")
@@ -187,11 +189,11 @@ def parse_attachments(raw: Any) -> list[_Incoming]:
             raise AttachmentRefusal(422, f"{name} is not a supported type")
         if mime.startswith("image/") and not attachments.looks_like_an_image(decoded):
             raise AttachmentRefusal(422, f"{name} is not the picture it claims to be")
-        out.append(_Incoming(name=name, mime=mime, data=decoded))
+        out.append(Incoming(name=name, mime=mime, data=decoded))
     return out
 
 
-async def _enrich(noted: attachments.NotedAttachment, item: _Incoming) -> None:
+async def enrich(noted: attachments.NotedAttachment, item: Incoming) -> None:
     """The extracted text of a document, as Telegram's intake gathers it.
 
     Best-effort, like Telegram's: the file is already on disk and its path is
@@ -201,13 +203,13 @@ async def _enrich(noted: attachments.NotedAttachment, item: _Incoming) -> None:
     try:
         await _extract(noted, item)
     except Exception as exc:  # noqa: BLE001 - the file is already kept
-        logger.warning("Could not read the text of webchat attachment %s: %s", item.name, exc)
+        logger.warning("Could not read the text of attachment %s: %s", item.name, exc)
         noted.text = ""
         noted.text_total_chars = 0
         noted.error = "the text could not be extracted; read_file the path to open it"
 
 
-async def _extract(noted: attachments.NotedAttachment, item: _Incoming) -> None:
+async def _extract(noted: attachments.NotedAttachment, item: Incoming) -> None:
     from robothor.engine import file_extract
 
     if noted.row.get("secret") or noted.row.get("kind") == "image":
@@ -311,7 +313,7 @@ async def prepare_turn(
             # sanitised one (`Résumé.txt` becomes `R-sum.txt`).
             row.setdefault("original_name", item.name)
         noted = attachments.NotedAttachment(row=row)
-        await _enrich(noted, item)
+        await enrich(noted, item)
         noted_all.append(noted)
         turn.rows.append(row)
         if kind == "image" and sees_images and not row.get("secret"):

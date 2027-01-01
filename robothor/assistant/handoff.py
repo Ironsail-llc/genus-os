@@ -6,6 +6,10 @@ task holds the words the person looked over and sent. Which chat they came from
 is in ``assistant_handoffs`` alone, so nothing the agent is given, its run
 included, leads back to the chat or to the person's own connections.
 
+Files the person ticked go as copies made when the job is sent. The engine puts
+them in the workspace inbox for the agent (``robothor/engine/handed_over.py``),
+where it finds every file it is sent, and both copies go when the job ends.
+
 The engine starts the agent from the same ``crm:task.assigned`` event as every
 assignment (``robothor/engine/hooks.py``), whether or not its manifest asks for
 that event: :func:`job_for` says which tasks a person handed over.
@@ -14,16 +18,25 @@ that event: :func:`job_for` says which tasks a person handed over.
 from __future__ import annotations
 
 import logging
+import shutil
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from robothor.assistant.errors import AssistantInvalid, AssistantUnavailable
+from robothor.assistant.errors import (
+    AssistantInvalid,
+    AssistantNotFound,
+    AssistantUnavailable,
+)
+from robothor.assistant.files import MAX_MESSAGE_FILES
 from robothor.assistant.keys import assistant_session_key
 from robothor.assistant.store import MAX_TEXT, _cursor, _person, _text, get_chat
 from robothor.db.connection import tenant_scope
 from robothor.rooms.keys import canonical_uuid
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from robothor.rooms.access import Actor
 
 logger = logging.getLogger(__name__)
@@ -53,7 +66,7 @@ def _job_link(task_id: str) -> str:
     return f"[Open the job](/?v=work&tab=tasks&task={task_id})"
 
 
-def _sent(row: dict[str, Any], text: str) -> dict[str, Any]:
+def _sent(row: dict[str, Any], text: str, files: list[dict[str, str]]) -> dict[str, Any]:
     """The hand-off as the chat's sheet shows it."""
     return {
         "kind": "handoff",
@@ -61,7 +74,7 @@ def _sent(row: dict[str, Any], text: str) -> dict[str, Any]:
         "title": f"For {row['agent_name']}",
         "agentId": row["agent_id"],
         "text": text,
-        "files": [],
+        "files": files,
         "status": "sent",
         "taskId": row["task_id"],
     }
@@ -73,9 +86,54 @@ _ROW = (
 )
 
 
-def _claim(row: dict[str, Any]) -> dict[str, Any] | None:
-    """Write the hand-off down; the one already sent under its id, if there is one."""
+def _earlier(cur: Any, row: dict[str, Any]) -> dict[str, Any] | None:
+    """What was sent from this chat under this id."""
+    cur.execute(
+        f"SELECT {_ROW}, (SELECT t.body FROM crm_tasks t WHERE t.tenant_id = h.tenant_id "
+        "AND t.id = h.task_id) AS body FROM assistant_handoffs h "
+        "WHERE h.tenant_id = %(tenant_id)s AND h.id = %(id)s "
+        "AND h.user_id = %(user_id)s AND h.chat_id = %(chat_id)s",
+        row,
+    )
+    found = cur.fetchone()
+    if found is None:
+        return None
+    cur.execute(
+        "SELECT file_id::text AS id, name FROM assistant_handoff_files "
+        "WHERE tenant_id = %(tenant_id)s AND handoff_id = %(id)s ORDER BY position",
+        row,
+    )
+    return _sent(found, found["body"] or "", [dict(f) for f in cur.fetchall()])
+
+
+def _wanted(file_ids: Any) -> list[str]:
+    if not isinstance(file_ids, list) or len(file_ids) > MAX_MESSAGE_FILES:
+        raise AssistantInvalid(f"A job can carry {MAX_MESSAGE_FILES} files at most.")
+    ids = [canonical_uuid(i) for i in file_ids]
+    if None in ids:
+        raise AssistantNotFound
+    return list(dict.fromkeys(i for i in ids if i))
+
+
+def _claim(row: dict[str, Any], text: str, wanted: list[str]) -> tuple[bool, dict[str, Any]]:
+    """Write the hand-off and its copies down, and whether that is new: under an
+    id already sent it is the one that was."""
     with _cursor() as cur:
+        earlier = _earlier(cur, row)
+        if earlier:
+            return False, earlier
+        cur.execute(
+            # Held until the copies are made. One that is gone stops the whole job.
+            "SELECT f.id::text AS id, f.name FROM assistant_files f JOIN assistant_chats c "
+            "ON c.tenant_id = f.tenant_id AND c.user_id = f.user_id "
+            "AND (c.id = f.chat_id OR c.project_id = f.project_id) "
+            "WHERE f.tenant_id = %(tenant_id)s AND f.user_id = %(user_id)s::uuid "
+            "AND c.id = %(chat_id)s::uuid AND f.id = ANY(%(wanted)s::uuid[]) FOR SHARE OF f",
+            {**row, "wanted": wanted},
+        )
+        found = {f["id"]: dict(f) for f in cur.fetchall()}
+        if len(found) < len(wanted):
+            raise AssistantNotFound
         cur.execute(
             "INSERT INTO assistant_handoffs "
             "(tenant_id, id, user_id, chat_id, task_id, agent_id, agent_name) "
@@ -83,19 +141,20 @@ def _claim(row: dict[str, Any]) -> dict[str, Any] | None:
             "%(agent_id)s, %(agent_name)s) ON CONFLICT (tenant_id, id) DO NOTHING RETURNING 1",
             row,
         )
-        if cur.fetchone():
-            return None
-        cur.execute(
-            f"SELECT {_ROW}, (SELECT t.body FROM crm_tasks t WHERE t.tenant_id = h.tenant_id "
-            "AND t.id = h.task_id) AS body FROM assistant_handoffs h "
-            "WHERE h.tenant_id = %(tenant_id)s AND h.id = %(id)s "
-            "AND h.user_id = %(user_id)s AND h.chat_id = %(chat_id)s",
-            row,
-        )
-        earlier = cur.fetchone()
-    if earlier is None:
-        raise AssistantInvalid("This job cannot be sent from here.")
-    return _sent(earlier, earlier["body"] or "")
+        if cur.fetchone() is None:  # sent a moment ago, or not from this chat
+            earlier = _earlier(cur, row)
+            if earlier is None:
+                raise AssistantInvalid("This job cannot be sent from here.")
+            return False, earlier
+        for position, file_id in enumerate(wanted):
+            cur.execute(
+                "INSERT INTO assistant_handoff_files "
+                "(tenant_id, handoff_id, position, file_id, name, type, data) "
+                "SELECT tenant_id, %(id)s, %(position)s, id, name, type, data "
+                "FROM assistant_files WHERE tenant_id = %(tenant_id)s AND id = %(file_id)s::uuid",
+                {**row, "position": position, "file_id": file_id},
+            )
+    return True, _sent(row, text, [found[i] for i in wanted])
 
 
 def _forget(row: dict[str, Any]) -> None:
@@ -136,10 +195,18 @@ def _start(row: dict[str, Any], text: str) -> bool:
 
 
 def hand_off(
-    actor: Actor, chat_id: Any, *, agent_id: str, agent_name: str, text: Any, handoff_id: Any = None
+    actor: Actor,
+    chat_id: Any,
+    *,
+    agent_id: str,
+    agent_name: str,
+    text: Any,
+    file_ids: Any = None,
+    handoff_id: Any = None,
 ) -> dict[str, Any]:
-    """Give ``text``, and nothing else, to an agent. The caller has checked that the
-    person may use that agent. One ``handoff_id`` is sent once, however often asked."""
+    """Give ``text`` and copies of these files, and nothing else, to an agent. The
+    caller has checked that the person may use that agent. A file must be this
+    chat's or its project's; if one is not there, nothing is sent. One ``handoff_id`` is sent once, however often asked."""
     from robothor.secrets.redaction import redact
 
     tenant, user = _person(actor)
@@ -157,9 +224,9 @@ def hand_off(
         "agent_id": agent_id,
         "agent_name": agent_name,
     }
-    earlier = _claim(row)
-    if earlier is not None:
-        return earlier
+    new, sent = _claim(row, text, _wanted([] if file_ids is None else file_ids))
+    if not new:
+        return sent
     try:
         started = _start(row, text)
     except BaseException:
@@ -168,7 +235,6 @@ def hand_off(
     if not started:
         _forget(row)
         raise AssistantUnavailable("The job could not be sent. Try again in a moment.")
-    sent = _sent(row, text)
     try:
         _say(tenant, chat, f"Sent to {agent_name}. {_job_link(row['task_id'])}", items=[sent])
     except Exception as exc:  # noqa: BLE001 - the agent is at work; the job is in Work
@@ -191,6 +257,61 @@ def job_for(tenant_id: str, task_id: str, agent_id: str) -> str | None:
         )
         row = cur.fetchone()
     return f"{_BRIEF}\n\n{row['body']}" if row else None
+
+
+@dataclass(frozen=True)
+class HandedFile:
+    id: str
+    name: str
+    type: str
+    data: bytes
+
+
+def files_for(tenant_id: str, task_id: str) -> Iterator[HandedFile]:
+    """The copies that went with a job, one at a time; none once it has ended."""
+    of_job = (
+        "FROM assistant_handoff_files f JOIN assistant_handoffs h "
+        "ON h.tenant_id = f.tenant_id AND h.id = f.handoff_id "
+        "WHERE f.tenant_id = %s AND h.task_id = %s::uuid AND f.data IS NOT NULL"
+    )
+    with tenant_scope(tenant_id), _cursor(read_only=True) as cur:
+        cur.execute(f"SELECT f.position {of_job} ORDER BY f.position", (tenant_id, task_id))
+        for position in [r["position"] for r in cur.fetchall()]:
+            cur.execute(
+                f"SELECT f.file_id::text AS id, f.name, f.type, f.data {of_job} "
+                "AND f.position = %s",
+                (tenant_id, task_id, position),
+            )
+            row = cur.fetchone()
+            if row:
+                yield HandedFile(row["id"], row["name"], row["type"], bytes(row["data"]))
+
+
+def _drop_copies(task_id: str) -> None:
+    """The agent's copies in this machine's workspace, if any are here."""
+    from robothor.engine.attachments import inbox_root
+
+    shutil.rmtree(inbox_root(channel=TAG) / task_id, ignore_errors=True)
+
+
+def drop_old_copies() -> int:
+    """Remove the copies of jobs that ended on another machine. Returns how many jobs."""
+    from robothor.engine.attachments import inbox_root
+
+    root = inbox_root(channel=TAG)
+    here = [p.name for p in root.iterdir() if canonical_uuid(p.name)] if root.is_dir() else []
+    if not here:
+        return 0
+    with _cursor(read_only=True) as cur:
+        cur.execute(
+            "SELECT task_id::text AS id FROM assistant_handoffs "
+            "WHERE task_id = ANY(%s::uuid[]) AND answered_at IS NOT NULL",
+            (here,),
+        )
+        ended = [r["id"] for r in cur.fetchall()]
+    for task_id in ended:
+        _drop_copies(task_id)
+    return len(ended)
 
 
 def task_changed(tenant_id: str, task_id: str) -> None:
@@ -223,6 +344,12 @@ def task_changed(tenant_id: str, task_id: str) -> None:
             "WHERE tenant_id = %s AND task_id = %s::uuid",
             (tenant_id, task),
         )
+        cur.execute(
+            "UPDATE assistant_handoff_files SET data = NULL "
+            "WHERE tenant_id = %s AND handoff_id = %s::uuid",
+            (tenant_id, row["id"]),
+        )
+    _drop_copies(task)
 
 
 def could_not_finish(tenant_id: str, task_id: str) -> None:

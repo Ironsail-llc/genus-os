@@ -19,10 +19,39 @@ CREATE TABLE IF NOT EXISTS assistant_handoffs (
     UNIQUE (tenant_id, task_id)
 );
 
+-- The files that went with it: the agent's own copies, so it never needs the
+-- person's. The bytes go when the job ends; the names stay, for the chat.
+CREATE TABLE IF NOT EXISTS assistant_handoff_files (
+    tenant_id  TEXT NOT NULL REFERENCES crm_tenants(id),
+    handoff_id UUID NOT NULL,
+    position   INTEGER NOT NULL,
+    -- The assistant_files row it was copied from, which may be gone.
+    file_id    UUID NOT NULL,
+    name       TEXT NOT NULL,
+    type       TEXT NOT NULL,
+    data       BYTEA,
+    PRIMARY KEY (tenant_id, handoff_id, position),
+    FOREIGN KEY (tenant_id, handoff_id)
+        REFERENCES assistant_handoffs (tenant_id, id) ON DELETE CASCADE
+);
+-- Office files, PDFs and pictures are compressed already.
+ALTER TABLE assistant_handoff_files ALTER COLUMN data SET STORAGE EXTERNAL;
+
 ALTER TABLE assistant_handoffs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE assistant_handoffs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON assistant_handoffs;
 CREATE POLICY tenant_isolation ON assistant_handoffs
+    USING (current_setting('app.tenant_id', true) IS NULL
+           OR current_setting('app.tenant_id', true) = ''
+           OR tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (current_setting('app.tenant_id', true) IS NULL
+                OR current_setting('app.tenant_id', true) = ''
+                OR tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE assistant_handoff_files ENABLE ROW LEVEL SECURITY;
+ALTER TABLE assistant_handoff_files FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON assistant_handoff_files;
+CREATE POLICY tenant_isolation ON assistant_handoff_files
     USING (current_setting('app.tenant_id', true) IS NULL
            OR current_setting('app.tenant_id', true) = ''
            OR tenant_id = current_setting('app.tenant_id', true))
