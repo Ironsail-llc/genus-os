@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import shutil
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -158,6 +159,41 @@ def _claim(row: dict[str, Any], text: str, wanted: list[str]) -> tuple[bool, dic
     return True, _sent(row, text, [found[i] for i in wanted])
 
 
+@contextmanager
+def _one_at_a_time(row: dict[str, Any]) -> Iterator[None]:
+    """Holds this hand-off, so that one still without ``sent_at`` was broken off."""
+    with _cursor() as cur:
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"handoff:{row['tenant_id']}:{row['id']}",),
+        )
+        yield
+
+
+def _clear_broken_off(row: dict[str, Any]) -> None:
+    """Remove what is left of this hand-off if its sender stopped halfway: the
+    agent was never sent for, and the job would wait for it forever."""
+    with _cursor() as cur:
+        cur.execute(
+            "SELECT task_id::text AS task_id FROM assistant_handoffs "
+            "WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND user_id = %(user_id)s "
+            "AND chat_id = %(chat_id)s AND sent_at IS NULL",
+            row,
+        )
+        left = cur.fetchone()
+    if left:
+        _forget({**row, "task_id": left["task_id"]})
+
+
+def _mark_sent(row: dict[str, Any]) -> None:
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE assistant_handoffs SET sent_at = now() "
+            "WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            row,
+        )
+
+
 def _forget(row: dict[str, Any]) -> None:
     from robothor.crm.dal import delete_task
 
@@ -208,7 +244,8 @@ def hand_off(
 ) -> dict[str, Any]:
     """Give ``text`` and copies of these files, and nothing else, to an agent. The
     caller has checked that the person may use that agent. A file must be this
-    chat's or its project's; if one is not there, nothing is sent. One ``handoff_id`` is sent once, however often asked."""
+    chat's or its project's; if one is not there, nothing is sent. One
+    ``handoff_id`` is sent once, however often asked."""
     from robothor.secrets.redaction import redact
 
     tenant, user = _person(actor)
@@ -226,17 +263,22 @@ def hand_off(
         "agent_id": agent_id,
         "agent_name": agent_name,
     }
-    new, sent = _claim(row, text, _wanted([] if file_ids is None else file_ids))
-    if not new:
-        return sent
-    try:
-        started = _start(row, text)
-    except BaseException:
-        _forget(row)
-        raise
-    if not started:
-        _forget(row)
-        raise AssistantUnavailable("The job could not be sent. Try again in a moment.")
+    wanted = _wanted([] if file_ids is None else file_ids)
+    with _one_at_a_time(row):
+        _clear_broken_off(row)
+        new, sent = _claim(row, text, wanted)
+        if not new:
+            return sent
+        try:
+            started = _start(row, text)
+            if started:
+                _mark_sent(row)
+        except BaseException:
+            _forget(row)
+            raise
+        if not started:
+            _forget(row)
+            raise AssistantUnavailable("The job could not be sent. Try again in a moment.")
     try:
         _say(tenant, chat, f"Sent to {agent_name}. {_job_link(row['task_id'])}", items=[sent])
     except Exception as exc:  # noqa: BLE001 - the agent is at work; the job is in Work

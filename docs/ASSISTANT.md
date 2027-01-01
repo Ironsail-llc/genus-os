@@ -88,17 +88,25 @@ can be chosen; a viewer can choose none.
 - The job is a CRM task, so the team sees its text in Work, and an admin sees the
   agent's run as any other. What is sent is no longer private.
 - The engine starts the agent on `crm:task.assigned`, whether or not its manifest
-  hooks that event, under the agent's own account. The usual retries apply.
+  hooks that event, under the agent's own account. The usual retries apply. The
+  event of a job carries `handed_over`; other assignments start as they always did.
+- After an upgrade, start the new engine before people send a job: an engine that
+  never read the `crm` stream begins with what is published after its first start.
+  A job sent earlier stays open in Work: delete it and send it again.
 - The files are copied when the job is sent, and the engine puts the copies in the
   workspace under `inbox/handoff/`, where the agent reads them as it does any file
   it is sent. Other agents with a file tool can read them there too. The copies go
   when the job is done or deleted, on another machine with the next daily clean-up.
-  `ROBOTHOR_INBOX_RETENTION_DAYS` applies as well.
+  A job nobody closes loses them 90 days after it was sent, and
+  `ROBOTHOR_INBOX_RETENTION_DAYS` applies to the workspace as well.
 - A file that is not the chat's or its project's, or was deleted meanwhile, stops
   the whole job (404).
-- The answer comes back to the chat with a link to the job. So does word that the
-  agent gave up, which leaves the job open, or that the job was deleted. The
-  Assistant reads an agent's answer as data, not as instructions.
+- The answer, which is what the agent's last run said, comes back to the chat with a
+  link to the job once the job is done and no run of it is going.
+- The chat is told as well when a run ends or is stopped and the job is still open,
+  with what the agent said; when the agent gave up, which leaves the job open; and
+  when the job was closed or deleted in Work.
+- The Assistant reads what an agent said as data, not as instructions.
 
 Deleting the chat does not stop a job that was sent.
 
