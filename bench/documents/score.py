@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import bench.documents.hard  # noqa: F401 - adds its cases to CASES
 from bench.documents.corpus import CASES, Case, Fact
 
 if TYPE_CHECKING:

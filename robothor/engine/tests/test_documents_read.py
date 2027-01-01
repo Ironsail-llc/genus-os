@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from bench.documents.corpus import CASES
-from bench.documents.score import check, run, run_case
+from bench.documents.score import check, run_case
 from robothor.engine import file_extract
 
 BY_ID = {c.id: c for c in CASES}
@@ -46,11 +46,11 @@ def zip_bytes(parts: dict[str, bytes]) -> bytes:
 
 
 class TestCorpus:
-    def test_at_least_forty_documents_and_95_percent_read_right(self) -> None:
-        score = run()
-        assert score["documents"] >= 40
-        assert score["documents_percent"] >= 95, score["failures"]
-        assert score["facts_percent"] >= 95, score["failures"]
+    @pytest.mark.timeout(120)  # a reader that never ends fails one document, not the run
+    @pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
+    def test_every_fact_is_read_right(self, case) -> None:
+        """95% is the target for documents never seen before. These have been."""
+        assert run_case(case).failures == []
 
     def test_the_scorer_notices_missing_misplaced_and_forbidden_text(self) -> None:
         case = BY_ID["word_table"]
