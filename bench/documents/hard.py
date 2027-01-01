@@ -656,3 +656,86 @@ def scan_under_a_long_fax_header() -> bytes:
             c.drawString(72, 480 - 20 * i, words)
 
     return _canvas(draw)
+
+
+@case(
+    "tight.pdf",
+    row("Site", "Jan", "Feb", "Mar"),
+    row("Northern warehouse", "1,010.00", "", "1,030.00"),
+    row("Mill", "", "2,020.00", "2,030.00"),
+)
+def pdf_columns_close_together() -> bytes:
+    """A large heading must not change where the small columns below it end."""
+
+    def draw(c: Any) -> None:
+        rows = [
+            ["Site", "Jan", "Feb", "Mar"],
+            ["Northern warehouse", "1,010.00", "", "1,030.00"],
+            ["Mill", "", "2,020.00", "2,030.00"],
+        ]
+        c.setFont("Helvetica", 11)
+        _grid(c, 740, [72, 180, 232, 284], rows)
+        c.setFont("Helvetica", 30)
+        c.drawString(72, 765, "WAREHOUSE COSTS BY MONTH")
+
+    return _canvas(draw)
+
+
+@case(
+    "invoice-pieces.pdf",
+    row("Item", "Qty", "Unit", "Total"),
+    row(
+        "Cleaning of first floor windows, inside and outside, with a ladder", "2", "50.00", "100.00"
+    ),
+    row("Ladder", "", "", "15.00"),
+)
+def pdf_cell_drawn_in_pieces() -> bytes:
+    """Browsers start a new piece of text wherever the font changes, inside a word too."""
+
+    def draw(c: Any) -> None:
+        c.setFont("Helvetica", 30)
+        c.drawString(72, 750, "INVOICE FOR MAY")
+        c.setFont("Helvetica", 12)
+        at = 72.0
+        for part in (
+            "Cleaning of ",
+            "fi",
+            "rst ",
+            "fl",
+            "oor windows",
+            ", inside and outside, with a",
+            " ladder",
+        ):
+            c.drawString(at, 700, part)
+            at += c.stringWidth(part, "Helvetica", 12)
+        rows = [["Item", "Qty", "Unit", "Total"], ["", "2", "50.00", "100.00"]]
+        rows.append(["Ladder", "", "", "15.00"])
+        _grid(c, 720, [72, 450, -510, -570], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "letter-words.pdf",
+    line("Thank you for the long letter that reached us on the second of May."),
+    line("We will send an engineer to look at the boiler in the coming week."),
+    line("Please leave the side gate open and keep the dog inside the house."),
+)
+def pdf_letter_placed_word_by_word() -> bytes:
+    """Justified text: each word has its own position, and none of them is a column."""
+
+    def draw(c: Any) -> None:
+        lines = (
+            "Thank you for the long letter that reached us on the second of May.",
+            "We will send an engineer to look at the boiler in the coming week.",
+            "Please leave the side gate open and keep the dog inside the house.",
+        )
+        for n, text in enumerate(lines):
+            words = text.split()
+            free = 440 - sum(c.stringWidth(w, "Helvetica", 12) for w in words)
+            at = 72.0
+            for word in words:
+                c.drawString(at, 700 - 15 * n, word)
+                at += c.stringWidth(word, "Helvetica", 12) + free / (len(words) - 1)
+
+    return _canvas(draw)
