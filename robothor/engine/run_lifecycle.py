@@ -408,8 +408,8 @@ class RunLifecycleMixin:
         message: str,
         tool_names: list[str],
         models: list[str],
+        session: AgentSession | None = None,
     ) -> Any:
-        """Run the planning phase. Returns PlanResult or None."""
         try:
             from robothor.engine.model_tiers import resolve_planning_model
             from robothor.engine.planner import generate_plan
@@ -421,10 +421,7 @@ class RunLifecycleMixin:
                 return await automatic_plan(
                     agent_config,
                     lambda: generate_plan(
-                        message,
-                        tool_names,
-                        plan_model,
-                        fallback_models=models[1:],
+                        message, tool_names, plan_model, fallback_models=models[1:], session=session
                     ),
                 )
         except Exception as e:

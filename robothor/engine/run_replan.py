@@ -76,6 +76,7 @@ async def maybe_replan(
         scratchpad,
         resolve_planning_model(agent_config, models),
         fallback_models=models[1:],
+        session=session,
     )
     if not (new_plan.success and new_plan.plan):
         return unchanged
