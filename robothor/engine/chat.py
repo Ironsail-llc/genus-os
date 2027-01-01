@@ -35,7 +35,7 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -50,6 +50,7 @@ from robothor.engine.chat_delivery import deliver_interruption, deliver_plan_int
 from robothor.engine.chat_delivery import final_result as delivery_result
 from robothor.engine.chat_history import MAX_HISTORY as _MAX_HISTORY
 from robothor.engine.chat_history import ChatHistory, append_turn, as_history
+from robothor.engine.chat_history_page import history_response, shown_messages
 from robothor.engine.chat_live import (
     drop_live_inbox,
     join_running_turn,
@@ -76,9 +77,11 @@ from robothor.engine.chat_store import (
 from robothor.engine.chat_store import (
     clear_session_async,
     load_session,
+    plan_request_sender,
     save_exchange_async,
     save_message_async,
     save_plan_state_async,
+    service_sender,
     with_sender,
 )
 
@@ -90,6 +93,7 @@ from robothor.engine.early_done import EarlyRelease, chat_done_event
 from robothor.engine.feature_flags import per_user_sessions_mode
 from robothor.engine.live_inbox import LiveInbox, history_text
 from robothor.engine.models import DeepRunState, PlanState, RunStatus, TriggerType
+from robothor.engine.plan_integrity import plan_hash
 from robothor.engine.runtime.chat_control import start, stop
 from robothor.engine.sanitize import sanitize_log
 from robothor.rooms.keys import parse_room_key
@@ -466,8 +470,10 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                     model_override=session.model_override,
                     tenant_id=auth.tenant_id,
                     user_extras=with_sender(
-                        target.author(auth, name, attached.extras), user_id=auth.user_id
-                    ),  # fmt: skip
+                        target.author(auth, name, attached.extras),
+                        user_id=auth.user_id,
+                        is_service=bool(getattr(auth, "is_service", False)),
+                    ),
                     user_at=received_at,
                 )
                 if target.room is None:
@@ -532,11 +538,9 @@ async def chat_history(request: Request, limit: int = 50) -> JSONResponse:
     auth = _auth_context(request)
     if isinstance(target := await _target(auth, request.query_params), JSONResponse):
         return target
-    session_key = target.key
-    session = _get_session(session_key)
-    from robothor.engine.chat_history_page import history_response
+    session = _get_session(target.key)
 
-    body = await history_response(session.history, session_key, limit, request.query_params, auth)
+    body = await history_response(session.history, target.key, limit, request.query_params, auth)
     return JSONResponse(
         chat_rooms.history_body(target, body), headers={"Cache-Control": "no-store"}
     )
@@ -563,9 +567,9 @@ async def chat_inject(request: Request) -> JSONResponse:
 
     session.history.append({"role": "system", "content": _redact_text(message)})
 
-    # Persist to DB (fire-and-forget)
+    # Finish the ordered write before the next history request reads the store.
     if _config:
-        asyncio.create_task(
+        await asyncio.shield(
             save_message_async(
                 session_key,
                 "system",
@@ -646,9 +650,9 @@ async def chat_clear(request: Request) -> JSONResponse:
     session.active_plan = None
     session.plan_mode = False
 
-    # Persist to DB (fire-and-forget)
+    # Finish the ordered write before the next history request reads the store.
     if _config:
-        asyncio.create_task(
+        await asyncio.shield(
             clear_session_async(
                 session_key,
                 tenant_id=auth.tenant_id,
@@ -674,7 +678,7 @@ async def chat_export(request: Request) -> JSONResponse:
             {
                 "session_key": session_key,
                 "message_count": len(session.history),
-                "history": session.history,
+                "history": shown_messages(session.history),
                 "model_override": session.model_override,
             }
         )
@@ -711,6 +715,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
         return target
     session_key = target.key
     session = _get_session(session_key)
+    room_author = target.display_author(auth, chat_rooms.display_name(identity))
 
     # Expire stale plan if any
     if session.active_plan and _plan_is_expired(session.active_plan):
@@ -772,7 +777,12 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
             plan_text = _extract_plan_text(output) if run.status == RunStatus.COMPLETED else ""
 
             # Accumulate history so revisions have full context
-            append_turn(session, user_message=message, assistant_text=output)
+            append_turn(
+                session,
+                user_message=message,
+                assistant_text=output,
+                user_extras=room_author,
+            )
             if output and _config:
                 asyncio.create_task(
                     save_exchange_async(
@@ -782,12 +792,11 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                         channel="webchat",
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
+                        user_extras=service_sender(auth, room_author),
                     )
                 )
 
             if plan_text:
-                import hashlib
-
                 plan = PlanState(
                     plan_id=str(uuid.uuid4()),
                     plan_text=plan_text,
@@ -796,15 +805,16 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                     created_at=datetime.now(UTC).isoformat(),
                     exploration_run_id=run.id,
                     deep_plan=deep_plan,
-                    plan_hash=hashlib.sha256(plan_text.encode()).hexdigest()[:16],
+                    plan_hash=plan_hash(plan_text),
+                    request_service_id=auth.user_id if auth.is_service else None,
+                    request_room_author=room_author,
                 )
                 # Publish only after the draft can survive a connection loss.
                 await save_plan_state_async(
-                    session_key, _plan_to_dict(plan), tenant_id=auth.tenant_id, strict=True
+                    session_key, asdict(plan), tenant_id=auth.tenant_id, strict=True
                 )
                 session.active_plan = plan
 
-                # Send plan event
                 await queue.put(
                     {
                         "event": "plan",
@@ -888,6 +898,28 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
 
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
+    async def record_result(approved: PlanState, text: str, label: str) -> None:
+        """Both execution modes save the same authorship and retire only their own claim."""
+        append_turn(
+            session,
+            user_message=f"[{label}] {approved.original_message}",
+            assistant_text=text,
+            user_extras=approved.request_room_author,
+        )
+        if text and _config:
+            asyncio.create_task(
+                save_exchange_async(
+                    session_key,
+                    approved.original_message,
+                    text,
+                    channel="webchat",
+                    model_override=session.model_override,
+                    tenant_id=auth.tenant_id,
+                    user_extras=plan_request_sender(approved),
+                )
+            )
+        await finish_plan(session, approved, auth.tenant_id, session_key)
+
     async def run_approved() -> None:
         """Execute the approved plan — normal execution or deep reasoning."""
         try:
@@ -935,28 +967,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                 # Track execution run ID
                 plan.execution_run_id = run.id
 
-                # Merge into history
-                append_turn(
-                    session,
-                    user_message=f"[Deep plan executed] {plan.original_message}",
-                    assistant_text=final_text,
-                )
-
-                # Persist to DB
-                if final_text and _config:
-                    asyncio.create_task(
-                        save_exchange_async(
-                            session_key,
-                            plan.original_message,
-                            final_text,
-                            channel="webchat",
-                            model_override=session.model_override,
-                            tenant_id=auth.tenant_id,
-                        )
-                    )
-
-                # Retire only this approval; newer work may already be pending.
-                await finish_plan(session, plan, auth.tenant_id, session_key)
+                await record_result(plan, final_text, "Deep plan executed")
 
                 # Emit deep result + done
                 duration_s = (run.duration_ms or 0) / 1000
@@ -1043,28 +1054,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                 # Track execution run ID
                 plan.execution_run_id = run.id
 
-                # Merge execution result back into session history for continuity
-                append_turn(
-                    session,
-                    user_message=f"[Plan executed] {plan.original_message}",
-                    assistant_text=final_text,
-                )
-
-                # Persist to DB
-                if final_text and _config:
-                    asyncio.create_task(
-                        save_exchange_async(
-                            session_key,
-                            plan.original_message,
-                            final_text,
-                            channel="webchat",
-                            model_override=session.model_override,
-                            tenant_id=auth.tenant_id,
-                        )
-                    )
-
-                # Retire only this approval; newer work may already be pending.
-                await finish_plan(session, plan, auth.tenant_id, session_key)
+                await record_result(plan, final_text, "Plan executed")
 
                 await queue.put(
                     {
@@ -1370,6 +1360,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                         channel="webchat",
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
+                        user_extras=service_sender(auth),
                     )
                 )
 

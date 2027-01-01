@@ -11,11 +11,21 @@ receipts, and effect records. Existing model choices, feature switches, operator
 permissions, and goal spending ceilings remain in effect. Paused goals stay paused.
 
 A saved plan can be approved once. Dashboard clients can recover an interrupted
-reply and record a stop request without resubmitting the original action. A tenant
-owner or administrator can resolve a terminal interactive action's uncertainty
-through authenticated `POST /chat/reconcile-effect`, supplying `session_key`,
-`request_id`, `effect_id`, and an audit `note`. This records an explicitly
-unverified operator reconciliation; it does not assert that the action succeeded.
+reply and record a stop request without resubmitting the original action. In a
+room, the saved request retains its writer after another person approves the plan
+or the engine reloads or interrupts the turn. Plan responses omit this storage
+marker.
+
+Adding an instruction with `POST /chat/inject` or clearing a session with
+`POST /chat/clear` waits for the ordered write to finish before returning.
+A following history request can then read the change from storage. The
+storage layer logs failed writes. A response alone cannot confirm persistence.
+
+A tenant owner or administrator can resolve uncertainty about a terminal
+interactive action through authenticated `POST /chat/reconcile-effect`,
+supplying `session_key`, `request_id`, `effect_id`, and an audit `note`.
+This records an explicitly unverified operator reconciliation. It does
+not assert that the action succeeded.
 Goal-family uncertainty uses the goal reconciliation control instead.
 
 ## How long an unknown outcome blocks a tool

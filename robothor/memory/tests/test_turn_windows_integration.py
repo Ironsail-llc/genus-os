@@ -40,7 +40,8 @@ def test_the_migration_is_in_the_manifest() -> None:
 
 @pytest.fixture
 def pg(scratch_db, monkeypatch):
-    db, dsn = scratch_db(through=MIGRATION)
+    # Current indexing and backfill both exclude withdrawn chat.
+    db, dsn = scratch_db(through="212_chat_memory_withdrawal")
 
     from robothor.db.connection import _apply_ann_scan_mode
 
@@ -354,3 +355,122 @@ async def test_windows_go_with_segments_past_retention(pg) -> None:
 
     assert _windows(pg.cur, A) == []
     assert _windows(pg.cur, B)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("append", [False, True])
+async def test_search_keeps_a_gap_when_a_middle_exchange_is_withdrawn(pg, append) -> None:
+    from robothor.memory import turn_windows
+    from robothor.memory.recall import pack_rows
+    from robothor.memory.source_withdrawal import TurnEvidence, withdraw_turns
+
+    start = _recent()
+    before = [
+        ("user", "Which amber folder holds the draft?"),
+        ("assistant", "The amber folder on the shelf."),
+        ("user", "Which amber folder holds the copy?"),
+        ("assistant", "The amber folder in the drawer."),
+    ]
+    after = [
+        ("user", "Which amber folder holds the notes?"),
+        ("assistant", "The amber folder on the desk."),
+    ]
+    for tenant in (A, B):
+        session = _session(pg.cur, tenant, MAIN)
+        first = _say(pg.cur, session, before, start)
+        last = _say(pg.cur, session, after, start + timedelta(hours=1))
+        await segments.index_conversation(MAIN, tenant_id=tenant, embed_batch=pg.embed)
+        if tenant == A:
+            sid, older, newer = session, first, last
+
+    untouched = _windows(pg.cur, B)
+    retained = [w["text"] for w in _windows(pg.cur) if w["exchange_ref"] != older[2]]
+    later_position = _windows(pg.cur)[-1]["conversation_seq"]
+    pg.seen.clear()
+    assert [w["segment_start"] for w in _windows(pg.cur)] == [older[0], older[0], newer[0]]
+    with pg.connect() as conn, conn.cursor() as cur:
+        withdraw_turns(cur, A, TurnEvidence(MAIN, sid, older[2:], {}))
+        conn.commit()
+
+    expected = [older[0], newer[0]]
+    if append:
+        extra = [("user", "And the amber folder for maps?"), ("assistant", "By the amber binder.")]
+        expected.extend(_say(pg.cur, sid, extra, start + timedelta(hours=1, minutes=2))[:1])
+        await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+
+    hits = await turn_windows.search_windows(
+        "amber", tenant_id=A, reader_person_id=pg.owner[A], embed_missing=False
+    )
+    ordered = sorted(hits, key=lambda r: r["conversation_seq"])
+    assert [r["exchange_ref"] for r in ordered] == expected
+    assert [r["text"] for r in ordered[:2]] == retained
+    # One removed exchange leaves one free position. Do not shift the intact tail.
+    assert ordered[1]["conversation_seq"] == later_position
+    packed = pack_rows(hits, None)
+    assert len(packed) == 2
+    assert retained[0] in {r["text"] for r in packed}
+    assert not set(retained).intersection(pg.seen)
+    assert _windows(pg.cur, B) == untouched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backfill", [False, True])
+async def test_notice_after_withdrawal_does_not_answer_an_earlier_question(pg, backfill) -> None:
+    from robothor.memory.source_withdrawal import TurnEvidence, withdraw_turns
+    from robothor.memory.window_backfill import backfill_windows
+
+    start = _recent()
+    sid = _session(pg.cur, A, MAIN)
+    ids = _say(
+        pg.cur,
+        sid,
+        [
+            ("user", "Where is the draft?"),
+            ("assistant", "On the shelf."),
+            ("user", "Where is the copy?"),
+            ("assistant", "In the drawer."),
+        ],
+        start,
+    )
+    await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+    with pg.connect() as conn, conn.cursor() as cur:
+        withdraw_turns(cur, A, TurnEvidence(MAIN, sid, ids[2:], {}))
+        conn.commit()
+
+    # An independent channel message has no preceding question of its own.
+    notice, later, _ = _say(
+        pg.cur,
+        sid,
+        [
+            ("assistant", "Pickup confirmed."),
+            ("user", "When is pickup?"),
+            ("assistant", "Friday."),
+        ],
+        start + timedelta(minutes=5),
+    )
+    pg.cur.execute(
+        "UPDATE chat_messages SET message=message||%s::jsonb WHERE id=%s",
+        (json.dumps({"origin": "channel_bus", "author_agent_id": "helper"}), notice),
+    )
+    pg.seen.clear()
+    await segments.index_conversation(MAIN, tenant_id=A, embed_batch=pg.embed)
+    if backfill:
+        pg.cur.execute(
+            "DELETE FROM memory_segment_windows WHERE segment_id IN "
+            "(SELECT id FROM memory_segments WHERE tenant_id=%s)",
+            (A,),
+        )
+        pg.seen.clear()
+        result = await backfill_windows(A, apply=True, embed_batch=pg.embed)
+        assert result["windows"] > 0
+
+    windows = _windows(pg.cur)
+    assert [w["exchange_ref"] for w in windows] == [ids[0], notice, later]
+    assert windows[1]["conversation_seq"] > windows[0]["conversation_seq"] + 1
+    assert "Pickup confirmed." in windows[1]["text"]
+    assert not any("drawer" in text or ("shelf" in text and "Pickup" in text) for text in pg.seen)
+    pg.cur.execute(
+        "SELECT 1 FROM memory_segments WHERE tenant_id=%s AND start_ref<%s AND end_ref>%s",
+        (A, ids[2], ids[2]),
+    )
+    assert not pg.cur.fetchone()

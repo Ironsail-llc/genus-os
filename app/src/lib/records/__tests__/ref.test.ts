@@ -7,6 +7,7 @@ const ID = "11111111-2222-4333-8444-555555555555";
 const LINKS: [RecordRef, string][] = [
   [{ type: "person", id: ID }, `?v=records&type=person&id=${ID}`],
   [{ type: "company", id: ID }, `?v=records&type=company&id=${ID}`],
+  [{ type: "person", id: ID, org: "acme child&v=chat" }, `?v=records&type=person&id=${ID}&org=acme%20child%26v%3Dchat`],
   [{ type: "task", id: ID }, `?v=work&tab=tasks&task=${ID}`],
   [{ type: "workspace", id: ID }, `?v=work&room=${ID}`],
   [{ type: "decision", id: `approval:${ID}` }, `?v=inbox&item=approval:${ID}`],

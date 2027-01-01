@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Ban, Building2, Copy, Lock, TriangleAlert, Users, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Ban, Building2, Copy, Lock, Network, TriangleAlert, Users, X } from "lucide-react";
 
 import { EmptyState } from "@/components/business/empty-state";
 import { ListSkeleton } from "@/components/business/list-skeleton";
@@ -22,6 +22,7 @@ import {
   fetchRoles,
   personName,
   type CompanyRow,
+  type Organization,
   type Page,
   type PersonRow,
   type RecordsQuery,
@@ -45,6 +46,20 @@ export function PossibleDuplicate() {
   return (
     <Badge variant="outline" className="border-warning/40 bg-warning/10">
       <Copy aria-hidden /> Possible duplicate
+    </Badge>
+  );
+}
+
+/** Which organization holds a record: never drawn like the company a person works for. */
+export function OrganizationTag({ organization }: { organization: Organization }) {
+  const where = organization.kind === "federated" ? ", on a connected server" : "";
+  return (
+    <Badge variant="secondary" className="max-w-full shrink" title={`Organization: ${organization.name}${where}`}>
+      <Network aria-hidden />
+      <span className="truncate">
+        <span className="sr-only">Organization: </span>
+        {organization.name}
+      </span>
     </Badge>
   );
 }
@@ -135,6 +150,12 @@ const COMPANY_COLUMNS: Column<CompanyRow>[] = [
   { label: "Updated", sort: "updated", className: WIDE, cell: (c) => <Ago at={c.updatedAt} never="" /> },
 ];
 
+const ORGANIZATION_COLUMN: Column<PersonRow | CompanyRow> = {
+  label: "Organization",
+  className: WIDE,
+  cell: (r) => r.organization && <OrganizationTag organization={r.organization} />,
+};
+
 /** The row's one button: a click anywhere on the row lands on the same handler. */
 function Named({ name, detail, children }: { name: string; detail: string; children: ReactNode }) {
   return (
@@ -175,6 +196,7 @@ export function RecordsList({
   onOffset,
   openId,
   onOpen,
+  onOrganizations,
   onAdd,
   enabled,
   actions,
@@ -185,7 +207,10 @@ export function RecordsList({
   onQuery: (query: RecordsQuery) => void;
   onOffset: (offset: number) => void;
   openId: string | null;
-  onOpen: (id: string) => void;
+  /** `org` is set when another organization than the one acted in holds the record. */
+  onOpen: (id: string, org?: string) => void;
+  /** The organizations this list covers, the one acted in first. */
+  onOrganizations: (organizations: Organization[]) => void;
   /** Absent for a role that may only read. */
   onAdd?: () => void;
   enabled: boolean;
@@ -201,7 +226,7 @@ export function RecordsList({
     {
       queryKey: ["records", kind, "page", asked, offset],
       queryFn: ({ signal }) =>
-        people ? fetchPeoplePage(asked, offset, signal) : fetchCompaniesPage(asked, offset, signal),
+        (people ? fetchPeoplePage : fetchCompaniesPage)(asked, offset, signal, undefined, { below: true }),
       placeholderData: keepPreviousData,
       staleTime: 15_000,
       enabled,
@@ -210,8 +235,8 @@ export function RecordsList({
   );
   const roles = useQuery(
     {
-      queryKey: ["records", "roles"],
-      queryFn: ({ signal }) => fetchRoles(signal),
+      queryKey: ["records", "roles", query.organization?.id],
+      queryFn: ({ signal }) => fetchRoles(query.organization, signal),
       staleTime: 300_000,
       enabled: enabled && people,
     },
@@ -220,8 +245,17 @@ export function RecordsList({
 
   const set = (change: Partial<RecordsQuery>) => onQuery({ ...query, ...change });
   const page = list.data;
-  const columns = (people ? PEOPLE_COLUMNS : COMPANY_COLUMNS) as Column<PersonRow | CompanyRow>[];
+  const organizations = page?.organizations;
+  useEffect(() => {
+    if (organizations) onOrganizations(organizations);
+  }, [organizations, onOrganizations]);
+  // With one organization there is nothing to tell apart, and nothing is said.
+  const several = (organizations?.length ?? 0) > 1;
+  const own = organizations?.[0]?.id;
+  const [name, ...rest] = (people ? PEOPLE_COLUMNS : COMPANY_COLUMNS) as Column<PersonRow | CompanyRow>[];
+  const columns = several ? [name, ORGANIZATION_COLUMN, ...rest] : [name, ...rest];
   const filtered = Boolean(
+    query.organization ||
     query.search.trim() || query.role || query.company || query.activeWithinDays || query.withoutPeople,
   );
   const sortBy = (sort: string) =>
@@ -245,6 +279,25 @@ export function RecordsList({
           value={query.search}
           onChange={(e) => set({ search: e.target.value })}
         />
+        {(several || query.organization) && (
+          <NativeSelect
+            aria-label="Organization"
+            className="max-w-52 truncate"
+            value={query.organization?.id ?? ""}
+            onChange={(e) => {
+              const picked = organizations?.find((o) => o.id === e.target.value) ?? null;
+              // A company belongs to one organization, so it does not outlive the choice.
+              set({ organization: picked, ...(query.company === "none" ? {} : { company: null }) });
+            }}
+          >
+            <option value="">All organizations</option>
+            {(organizations ?? []).map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.name}
+              </option>
+            ))}
+          </NativeSelect>
+        )}
         {people && (
           <>
             <NativeSelect aria-label="Role" value={query.role} onChange={(e) => set({ role: e.target.value, ...(query.company === "none" ? { company: null } : {}) })}>
@@ -320,6 +373,17 @@ export function RecordsList({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4" aria-busy={list.isFetching}>
+        {Boolean(page?.unreadable.length) && !list.isError && (
+          <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+            <span>
+              {page!.unreadable.map((o) => o.name).join(", ")} could not be read, so{" "}
+              {page!.unreadable.length === 1 ? "its" : "their"} {kind} are missing from this list and its total.
+            </span>
+            <Button size="sm" variant="outline" onClick={() => void list.refetch()}>
+              Try again
+            </Button>
+          </div>
+        )}
         {list.isPending ? (
           <ListSkeleton testId="records-loading" label={`Loading ${kind}`} rows={6} />
         ) : list.isError ? (
@@ -385,7 +449,7 @@ export function RecordsList({
                     data-record-id={row.id}
                     data-state={openId === row.id ? "selected" : undefined}
                     className="cursor-pointer data-[state=selected]:bg-primary/10"
-                    onClick={() => onOpen(row.id)}
+                    onClick={() => onOpen(row.id, row.organization?.id === own ? undefined : row.organization?.id)}
                   >
                     {columns.map((c) => (
                       <TableCell
@@ -393,12 +457,22 @@ export function RecordsList({
                         className={cn("max-w-64 truncate", c.label === "Name" && "max-w-0 w-2/5 whitespace-normal", c.className)}
                       >
                         {c.cell(row)}
+                        {several && c.label === "Name" && row.organization && (
+                          <div className="mt-1 @2xl:hidden">
+                            <OrganizationTag organization={row.organization} />
+                          </div>
+                        )}
                       </TableCell>
                     ))}
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
+            {page.depthLimit && !page.hasMore && (
+              <p className="pt-3 text-xs text-muted-foreground">
+                {`Pages reach the first ${page.depthLimit.toLocaleString()}. Choose one organization, or search, to see the rest.`}
+              </p>
+            )}
             <div className="flex items-center justify-between gap-2 pt-3 text-xs text-muted-foreground">
               <span role="status">
                 {`${(page.offset + 1).toLocaleString()} to ${(page.offset + page.rows.length).toLocaleString()} of ${page.total.toLocaleString()}`}
@@ -417,6 +491,7 @@ export function RecordsList({
       </div>
       {picking && (
         <PickCompanyDialog
+          organization={query.organization}
           onClose={() => setPicking(false)}
           onPick={(company) => {
             setPicking(false);

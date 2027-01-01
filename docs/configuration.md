@@ -976,6 +976,13 @@ enforcing — see [Tenant isolation](runbooks/TENANT_RLS.md#tenant-switching).
 | `GET /api/tenants/accessible` | Any signed-in human: `[{id, display_name, parent_tenant_id, is_home}]`, home first. Owners and admins also get their home's descendants; every other role gets only its home. |
 | `POST /api/auth/switch-tenant` | `{"tenant": "<id>"}` → `{access_token, refresh_token: null, user}`, the access token acting in that tenant (`tid`, `home_tid`, `act`). Naming the home tenant switches back. The refresh token is unchanged and keeps the home tenant. |
 
+`"below_acting": true` in the switch narrows it to the acting tenant and what is
+below it. The dashboard sends it to open one record of another organization, so
+such a request never climbs back towards the home tenant. It keeps that token on
+the server for at most a minute and never gives it to the browser. Records at a
+parent are described in
+[Tenant hierarchy](runbooks/TENANT_HIERARCHY.md#records-of-the-organizations-below).
+
 ### The command centre over the API
 
 `GET /api/org/overview` answers a human `owner` or `admin` signed in to their

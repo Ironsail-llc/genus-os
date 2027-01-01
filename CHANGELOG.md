@@ -1,3 +1,51 @@
+## [1.166.2](https://github.com/Ironsail-llc/genus-os/compare/v1.166.1...v1.166.2) (2027-01-01)
+
+### Bug Fixes
+
+* **memory:** keep search order after forgetting a turn (GEN-1472) ([1e866de](https://github.com/Ironsail-llc/genus-os/commit/1e866de0ab3a2b22ac03cf0765b62924328c1870))
+
+## [1.166.1](https://github.com/Ironsail-llc/genus-os/compare/v1.166.0...v1.166.1) (2027-01-01)
+
+### Bug Fixes
+
+* **engine:** read skills by their displayed catalog names (GEN-1499) ([62f9617](https://github.com/Ironsail-llc/genus-os/commit/62f9617e9769968b4db5cef8e0138cffb453fba8))
+
+## [1.166.0](https://github.com/Ironsail-llc/genus-os/compare/v1.165.2...v1.166.0) (2026-12-31)
+
+### Features
+
+* **helm:** a webhook receiver for a tenant cell (GEN-1582) ([#1136](https://github.com/Ironsail-llc/genus-os/issues/1136)) ([f2f9613](https://github.com/Ironsail-llc/genus-os/commit/f2f9613af1f07f19bec94ba6473edc9fcdd7823c))
+
+## [1.165.2](https://github.com/Ironsail-llc/genus-os/compare/v1.165.1...v1.165.2) (2026-12-31)
+
+### Bug Fixes
+
+* **memory:** retire cited chat evidence with a fact (GEN-1472) ([0e56ad0](https://github.com/Ironsail-llc/genus-os/commit/0e56ad02dd71ef54c285744f501d96f1a5e64844))
+
+## [1.165.1](https://github.com/Ironsail-llc/genus-os/compare/v1.165.0...v1.165.1) (2026-12-31)
+
+### Bug Fixes
+
+* **memory:** keep service and assistant evidence distinct (GEN-1500) ([229e5ff](https://github.com/Ironsail-llc/genus-os/commit/229e5fff91aa28b194a334ffa1f83a4d0113216d))
+
+## [1.165.0](https://github.com/Ironsail-llc/genus-os/compare/v1.164.1...v1.165.0) (2026-12-31)
+
+### Features
+
+* **records:** a parent organization sees the records below it (GEN-1574) ([#1133](https://github.com/Ironsail-llc/genus-os/issues/1133)) ([f1848d4](https://github.com/Ironsail-llc/genus-os/commit/f1848d4361e85547c02d1174491b54205b8f5fda)), closes [#1134](https://github.com/Ironsail-llc/genus-os/issues/1134)
+
+## [1.164.1](https://github.com/Ironsail-llc/genus-os/compare/v1.164.0...v1.164.1) (2026-12-31)
+
+### Bug Fixes
+
+* **engine:** an interrupted scheduled sweep no longer holds the next one (GEN-1573) ([#1132](https://github.com/Ironsail-llc/genus-os/issues/1132)) ([8829bfa](https://github.com/Ironsail-llc/genus-os/commit/8829bfa4512d316946c9518d32e2fe3e7e678189)), closes [#1124](https://github.com/Ironsail-llc/genus-os/issues/1124)
+* **memory:** always label paired conflict sources and guide empty recall (GEN-1532) ([#1130](https://github.com/Ironsail-llc/genus-os/issues/1130)) ([eef8674](https://github.com/Ironsail-llc/genus-os/commit/eef867426eb7e1c5c6bbf454b786bcb29f3bcff8))
+* **memory:** harden extraction prompt hygiene and strict openai_compat schemas (GEN-1500) ([#1131](https://github.com/Ironsail-llc/genus-os/issues/1131)) ([041b278](https://github.com/Ironsail-llc/genus-os/commit/041b27873240f7fe8e3adef55d9b7c64f63a809b))
+
+### Tests
+
+* **engine:** verify recovery with and without planning (GEN-1250) ([45e1791](https://github.com/Ironsail-llc/genus-os/commit/45e179119560d009444c9c7b1832aa7d8a80e9f0))
+
 ## [1.164.0](https://github.com/Ironsail-llc/genus-os/compare/v1.163.8...v1.164.0) (2026-12-31)
 
 ### Features

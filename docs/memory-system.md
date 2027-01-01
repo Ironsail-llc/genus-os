@@ -559,7 +559,9 @@ Each window carries its exchange (`exchange_ref`, the first turn's message
 id, and `exchange_part`), the turns its text covers (`start_ref`, `end_ref`,
 `started_at`, `ended_at`, `speakers`), where its body lies in the exchange's
 text (`start_char`, `end_char`, `prefix_chars`) and its place in the
-conversation (`conversation_seq`, 0, 1, 2 …).
+conversation (`conversation_seq`). Positions normally start at zero.
+A withdrawal can leave an unused position, even at the start. A gap
+between retained passages keeps search from joining them.
 
 **Who may read a window** is who may read its segment, by construction: a
 window has no scope and no tenant of its own. `segment_id` is the segment
@@ -968,11 +970,11 @@ owns, visited, uses, speaks, plays): never closes.
   Both must belong to the same scope. A related graph node alone cannot
   trigger the change.
 - The correction takes the extraction's place if it would be missing or
-  later. The pair stays marked as unresolved. A moved correction and its
-  rival show their sources. A pair already in the right order keeps its
-  wording. The extraction can follow if there is room. If the correction
-  does not fit, the shorter extraction cannot appear alone. Other matches
-  keep their places. Historical searches retain their usual order.
+  later. The pair stays marked as unresolved. Both rows of the pair show
+  their sources, whether or not the correction had to move. The extraction
+  can follow if there is room. If the correction does not fit, the shorter
+  extraction cannot appear alone. Other matches keep their places. Historical
+  searches retain their usual order.
 - After a rewrite, recall stops using the old pair for labels and ordering.
   Both links remain available to the nightly sweep, which checks the revised
   wording under the same rules. Rewriting the correction leaves the
@@ -1022,11 +1024,42 @@ support it. An older insight with no draft input record can be traced only
 through its citations. When the evidence changes before publication, insight
 discovery reports `skipped_stale` separately from `deduped`.
 
-The preview counts the named fact, active linked summaries, episodes and
-insights. An edit or forget returns the IDs of summaries actually retired.
-Separately active facts, original history and memory blocks remain. Earlier
-inputs folded into a withdrawn summary may stop appearing in current recall.
-Other generated context can still need correction.
+The preview counts the named fact, active copies, linked summaries,
+episodes and insights. An edit or forget returns the IDs of automatic
+copies and summaries actually retired, separately. Earlier inputs folded into a withdrawn summary may
+stop appearing in current recall.
+
+For facts extracted from chat, changing the text or forgetting the fact
+also withdraws the exact messages cited by the extractor from memory
+search. The stored conversation, message IDs and range must agree.
+A reply immediately after the cited user message can repeat it, so the
+index omits that reply too. The change rebuilds affected passages from
+the remaining messages. Surviving exchanges keep their order. A gap
+in the index keeps search from joining the passages on either side
+of a withdrawn exchange, even after another message arrives.
+An unchanged window keeps its vector. Changed passages are searchable
+by keyword immediately. The nightly backfill
+embeds their remaining text and any retained window missing a vector.
+It only updates a row when its ID and text still match. A delayed
+extraction or index refresh cannot add the withheld text back from
+those messages.
+
+A single message can give a home city and a flight date. Changing the
+date keeps the city. Genus checks each automatic fact in the same scope
+that cites those messages for a repeat of the old claim. It compares the
+subject, attribute and value when it can identify them, then looks for
+repeated phrases when it cannot. Confirmed facts stay available. A shared
+citation by itself does not retire a fact. The Forget preview lists
+affected rows. After editing or forgetting, the page shows how many
+copies and summaries were marked inactive.
+
+The chat transcript is still available for display. Manual notes, an
+unrelated conversation, an unrecognized paraphrase or a record without
+precise source links can still repeat the old wording. This change applies to new edits and
+forget requests. It does not rewrite past withdrawals. Apply migration
+212 before starting the new engines. If you roll back, keep the column
+and pause chat indexing until you restore a reader and writer that
+respect the withdrawal marks.
 
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
@@ -1897,7 +1930,33 @@ another source: an assistant turn, a guest's turn, a relayed span. A fact is
 Otherwise the fact takes the lowest label the evidence points to. It is
 `external` when a cited turn is a guest's, its quote lies in a span, a cited
 owner turn relays someone else's words, or another person's words carry it at
-least as well as the assistant's. Otherwise it is `agent_generated`.
+least as well as the assistant's. Otherwise the parser uses the lower
+`agent_generated` label. This label covers two cases.
+
+- A claim attributed to the assistant needs a cited assistant turn that
+  says more than a bare acknowledgement.
+- A claim attributed to the user can fall short of `user_stated` even
+  when the owner made a statement. For example, the owner may confirm a
+  question from the preceding window or the model may translate the
+  answer. To keep such a claim at lower trust, every citation must point
+  to a user turn in the new window and the owner's words must include a
+  statement. A greeting or acknowledgement beside a question can leave
+  no statement to support the claim. When the question and proposed
+  answer share content words, the writer skips a claim made entirely of
+  words from the question. It checks specific details against the cited
+  turns, and names and numbers against the statements alone. A retained
+  claim has no owner subject link.
+
+A greeting or thanks alone cannot supply evidence for a new claim.
+The writer recognizes a small set of common English courtesies using the
+whole cited turn. Quoting the greeting exactly gives it no extra weight.
+A statement in the same turn can still support a fact. A short answer
+such as "yes" can confirm something said earlier.
+
+If neither condition holds, the writer skips the claim and continues with
+the others. A question alone cannot establish its answer. This relies on
+the existing clause parser, which recognizes questions by punctuation,
+and does not verify that a paraphrase is accurate.
 
 | What the owner wrote | Fact | Origin |
 |---|---|---|
@@ -1921,6 +1980,13 @@ A fact naming what the owner only pointed at ("the keto diet" for "I stopped
 that", "the Sony a6400" for "the Sony") takes the assistant's word, and the
 owner's own sentence in a turn that also quotes or pastes anything is never
 `user_stated`.
+
+Webchat records `sender_is_service` on new turns from a service, including
+plan requests and approvals, deep runs and interrupted deliveries. These
+turns count as someone else's words, even in the main session. The chat
+history page and JSON export hide the marker and sender IDs. In a room,
+new messages and plan requests show a human author's name. A service has
+no display author. Earlier turns keep their original attribution data.
 
 Who wrote a user turn is taken from what the turn records, never assumed.
 Telegram stores each turn's sender id (`sender_telegram_id`) and webchat the

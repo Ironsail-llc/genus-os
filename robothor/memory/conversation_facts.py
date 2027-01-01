@@ -1612,6 +1612,30 @@ _MODEL_DATES = re.compile(
 )
 
 
+def _has_statement(fact_text: str, cited: list[str]) -> bool:
+    """A standalone reply can confirm earlier context. When a question
+    shares words with the proposed answer, it cannot supply the whole claim
+    or license a concrete value that no cited turn contains.
+    """
+    clauses = [clause for text in cited for clause in _clauses(text)]
+    questions = " ".join(c.text for c in clauses if c.question)
+    if not questions:
+        return bool(clauses)
+    statements = " ".join(c.text for c in clauses if not c.question)
+    if not (_content(statements) - {"hi", "hello", "hey"}):
+        return False
+    fact_words = _content(fact_text)
+    question_words = _content(questions)
+    if fact_words.isdisjoint(question_words):
+        return True  # An unrelated question need not invalidate a translation.
+    if not fact_words - question_words:
+        return False  # The supposed statement adds nothing the question did not ask.
+    specifics, _ = _specifics(fact_text)
+    if specifics - _keys(" ".join(cited)):
+        return False  # A concrete value may not be invented by the model.
+    return not _unsaid_specific(fact_text, statements, "")
+
+
 def _trust(
     fact_text: str,
     cited: list[int],
@@ -2214,6 +2238,16 @@ def parse_conversation_response(
             "turn_refs": sorted(t.ref for t in cited),
             "mentioned_at": last.at.isoformat() if last.at is not None else None,
         }
+        # A lower trust label can describe a paraphrase or a short reply.
+        # Keep that distinction internal to the writer. Only a real cited
+        # statement qualifies, never the model's label on a question alone.
+        if (
+            speaker_role == "assistant"
+            and item.get("speaker") == "user"
+            and cites.all_user
+            and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
+        ):
+            fact["unconfirmed_statement"] = True
         if passes_quality_filter(fact, require_entities=False):
             out.append(fact)
     return out

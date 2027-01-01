@@ -681,3 +681,103 @@ async def test_a_conversation_with_no_row_starts_past_turns_older_than_retention
     _put(world, sid, 4, "assistant", "Nice.", 60)
     await _ingest("telegram:4242", [])
     assert {f["fact_text"] for f in world.db.facts()} == {"The user owns a red road bike."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_segment", [False, True])
+async def test_corrected_chat_cannot_return_through_a_search_window(
+    world: World, shared_segment: bool
+) -> None:
+    from robothor.memory import facts, segments, window_backfill
+
+    key = "telegram:4242"
+    world.model.on_turn(
+        "ordering for the office", turn_fact("The user prefers dark roast coffee.", about_user=True)
+    )
+    turns = [
+        ("user", "I prefer dark roast coffee when ordering for the office. " * 3),
+        ("assistant", "I'll remember your preference for dark roast coffee."),
+        ("user", "The delivery entrance is on Cedar Street. " * 4),
+        ("assistant", "Use the entrance on Cedar Street for deliveries."),
+    ]
+    ids = store_chat(world.db, key, turns, person=ALICE)
+    await _ingest(key, turns)
+    (old,) = world.db.facts()
+    assert "dark roast" in old["fact_text"]
+    if shared_segment:
+        # Two adjacent exchanges can have one topic. Keep the exchange vectors distinct.
+        for _, text in turns:
+            world.emb.near(text, "common topic", 0.99)
+    await segments.index_conversation(key, tenant_id=TENANT, embed_batch=world.emb.batch)
+
+    def indexed() -> list[str]:
+        return [
+            " ".join(row[0] for row in world.db.q(sql, (TENANT,)))
+            for sql in (
+                "SELECT text FROM memory_segments WHERE tenant_id=%s",
+                "SELECT w.text FROM memory_segment_windows w JOIN memory_segments s "
+                "ON s.id=w.segment_id WHERE s.tenant_id=%s",
+            )
+        ]
+
+    assert all("dark roast" in text and "Cedar Street" in text for text in indexed())
+
+    assert len(world.db.q("SELECT id FROM memory_segments WHERE tenant_id=%s", (TENANT,))) == (
+        1 if shared_segment else 2
+    )
+
+    def kept_windows():
+        return world.db.q(
+            "SELECT w.text, w.embedding::text FROM memory_segment_windows w "
+            "JOIN memory_segments s ON s.id=w.segment_id "
+            "WHERE s.tenant_id=%s AND w.text LIKE '%%Cedar Street%%' ORDER BY w.id",
+            (TENANT,),
+        )
+
+    prior = kept_windows()
+    assert prior and all(vector for _, vector in prior)
+    receipt = await facts.update_fact(
+        old["id"], fact_text="The user prefers green tea.", tenant_id=TENANT
+    )
+    assert receipt["ok"]
+    for text in indexed():
+        assert "dark roast" not in text and "Cedar Street" in text
+    # A surviving window keeps its exact vector even before maintenance.
+    assert kept_windows() == prior
+    if shared_segment:
+        assert not world.db.q(
+            "SELECT id FROM memory_segments WHERE tenant_id=%s AND embedding IS NOT NULL",
+            (TENANT,),
+        )
+    # A changed segment and a failed window embedding must both recover
+    # without waiting for a new conversation turn or rewriting the windows.
+    world.db.q(
+        "UPDATE memory_segment_windows w SET embedding = NULL FROM memory_segments s "
+        "WHERE w.segment_id=s.id AND s.tenant_id=%s RETURNING w.id",
+        (TENANT,),
+    )
+    seen = []
+
+    async def embed(texts):
+        seen.extend(texts)
+        return await world.emb.batch(texts)
+
+    preview = await window_backfill.backfill_windows(TENANT, embed_batch=embed)
+    assert preview["would_embed"] > 0 and not seen
+    applied = await window_backfill.backfill_windows(TENANT, apply=True, embed_batch=embed)
+    assert applied["embedded"] > 0 and seen
+    assert all("dark roast" not in text and "Cedar Street" in text for text in seen)
+    assert kept_windows() == prior
+    assert not world.db.q(
+        "SELECT id FROM memory_segments WHERE tenant_id=%s AND embedding IS NULL", (TENANT,)
+    )
+    assert not (await window_backfill.backfill_windows(TENANT, apply=True, embed_batch=embed))[
+        "conversations"
+    ]
+    await segments.index_conversation(key, tenant_id=TENANT, embed_batch=world.emb.batch)
+    for text in indexed():
+        assert "dark roast" not in text and "Cedar Street" in text
+    assert world.db.q(
+        "SELECT id, memory_withdrawn_at IS NOT NULL FROM chat_messages WHERE id=ANY(%s) ORDER BY id",
+        (ids,),
+    ) == [(i, i in ids[:2]) for i in ids]

@@ -141,6 +141,25 @@ class TestChatSend:
 
 class TestChatHistory:
     @pytest.mark.asyncio
+    async def test_json_export_hides_stored_sender_fields_after_reload(self, client):
+        from robothor.engine.chat import ChatSession
+
+        key = "hist:main:export"
+        message = {
+            "role": "user",
+            "content": "Review my list",
+            "sender_user_id": "example-author",
+            "sender_is_service": True,
+        }
+        session = ChatSession()
+        session.history.append(message.copy())
+        _sessions[key] = session
+        res = await client.get("/chat/export", params={"format": "json", "session_key": key})
+        assert res.status_code == 200
+        assert res.json()["history"] == [{"role": "user", "content": "Review my list"}]
+        assert session.history[0] == message
+
+    @pytest.mark.asyncio
     async def test_empty_history(self, client):
         """Empty session returns empty messages."""
         res = await client.get("/chat/history?session_key=new-session")
@@ -221,6 +240,40 @@ class TestChatAbort:
         data = res.json()
         assert data["ok"] is True
         assert data["aborted"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "writer", "extra"),
+    [
+        ("inject", "save_message_async", {"message": "Use the new heading."}),
+        ("clear", "clear_session_async", {}),
+    ],
+)
+async def test_history_control_waits_for_the_ordered_write(client, route, writer, extra):
+    """A subsequent page can read the database instead of the in-memory tail."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def write(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        finished.set()
+
+    with patch(f"robothor.engine.chat.{writer}", side_effect=write) as persist:
+        response = asyncio.create_task(
+            client.post(f"/chat/{route}", json={"session_key": "history:controls", **extra})
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            assert not response.done(), "history change acknowledged before the write finished"
+        finally:
+            release.set()
+            result = await asyncio.wait_for(response, timeout=3)
+            await asyncio.wait_for(finished.wait(), timeout=3)
+    assert result.json()["ok"] is True
+    persist.assert_awaited_once()
 
 
 class TestChatClear:
@@ -720,15 +773,171 @@ class TestIdentityThreading:
         with (
             patch("robothor.engine.chat._auth_context", return_value=service_auth),
             patch("robothor.identity.resolve_identity") as mock_resolve,
+            patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+            patch("robothor.engine.chat.remember_exchange"),
         ):
             res = await client.post(
                 "/chat/send",
                 json={"session_key": "idtest:main:svc", "message": "hi"},
             )
+            assert save.call_args.kwargs["user_extras"] == {
+                "sender_user_id": "svc-agent",
+                "sender_is_service": True,
+            }
 
         assert res.status_code == 200
         mock_resolve.assert_not_called()
         assert mock_runner.execute.call_args.kwargs["identity"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["plan", "approved", "deep-approved", "deep"])
+    async def test_service_turns_keep_their_origin_outside_normal_chat(
+        self, client, mock_runner, kind
+    ):
+        from robothor.auth.deps import AuthContext
+
+        service = AuthContext(
+            user_id="svc-agent", tenant_id="test-tenant", role="service", typ="service"
+        )
+        key = "agent:main:user:svc-agent"
+        initial = AgentRun(status=RunStatus.COMPLETED, output_text="Save the plan [PLAN_READY]")
+        final = AgentRun(status=RunStatus.COMPLETED, output_text="Work complete")
+        mock_runner.execute = AsyncMock(side_effect=[initial, final])
+        mock_runner.execute_deep = AsyncMock(return_value=final)
+        with (
+            patch("robothor.engine.chat._auth_context", return_value=service),
+            patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+            patch("robothor.engine.chat.save_plan_state_async", new_callable=AsyncMock),
+            patch("robothor.engine.chat_plan_claim.claim_plan", return_value=True),
+            patch("robothor.engine.chat_plan_claim.clear_claim"),
+        ):
+            if kind == "deep":
+                result = await client.post(
+                    "/chat/deep/start", json={"session_key": key, "query": "Review my list"}
+                )
+            else:
+                result = await client.post(
+                    "/chat/plan/start",
+                    json={
+                        "session_key": key,
+                        "message": "Review my list",
+                        "deep_plan": kind == "deep-approved",
+                    },
+                )
+                if kind.endswith("approved"):
+                    save.reset_mock()
+                    result = await client.post(
+                        "/chat/plan/approve",
+                        json={"session_key": key, "plan_id": _sessions[key].active_plan.plan_id},
+                    )
+            assert result.status_code == 200
+            save.assert_called_once()
+            assert save.call_args.kwargs.get("user_extras") == {
+                "sender_user_id": "svc-agent",
+                "sender_is_service": True,
+            }
+
+    @pytest.mark.asyncio
+    async def test_interrupted_service_request_keeps_its_origin(self):
+        from types import SimpleNamespace
+
+        from robothor.auth.deps import AuthContext
+        from robothor.engine.chat import ChatSession
+        from robothor.engine.chat_delivery import deliver_interruption
+        from robothor.engine.runtime.current import active_context
+
+        service = AuthContext(
+            user_id="svc-agent", tenant_id="test-tenant", role="service", typ="service"
+        )
+        request = SimpleNamespace(
+            tenant_id=service.tenant_id, principal_id=service.user_id, request_id="example"
+        )
+        saved = {"text": "Work stopped", "run_id": "example"}
+        session = ChatSession()
+        marker = active_context.set(request)
+        try:
+            with (
+                patch("robothor.engine.chat_delivery._saved_request", return_value=saved),
+                patch(
+                    "robothor.engine.chat_store.save_exchange_async", new_callable=AsyncMock
+                ) as save,
+            ):
+                assert await deliver_interruption(
+                    asyncio.Queue(),
+                    session,
+                    service,
+                    "agent:main:user:svc-agent",
+                    "Review my list",
+                )
+                save.assert_called_once()
+                assert save.call_args.kwargs["user_extras"] == {
+                    "sender_user_id": "svc-agent",
+                    "sender_is_service": True,
+                }
+                await asyncio.sleep(0)
+                assert "sender_is_service" not in str(session.history)
+                assert "sender_user_id" not in str(session.history)
+        finally:
+            active_context.reset(marker)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "author_service,approver_kind",
+        [("example-writer", "service"), ("example-writer", "user"), (None, "service")],
+    )
+    async def test_interrupted_plan_preserves_the_writer(self, author_service, approver_kind):
+        from types import SimpleNamespace
+
+        from robothor.auth.deps import AuthContext
+        from robothor.engine.chat import ChatSession
+        from robothor.engine.chat_delivery import deliver_plan_interruption
+        from robothor.engine.models import PlanState
+        from robothor.engine.runtime.current import active_context
+        from robothor.memory.conversation_ingest import _Authors
+
+        reviewer = AuthContext(
+            user_id="example-reviewer",
+            tenant_id="test-tenant",
+            role="service" if approver_kind == "service" else "member",
+            typ=approver_kind,
+        )
+        key = "agent:main:user:example-member"
+        plan = PlanState(
+            "example-plan", "Read the list", "Review my list", request_service_id=author_service
+        )
+        request = SimpleNamespace(
+            tenant_id=reviewer.tenant_id, principal_id=reviewer.user_id, request_id="example"
+        )
+        saved = {"text": "Work stopped", "run_id": "example"}
+        session = ChatSession()
+        marker = active_context.set(request)
+        try:
+            with (
+                patch("robothor.engine.chat_delivery._saved_request", return_value=saved),
+                patch("robothor.engine.chat_plan_claim.finish_plan", new_callable=AsyncMock),
+                patch(
+                    "robothor.engine.chat_store.save_exchange_async", new_callable=AsyncMock
+                ) as save,
+            ):
+                await deliver_plan_interruption(
+                    asyncio.Queue(), session, reviewer, key, plan, asyncio.CancelledError()
+                )
+                await asyncio.sleep(0)
+                save.assert_awaited_once()
+                assert save.call_args.args[1] == plan.original_message
+                extra = save.call_args.kwargs["user_extras"]
+                expected = (
+                    {"sender_user_id": author_service, "sender_is_service": True}
+                    if author_service
+                    else None
+                )
+                assert extra == expected
+                authors = _Authors(reviewer.tenant_id, "person:example", key, "agent:main:primary")
+                assert authors.is_owner(extra or {}) is (author_service is None)
+                assert "sender_is_service" not in str(session.history)
+                assert "sender_user_id" not in str(session.history)
+        finally:
+            active_context.reset(marker)
 
     @pytest.mark.asyncio
     async def test_plan_start_passes_resolved_identity(self, client, mock_runner):
@@ -817,3 +1026,61 @@ async def test_chat_reply_finishes_but_memory_waits_for_the_save(
         )
         assert response.status_code == 200
         assert "event: done" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_a_plan_keeps_the_service_that_wrote_the_request(client, mock_runner, restore):
+    """Approval saves a second copy of the original request, not a new statement."""
+    from robothor.auth.deps import AuthContext
+    from robothor.engine.chat_restore import apply_restored_sessions
+
+    writer = AuthContext(
+        user_id="example-author", tenant_id="test-tenant", role="service", typ="service"
+    )
+    approver = AuthContext(
+        user_id="example-reviewer", tenant_id="test-tenant", role="service", typ="service"
+    )
+    key = "agent:main:user:shared-plan"
+    mock_runner.execute = AsyncMock(
+        side_effect=[
+            AgentRun(status=RunStatus.COMPLETED, output_text="Review the steps [PLAN_READY]"),
+            AgentRun(status=RunStatus.COMPLETED, output_text="Completed"),
+        ]
+    )
+    with (
+        patch("robothor.engine.chat._auth_context", return_value=writer) as source,
+        patch("robothor.engine.chat.save_exchange_async", new_callable=AsyncMock) as save,
+        patch("robothor.engine.chat.save_plan_state_async", new_callable=AsyncMock) as persist,
+        patch("robothor.engine.chat_plan_claim.claim_plan", return_value=True),
+        patch("robothor.engine.chat_plan_claim.clear_claim"),
+        patch("robothor.engine.chat.remember_exchange"),
+    ):
+        started = await client.post(
+            "/chat/plan/start", json={"session_key": key, "message": "Please review."}
+        )
+        assert started.status_code == 200
+        assert "event: plan" in started.text
+        assert writer.user_id not in started.text
+        plan_id = _sessions[key].active_plan.plan_id
+        initial = save.call_args.kwargs["user_extras"]
+        assert initial == {"sender_user_id": writer.user_id, "sender_is_service": True}
+        if restore:
+            row = persist.await_args.args[1]
+            _sessions.clear()
+            apply_restored_sessions({key: {"plan_state": row}})
+            assert _sessions[key].active_plan.plan_id == plan_id
+        save.reset_mock()
+        source.return_value = approver
+        result = await client.post(
+            "/chat/plan/approve", json={"session_key": key, "plan_id": plan_id}
+        )
+        assert result.status_code == 200
+        save.assert_awaited_once()
+        assert save.call_args.args[1] == "Please review."
+        assert save.call_args.kwargs["user_extras"] == initial
+        exported = await client.get("/chat/export", params={"session_key": key, "format": "json"})
+        assert exported.status_code == 200
+        assert "Please review." in exported.text
+        assert writer.user_id not in exported.text
+        assert "sender_is_service" not in exported.text

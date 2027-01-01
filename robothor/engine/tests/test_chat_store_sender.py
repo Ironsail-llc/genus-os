@@ -25,6 +25,11 @@ def test_a_webchat_turn_records_its_authenticated_member() -> None:
     assert chat_store.with_sender(None, user_id="") is None
 
 
+def test_a_service_webchat_turn_records_that_it_is_not_a_human() -> None:
+    extras = chat_store.with_sender(None, user_id="svc-agent", is_service=True)
+    assert extras == {"sender_user_id": "svc-agent", "sender_is_service": True}
+
+
 def test_the_telegram_path_passes_the_sender() -> None:
     src = (ROOT / "robothor/engine/telegram.py").read_text()
     call = src[src.index("user_extras = build_user_extras(") :]
@@ -45,7 +50,12 @@ async def test_history_never_shows_who_sent_a_turn(monkeypatch) -> None:  # noqa
 
     stored = {
         "messages": [
-            {"role": "user", "content": "hi", "sender_user_id": "member-1"},
+            {
+                "role": "user",
+                "content": "hi",
+                "sender_user_id": "member-1",
+                "sender_is_service": True,
+            },
             {
                 "role": "user",
                 "content": "yo",
@@ -61,4 +71,5 @@ async def test_history_never_shows_who_sent_a_turn(monkeypatch) -> None:  # noqa
     )
     for message in page["messages"]:
         assert "sender_user_id" not in message and "sender_telegram_id" not in message
+        assert "sender_is_service" not in message
     assert page["messages"][1]["telegram_message_id"] == "9"  # everything else is unchanged

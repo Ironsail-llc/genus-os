@@ -286,6 +286,8 @@ class _Authors:
         return self._members[uid]
 
     def is_owner(self, message: dict[str, Any]) -> bool:
+        if message.get("sender_is_service") is True:
+            return False
         telegram = message.get("sender_telegram_id")
         if telegram:
             return self.direct_chat is not None and str(telegram) == self.direct_chat
@@ -322,11 +324,11 @@ def _load_conversation(
         session = cur.fetchone()
         if session is None:
             return None
-        cols = "SELECT id, message, created_at FROM chat_messages WHERE session_id = %s "
+        cols = "SELECT id, message, created_at FROM chat_messages WHERE session_id = %s AND memory_withdrawn_at IS NULL "
         cur.execute(
             "SELECT id, message, created_at, "
             "created_at > now() - make_interval(secs => %s) AS fresh "
-            "FROM chat_messages WHERE session_id = %s AND id > %s AND id <= %s "
+            "FROM chat_messages WHERE session_id = %s AND memory_withdrawn_at IS NULL AND id > %s AND id <= %s "
             "ORDER BY id LIMIT %s",
             (HOLD_SECONDS, session["id"], after_ref, until or 2**62, limit + 1),
         )
@@ -454,7 +456,14 @@ def _clipped(turn: ConversationTurn) -> ConversationTurn:
     return dataclasses.replace(turn, text=text)
 
 
-_MODE_KEYS = ("speaker_role", "about_user", "kind", "turn_refs", "mentioned_at")
+_MODE_KEYS = (
+    "speaker_role",
+    "about_user",
+    "kind",
+    "turn_refs",
+    "mentioned_at",
+    "unconfirmed_statement",
+)
 
 
 #: The label of the speaker of a conversation nobody is known to own.
@@ -550,6 +559,26 @@ def _merge(total: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _is_courtesy(text: str) -> bool:
+    """A bare greeting or thanks provides no claim, even with a verbatim quote.
+
+    Match the whole turn. A confirmation can answer an earlier question, and
+    a statement alongside a greeting carries its own evidence.
+    """
+    words = set(re.findall(r"\w+", text.casefold()))
+    greetings = {"thanks", "thank", "hi", "hey", "hello", "acknowledged"}
+    return bool(words & greetings) and words <= greetings | {
+        "ok",
+        "okay",
+        "there",
+        "you",
+        "for",
+        "the",
+        "your",
+        "help",
+    }
+
+
 async def _write_window(
     facts: list[dict[str, Any]],
     window: list[ConversationTurn],
@@ -568,8 +597,23 @@ async def _write_window(
     # (with their own retention), and no raw transcript is stored with a fact.
     source_content = f"conversation:{session_key}#{window[0].ref}-{window[-1].ref}"
     result: dict[str, Any] = {}
+    sources = {turn.ref: turn.role for turn in window if not _is_courtesy(turn.text)}
+    assistant_refs = {ref for ref, role in sources.items() if role == "assistant"}
     for speaker in ("user", "assistant", "external"):
-        group = [_prepared(f, session_key, owner) for f in facts if f["speaker_role"] == speaker]
+        group = []
+        for fact in facts:
+            if fact["speaker_role"] != speaker:
+                continue
+            # "assistant" is also the parser's fallback for an uncertain
+            # speaker. A user's question alone cannot establish an answer.
+            if sources.keys().isdisjoint(fact["turn_refs"]) or (
+                speaker == "assistant"
+                and assistant_refs.isdisjoint(fact["turn_refs"])
+                and not fact.get("unconfirmed_statement")
+            ):
+                result["facts_without_speaker"] = result.get("facts_without_speaker", 0) + 1
+                continue
+            group.append(_prepared(fact, session_key, owner))
         if not group:
             continue
         # Someone else's words, relayed in a user turn or said by a guest: they

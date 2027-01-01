@@ -294,7 +294,8 @@ describe("Observe › Memory", () => {
     const card = await screen.findByTestId("memory-confirm-4711");
     expect(card.textContent).toContain("Alice prefers tea");
     expect(card.textContent).toContain("Linked generated summaries");
-    expect(card.textContent).toContain("Separately active facts stay available");
+    expect(card.textContent).toContain("Automatic copies from the same message");
+    expect(card.textContent).toContain("Independent facts stay available");
     expect(card.textContent).toContain("Earlier inputs folded into a withdrawn summary");
     expect(within(card).queryByTestId("memory-archived-inputs-4711")).toBeNull();
     expect(card.textContent).toContain("3");
@@ -1102,6 +1103,35 @@ describe("linked summary receipt with an open card", () => {
     });
     fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
     await screen.findByTestId("memory-inactive-4710");
+    expect(screen.queryByTestId("memory-confirm-4710")).toBeNull();
+    expect(screen.queryByTestId("memory-confirm-go-4710")).toBeNull();
+  });
+
+  it("closes a same-turn copy's stale Forget preview after a successful edit", async () => {
+    respond([
+      [
+        /\/api\/memory\/facts\/4711$/,
+        () => ({
+          body: { fact: fact({ id: 4711, fact_text: "Alice prefers green tea" }), withdrawn_summary_ids: [], withdrawn_copy_ids: [4710] },
+        }),
+      ],
+      [/forget\/preview/, () => ({ body: PREVIEW_WITH_BLOCKS })],
+      [/\/api\/memory\/facts\?/, () => ({ body: PAGE_ONE })],
+    ]);
+    render(<MemoryView role="owner" />);
+    await screen.findByTestId("memory-fact-4711");
+    fireEvent.click(screen.getByTestId("memory-forget-4710"));
+    await screen.findByTestId("memory-confirm-4710");
+    fireEvent.click(screen.getByTestId("memory-edit-4711"));
+    fireEvent.change(screen.getByTestId("memory-edit-text-4711"), {
+      target: { value: "Alice prefers green tea" },
+    });
+    fireEvent.change(screen.getByTestId("memory-edit-reason-4711"), {
+      target: { value: "Corrected from staff review" },
+    });
+    fireEvent.click(screen.getByTestId("memory-edit-save-4711"));
+    await screen.findByTestId("memory-inactive-4710");
+    expect(screen.getByTestId("memory-withdrawn-4711").textContent).toContain("1 linked copy");
     expect(screen.queryByTestId("memory-confirm-4710")).toBeNull();
     expect(screen.queryByTestId("memory-confirm-go-4710")).toBeNull();
   });

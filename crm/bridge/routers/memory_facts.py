@@ -92,6 +92,7 @@ from robothor.memory.importance import edit_assignments
 from robothor.memory.withdrawal import (
     archived_sibling_impact,
     invalidate_fact_evidence,
+    lock_fact_changes,
     recall_impact,
 )
 from robothor.sanitize import sanitize_log
@@ -531,7 +532,9 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
     with get_connection() as conn:
         cur = conn.cursor()
         fact = _load(cur, identifier, tenant_id)
-        summaries, episodes, insights = recall_impact(cur, tenant_id=tenant_id, fact_id=identifier)
+        linked, episodes, insights = recall_impact(
+            cur, tenant_id=tenant_id, fact_id=identifier, previous_text=fact["fact_text"]
+        )
         needle = (fact["fact_text"] or "").strip()
         blocks_scanned = len(needle) >= MIN_BLOCK_SCAN_CHARS
         blocks: list[str] = []
@@ -552,14 +555,14 @@ def preview_forget(fact_id: str, request: Request) -> dict[str, Any]:
             0
             if already_inactive
             else archived_sibling_impact(
-                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=summaries
+                cur, tenant_id=tenant_id, fact_id=identifier, active_summaries=linked
             )
         )
 
     return {
         "fact": fact,
-        # The named row and only active, proven consolidation descendants.
-        "would_deactivate": [] if already_inactive else [fact["id"], *summaries],
+        # The named row and active copies or summaries with matching evidence.
+        "would_deactivate": [] if already_inactive else [fact["id"], *linked],
         "replaced": replaced,
         "references": {
             "entities": fact["entities"],
@@ -594,12 +597,13 @@ def forget_fact(
 
     with get_connection() as conn:
         cur = conn.cursor()
+        lock_fact_changes(cur, tenant_id)
         # FOR UPDATE, so "is it already inactive" and "make it inactive" are one
         # decision. Two concurrent clicks would otherwise both read active, both
         # write, and both report success — with two audit rows for one act.
         cur.execute(
             "SELECT is_active, superseded_by IS NOT NULL, "
-            "COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb "
+            "COALESCE(metadata->'forgotten', 'null'::jsonb) <> 'null'::jsonb, fact_text "
             "FROM memory_facts WHERE id = %s AND tenant_id = %s FOR UPDATE",
             (identifier, tenant_id),
         )
@@ -607,6 +611,7 @@ def forget_fact(
         if row is None:
             raise HTTPException(status_code=404, detail="no fact with that id")
         is_active, replaced, forgotten = row[0], bool(row[1]), bool(row[2])
+        old_text = row[3]
         # A value since replaced is inactive but still shown, after the value
         # that replaced it, so it can still be forgotten, once. Its validity
         # bound (when it stopped being true) stays as it was.
@@ -623,8 +628,13 @@ def forget_fact(
             "updated_at = now() WHERE id = %s AND tenant_id = %s",
             (identifier, tenant_id),
         )
+        copies: list[int] = []
         withdrawn_summary_ids = invalidate_fact_evidence(
-            conn, tenant_id=tenant_id, fact_id=identifier
+            conn,
+            tenant_id=tenant_id,
+            fact_id=identifier,
+            previous_text=old_text,
+            withdrawn_copy_ids=copies,
         )
         fact = _load(cur, identifier, tenant_id)
 
@@ -637,7 +647,12 @@ def forget_fact(
         fact_id=identifier,
         reason=reason,
     )
-    return {"fact": fact, "forgotten": True, "withdrawn_summary_ids": withdrawn_summary_ids}
+    return {
+        "fact": fact,
+        "forgotten": True,
+        "withdrawn_summary_ids": withdrawn_summary_ids,
+        "withdrawn_copy_ids": copies,
+    }
 
 
 def _edited_text(raw: Any) -> str | None:
@@ -770,6 +785,7 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
 
     with get_connection() as conn:
         cur = conn.cursor()
+        lock_fact_changes(cur, tenant_id)
         cur.execute(
             "SELECT fact_text, entities, is_active, category, person_id, content_hash, "
             "scope_kind, scope_id FROM memory_facts WHERE id = %s AND tenant_id = %s FOR UPDATE",
@@ -877,9 +893,15 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
             raise HTTPException(
                 status_code=409, detail="an active fact with this text already exists"
             ) from None
+        copies: list[int] = []
         withdrawn_summary_ids = (
             invalidate_fact_evidence(
-                conn, tenant_id=tenant_id, fact_id=identifier, tags_only=not text_changed
+                conn,
+                tenant_id=tenant_id,
+                fact_id=identifier,
+                tags_only=not text_changed,
+                withdrawn_copy_ids=copies,
+                previous_text=old_text,
             )
             if text_changed or entities != old_entities
             else []
@@ -898,5 +920,6 @@ def edit_fact(fact_id: str, request: Request, body: EditRequest | None = None) -
     return {
         "fact": fact,
         "snapshot_id": snapshot_id,
+        "withdrawn_copy_ids": copies,
         "withdrawn_summary_ids": withdrawn_summary_ids,
     }

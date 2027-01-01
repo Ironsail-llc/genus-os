@@ -548,7 +548,12 @@ class _Store:
         monkeypatch.setattr(cf, "_slot_newcomers", self.recheck)
         monkeypatch.setattr(cf, "_find_overruled", self.overruled_before)
         monkeypatch.setattr(cf, "_mark_conflicts", MagicMock(), raising=False)
-        monkeypatch.setattr(cf, "_reinforce_fact", lambda fid, **_k: self.reinforced.append(fid))
+
+        def reinforce(fid: int, **_k: Any) -> bool:
+            self.reinforced.append(fid)
+            return True
+
+        monkeypatch.setattr(cf, "_reinforce_fact", reinforce)
 
     async def __call__(self, text: str, **kw: Any) -> dict[str, Any]:
         fact = {

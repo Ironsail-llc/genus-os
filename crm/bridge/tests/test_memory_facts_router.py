@@ -279,6 +279,8 @@ class _ScriptedCursor:
             return (None,)
         if self._last.startswith("SELECT 1 FROM memory_facts"):
             return (1,)
+        if self._last.startswith("SELECT source_type, source_content, metadata FROM memory_facts"):
+            return ("chat", "", {})
         if "FOR UPDATE" in self._last:
             return self.locked
         if self._last.lstrip().startswith("SELECT fact_text, is_active, category"):

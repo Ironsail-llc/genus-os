@@ -1,9 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const session = vi.hoisted(() => ({ role: "member" as string | undefined, status: "authenticated" }));
+const session = vi.hoisted(() => ({
+  role: "member" as string | undefined,
+  status: "authenticated",
+  tenantId: undefined as string | undefined,
+}));
 vi.mock("next-auth/react", () => ({
-  useSession: () => ({ data: session.role ? { role: session.role } : null, status: session.status }),
+  useSession: () => ({ data: session.role ? { role: session.role, tenantId: session.tenantId } : null, status: session.status }),
 }));
 vi.mock("@/components/views/knowledge-view", () => ({
   KnowledgeView: ({ visible, role }: { visible: boolean; role?: string }) =>
@@ -64,11 +68,12 @@ const company = (more: Record<string, unknown> = {}) => ({
 
 type Reply = { status?: number; body: unknown };
 let replies: Record<string, Reply | ((url: URL, init?: RequestInit) => Reply)>;
-let calls: { method: string; path: string; query: URLSearchParams; body: Record<string, unknown> | null }[];
+let calls: { method: string; path: string; query: URLSearchParams; body: Record<string, unknown> | null; org: string | null }[];
 
 beforeEach(() => {
   session.role = "member";
   session.status = "authenticated";
+  session.tenantId = undefined;
   calls = [];
   replies = {
     "GET /people/page": {
@@ -118,7 +123,7 @@ beforeEach(() => {
       const url = new URL(String(input), "http://localhost");
       const path = url.pathname.replace("/api/bridge/api", "");
       const method = init?.method ?? "GET";
-      calls.push({ method, path, query: url.searchParams, body: init?.body ? JSON.parse(String(init.body)) : null });
+      calls.push({ method, path, query: url.searchParams, body: init?.body ? JSON.parse(String(init.body)) : null, org: new Headers(init?.headers).get("x-genus-organization") });
       const found = replies[`${method} ${path}`] ?? { body: { duplicates: [], affiliations: [], tasks: [], notes: [], activities: [], messages: [] } };
       const { status = 200, body } = typeof found === "function" ? found(url, init) : found;
       return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -476,5 +481,176 @@ describe("RecordsView by role", () => {
     await userEvent.click(screen.getByTestId("tab-knowledge"));
     expect(await screen.findByText("knowledge for admin")).toBeInTheDocument();
     expect(window.location.search).toBe("?v=records&tab=knowledge");
+  });
+});
+
+describe("RecordsView at a parent organization", () => {
+  const org = (id: string, name: string) => ({ id, name, kind: "local" });
+  const PARENT = org("acme-parent", "Acme Group");
+  const NORTH = org("acme-north", "Acme North");
+  const SOUTH = org("acme-south", "Acme South");
+  const page = (more: Record<string, unknown> = {}) => ({
+    people: [
+      person(ALICE, "Alice", { organization: NORTH, company: { id: ACME, name: "Acme Clinic" } }),
+      person(BOB, "Bob", { organization: PARENT }),
+    ],
+    total: 2,
+    offset: 0,
+    limit: 50,
+    hasMore: false,
+    organizations: [PARENT, NORTH, SOUTH],
+    unreadable: [],
+    ...more,
+  });
+  const about = (path: string) => calls.filter((c) => c.path.startsWith(path));
+
+  beforeEach(() => {
+    session.role = "owner";
+    session.tenantId = PARENT.id;
+    replies["GET /people/page"] = { body: page() };
+    replies["GET /companies/page"] = {
+      body: { companies: [company({ organization: NORTH })], total: 1, offset: 0, limit: 50, hasMore: false, organizations: [PARENT, NORTH, SOUTH], unreadable: [] },
+    };
+    replies[`GET /people/${ALICE}`] = { body: person(ALICE, "Alice", { organization: NORTH }) };
+  });
+
+  it("names each row's organization apart from the company the person works for", async () => {
+    render(<RecordsView visible />);
+    const row = (await screen.findByRole("button", { name: "Alice Example" })).closest("tr")!;
+    expect(last("/people/page")?.query.get("includeBelow")).toBe("true");
+    const heads = screen.getAllByRole("columnheader").map((h) => h.textContent);
+    expect(heads.slice(0, 3)).toEqual(["Name", "Organization", "Company"]);
+    expect(within(row).getAllByTitle("Organization: Acme North").length).toBeGreaterThan(0);
+    expect(within(row).getAllByText("Acme Clinic").length).toBeGreaterThan(0);
+  });
+
+  it("narrows to one organization, and lets go of a company of another", async () => {
+    render(<RecordsView visible />);
+    await userEvent.selectOptions(await screen.findByLabelText("Company"), "pick");
+    await userEvent.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: /Acme Clinic/ }));
+    await waitFor(() => expect(last("/people/page")?.query.get("companyId")).toBe(ACME));
+    await userEvent.selectOptions(screen.getByLabelText("Organization"), SOUTH.id);
+    await waitFor(() => expect(last("/people/page")?.query.get("organization")).toBe(SOUTH.id));
+    expect(last("/people/page")?.query.has("companyId")).toBe(false);
+    expect(last("/affiliations/roles")?.query.get("organization")).toBe(SOUTH.id);
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByLabelText("Organization")).toHaveValue("");
+  });
+
+  it("opens, reads and changes a record in its own organization, and says so", async () => {
+    replies[`PATCH /people/${ALICE}`] = { body: { success: true } };
+    replies["POST /notes"] = { body: { id: "n" } };
+    render(<RecordsView visible />);
+    const panel = await openAlice();
+    expect(window.location.search).toBe(`?v=records&type=person&id=${ALICE}&org=${NORTH.id}`);
+    expect(within(panel).getByTitle("Organization: Acme North")).toBeInTheDocument();
+    expect(await within(panel).findByText("Changes you make here are saved in that organization.")).toBeInTheDocument();
+    // A task opens in the organization acted in, which does not hold this one.
+    expect(await within(panel).findByText("Call back")).toBeInTheDocument();
+    expect(within(panel).queryByRole("link", { name: "Call back" })).toBeNull();
+
+    await userEvent.click(within(panel).getByRole("button", { name: "Add note" }));
+    await userEvent.type(await screen.findByLabelText("Title"), "Likes email");
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Add note" }));
+    await waitFor(() => expect(last("/notes", "POST")?.org).toBe(NORTH.id));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await userEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    await userEvent.type(await screen.findByLabelText("City"), "Shelbyville");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(last(`/people/${ALICE}`, "PATCH")).toBeTruthy());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Companies to link are looked for where the person is.
+    await userEvent.click(within(panel).getByRole("button", { name: "Link to a company" }));
+    await waitFor(() => expect(last("/companies/page")?.org).toBe(NORTH.id));
+    expect(last("/companies/page")?.query.has("includeBelow")).toBe(false);
+
+    expect(about(`/people/${ALICE}`).length).toBeGreaterThan(5);
+    expect(about(`/people/${ALICE}`).every((c) => c.org === NORTH.id)).toBe(true);
+  });
+
+  it("opens its own records as before", async () => {
+    render(<RecordsView visible />);
+    await userEvent.click(await screen.findByRole("button", { name: "Bob Example" }));
+    expect(window.location.search).toBe(`?v=records&type=person&id=${BOB}`);
+    await waitFor(() => expect(about(`/people/${BOB}`).length).toBeGreaterThan(0));
+    expect(about(`/people/${BOB}`).every((c) => c.org === null)).toBe(true);
+  });
+
+  it("opens a link that names the organization acted in as an ordinary one", async () => {
+    session.tenantId = NORTH.id;
+    window.history.replaceState(null, "", `/?v=records&type=person&id=${ALICE}&org=${NORTH.id}`);
+    render(<RecordsView visible />);
+    await screen.findByRole("complementary", { name: "Alice Example" });
+    expect(about(`/people/${ALICE}`).every((c) => c.org === null)).toBe(true);
+  });
+
+  it("says why a record cannot be opened when switching is off", async () => {
+    replies[`GET /people/${ALICE}`] = { status: 403, body: { error: "organization not accessible" } };
+    render(<RecordsView visible />);
+    await userEvent.click(await screen.findByRole("button", { name: "Alice Example" }));
+    expect(await screen.findByText("Records of Acme North cannot be opened from here")).toBeInTheDocument();
+  });
+
+  it("shows the rest when one organization cannot be read, and names it", async () => {
+    replies["GET /people/page"] = { body: page({ unreadable: [SOUTH] }) };
+    render(<RecordsView visible />);
+    expect(await screen.findByRole("button", { name: "Alice Example" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Acme South could not be read, so its people are missing from this list and its total.",
+    );
+  });
+
+  it("says where pages end when the list is longer than they reach", async () => {
+    replies["GET /people/page"] = { body: page({ total: 20000, offset: 9950, depthLimit: 10000 }) };
+    render(<RecordsView visible />);
+    expect(await screen.findByText(/Pages reach the first 10,000/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+  });
+
+  it("adds to its own organization unless another is chosen", async () => {
+    replies["POST /people"] = { body: { id: ALICE } };
+    render(<RecordsView visible />);
+    await screen.findByRole("button", { name: "Alice Example" });
+    const add = async (organization?: string) => {
+      await userEvent.click(screen.getByRole("button", { name: "Add person" }));
+      const form = await screen.findByRole("dialog");
+      if (organization) await userEvent.selectOptions(within(form).getByLabelText(/Organization/), organization);
+      await userEvent.type(within(form).getByLabelText("First name"), "Alice");
+      await userEvent.click(within(form).getByRole("button", { name: "Add person" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    };
+    await add();
+    expect(last("/people", "POST")?.org).toBeNull();
+    await add(NORTH.id);
+    expect(last("/people", "POST")?.org).toBe(NORTH.id);
+    expect(window.location.search).toContain(`org=${NORTH.id}`);
+  });
+
+  it("saves a view of its own records only, and says so for a list of several", async () => {
+    replies["POST /views"] = { status: 201, body: { id: BOB } };
+    render(<RecordsView visible />);
+    await screen.findByRole("button", { name: "Alice Example" });
+    await userEvent.click(screen.getByRole("button", { name: "Save as view" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("A view shows one organization's records.");
+    expect(last("/views", "POST")).toBeUndefined();
+    await userEvent.selectOptions(screen.getByLabelText("Organization"), PARENT.id);
+    await userEvent.click(screen.getByRole("button", { name: "Save as view" }));
+    await waitFor(() => expect(last("/views", "POST")).toBeTruthy());
+  });
+
+  it("shows none of this to an organization with nothing below it", async () => {
+    replies["GET /people/page"] = {
+      body: page({ people: [person(BOB, "Bob", { organization: PARENT })], organizations: [PARENT] }),
+    };
+    render(<RecordsView visible />);
+    await userEvent.click(await screen.findByRole("button", { name: "Bob Example" }));
+    await screen.findByRole("complementary", { name: "Bob Example" });
+    expect(screen.queryByLabelText("Organization")).toBeNull();
+    expect(screen.queryByRole("columnheader", { name: "Organization" })).toBeNull();
+    expect(screen.queryByTitle(/^Organization:/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Add person" }));
+    expect(screen.queryByLabelText(/Organization/)).toBeNull();
   });
 });

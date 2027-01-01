@@ -1,0 +1,48 @@
+{{- /*
+Webhook receivers for tenant cells: one per `tenants:` entry that sets
+hooks.enabled, named <fullname>-hooks-<id>, beside the root tenant's
+(hooks/workload.yaml).
+
+Each is hooks.* overlaid with the entry's hooks block. It operates as the
+cell's tenant, so the events it publishes are that cell's, and its pods carry
+app.kubernetes.io/component=hooks, so every NetworkPolicy written for the
+hooks component covers them. engine/tenants.yaml validates the ids.
+*/ -}}
+{{- if .Values.engine.enabled -}}
+{{- $root := . -}}
+{{- $fullName := include "genus-os.fullname" . -}}
+{{- range $i, $t := .Values.tenants | default list -}}
+{{- $th := $t.hooks | default dict -}}
+{{- if $th.enabled -}}
+{{- $id := toString $t.id -}}
+{{- if not $root.Values.hooks.enabled -}}
+{{- fail (printf "tenants[%d].hooks.enabled needs hooks.enabled: the ServiceAccount and NetworkPolicies of the hooks component are rendered only with it" $i) -}}
+{{- end -}}
+{{- if not $th.channels -}}
+{{- fail (printf "tenants[%d].hooks.enabled needs tenants[%d].hooks.channels: a cell never inherits hooks.channels, and a receiver with none answers every delivery 404" $i $i) -}}
+{{- end -}}
+{{- $name := printf "%s-hooks-%s" $fullName $id -}}
+{{- $cv := deepCopy $root.Values.hooks -}}
+{{- range $key := list "replicaCount" "resources" "podLabels" "podAnnotations" "nodeSelector" "tolerations" "affinity" -}}
+{{- if hasKey $th $key -}}{{- $_ := set $cv $key (index $th $key) -}}{{- end -}}
+{{- end -}}
+{{- $_ := set $cv "channels" $th.channels -}}
+{{- $_ := set $cv "env" (mergeOverwrite (deepCopy ($cv.env | default dict)) (deepCopy ($th.env | default dict))) -}}
+{{- $_ := set $cv "extraVolumes" list -}}
+{{- $_ := set $cv "extraVolumeMounts" list -}}
+{{- /* One Ingress host cannot front several receivers. */ -}}
+{{- $_ := set $cv "ingress" (dict "enabled" false) -}}
+{{- $_ := set $cv "secretRefs" (include "genus-os.cellHooksSecretRefs" (dict "root" $root "tenant" $t) | fromJsonArray) }}
+---
+{{ include "genus-os.hooksConfigMap" (dict "root" $root "name" $name "tenant" $id "channels" $cv.channels) }}
+{{ include "genus-os.pythonWorkload" (dict
+      "root" $root
+      "component" "hooks"
+      "values" $cv
+      "name" $name
+      "tenant" $id
+      "pinnedEnv" (dict "ROBOTHOR_TENANT_ID" $id "ROBOTHOR_DEFAULT_TENANT" $id)
+    ) }}
+{{- end -}}
+{{- end -}}
+{{- end -}}

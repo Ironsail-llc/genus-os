@@ -1,10 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { actingHeaders } from "@/lib/bridge/acting-headers";
+import { ORGANIZATION_HEADER } from "@/lib/bridge/organization";
 import { bridgeAuthHeaders } from "@/lib/bridge-auth";
 import { isDeniedBridgePath } from "@/lib/bridge-proxy-policy";
 import { forgetChatAgentListings } from "@/lib/chat/agent-guard";
 import { getServiceUrl } from "@/lib/services/registry";
 const BRIDGE_URL = getServiceUrl("bridge") || "http://localhost:9100";
+
+/** The organization a request names, "" for one that cannot be read, null for none. */
+function namedOrganization(req: NextRequest): string | null {
+  const value = req.headers.get(ORGANIZATION_HEADER);
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value).trim();
+  } catch {
+    return "";
+  }
+}
 
 function changesChatAgents(pathname: string): boolean {
   return /\/api\/(agent-manifests|agents)(\/|$)/.test(pathname);
@@ -32,9 +45,17 @@ async function proxy(
   target.search = req.nextUrl.search;
 
   try {
+    let identity: Record<string, string> | null = await bridgeAuthHeaders();
+    const organization = namedOrganization(req);
+    if (organization !== null) {
+      identity = await actingHeaders(BRIDGE_URL, target.pathname, identity, organization);
+      if (!identity) {
+        return NextResponse.json({ error: "organization not accessible" }, { status: 403 });
+      }
+    }
     const headers: Record<string, string> = {
       "Content-Type": req.headers.get("content-type") || "application/json",
-      ...(await bridgeAuthHeaders()),
+      ...identity,
     };
     // A conditional read is the browser's to make: the bridge tags a reply that
     // only changes on restart (the settings schema) and answers a matching tag

@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import robothor.memory.conversation_ingest as ci
-from robothor.memory.conversation_facts import ConversationTurn
+from robothor.memory.conversation_facts import ConversationTurn, parse_conversation_response
 from robothor.memory.graph_schema import Origin
 
 TENANT = "test-tenant"
@@ -36,6 +36,40 @@ def _stored(n: int, *, first_ref: int = 1) -> list[ConversationTurn]:
         _turn(first_ref + i, "user" if i % 2 == 0 else "assistant", f"turn number {first_ref + i}")
         for i in range(n)
     ]
+
+
+def test_service_sender_in_the_main_session_is_not_the_owner(monkeypatch) -> None:
+    monkeypatch.setattr(ci, "_owner_telegram_chat", lambda: "4242")
+    monkeypatch.setattr(ci, "_per_user_sessions_on", lambda: True)
+    authors = ci._Authors(TENANT, f"person:{ALICE}", "agent:main:primary", "agent:main:primary")
+    assert authors.is_owner({"sender_user_id": "owner-account"})
+    assert not authors.is_owner({"sender_user_id": "svc-agent", "sender_is_service": True})
+    turn = ci._turn(
+        {
+            "id": 1,
+            "message": {
+                "role": "user",
+                "content": "I prefer mint tea.",
+                "sender_user_id": "svc-agent",
+                "sender_is_service": True,
+            },
+            "created_at": T0,
+        },
+        authors.is_owner,
+        UTC,
+    )
+    assert turn is not None and not turn.author_is_owner
+    extracted = parse_conversation_response(
+        json.dumps(
+            {
+                "facts": [
+                    {"fact_text": "The user prefers mint tea.", "turns": [1], "speaker": "user"}
+                ]
+            }
+        ),
+        [turn],
+    )
+    assert extracted and extracted[0]["speaker_role"] == "external"
 
 
 class Store:
@@ -312,6 +346,205 @@ async def test_each_speakers_facts_get_that_speakers_origin() -> None:
     for ctx, _f in _written(write):
         assert ctx.tenant_id == TENANT
         assert ctx.conversation_ref == KEY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speaker", ["user", "assistant"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "Thanks. ",
+        "Thank you.\n",
+        "Hi.\n",
+        "Hello!\n",
+        "Hey.\n",
+        "Hi there.\n",
+        "Bonjour.\n",
+        "Buenas tardes. ",
+        "I moved to Oregon. ",
+        pytest.param(("I moved to Oregon.",), id="earlier-turn"),
+    ],
+)
+async def test_a_question_alone_cannot_source_an_assistant_assertion(speaker, prefix) -> None:
+    question = "Which day do I prefer for my weekly review?"
+    if isinstance(prefix, tuple):
+        turns = [_turn(30, "user", prefix[0]), _turn(31, "user", question)]
+    else:
+        turns = [_turn(31, "user", prefix + question)]
+    store = Store(turns, scope=("user", f"person:{ALICE}"))
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": "The user will attend a weekly review on Monday.",
+                    "turns": list(range(1, len(turns) + 1)),
+                    "speaker": speaker,
+                    "kind": "event",
+                    "category": "event",
+                    "about_user": True,
+                }
+            ]
+        }
+    )
+    # The trust floor is not proof that a corresponding agent ever spoke.
+    parsed = parse_conversation_response(output, turns)
+    assert parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert not _written(write)
+    assert out is not None and out["facts_without_speaker"] == 1
+    assert store.watermark == 31
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "claim"),
+    [
+        (
+            "Which drink do I prefer during weekly review meetings?",
+            "The user prefers tea during weekly review meetings.",
+        ),
+        ("Do I prefer tea?", "The user prefers tea."),
+    ],
+)
+async def test_unrelated_statement_cannot_rescue_a_question_only_claim(question, claim) -> None:
+    store = Store(
+        [_turn(31, "user", f"I bought a mug. {question}")], scope=("user", f"person:{ALICE}")
+    )
+    output = json.dumps(
+        {"facts": [{"fact_text": claim, "turns": [1], "speaker": "user", "about_user": True}]}
+    )
+    parsed = parse_conversation_response(output, store.turns)
+    assert parsed and parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert not _written(write)
+    assert out is not None and out["facts_without_speaker"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("speaker", "message", "quote"),
+    [
+        ("user", "Thanks for the help.", "I work in a home office."),
+        ("user", "Thanks!", "Thanks!"),
+        ("user", "Ok, thank you.", None),
+        ("assistant", "Acknowledged.", "Acknowledged."),
+    ],
+)
+async def test_a_courtesy_alone_cannot_support_a_claim(speaker, message, quote) -> None:
+    turns = [_turn(32, speaker, message)]
+    store = Store(turns, scope=("user", f"person:{ALICE}"))
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": "The user works in a home office.",
+                    "turns": [1],
+                    "speaker": speaker,
+                    "quote": quote,
+                    "about_user": True,
+                }
+            ]
+        }
+    )
+    # The trust floor is not evidence, even with an accurate quotation.
+    parsed = parse_conversation_response(output, turns)
+    assert parsed and parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert not _written(write)
+    assert out is not None and out["facts_without_speaker"] == 1
+    assert store.watermark == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous", "answer", "text"),
+    [
+        ("Do you live in Lakeside?", "Yes.", "The user lives in Lakeside."),
+        ("Do you live in Lakeside?", "Yes, I live in Lakeside.", "The user lives in Lakeside."),
+        (None, "Ich bevorzuge ruhige Arbeitsräume.", "The user prefers quiet workspaces."),
+        (None, "I bought a road bike.", "The user purchased a bicycle."),
+        (None, "Thanks! I bought a road bike.", "The user purchased a bicycle."),
+        (None, "I bought a road bike. Any tips?", "The user purchased a bicycle."),
+        (None, "I bought a road bike. Which bicycle lock fits?", "The user purchased a bicycle."),
+        (
+            None,
+            "Ich bevorzuge ruhige Arbeitsräume. Any tips?",
+            "The user prefers quiet workspaces.",
+        ),
+        (None, "Vivo en Londres. Any tips?", "The user lives in London."),
+    ],
+)
+async def test_unconfirmed_statement_keeps_its_lower_origin(previous, answer, text) -> None:
+    prior = [_turn(11, "assistant", previous)] if previous else []
+    turns = [_turn(12, "user", answer)]
+    store = Store([*prior, *turns], scope=("user", f"person:{ALICE}"))
+    store.watermark = 11
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": text,
+                    "turns": [len(prior) + 1],
+                    "speaker": "user",
+                    "about_user": True,
+                }
+            ]
+        }
+    )
+    parsed = parse_conversation_response(output, turns, context=prior)
+    assert parsed[0]["speaker_role"] == "assistant"
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    [(context, claim)] = _written(write)
+    assert context.origin == Origin.AGENT_GENERATED
+    assert claim["fact_text"] == text
+    assert claim["metadata"]["source"]["turn_refs"] == [12]
+    assert "subject" not in claim["metadata"]
+    assert out is not None and len(out["fact_ids"]) == 1
+    assert store.watermark == 12
+
+
+@pytest.mark.asyncio
+async def test_only_an_actually_cited_assistant_turn_can_source_its_recommendation() -> None:
+    turns = [
+        _turn(41, "user", "I prefer dark roast coffee."),
+        _turn(42, "assistant", "I recommend a burr grinder."),
+    ]
+    store = Store(turns, scope=("user", f"person:{ALICE}"))
+    output = json.dumps(
+        {
+            "facts": [
+                {
+                    "fact_text": "The user prefers dark roast coffee.",
+                    "turns": [1],
+                    "speaker": "user",
+                },
+                {
+                    "fact_text": "The assistant recommends a burr grinder.",
+                    "turns": [2],
+                    "speaker": "assistant",
+                },
+                {"fact_text": "The user owns a red grinder.", "turns": [1], "speaker": "assistant"},
+            ]
+        }
+    )
+    model = Model()
+    with patch.object(model, "generate", AsyncMock(return_value=output)):
+        out, write = await _run(store, model)
+    assert {(ctx.origin, fact["fact_text"]) for ctx, fact in _written(write)} == {
+        (Origin.USER_STATED, "The user prefers dark roast coffee."),
+        (Origin.AGENT_GENERATED, "The assistant recommends a burr grinder."),
+    }
+    assert out is not None and len(out["fact_ids"]) == 2 and out["facts_without_speaker"] == 1
+    assert store.watermark == 42
 
 
 @pytest.mark.asyncio

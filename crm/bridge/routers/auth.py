@@ -357,6 +357,9 @@ class SwitchTenantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tenant: str = Field(min_length=1, max_length=255)
+    #: Refuse a tenant that is not the one acted in now or below it. For a token
+    #: that opens one record of a list, which reaches no further than that list.
+    below_acting: StrictBool = False
 
 
 def _tenant_switch_mode() -> str:
@@ -366,16 +369,19 @@ def _tenant_switch_mode() -> str:
     return tenant_switch_mode()
 
 
-def _switch_denial(ctx: Any, target: str) -> str | None:
+def _switch_denial(ctx: Any, target: str, *, below_acting: bool = False) -> str | None:
     """Why this identity may not act in ``target``, or None.
 
     Checked against the HOME tenant, never the acting one, so switching from
-    an already-switched token cannot walk sideways or upwards.
+    an already-switched token cannot walk sideways or upwards. ``below_acting``
+    narrows that further, to the acting tenant and its descendants.
     """
     from robothor.engine.permissions import resolve_accessible_tenants
 
     if ctx.role not in _SWITCH_ROLES:
         return "role not authorized"
+    if below_acting and target not in resolve_accessible_tenants(ctx.tenant_id, ctx.role):
+        return "tenant not accessible"
     if target == ctx.home_tenant_id:
         return None
     if target not in resolve_accessible_tenants(ctx.home_tenant_id, ctx.role):
@@ -436,7 +442,9 @@ def switch_tenant(body: SwitchTenantRequest, request: Request) -> dict[str, Any]
     target = body.tenant.strip()
     with unbound_scope():
         account = accounts.get_account_by_id(ctx.user_id)
-        denial = _switch_denial(ctx, target) or _account_denial(ctx, account)
+        denial = _switch_denial(ctx, target, below_acting=body.below_acting) or _account_denial(
+            ctx, account
+        )
         refusal = None if denial else _rls_refusal()
 
     if mode == "observe":

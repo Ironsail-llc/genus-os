@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { NativeSelect } from "@/components/ui/native-select";
 import {
   createNote,
   createRecord,
@@ -11,9 +12,12 @@ import {
   linkCompany,
   updateRecord,
   type CompanyRecord,
+  type Organization,
   type PersonRecord,
+  type RecordAt,
   type RecordFields,
   type RecordKind,
+  type RecordsQuery,
 } from "@/lib/records/api";
 import { CompanyPicker, type PickedCompany } from "./company-picker";
 import { RecordForm, type FieldSpec, type FormValues } from "./record-form";
@@ -78,13 +82,18 @@ function toFields(values: FormValues, keepEmpty: boolean): RecordFields {
 
 export function AddRecordDialog({
   kind,
+  organizations,
   onSaved,
   onClose,
 }: {
   kind: RecordKind;
-  onSaved: (id: string) => void;
+  /** The one acted in first. With more than one, the person may pick another. */
+  organizations: Organization[];
+  /** `org` is set when the record was added to another organization than the one acted in. */
+  onSaved: (id: string, org?: string) => void;
   onClose: () => void;
 }) {
+  const [org, setOrg] = useState("");
   const fields = kind === "people" ? PERSON_FIELDS : COMPANY_FIELDS;
   const label = kind === "people" ? "Add person" : "Add company";
   return (
@@ -93,41 +102,55 @@ export function AddRecordDialog({
       submitLabel={label}
       fields={fields}
       initial={blank(fields)}
-      save={(values) => createRecord(kind, toFields(values, false))}
-      onSaved={onSaved}
+      save={(values) => createRecord(kind, toFields(values, false), org || undefined)}
+      onSaved={(id) => onSaved(id, org || undefined)}
       onClose={onClose}
-    />
+    >
+      {organizations.length > 1 && (
+        <label className="block space-y-1 text-sm">
+          <span className="block">Organization that keeps this record</span>
+          <NativeSelect wrapperClassName="flex w-full" className="w-full" value={org} onChange={(e) => setOrg(e.target.value)}>
+            {organizations.map((o, i) => (
+              <option key={o.id} value={i ? o.id : ""}>
+                {o.name}
+              </option>
+            ))}
+          </NativeSelect>
+        </label>
+      )}
+    </RecordForm>
   );
 }
 
 export function EditRecordDialog({
-  kind,
+  at,
   record,
   onSaved,
   onClose,
 }: {
-  kind: RecordKind;
+  at: RecordAt;
   record: PersonRecord | CompanyRecord;
   onSaved: () => void;
   onClose: () => void;
 }) {
-  const valuesOf = kind === "people" ? personValues : companyValues;
+  const person = at.type === "person";
+  const valuesOf = person ? personValues : companyValues;
   return (
     <RecordForm
-      title={kind === "people" ? "Edit person" : "Edit company"}
+      title={person ? "Edit person" : "Edit company"}
       submitLabel="Save"
-      fields={kind === "people" ? PERSON_EDIT_FIELDS : COMPANY_EDIT_FIELDS}
+      fields={person ? PERSON_EDIT_FIELDS : COMPANY_EDIT_FIELDS}
       initial={valuesOf(record)}
       expected={record.updatedAt}
       valuesOf={valuesOf}
-      save={(values, expected) => updateRecord(kind, record.id, toFields(values, true), expected)}
+      save={(values, expected) => updateRecord(at, toFields(values, true), expected)}
       onSaved={onSaved}
       onClose={onClose}
     />
   );
 }
 
-type Target = { type: "person" | "company"; id: string; name: string };
+type Target = RecordAt & { name: string };
 const link = (t: Target): RecordFields => (t.type === "person" ? { personId: t.id } : { companyId: t.id });
 
 export function AddTaskDialog({ target, onSaved, onClose }: { target: Target; onSaved: () => void; onClose: () => void }) {
@@ -143,7 +166,7 @@ export function AddTaskDialog({ target, onSaved, onClose }: { target: Target; on
       submitLabel="Add task"
       fields={fields}
       initial={blank(fields)}
-      save={(values) => createTask({ ...toFields(values, false), ...link(target) })}
+      save={(values) => createTask({ ...toFields(values, false), ...link(target) }, target.org)}
       onSaved={onSaved}
       onClose={onClose}
     />
@@ -162,7 +185,7 @@ export function AddNoteDialog({ target, onSaved, onClose }: { target: Target; on
       submitLabel="Add note"
       fields={fields}
       initial={blank(fields)}
-      save={(values) => createNote({ ...toFields(values, false), ...link(target) })}
+      save={(values) => createNote({ ...toFields(values, false), ...link(target) }, target.org)}
       onSaved={onSaved}
       onClose={onClose}
     />
@@ -182,7 +205,7 @@ export function LinkCompanyDialog({ target, onSaved, onClose }: { target: Target
       fields={fields}
       initial={{ role: "" }}
       ready={company !== null}
-      save={(values) => linkCompany(target.id, company!.id, String(values.role).trim())}
+      save={(values) => linkCompany(target, company!.id, String(values.role).trim())}
       onSaved={onSaved}
       onClose={onClose}
     >
@@ -194,20 +217,28 @@ export function LinkCompanyDialog({ target, onSaved, onClose }: { target: Target
           </Button>
         </p>
       ) : (
-        <CompanyPicker onPick={setCompany} />
+        <CompanyPicker onPick={setCompany} scope={{ org: target.org }} />
       )}
     </RecordForm>
   );
 }
 
-export function PickCompanyDialog({ onPick, onClose }: { onPick: (c: PickedCompany) => void; onClose: () => void }) {
+export function PickCompanyDialog({
+  organization,
+  onPick,
+  onClose,
+}: {
+  organization: RecordsQuery["organization"];
+  onPick: (c: PickedCompany) => void;
+  onClose: () => void;
+}) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>Show people at a company</DialogTitle>
         </DialogHeader>
-        <CompanyPicker onPick={onPick} />
+        <CompanyPicker onPick={onPick} scope={{ below: true }} organization={organization} />
       </DialogContent>
     </Dialog>
   );

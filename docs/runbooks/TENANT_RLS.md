@@ -248,6 +248,8 @@ A signed token is honoured only while what it says is still true:
   anything but `enforce`, the bridge refuses every acting token (`act: true`)
   with 403 "tenant switching disabled". Home tokens are unaffected. Turning the
   flag off ends every acting session at once.
+  A parent's owner and admins still see the records below in the Records list,
+  which reads without an acting token; opening one is refused.
 - **A human token needs its account where the token says.** The bridge — and
   every engine, for the chat, dashboard-completion and IDE routes the dashboard
   reaches with the user's own token — checks that the account still lives in

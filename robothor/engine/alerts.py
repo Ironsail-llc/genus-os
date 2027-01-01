@@ -71,31 +71,52 @@ BENCHMARK_SUBJECT_TAG = "[benchmark]"
 _delivered_at: dict[str, float] = {}
 
 
-def parse_fallback_channels(raw: str) -> list[tuple[str, str]]:
-    """``"email:a@example.com, slack:C1"`` -> ``[("email", ...), ("slack", "C1")]``.
+def parse_fallback_groups(raw: str) -> list[list[tuple[str, str]]]:
+    """``"email:a@example.com, +email:b@example.com, slack:C1"`` -> two groups: both emails, then Slack.
 
-    Split on the FIRST colon, so a target may carry colons of its own. An entry
+    Groups are tried in order. An entry that starts with ``+`` joins the one
+    before it, and everyone in a group is sent the alert. Split on the FIRST colon, so a target may carry colons of its own. An entry
     with no channel or no target is dropped with a warning: it names nowhere.
     """
-    entries: list[tuple[str, str]] = []
+    groups: list[list[tuple[str, str]]] = []
     for part in (raw or "").split(","):
         item = part.strip()
         if not item:
             continue
-        name, _, target = item.partition(":")
+        joins = item.startswith("+")
+        name, _, target = item.removeprefix("+").partition(":")
         name, target = name.strip(), target.strip()
         if not name or not target:
             logger.warning("Ignoring alert fallback entry %r: expected <channel>:<target>", item)
             continue
-        entries.append((name, target))
-    return entries
+        if joins and groups:
+            groups[-1].append((name, target))
+        else:
+            if joins:
+                logger.warning(
+                    "The first alert fallback entry (%s) starts with +, but nothing comes before "
+                    "it: it is used only when Telegram does not deliver",
+                    name,
+                )
+            groups.append([(name, target)])
+    return groups
 
 
-def alert_fallback_channels() -> list[tuple[str, str]]:
+def parse_fallback_channels(raw: str) -> list[tuple[str, str]]:
+    """Every entry of :func:`parse_fallback_groups`, in order, as one list."""
+    return [entry for group in parse_fallback_groups(raw) for entry in group]
+
+
+def alert_fallback_groups() -> list[list[tuple[str, str]]]:
     """The configured fallback channels, in the order they are tried."""
     from robothor.settings import get_settings
 
-    return parse_fallback_channels(get_settings().engine.alert_fallback_channels)
+    return parse_fallback_groups(get_settings().engine.alert_fallback_channels)
+
+
+def alert_fallback_channels() -> list[tuple[str, str]]:
+    """Every configured fallback channel, in order."""
+    return [entry for group in alert_fallback_groups() for entry in group]
 
 
 async def channel_can_deliver(channel: Any) -> tuple[bool, str]:
@@ -419,7 +440,8 @@ async def _page(
     """Page the operator: Telegram first, then each configured fallback.
 
     The first channel that proves delivery ends the attempt, and one line says
-    which it was. When none does, one ERROR line names every channel tried and
+    which it was. Entries joined with ``+`` are one step: all of them are sent
+    the page, and one delivery is enough to end the attempt. When none does, one ERROR line names every channel tried and
     an ``alert_fallback`` row is left for the next briefing.
     """
     shown_id = alert_id or _derived_id(level, title)
@@ -429,15 +451,19 @@ async def _page(
 
     why = "is not configured" if not _telegram_configured() else "failed to deliver"
     tried = ["telegram"]
-    for name, target in alert_fallback_channels():
-        tried.append(name)
-        if await _send_via_channel(name, target, level, title, body, shown_id):
-            logger.warning(
-                "Alert %s delivered via %s (fallback: the primary channel telegram %s)",
-                shown_id,
-                name,
-                why,
-            )
+    for group in alert_fallback_groups():
+        delivered = False
+        for name, target in group:
+            tried.append(name)
+            if await _send_via_channel(name, target, level, title, body, shown_id):
+                logger.warning(
+                    "Alert %s delivered via %s (fallback: the primary channel telegram %s)",
+                    shown_id,
+                    name,
+                    why,
+                )
+                delivered = True
+        if delivered:
             return _record_delivery(alert_id, True)
 
     if alert_webhook_url():

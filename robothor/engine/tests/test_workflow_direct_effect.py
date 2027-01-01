@@ -720,3 +720,259 @@ async def test_overlapping_intervals_wait_for_live_write_and_recheck(
         await asyncio.gather(*(t for t in (first, second) if t), return_exceptions=True)
         with effect_db() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+def _plugin_tool(monkeypatch, tool, spec=None, others=None):
+    """One installed plugin, through the loader every reader of it uses."""
+    declared = {**({tool: spec} if spec else {}), **(others or {})}
+    plugins = SimpleNamespace(tools={tool: None}, effects=declared, fresh_read_actions={})
+    monkeypatch.setattr("robothor.plugins.load_plugins", lambda **_kw: plugins)
+    for cache in ("_cache", "_undeclared_cache", "_fresh_read_cache"):
+        monkeypatch.setattr(effect_tools, cache, None)
+
+
+async def _tick(engine_config, tenant, tool, args, handler, *, run_id=None):
+    engine, run = _scheduled_tool(engine_config, tenant, handler)
+    if run_id:
+        run.id = run_id
+    step = WorkflowStepDef(id="work", type=WorkflowStepType.TOOL, tool_name=tool, tool_args=args)
+    result = WorkflowStepResult(step_id="work", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    return result.tool_output
+
+
+def _forget(effect_db, tenant):
+    with effect_db() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+
+
+@pytest.mark.parametrize("args", [{}, {"sweep": True}, {"sweep": True, "limit": 20}])
+@pytest.mark.parametrize("cut", ["cancelled", "timeout", "unknown"])
+async def test_a_sweep_that_was_cut_short_does_not_hold_the_next_tick(
+    effect_db, engine_config, monkeypatch, args, cut
+):
+    """Every tick of a sweep finds its own work: the next one repeats nothing."""
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, calls = str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        if len(calls) > 1:
+            return {"handled": 1}
+        if cut == "unknown":
+            return {"error": "lost reply", "outcome_unknown": True}
+        raise asyncio.CancelledError if cut == "cancelled" else TimeoutError
+
+    try:
+        if cut == "unknown":
+            assert (await _tick(engine_config, tenant, "synthetic_sweep", args, work))[
+                "outcome_unknown"
+            ]
+        else:
+            with pytest.raises((asyncio.CancelledError, TimeoutError)):
+                await _tick(engine_config, tenant, "synthetic_sweep", args, work)
+        assert await _tick(engine_config, tenant, "synthetic_sweep", args, work) == {"handled": 1}
+        assert len(calls) == 2
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT state,resolution->>'source',resolution->>'verified' "
+                "FROM agent_runtime_effects WHERE tenant_id=%s ORDER BY created_at",
+                (tenant,),
+            )
+            # The interrupted tick keeps saying that nobody verified it.
+            first, second = cur.fetchall()
+            assert first == ("finished", "superseded", "false")
+            assert second[:2] == ("finished", "tool_response")
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_a_retry_inside_the_same_run_still_waits_for_the_lost_sweep(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, run_id, calls = str(uuid4()), str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    try:
+        for _ in range(2):
+            answer = await _tick(
+                engine_config, tenant, "synthetic_sweep", {"sweep": True}, work, run_id=run_id
+            )
+        assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "spec"),
+    [
+        ("synthetic_sweep", {"sweep": True, "to": "someone"}, None),
+        ("synthetic_sweep", {"record": 41}, None),
+        ("synthetic_sweep", {"ids": [41]}, None),
+        ("synthetic_sweep", {}, effect_tools.EffectSpec(target=("thread_id",))),
+        ("synthetic_sweep", {}, effect_tools.EffectSpec(fence="tool")),
+        ("exec", {}, None),
+    ],
+)
+async def test_a_call_that_names_something_or_is_declared_still_holds_the_next_tick(
+    effect_db, engine_config, monkeypatch, tool, args, spec
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep", spec)
+    tenant, calls = str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    try:
+        await _tick(engine_config, tenant, tool, args, work)
+        assert (await _tick(engine_config, tenant, tool, args, work))["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_an_unreadable_plugin_declaration_keeps_the_fence(monkeypatch):
+    def broken(**_kw):
+        raise RuntimeError("cannot read plugins")
+
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    assert effect_tools.is_standing_pass("synthetic_sweep", {})
+    monkeypatch.setattr(effect_tools, "_undeclared_cache", None)
+    monkeypatch.setattr("robothor.plugins.load_plugins", broken)
+    assert not effect_tools.is_standing_pass("synthetic_sweep", {})
+
+
+async def test_a_tool_no_plugin_provides_is_not_a_sweep(monkeypatch):
+    """An MCP adapter's tool cannot declare its writes, so it keeps the fence."""
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    assert not effect_tools.is_standing_pass("adapter_sync", {})
+
+
+def _inner(tenant, tool, args, dispatch, **changed):
+    """A handler's call of a second tool, as plugins make it: no trigger type."""
+    identity = {
+        "agent_id": "workflow:synthetic-flow",
+        "tenant_id": tenant,
+        "user_id": "service:workflow:synthetic-flow",
+        "user_role": "service",
+        **changed,
+    }
+    return effect_dispatch.invoke(tool, args, ToolContext(**identity), dispatch)
+
+
+@pytest.mark.parametrize("wrong", ["agent_id", "tenant_id", "user_id", "trigger_type"])
+async def test_a_scheduled_tool_cannot_call_another_tool_as_someone_else(
+    effect_db, engine_config, monkeypatch, wrong
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, inner = str(uuid4()), []
+
+    async def lookup():
+        inner.append(1)
+        return {"rows": [1]}
+
+    async def work(name, args):
+        return await _inner(tenant, "synthetic_lookup", {"q": "open"}, lookup, **{wrong: "wrong"})
+
+    try:
+        answer = await _tick(engine_config, tenant, "synthetic_sweep", {}, work)
+        assert answer["error"] == "Trusted runtime identity is required for effect admission"
+        assert inner == []
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_a_scheduled_tool_can_read_through_another_tool(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    monkeypatch.setattr(
+        "robothor.engine.tools.read_only.declared_read_only_tools",
+        lambda: frozenset({"synthetic_lookup"}),
+    )
+    tenant, reads = str(uuid4()), []
+
+    async def lookup():
+        reads.append(1)
+        return {"rows": len(reads)}
+
+    async def work(name, args):
+        await _inner(tenant, "synthetic_lookup", {"q": "open"}, lookup)
+        return await _inner(tenant, "synthetic_lookup", {"q": "open"}, lookup)
+
+    try:
+        # Fresh each time, and no record of its own.
+        assert await _tick(engine_config, tenant, "synthetic_sweep", {}, work) == {"rows": 2}
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT tool_name FROM agent_runtime_effects WHERE tenant_id=%s", (tenant,))
+            assert cur.fetchall() == [("synthetic_sweep",)]
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_an_identical_inner_write_runs_once_in_a_tick_and_again_in_the_next(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_sweep")
+    tenant, writes = str(uuid4()), []
+
+    async def write():
+        writes.append(1)
+        return {"n": len(writes)}
+
+    async def work(name, args):
+        first = await _inner(tenant, "synthetic_write", {"q": "open"}, write)
+        second = await _inner(tenant, "synthetic_write", {"q": "open"}, write)
+        return {"first": first["n"], "second": second["n"]}
+
+    try:
+        tick = [await _tick(engine_config, tenant, "synthetic_sweep", {}, work) for _ in range(2)]
+        assert tick == [{"first": 1, "second": 1}, {"first": 2, "second": 2}]
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_the_next_sweep_never_repeats_a_send_the_lost_one_may_have_made(
+    effect_db, engine_config, monkeypatch
+):
+    """The sweep goes on; the message whose answer was lost stays held."""
+    _plugin_tool(
+        monkeypatch,
+        "synthetic_sweep",
+        others={"synthetic_send": effect_tools.EffectSpec(target=("to",))},
+    )
+    tenant, sent, ids, answers = str(uuid4()), [], [], []
+
+    async def work(name, args):
+        outer = effects.active_effect.get()["id"]
+        people = ["ada"] if not answers else ["ada", "bo"]
+        for person in people:
+
+            async def send(person=person):
+                sent.append(person)
+                ids.append(effects.active_effect.get()["id"])
+                if person == "ada":
+                    raise asyncio.CancelledError
+                return {"id": person}
+
+            answers.append(None)
+            answers[-1] = await _inner(tenant, "synthetic_send", {"to": person}, send)
+        assert outer not in ids
+        assert effects.active_effect.get()["id"] == outer
+        return {"handled": len(people)}
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _tick(engine_config, tenant, "synthetic_sweep", {}, work)
+        assert await _tick(engine_config, tenant, "synthetic_sweep", {}, work) == {"handled": 2}
+        assert sent == ["ada", "bo"]
+        assert answers[1]["not_sent"] is True
+        assert answers[2] == {"id": "bo"}
+    finally:
+        _forget(effect_db, tenant)
