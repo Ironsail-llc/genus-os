@@ -107,6 +107,15 @@ def bounded_timeout(timeout: float | None, session: Any) -> float | None:
     return timeout
 
 
+def require_native_time(window: asyncio.Timeout | None) -> None:
+    """A provider may swallow cancellation from either the host or the native timer."""
+    from robothor.engine.runtime.deadlines import require_time
+
+    require_time()
+    if window is not None and window.expired() is True:
+        raise TimeoutError("Native execution deadline expired")
+
+
 async def attach_session(session: Any) -> None:
     from robothor.engine.runtime.activity import register
     from robothor.goals.runtime import attach_run
