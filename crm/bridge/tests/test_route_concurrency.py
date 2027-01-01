@@ -223,11 +223,13 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # asyncio.to_thread; every other rooms route is `def`.
         ("POST", "/api/rooms/{room_id}/run"),
         ("POST", "/api/rooms/{room_id}/periods"),
-        # Private chats: these three stream from, or stop, the engine's answer, and
-        # a delete stops it first. Their store calls go through run_in_threadpool.
+        # Private chats: these stream from, stop, or decide changes in the engine's
+        # answer, and a delete stops it first. Their store calls go through
+        # run_in_threadpool.
         ("POST", "/api/assistant/chats/{chat_id}/messages"),
         ("GET", "/api/assistant/chats/{chat_id}/stream"),
         ("POST", "/api/assistant/chats/{chat_id}/stop"),
+        ("POST", "/api/assistant/chats/{chat_id}/changes/{set_id}"),
         ("DELETE", "/api/assistant/chats/{chat_id}"),
         ("GET", "/api/installed-agents/{agent_id}/export/plan"),
         # Answering a waiting question. One of its three kinds — a permission
