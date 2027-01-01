@@ -2781,7 +2781,7 @@ agent's own allow-set is the authoritative answer. The families:
 | Knowledge base | [`kb_search`, `kb_upsert_document`, `kb_delete_document`, `kb_list_collections`](#knowledge-base-kb_) |
 | CRM | `search_records`, `get_person`, `create_task`, `list_my_tasks`, `resolve_task` |
 | Notifications | `get_inbox`, `ack_notification`, `send_notification` |
-| Skills | `list_skills`, `skill_view`, `invoke_skill`. The agent's configured grant needs the tools required by the skill and any prerequisites it includes. Plan mode can read an allowed procedure without making its required write tools executable. |
+| Skills | `list_skills`, `skill_view`, `invoke_skill`. For `skill_view`, pass the bare skill name or copy it with the leading slash from the catalog. The agent's configured grant needs the tools required by the skill and any prerequisites it includes. Plan mode can read an allowed procedure without making its required write tools executable. |
 | Plugins | [`plugins_overview`](#what-plugins-contribute-plugins_overview) |
 | Child tenants | [`org_overview`, and `tenant` / `dry_run` on CRM and run tools](#child-tenants-org_overview-the-tenant-argument-and-dry_run) |
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
