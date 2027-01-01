@@ -22,7 +22,11 @@ from robothor.engine.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+    from typing import Any
+
+    from robothor.engine.models import AgentRun
 
 # test_prefix is inherited from the root conftest.py
 
@@ -367,6 +371,37 @@ def _mock_run_persistence():
         patch("robothor.engine.runtime.classified_deadline._persist"),
         patch("robothor.engine.tracking.create_steps_batch", return_value=0),
         patch("robothor.engine.runner.AgentRunner._persist_run"),
+    ):
+        yield
+
+
+@contextmanager
+def recorded_run() -> Iterator[None]:
+    """Give a single runner call an in-memory tracking row, including final readback."""
+    # Cron confirms the final write before returning. Read back only the
+    # scoped row that the runner and its background writer actually saved.
+    row: dict[str, Any] = {}
+
+    def create(run: AgentRun) -> str:
+        row.update(id=run.id, tenant_id=run.tenant_id, agent_id=run.agent_id)
+        return run.id
+
+    def finish(run_id: str, **fields: Any) -> bool:
+        assert row["id"] == run_id
+        row.update(fields)
+        return True
+
+    def read(run_id: str, *, tenant_id: str) -> dict[str, Any] | None:
+        if (run_id, tenant_id) == (row["id"], row["tenant_id"]):
+            return row.copy()
+        return None
+
+    with (
+        patch("robothor.engine.runner.create_run", create),
+        patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.update_run", finish),
+        patch("robothor.engine.tracking.get_run", read),
+        patch("robothor.engine.run_finalizer.create_step"),
     ):
         yield
 

@@ -19,6 +19,7 @@ import pytest
 import robothor.engine.permissions as perms
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runner import _SYSTEM_TRIGGER_TYPES, AgentRunner
+from robothor.engine.tests.conftest import recorded_run
 
 
 @pytest.fixture
@@ -123,9 +124,7 @@ async def test_rbac_gate_runs_only_for_system_triggers(
     runner.registry.get_tool_names.return_value = ["list_tasks"]
 
     with (
-        patch("robothor.engine.runner.create_run"),
-        patch("robothor.engine.runner.update_run"),
-        patch("robothor.engine.run_finalizer.create_step"),
+        recorded_run(),
         patch("litellm.acompletion", side_effect=_completion),
     ):
         run = await runner.execute(

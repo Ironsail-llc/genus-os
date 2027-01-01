@@ -19,6 +19,7 @@ from robothor.engine.runner import (
     _agent_holds_exec,
     _resolve_sandbox_decision,
 )
+from robothor.engine.tests.conftest import recorded_run
 
 
 def _cfg(sample_agent_config, **over):
@@ -98,9 +99,7 @@ class TestSandboxObserveEmission:
         response = mock_litellm_response(content="done")
 
         with (
-            patch("robothor.engine.runner.create_run"),
-            patch("robothor.engine.runner.update_run"),
-            patch("robothor.engine.run_finalizer.create_step"),
+            recorded_run(),
             patch("robothor.engine.tracking.log_guardrail_event", _capture),
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=response),
         ):
