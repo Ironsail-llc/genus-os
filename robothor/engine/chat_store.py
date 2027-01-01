@@ -663,25 +663,36 @@ def load_model_history_if_withdrawn(
 
     with get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Read the stamp and its messages in one PostgreSQL snapshot. A
+        # concurrent clear or withdrawal between statements could otherwise
+        # pair the new rows with an old stamp authorizing a local retry.
         cur.execute(
-            "SELECT id, memory_revision FROM chat_sessions "
-            "WHERE tenant_id = %s AND session_key = %s",
-            (tenant_id, session_key),
+            """
+            SELECT s.id AS session_id, s.memory_revision, recent.*
+            FROM chat_sessions s
+            LEFT JOIN LATERAL (
+                SELECT m.id, m.message
+                FROM chat_messages m
+                WHERE m.session_id = s.id AND m.memory_withdrawn_at IS NULL
+                  AND (s.memory_revision <> 0 OR %s)
+                ORDER BY m.id DESC LIMIT %s
+            ) recent ON TRUE
+            WHERE s.tenant_id = %s AND s.session_key = %s
+            ORDER BY recent.id DESC
+            """,
+            (refresh, limit, tenant_id, session_key),
         )
-        session = cur.fetchone()
-        if not session:
+        snapshot = cur.fetchall()
+        if not snapshot:
             return None
-        read = HistoryRead(tenant_id, session_key, session["id"], session["memory_revision"])
+        # The outer join preserves the generation even for a zero-row read.
+        session = snapshot[0]
+        read = HistoryRead(
+            tenant_id, session_key, session["session_id"], session["memory_revision"]
+        )
         if not read.revision and not refresh:
             return read, None
-        cur.execute(
-            "SELECT m.message FROM chat_messages m WHERE m.session_id = "
-            "(SELECT s.id FROM chat_sessions s WHERE s.tenant_id = %s "
-            "AND s.session_key = %s AND s.id = %s) "
-            "AND m.memory_withdrawn_at IS NULL ORDER BY m.id DESC LIMIT %s",
-            (tenant_id, session_key, read.session_id, limit),
-        )
-        return read, [row["message"] for row in reversed(cur.fetchall())]
+        return read, [row["message"] for row in reversed(snapshot) if row["id"] is not None]
 
 
 def load_model_session(
