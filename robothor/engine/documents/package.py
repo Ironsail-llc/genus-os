@@ -69,7 +69,7 @@ class DocumentError(ExtractionError):
     """Why a document was not read, as a sentence and a stable ``code``.
 
     Codes: ``encrypted``, ``corrupt``, ``macros``, ``too_large``, ``timeout``,
-    ``unsupported``, ``empty``, ``bad_cursor``.
+    ``unsupported``, ``empty``, ``bad_cursor``, ``no_vision``, ``bad_request``.
     """
 
     def __init__(self, code: str, message: str) -> None:

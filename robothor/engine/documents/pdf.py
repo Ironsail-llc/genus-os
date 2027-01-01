@@ -235,7 +235,8 @@ def _page_block(page: Any, number: int) -> Block:
     return Block(f"[Page {number}]\n{text}", sep="\n\n", where=where)
 
 
-def open_pdf(raw: bytes) -> Source:
+def open_reader(raw: bytes) -> Any:
+    """A pypdf reader that may read the file, or :class:`DocumentError`."""
     import pypdf
 
     reader = pypdf.PdfReader(io.BytesIO(raw))
@@ -245,7 +246,11 @@ def open_pdf(raw: bytes) -> Source:
         raise DocumentError(
             "encrypted", "the PDF is password-protected; ask for a copy without a password"
         )
-    pages = reader.pages
+    return reader
+
+
+def open_pdf(raw: bytes) -> Source:
+    pages = open_reader(raw).pages
     total = len(pages)
     if not total:
         raise DocumentError("corrupt", "the PDF has no pages; it is damaged")
