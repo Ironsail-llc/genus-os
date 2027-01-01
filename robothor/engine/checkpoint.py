@@ -329,7 +329,7 @@ class CheckpointManager:
                         )
                         if assignment is None:
                             return None
-                        result["pending_assignment"] = assignment
+                        result["pending_assignment"] = assignment[:2]
                 # Skip resume if schema version doesn't match
                 saved_version = result.get("schema_version", 0)
                 if saved_version != CHECKPOINT_SCHEMA_VERSION:

@@ -89,22 +89,46 @@ def with_delegation(
 
 def current_assignment(
     cursor: Any, previous_id: str, tenant_id: str, saved: object
-) -> tuple[str, str] | None:
+) -> tuple[str, str, int] | None:
     """A pending marker can identify a binding but only current records authorize it."""
     cursor.execute(
         """
-        SELECT r.agent_id, r.task_id::text AS task_id
+        SELECT r.agent_id, r.task_id::text AS task_id,
+               (extract(epoch FROM t.updated_at) * 1000000)::bigint AS revision
           FROM agent_runs r JOIN crm_tasks t ON t.id = r.task_id AND t.tenant_id = r.tenant_id
          WHERE r.id = %s AND r.tenant_id = %s AND r.parent_run_id IS NULL
            AND t.assigned_to_agent = r.agent_id AND t.deleted_at IS NULL
            AND t.status IN ('TODO', 'IN_PROGRESS', 'REVIEW') AND NOT t.requires_human
+           AND NOT EXISTS (
+               SELECT 1 FROM crm_task_history h
+                WHERE h.task_id = t.id AND h.tenant_id = t.tenant_id
+                  AND h.created_at >= r.created_at
+                  AND (h.from_status = 'DONE' OR h.to_status = 'DONE')
+                  AND h.from_status IS DISTINCT FROM h.to_status
+           )
         """,
         (previous_id, tenant_id),
     )
     row = cursor.fetchone()
     if not row or saved != [previous_id, tenant_id, row["agent_id"], row["task_id"]]:
         return None
-    return row["agent_id"], row["task_id"]
+    return row["agent_id"], row["task_id"], row["revision"]
+
+
+def delegation_revision(run: AgentRun) -> int | None:
+    """Pin the still-open assignment at finalization, after any model or tool calls."""
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.db.connection import get_connection
+
+    prior = run.resume_from_run_id
+    if not prior:
+        return None
+    binding = [prior, run.tenant_id, run.agent_id, run.task_id]
+    with get_connection(read_only=True) as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        assignment = current_assignment(cur, prior, run.tenant_id, binding)
+    return assignment[2] if assignment else None
 
 
 def restore_delegation(run: AgentRun, previous_id: str, scratchpad: dict[str, Any]) -> None:
@@ -179,7 +203,9 @@ def read_run_task(run: AgentRun) -> dict[str, Any] | None:
         return None
 
 
-def keep_completed_task_open(run: AgentRun, task: dict[str, Any] | None) -> bool:
+def keep_completed_task_open(
+    run: AgentRun, task: dict[str, Any] | None, *, expected_rev: int | None = None
+) -> bool:
     """True when the completed run must not close ``task`` (see the module doc).
 
     Clears the failure tags first. When the task could not be read, it is
@@ -190,7 +216,10 @@ def keep_completed_task_open(run: AgentRun, task: dict[str, Any] | None) -> bool
     if task is not None:
         if str(task.get("status") or "").upper() in _CLOSED_STATUSES:
             return True
-        _clear_failure_tags(run, task)
+        _record_progress(run, task, expected_rev)
+    if expected_rev is not None:
+        # A recovered delegation remains open, including when a concurrent edit won.
+        return True
     if keep_pending_task_open(run):
         return True
     if has_pending_delegation(run):
@@ -234,23 +263,28 @@ def _tenant(run: AgentRun) -> str:
     return run.tenant_id or DEFAULT_TENANT
 
 
-def _clear_failure_tags(run: AgentRun, task: dict[str, Any]) -> None:
-    tags = list(task.get("tags") or [])
-    if not run.task_id or not FAILURE_TAGS & set(tags):
+def _record_progress(run: AgentRun, task: dict[str, Any], expected_rev: int | None) -> None:
+    """Keep tag cleanup and a resumed parent's next step on the same revision."""
+    if not run.task_id:
         return
-    drop = FAILURE_TAGS | {run.agent_id}
-    kept = [t for t in tags if t not in drop]
+    fields: dict[str, Any] = {}
+    tags = list(task.get("tags") or [])
+    if FAILURE_TAGS.intersection(tags):
+        drop = FAILURE_TAGS | {run.agent_id}
+        fields["tags"] = [t for t in tags if t not in drop]
+    if expected_rev is not None and run.pending_task_items:
+        fields["next_action"] = ("Continue: " + run.pending_task_items[0])[:500]
+        fields["next_action_agent"] = run.agent_id
+    if not fields:
+        return
     from robothor.crm import dal
 
     try:
-        dal.update_task(
-            run.task_id,
-            changed_by="engine",
-            tenant_id=_tenant(run),
-            tags=kept,
-        )
+        if expected_rev is not None:
+            fields["expected_rev"] = expected_rev
+        dal.update_task(run.task_id, changed_by="engine", tenant_id=_tenant(run), **fields)
     except Exception as e:  # noqa: BLE001 - task bookkeeping must not fail a finished run
-        logger.warning("Could not clear failure tags: %s", sanitize_log(e))
+        logger.warning("Could not record task progress: %s", sanitize_log(e))
 
 
 def _follow_up_pending(value: Any) -> bool:

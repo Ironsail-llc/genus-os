@@ -857,23 +857,31 @@ class RunFinalizationMixin:
             from robothor.engine.models import RunStatus
             from robothor.engine.task_completion import (
                 close_run_task,
+                delegation_revision,
                 handed_off,
+                has_pending_delegation,
                 keep_completed_task_open,
                 read_run_task,
             )
 
             if handed_off(run):
                 return
+            revision = None
+            if run.resume_from_run_id and has_pending_delegation(run):
+                revision = delegation_revision(run)
+                if revision is None:
+                    return
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 
-                record_unsuccessful_run(run, dal_update_task)
+                guard = {"expected_rev": revision} if revision is not None else {}
+                record_unsuccessful_run(run, functools.partial(dal_update_task, **guard))
                 return
             if run.status != RunStatus.COMPLETED:
                 return
 
             task = read_run_task(run)
-            if keep_completed_task_open(run, task):
+            if keep_completed_task_open(run, task, expected_rev=revision):
                 return
             mode = run_verification_mode()
             if mode in ("off", "observe"):
