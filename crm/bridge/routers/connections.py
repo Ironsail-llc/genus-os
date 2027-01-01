@@ -14,6 +14,7 @@ the result.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Request
@@ -57,7 +58,25 @@ class _ConnectionsRoute(APIRoute):
         return answer
 
 
-router = APIRouter(prefix="/api/connections", tags=["connections"], route_class=_ConnectionsRoute)
+_PREFIX = "/api/connections"
+
+
+class _QuerylessAccessLog(logging.Filter):
+    """Drop the query of these requests from the server's access log: the callback's
+    holds the code and state of someone's sign-in."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn's: (client, method, path with query, http version, status). Its
+        # formatter unpacks them, so the shape must stay.
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith(f"{_PREFIX}/"):
+            record.args = (*args[:2], str(args[2]).partition("?")[0], *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuerylessAccessLog())
+
+router = APIRouter(prefix=_PREFIX, tags=["connections"], route_class=_ConnectionsRoute)
 
 
 def _person(request: Request) -> tuple[str, str]:
