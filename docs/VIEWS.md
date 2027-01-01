@@ -36,7 +36,7 @@ view reloads, so nobody's change is overwritten unseen.
 
 | Where you ask | Where it opens |
 |---|---|
-| **Chat** | On the canvas beside it. On a phone the canvas takes the screen, and **Chat** at the top goes back |
+| **Agent chat** | On the canvas beside it. On a phone the canvas takes the screen, and **Chat** at the top goes back |
 | **A workspace** | Beside that conversation, or over it when both do not fit |
 | **The chat docked beside another place** | Over the page, when you press the view under the reply |
 
