@@ -559,7 +559,9 @@ Each window carries its exchange (`exchange_ref`, the first turn's message
 id, and `exchange_part`), the turns its text covers (`start_ref`, `end_ref`,
 `started_at`, `ended_at`, `speakers`), where its body lies in the exchange's
 text (`start_char`, `end_char`, `prefix_chars`) and its place in the
-conversation (`conversation_seq`, 0, 1, 2 …).
+conversation (`conversation_seq`). Positions normally start at zero.
+A withdrawal can leave an unused position, even at the start. A gap
+between retained passages keeps search from joining them.
 
 **Who may read a window** is who may read its segment, by construction: a
 window has no scope and no tenant of its own. `segment_id` is the segment
