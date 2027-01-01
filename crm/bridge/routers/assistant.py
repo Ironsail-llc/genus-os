@@ -322,9 +322,9 @@ def get_preferences(request: Request) -> dict[str, Any]:
 
 
 @router.patch("/preferences")
-def set_preferences(request: Request, body: PreferenceChanges = Body(...)) -> dict[str, Any]:
+def update_preferences(request: Request, body: PreferenceChanges = Body(...)) -> dict[str, Any]:
     changes = body.model_dump(exclude_unset=True)
-    saved = store.set_preferences(
+    saved = store.update_preferences(
         _person(request),
         instructions=changes.get("instructions"),
         confirm_changes=changes.get("confirmChanges"),

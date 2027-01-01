@@ -39,7 +39,7 @@ def test_nobody_else_reaches_a_chat(ours, other) -> None:
     project = store.create_project(alice, name="Budget", instructions="Use tables.")
     chat = store.create_chat(alice, title="Rent", project_id=project["id"])
     prompt = store.create_prompt(alice, title="Weekly", body="Sum up my week.")
-    store.set_preferences(alice, instructions="Call me Al.")
+    store.update_preferences(alice, instructions="Call me Al.")
     say(alice, chat, "how much is the rent", "a lot")
 
     for act in (
@@ -159,7 +159,7 @@ def test_projects_hold_chats_and_leave_them_when_deleted(ours) -> None:
     inside, outside = store.create_chat(alice, project_id=project["id"]), store.create_chat(alice)
     assert ids(store.list_chats(alice, project_id=project["id"])) == [inside["id"]]
     store.update_project(alice, project["id"], {"name": "Oslo", "instructions": "Be brief."})
-    store.set_preferences(alice, instructions="Call me Al.", confirm_changes=False)
+    store.update_preferences(alice, instructions="Call me Al.", confirm_changes=False)
     assert store.turn_context(alice, inside["id"]) == {
         "personal": "Call me Al.",
         "project": "Be brief.",
@@ -176,8 +176,8 @@ def test_projects_hold_chats_and_leave_them_when_deleted(ours) -> None:
 def test_preferences_start_safe_and_change_one_at_a_time(ours) -> None:
     alice = ours.actor("member")
     assert store.get_preferences(alice) == {"instructions": "", "confirmChanges": True}
-    store.set_preferences(alice, confirm_changes=False)
-    assert store.set_preferences(alice, instructions="Short.") == {
+    store.update_preferences(alice, confirm_changes=False)
+    assert store.update_preferences(alice, instructions="Short.") == {
         "instructions": "Short.",
         "confirmChanges": False,
     }
@@ -201,8 +201,8 @@ def test_search_reads_titles_and_words_and_takes_wildcards_literally(ours) -> No
         lambda a: store.create_project(a, name=" "),
         lambda a: store.create_chat(a, title="x" * 201),
         lambda a: store.create_prompt(a, title="t", body=""),
-        lambda a: store.set_preferences(a, instructions="x" * 20001),
-        lambda a: store.set_preferences(a, confirm_changes="no"),
+        lambda a: store.update_preferences(a, instructions="x" * 20001),
+        lambda a: store.update_preferences(a, confirm_changes="no"),
         lambda a: store.search(a, "  "),
         lambda a: store.create_chat(a, title=7),
     ],

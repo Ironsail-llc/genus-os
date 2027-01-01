@@ -162,7 +162,7 @@ async def test_the_model_gets_the_instructions_and_the_chat_does_not(
     ours,  # noqa: F811
 ) -> None:
     alice = ours.actor("member")
-    store.set_preferences(alice, instructions="Answer in French")
+    store.update_preferences(alice, instructions="Answer in French")
     project = store.create_project(alice, name="Move", instructions="The budget is 900")
     chat_id = store.create_chat(alice, project_id=project["id"])["id"]
     await send(as_role(), chat_id, "What is left?")

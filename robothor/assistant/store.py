@@ -543,7 +543,7 @@ def get_preferences(actor: Actor) -> dict[str, Any]:
     return {"instructions": row["instructions"], "confirmChanges": row["confirm_changes"]}
 
 
-def set_preferences(
+def update_preferences(
     actor: Actor, *, instructions: Any = None, confirm_changes: Any = None
 ) -> dict[str, Any]:
     """Change what is given; None leaves a preference as it is."""
