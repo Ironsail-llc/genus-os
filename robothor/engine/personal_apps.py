@@ -14,6 +14,7 @@ it runs at once, and is recorded the same way.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,7 @@ from robothor.connections import service, tools
 from robothor.connections.errors import (
     ConnectionsError,
     NotConnected,
+    OtherAccount,
     SignInRequired,
     UnknownConnector,
 )
@@ -52,6 +54,11 @@ _SHOWN = (
     "this again for the same change, and do not say it is done."
 )
 
+_LOST = (
+    "It is not known whether this was done: the app's answer was lost. Tell the person to "
+    "look in the app. Do not try it again."
+)
+
 #: Set id -> the task making its changes in this process.
 _working: dict[str, asyncio.Task[None]] = {}
 
@@ -67,6 +74,11 @@ def _sentence(exc: ConnectionsError, app: str) -> str:
         )
     if isinstance(exc, UnknownConnector):
         return f"{app} is not offered to this person. Only an administrator can change that."
+    if isinstance(exc, OtherAccount):
+        return (
+            f"You have signed in to {app} since, and it is a different account or cannot be "
+            "told apart. This was not done. Ask for it again."
+        )
     return exc.message
 
 
@@ -165,6 +177,10 @@ async def use_my_app(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if not isinstance(tool, str) or not tool or not isinstance(given, dict):
         return {"error": "Give the app, the tool's name, and its arguments as an object."}
     try:
+        json.dumps(given, ensure_ascii=False, allow_nan=False).encode()
+    except ValueError:
+        return {"error": "These arguments hold a character or number that cannot be sent."}
+    try:
         app = _named(await _apps(ctx.tenant_id, verdict.account_id), args.get("app"))
     except ConnectionsError as exc:
         return {"error": exc.message}
@@ -192,7 +208,8 @@ async def _use(
 
     async def record(arguments: dict[str, Any], state: str) -> str:
         return await asyncio.to_thread(
-            actions.begin, asked, app.connector, app.name, tool, found.title, arguments,
+            actions.begin, asked, app.connector, app.name, app.account, tool, found.title,
+            arguments,
             reads=found.reads, state=state,
         )  # fmt: skip
 
@@ -203,10 +220,13 @@ async def _use(
     if (await asyncio.to_thread(store.get_preferences, me))["confirmChanges"]:
         await record(given, "waiting")
         return {"status": "waiting for approval", "note": _SHOWN}
+    if await asyncio.to_thread(actions.may_have_been_made, asked, app.connector, tool, given):
+        return {"error": _LOST}
     action_id = await record(given, "running")
     return _told(
         await _make(
-            me, {"id": action_id, "connector": app.connector, "app": app.name, "tool": tool,
+            me, {"id": action_id, "connector": app.connector, "app": app.name,
+                 "account": app.label, "connected_at": app.connected_at, "tool": tool,
                  "arguments": given},
         )
     )  # fmt: skip
@@ -217,10 +237,7 @@ def _told(answer: tools.Answer) -> dict[str, Any]:
         return {"result": answer.text}
     if answer.state == "failed":
         return {"error": f"The app did not do this. It answered: {answer.text}"}
-    return {
-        "error": "It is not known whether this was done: the app's answer was lost. Tell the "
-        "person to look in the app. Do not try it again."
-    }
+    return {"error": _LOST}
 
 
 async def _make(actor: Actor, action: dict[str, Any]) -> tools.Answer:
@@ -228,7 +245,7 @@ async def _make(actor: Actor, action: dict[str, Any]) -> tools.Answer:
     try:
         answer = await tools.change(
             actor.tenant_id, actor.user_id, action["connector"], action["tool"],
-            action["arguments"],
+            action["arguments"], service.Account(action["account"], action["connected_at"]),
         )  # fmt: skip
     except ConnectionsError as exc:  # raised only when nothing was done
         answer = tools.Answer("failed", _sentence(exc, action["app"]))

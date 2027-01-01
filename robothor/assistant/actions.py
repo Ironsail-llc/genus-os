@@ -32,11 +32,11 @@ from robothor.db.connection import get_connection, tenant_scope
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
+    from robothor.connections.service import Account
     from robothor.rooms.access import Actor
 
 #: A set nobody has touched for this long has no process working on it. Longer
-#: than one change can take: two tries of ``connections.tools.CALL_SECONDS`` and
-#: two waits for a token.
+#: than one change can take (``connections.tools.CALL_SECONDS``).
 STILL_SECONDS = 300
 _ANSWER_CHARS = 2000
 #: How many earlier changes the next answer is told about.
@@ -44,7 +44,7 @@ _TOLD = 20
 _NOT_REACHED = "Genus stopped before it came to this one. It was not done."
 
 _COLUMNS = (
-    "id::text AS id, set_id::text AS set_id, message_id, connector, app, tool, label, reads, "
+    "id::text AS id, set_id::text AS set_id, message_id, connector, app, account, tool, label, reads, "
     "arguments, state, answer, touched_at, "
     "max(touched_at) OVER (PARTITION BY set_id) "
     f"< clock_timestamp() - interval '{STILL_SECONDS} seconds' AS still"
@@ -97,6 +97,7 @@ def begin(
     asked: Asked,
     connector: str,
     app: str,
+    account: Account,
     tool: str,
     label: str,
     arguments: dict[str, Any],
@@ -106,17 +107,21 @@ def begin(
 ) -> str:
     """Record an action. ``AssistantNotFound`` when the chat is gone."""
     kind = "look" if reads else f"{tool}:{state}"
-    set_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{asked.run_id}:{connector}:{kind}")
+    set_id = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"{asked.run_id}:{connector}:{account.connected_at}:{kind}"
+    )
     with _cursor(asked.tenant_id) as cur:
         cur.execute(
             "INSERT INTO assistant_actions (tenant_id, user_id, chat_id, set_id, connector, app, "
-            "tool, label, reads, arguments, state) "
-            "SELECT c.tenant_id, c.user_id, c.id, %s::uuid, %s, %s, %s, %s, %s, %s::json, %s "
+            "account, connected_at, tool, label, reads, arguments, state) "
+            "SELECT c.tenant_id, c.user_id, c.id, %s::uuid, %s, %s, %s, %s::timestamptz, "
+            "%s, %s, %s, %s::json, %s "
             "FROM assistant_chats c "
             "WHERE c.tenant_id = %s AND c.user_id = %s::uuid AND c.id = %s::uuid FOR KEY SHARE "
             "RETURNING id::text AS id",
             (
-                str(set_id), connector, app, tool, label, reads, json.dumps(arguments), state,
+                str(set_id), connector, app, account.label, account.connected_at,
+                tool, label, reads, json.dumps(arguments), state,
                 asked.tenant_id, asked.user_id, asked.chat_id,
             ),
         )  # fmt: skip
@@ -124,6 +129,17 @@ def begin(
     if found is None:
         raise AssistantNotFound
     return str(found["id"])
+
+
+def may_have_been_made(asked: Asked, connector: str, tool: str, arguments: dict[str, Any]) -> bool:
+    """Whether this very change was sent for the answer being written, and lost."""
+    with _cursor(asked.tenant_id) as cur:
+        cur.execute(
+            f"SELECT arguments FROM assistant_actions WHERE {_MINE} AND chat_id = %s::uuid "
+            "AND message_id IS NULL AND connector = %s AND tool = %s AND state = 'unknown'",
+            (asked.tenant_id, asked.user_id, asked.chat_id, connector, tool),
+        )
+        return any(row["arguments"] == arguments for row in cur.fetchall())
 
 
 def finish(tenant_id: str, action_id: str, state: str, answer: str) -> None:
@@ -234,7 +250,7 @@ def next_approved(actor: Actor, set_id: str) -> dict[str, Any] | None:
             "AND state = 'approved' ORDER BY seq LIMIT 1 FOR UPDATE) AND EXISTS ("
             f"SELECT 1 FROM assistant_actions WHERE {_MINE} AND set_id = %s::uuid AND touched_at "
             f"> clock_timestamp() - interval '{STILL_SECONDS} seconds') "
-            "RETURNING id::text AS id, connector, app, tool, arguments",
+            "RETURNING id::text AS id, connector, app, account, connected_at, tool, arguments",
             (*_person(actor), *_person(actor), set_id, *_person(actor), set_id),
         )
         row = cur.fetchone()

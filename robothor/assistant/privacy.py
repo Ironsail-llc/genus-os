@@ -10,8 +10,10 @@ else's page. The run records themselves are kept wordless by the database
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 from robothor.assistant.keys import names_private_chat
@@ -62,7 +64,11 @@ def error_text(error: BaseException | None, text: str | None = None) -> str:
 def _wordless(
     make: Callable[..., logging.LogRecord],
 ) -> Callable[..., logging.LogRecord]:
-    """``make``, for which an error logged from a private chat is only its kind."""
+    """``make``, for which an error logged from a private chat is only its kind, and
+    what the MCP library logs there is withheld: it quotes what an app sent, and
+    logs it under no name of its own."""
+    found = find_spec("mcp")  # found, not loaded
+    library = tuple(f"{at}{os.sep}" for at in (found and found.submodule_search_locations) or ())
 
     def record(
         name: str,
@@ -76,6 +82,8 @@ def _wordless(
         **extra: Any,
     ) -> logging.LogRecord:
         if in_private_chat():
+            if library and file.startswith(library):
+                msg, args, exc_info = WITHHELD, (), None
             if isinstance(msg, BaseException):
                 msg = error_kind(msg)
             if isinstance(args, tuple):

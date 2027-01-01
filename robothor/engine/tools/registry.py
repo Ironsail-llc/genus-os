@@ -1426,6 +1426,10 @@ def _exec_timeout_guidance() -> str:
 
 
 _TIMEOUT_GUIDANCE["exec"] = _exec_timeout_guidance
+_TIMEOUT_GUIDANCE["use_my_app"] = lambda: (
+    "It is not known whether the app did this. Do not call it again: tell the person to "
+    "look in the app."
+)
 
 
 def timeout_guidance(tool_name: str) -> str:

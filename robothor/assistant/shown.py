@@ -32,6 +32,12 @@ _VERBS = {
     "update": "Updated", "upload": "Uploaded", "write": "Wrote",
 }  # fmt: skip
 _ARTICLES = {"a", "an", "the"}
+#: Everything a reader, or ``str.splitlines``, takes for the end of a line.
+_BREAK = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+#: Starts each further line of a value. Not spaces: a page drops those.
+_MORE = "│ "
+#: How much of an earlier change's arguments the model is told again.
+_TOLD_CHARS = 500
 _BEING_MADE = {"approved", "running"}
 
 
@@ -68,6 +74,11 @@ def _value(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
+def _name(key: Any) -> str:
+    """An argument's name, which cannot look like a line of its own or of a value."""
+    return _BREAK.sub(r"\\n", str(key)).replace("│", "|")
+
+
 def _flat(value: Any, path: str) -> list[tuple[str, str]]:
     """Every value inside, each with the path to it."""
     inside: list[tuple[Any, Any]] = []
@@ -77,13 +88,18 @@ def _flat(value: Any, path: str) -> list[tuple[str, str]]:
         inside = list(enumerate(value, 1))
     if not inside:
         return [(path, _value(value))]
-    return [pair for key, v in inside for pair in _flat(v, f"{path}.{key}")]
+    return [pair for key, v in inside for pair in _flat(v, f"{path}.{_name(key)}")]
 
 
 def _title_key(arguments: Mapping[str, Any]) -> str | None:
     for key in _TITLES:
         value = arguments.get(key)
-        if isinstance(value, str) and value.strip() and len(value) <= _TITLE_CHARS:
+        if (
+            isinstance(value, str)
+            and value.strip()
+            and len(value) <= _TITLE_CHARS
+            and not _BREAK.search(value)
+        ):
             return key
     return None
 
@@ -92,7 +108,7 @@ def _fits(value: Any) -> bool:
     if isinstance(value, (dict, list)):
         return False
     text = _value(value)
-    return len(text) <= _COLUMN_CHARS and "\n" not in text
+    return len(text) <= _COLUMN_CHARS and not _BREAK.search(text)
 
 
 def _columns(rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -107,13 +123,16 @@ def _columns(rows: Sequence[Mapping[str, Any]]) -> list[str]:
 
 def _item(row: Mapping[str, Any], columns: Sequence[str]) -> dict[str, Any]:
     given = row["arguments"]
-    tool = row["label"] or row["tool"]
+    tool = _BREAK.sub(" ", row["label"] or row["tool"])
     title = _title_key(given)
     in_columns = {key for key in columns if key in given and _fits(given[key])}
     detail = [] if _words(row) or title is None else [tool]
     for key, value in given.items():
         if key != title and key not in in_columns:
-            detail.extend(f"{path}: {text}" for path, text in _flat(value, key))
+            detail.extend(
+                f"{path}: {_BREAK.sub(chr(10) + _MORE, text)}"
+                for path, text in _flat(value, _name(key))
+            )
     item = {
         "id": row["id"],
         "title": given[title] if title else tool,
@@ -152,19 +171,29 @@ def change_set(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "id": first["set_id"],
         "title": f"{verb.capitalize()} {_count(rows, noun)}",
         "app": first["app"],
+        "account": first["account"],
         "verb": verb.capitalize(),
         "noun": {"one": noun, "many": _plural(noun)},
-        "columns": columns,
+        "columns": [_name(key) for key in columns],
         "status": _status({row["state"] for row in rows}),
         "items": [_item(row, columns) for row in rows],
     }
+
+
+def _shortened(arguments: Any) -> Any:
+    text = json.dumps(arguments, ensure_ascii=False)
+    return arguments if len(text) <= _TOLD_CHARS else f"{text[:_TOLD_CHARS]}… (shortened)"
 
 
 def for_model(rows: Sequence[Mapping[str, Any]]) -> str:
     """What became of earlier changes, one a line, for the next answer."""
     return "\n".join(
         json.dumps(
-            {k: row[k] for k in ("app", "tool", "arguments", "state", "answer") if row[k]},
+            {
+                k: _shortened(row[k]) if k == "arguments" else row[k]
+                for k in ("app", "tool", "arguments", "state", "answer")
+                if row[k]
+            },
             ensure_ascii=False,
         )
         for row in rows

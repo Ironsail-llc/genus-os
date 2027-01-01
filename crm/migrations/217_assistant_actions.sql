@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS assistant_actions (
     message_id BIGINT,
     connector  TEXT NOT NULL,
     app        TEXT NOT NULL,
+    -- The account it is for, as the app names it ('' when it does not), and since
+    -- when the person was signed in to it. It is made in that account or not at all.
+    account    TEXT NOT NULL DEFAULT '',
+    connected_at TIMESTAMPTZ,
     tool       TEXT NOT NULL,
     label      TEXT NOT NULL DEFAULT '',
     reads      BOOLEAN NOT NULL,

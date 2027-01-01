@@ -67,12 +67,29 @@ _renewals: set[asyncio.Task[None]] = set()
 
 
 @dataclass(frozen=True)
+class Account:
+    """Which account at the other app a connection is for, as far as is known."""
+
+    #: What the app calls it. May be empty.
+    label: str
+    connected_at: datetime | None
+
+    def same_as(self, other: Account) -> bool:
+        """The same sign-in, or a later one to an account of the same name. Where
+        the app gives no name a new sign-in may be to anyone, and is not the same."""
+        return self.connected_at == other.connected_at or (
+            bool(self.label) and self.label == other.label
+        )
+
+
+@dataclass(frozen=True)
 class UsableToken:
     """A bearer token and the only address it may be sent to."""
 
     access_token: str = field(repr=False)
     mcp_url: str
     connector: str
+    account: Account
 
 
 @dataclass(frozen=True)
@@ -87,6 +104,10 @@ class Listed:
     label: str = ""
     scopes: list[str] = field(default_factory=list)
     connected_at: datetime | None = None
+
+    @property
+    def account(self) -> Account:
+        return Account(self.label, self.connected_at)
 
 
 @dataclass(frozen=True)
@@ -149,7 +170,8 @@ async def usable_token(
     while True:
         connector, row, held = await asyncio.to_thread(_look, owner)
         if renewed_here or (row.live and held.access != rejected):
-            return UsableToken(held.access, connector.mcp_url, connector.id)
+            account = Account(row.label, row.connected_at)
+            return UsableToken(held.access, connector.mcp_url, connector.id, account)
         if not row.renewing:
             if held.refresh is None:
                 await asyncio.to_thread(store.lost, owner, row.rev)

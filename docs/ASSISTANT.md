@@ -73,8 +73,12 @@ words, and nothing in them is left out. When the person approves, the stored
 arguments are sent, once:
 
 - Approving twice, or from two pages, makes the change once.
+- It is made in the account it was shown for, or not at all. Signing in again to the
+  same account changes nothing. Where the app does not give the account a name, any new
+  sign-in counts as another account, and the change has to be asked for again.
 - If the app's answer is lost, the change is never sent again. The person is told
-  that it is not known whether it was done, and to look in the app.
+  that it is not known whether it was done, and to look in the app. An app gets 60
+  seconds.
 - If the engine stops half way, the change it was making reads as not known and the
   rest as not done, five minutes after the last one. None of them is made later.
 - Blocking a tool, disabling the account or taking the app from a role also counts
@@ -82,7 +86,8 @@ arguments are sent, once:
 - The next answer is told how the earlier changes in the chat went.
 
 With "confirm changes" off in the person's preferences, changes run at once. They are
-shown and recorded in the same way.
+shown and recorded in the same way. One whose answer was lost is refused if the
+Assistant asks for the very same again in that answer.
 
 **What was done under their name** is listed for that person alone. It is in
 `assistant_actions` (migration 217), and not in the operators' effect ledger.
@@ -119,8 +124,10 @@ replaces what the deltas built up.
 
 An answer that asks to change something has `items`, on `done` and on the message in
 `/messages`. Each is one set, the calls of one tool: `{kind: "changes", id, title, app,
-verb, noun: {one, many}, columns, status, items: [{id, title, detail, values, result?,
-error?}]}`. `status` is `waiting`, `running`, `done` or `cancelled`. `running`
+account, verb, noun: {one, many}, columns, status, items: [{id, title, detail, values, result?,
+error?}]}`. `account` is the account at the app it would be done in, as the app names it,
+or empty. `detail` has one line an argument; a further line of the same value starts with
+`│ `. `status` is `waiting`, `running`, `done` or `cancelled`. `running`
 is a set that was decided and is still being made: an item without a `result` is
 still to come, and nothing is left to decide. A decision waits up to 25 seconds for
 its changes and then answers `running`; read the messages again to see them finish. `result`

@@ -51,6 +51,21 @@ class TemporarilyUnavailable(ConnectionsError):  # noqa: N818 - says what is so
     message = "That app's sign-in service did not answer as expected. Try again in a minute."
 
 
+class DidNotAnswer(TemporarilyUnavailable):
+    message = "That app did not answer. Try again in a minute."
+
+
+class AnswerTooLong(TemporarilyUnavailable):
+    message = "That app's answer was too long to read. Ask for less at once."
+
+
+class OtherAccount(ConnectionsError):  # noqa: N818 - says what is so
+    """Signed in to another account than a change was shown for."""
+
+    code = "other_account"
+    message = "This was prepared for a different account. It was not done. Ask for it again."
+
+
 class CannotOpen(SignInRequired):
     """The stored bytes were not sealed for this row, or are damaged."""
 

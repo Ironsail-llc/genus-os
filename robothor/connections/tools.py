@@ -1,7 +1,7 @@
 """The tools of an app, used as one person.
 
 Every call signs in with the person's own token, opens its own session, and
-closes it: no list, session or token is kept, so nothing one person has can be
+ends it: no list, session or token is kept, so nothing one person has can be
 served to another. Who the person is has been settled by the caller.
 
 A change is sent once. When its answer is lost it may or may not have been made,
@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -26,7 +26,10 @@ from mcp.client.streamable_http import streamable_http_client
 
 from robothor.connections import oauth, service
 from robothor.connections.errors import (
+    AnswerTooLong,
     Blocked,
+    DidNotAnswer,
+    OtherAccount,
     SignInRequired,
     TemporarilyUnavailable,
     UnknownTool,
@@ -36,15 +39,27 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from robothor.connections.catalog import Connector
-    from robothor.connections.service import UsableToken
+    from robothor.connections.service import Account, UsableToken
 
 logger = logging.getLogger(__name__)
 
 # The library logs what it sends and what it cannot read: the person's words.
 logging.getLogger("mcp.client.streamable_http").setLevel(logging.CRITICAL)
 
-#: One exchange with an app, from opening the session to closing it.
+#: All of one use of an app: a token, a session, the call, and a second try after
+#: a 401. Shorter than the engine allows a tool, so that it ends here, where it is
+#: known whether a change was sent.
 CALL_SECONDS = 60.0
+#: How long the app may take to hear that a session has ended. Nobody waits for it.
+GOODBYE_SECONDS = 5.0
+#: The most an app may send in one session.
+MOST_BYTES = 4 * 1024 * 1024
+#: The most of an answer that is passed on. Everything done with it, such as masking
+#: secrets, holds up the whole engine for as long as the text is long.
+MOST_TEXT = 100_000
+
+#: Goodbyes under way, held so that none is garbage collected.
+_goodbyes: set[asyncio.Task[None]] = set()
 
 _T = TypeVar("_T")
 
@@ -72,25 +87,62 @@ class Answer:
 class _Wire:
     """What the app answered to each request of one exchange, by method."""
 
+    limit: asyncio.Timeout
     statuses: dict[str, int | None] = field(default_factory=dict)
+    received: int = 0
 
     @property
     def refused_token(self) -> bool:
+        """It turned us away, and not after it took the call."""
+        if "tools/call" in self.statuses:
+            return self.statuses["tools/call"] == 401
         return 401 in self.statuses.values()
 
+    @property
+    def too_long(self) -> bool:
+        return self.received > MOST_BYTES
+
+    def _note(self, request: httpx.Request, status: int | None) -> None:
+        # A reply to something the app asked has no method, and says nothing here.
+        if request.method == "POST" and (method := json.loads(request.content).get("method")):
+            self.statuses[method] = status
+
     async def sent(self, request: httpx.Request) -> None:
-        if request.method == "POST":
-            self.statuses[json.loads(request.content)["method"]] = None
+        self._note(request, None)
 
     async def answered(self, response: httpx.Response) -> None:
-        if response.request.method == "POST":
-            self.statuses[json.loads(response.request.content)["method"]] = response.status_code
+        self._note(response.request, response.status_code)
+        response.stream = _Counted(response.stream, self)
+
+    def count(self, chunk: bytes) -> None:
+        self.received += len(chunk)
+        if self.too_long:  # the library would go on waiting for the rest
+            with suppress(RuntimeError):  # it has just run out by itself
+                self.limit.reschedule(asyncio.get_running_loop().time())
+            raise httpx.ReadError("too long")
+
+
+class _Counted(httpx.AsyncByteStream):
+    def __init__(self, stream: Any, wire: _Wire) -> None:
+        self._stream, self._wire = stream, wire
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            self._wire.count(chunk)
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
 
 
 class _NoAnswer(Exception):  # noqa: N818 - says what is so
     def __init__(self, wire: _Wire) -> None:
         super().__init__()
         self.wire = wire
+
+    @property
+    def problem(self) -> TemporarilyUnavailable:
+        return AnswerTooLong() if self.wire.too_long else DidNotAnswer()
 
 
 @asynccontextmanager
@@ -108,24 +160,69 @@ async def _opened(
 ) -> AsyncIterator[ClientSession]:
     http.timeout = httpx.Timeout(CALL_SECONDS, connect=oauth.REQUEST_SECONDS)
     http.headers["Authorization"] = f"Bearer {token.access_token}"
+    http.headers["Accept-Encoding"] = "identity"  # what is counted is what is read
     http.event_hooks = {"request": [wire.sent], "response": [wire.answered]}
     async with (
-        streamable_http_client(token.mcp_url, http_client=http) as (read, write, _),
+        streamable_http_client(token.mcp_url, http_client=http, terminate_on_close=False) as (
+            read,
+            write,
+            session_id,
+        ),
         ClientSession(read, write) as session,
     ):
-        await session.initialize()
-        yield session
+        began = None
+        try:
+            began = await session.initialize()
+            yield session
+        finally:
+            if opened := session_id():
+                version = str(began.protocolVersion) if began else ""
+                _say_goodbye(token, opened, version)
+
+
+def _say_goodbye(token: UsableToken, session_id: str, version: str) -> None:
+    """End the session at the app, without keeping the person waiting for it."""
+    task = asyncio.create_task(_goodbye(token, session_id, version))
+    _goodbyes.add(task)
+    task.add_done_callback(_goodbyes.discard)
+
+
+async def _goodbye(token: UsableToken, session_id: str, version: str) -> None:
+    headers = {"Authorization": f"Bearer {token.access_token}", "Mcp-Session-Id": session_id}
+    if version:
+        headers["Mcp-Protocol-Version"] = version
+    with suppress(httpx.HTTPError, TimeoutError):
+        async with asyncio.timeout(GOODBYE_SECONDS), oauth._client(token.mcp_url) as http:
+            async with http.stream("DELETE", token.mcp_url, headers=headers):
+                pass
+
+
+async def _token(
+    who: tuple[str, str, str], account: Account | None, until: float, rejected: str | None
+) -> UsableToken:
+    try:
+        async with asyncio.timeout_at(until):
+            token = await service.usable_token(*who, rejected=rejected)
+    except TimeoutError:
+        raise TemporarilyUnavailable from None
+    if account is not None and not account.same_as(token.account):
+        raise OtherAccount
+    return token
 
 
 async def _with_app(
-    who: tuple[str, str, str], work: Callable[[ClientSession, _Wire], Awaitable[_T]]
+    who: tuple[str, str, str],
+    work: Callable[[ClientSession, _Wire], Awaitable[_T]],
+    account: Account | None = None,
 ) -> _T:
     """``work`` in a session of this person's own. ``_NoAnswer`` when it broke."""
-    token = await service.usable_token(*who)
+    until = asyncio.get_running_loop().time() + CALL_SECONDS
+    token = await _token(who, account, until, None)
     for renewed in (False, True):
-        wire, got = _Wire(), []
+        limit, got = asyncio.timeout_at(until), []
+        wire = _Wire(limit)
         try:
-            async with asyncio.timeout(CALL_SECONDS), _session(token, wire) as session:
+            async with limit, _session(token, wire) as session:
                 got.append(await work(session, wire))
         except Exception as exc:  # noqa: BLE001 - its text may quote the person or the token
             if not got:
@@ -135,7 +232,7 @@ async def _with_app(
         if not wire.refused_token:
             raise _NoAnswer(wire)
         if not renewed:
-            token = await service.usable_token(*who, rejected=token.access_token)
+            token = await _token(who, account, until, token.access_token)
     raise SignInRequired
 
 
@@ -163,6 +260,12 @@ async def _tools(session: ClientSession, connector: Connector) -> list[AppTool]:
             return found
 
 
+def _cut(text: str) -> str:
+    if len(text) <= MOST_TEXT:
+        return text
+    return f"{text[:MOST_TEXT]}\n[Cut here: the app's answer was longer than this.]"
+
+
 def _text(result: mcp.CallToolResult) -> str:
     parts = [
         part.text if isinstance(part, mcp.TextContent) else f"[{part.type}]"
@@ -184,8 +287,8 @@ async def _call(
     except McpError as exc:
         if wire.statuses.get("tools/call") != 200 or exc.error.code == mcp.CONNECTION_CLOSED:
             raise
-        return Answer("failed", exc.error.message)
-    return Answer("failed" if result.isError else "done", _text(result))
+        return Answer("failed", _cut(exc.error.message))
+    return Answer("failed" if result.isError else "done", _cut(_text(result)))
 
 
 def _allowed(connector: Connector, tool: str, arguments: Mapping[str, Any]) -> None:
@@ -200,8 +303,8 @@ async def list_tools(tenant_id: str, user_id: str, connector_id: str) -> list[Ap
         return await _with_app(
             (tenant_id, user_id, connector_id), lambda session, _: _tools(session, connector)
         )
-    except _NoAnswer:
-        raise TemporarilyUnavailable from None
+    except _NoAnswer as none:
+        raise none.problem from None
 
 
 async def use(
@@ -221,27 +324,34 @@ async def use(
 
     try:
         found, answer = await _with_app((tenant_id, user_id, connector_id), look)
-    except _NoAnswer:
-        raise TemporarilyUnavailable from None
+    except _NoAnswer as none:
+        raise none.problem from None
     if found is None:
         raise UnknownTool
     return found, answer
 
 
 async def change(
-    tenant_id: str, user_id: str, connector_id: str, tool: str, arguments: dict[str, Any]
+    tenant_id: str,
+    user_id: str,
+    connector_id: str,
+    tool: str,
+    arguments: dict[str, Any],
+    account: Account | None = None,
 ) -> Answer:
-    """Call any tool, once. An error raised here means nothing was done."""
+    """Call any tool, once. An error raised here means nothing was done. Given an
+    ``account`` it is done in that one or not at all."""
     connector = await service.offered_to(tenant_id, user_id, connector_id)
     _allowed(connector, tool, arguments)
     try:
         return await _with_app(
             (tenant_id, user_id, connector_id),
             lambda session, wire: _call(session, wire, tool, arguments),
+            account,
         )
     except _NoAnswer as none:
         if "tools/call" not in none.wire.statuses:
-            raise TemporarilyUnavailable from None
+            raise none.problem from None
         status = none.wire.statuses["tools/call"]
     if status is not None and 300 <= status < 500 and status != 408:
         return Answer("failed", f"The app refused this ({status}).")
