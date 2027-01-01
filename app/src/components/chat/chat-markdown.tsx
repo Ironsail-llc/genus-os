@@ -43,7 +43,35 @@ const components: Components = {
   pre: ({ children }) => <MarkdownPre>{children}</MarkdownPre>,
 };
 
+interface Node {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: Node[];
+}
+
+/**
+ * A picture in an answer becomes a link to it. Loading one by itself would call
+ * whatever address the answer names, with whatever was put into that address.
+ * Addresses are checked after this, as every link's is.
+ */
+function picturesToLinks() {
+  const visit = (node: Node, inLink: boolean) => {
+    node.children = node.children?.map((child) => {
+      if (child.tagName !== "img") {
+        visit(child, inLink || child.tagName === "a");
+        return child;
+      }
+      const words: Node = { type: "text", value: String(child.properties?.alt || "Picture") };
+      return inLink ? words : { type: "element", tagName: "a", properties: { href: child.properties?.src }, children: [words] };
+    });
+  };
+  return (tree: Node) => visit(tree, false);
+}
+
 const remarkPlugins = [remarkGfm];
+const rehypePlugins = [picturesToLinks];
 
 /**
  * Memoised by `content`: parsing markdown is the expensive part of a chat
@@ -53,7 +81,7 @@ const remarkPlugins = [remarkGfm];
 export const ChatMarkdown = memo(function ChatMarkdown({ content }: { content: string }) {
   return (
     <div className={CHAT_PROSE}>
-      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+      <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
         {content}
       </ReactMarkdown>
     </div>
