@@ -426,6 +426,13 @@ tenant's shared threads (rooms belong to the tenant and stay; the report
 counts the memberships removed); and writes one `auth.account_moved` row to the
 audit log. If any step fails, none of it happened.
 
+**Private Assistant chats stay behind.** So do the person's chat projects, saved
+prompts and personal instructions: the answers quote the source tenant's records.
+The report, the dry run included, counts them (`left_behind` in `--json`) and never
+names one. After the move the person cannot open them and neither can anyone else,
+so ask them to copy or delete what they need to **before** it. Moving the account
+back gives them access again.
+
 Run it from a root shell: `ROBOTHOR_TENANT_ID` unset or the root's id, and
 `ROBOTHOR_DEFAULT_TENANT` the root. The command refuses, dry run included,
 unless the shell's engine tenant is the root of both the account's tenant and

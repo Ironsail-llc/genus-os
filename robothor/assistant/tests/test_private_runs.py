@@ -129,11 +129,17 @@ def test_the_audit_log_says_a_call_failed_and_not_on_what(monkeypatch) -> None:
     assert rows[1]["action"] == "search_people"
 
 
-def test_a_crashed_tool_is_logged_without_its_words(caplog) -> None:
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, KeyError])
+async def test_a_tool_that_raised_is_logged_without_its_words(caplog, monkeypatch, error) -> None:
+    async def broken(_args: dict, _ctx: object) -> dict:
+        raise error(SECRET)
+
+    monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"search_people": broken})
     with caplog.at_level(logging.DEBUG), private_chat():
-        dispatch._log_tool_exception("search_people", RuntimeError(SECRET), SECRET, crashed=True)
+        result = await dispatch._execute_tool("search_people", {}, user_role="service")
+    assert SECRET in result["error"], "the Assistant itself is told"
     assert "search_people" in caplog.text
-    assert "RuntimeError" in caplog.text
+    assert error.__name__ in caplog.text
     assert SECRET not in caplog.text
 
 

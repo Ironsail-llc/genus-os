@@ -432,6 +432,25 @@ async def test_the_store_is_read_as_the_callers_own_tenant() -> None:
         assert current_tenant_scope() == "another-tenant"
 
 
+@pytest.mark.parametrize("private", [True, False])
+async def test_the_steer_route_refuses_a_private_run(engine_config, monkeypatch, private) -> None:
+    from unittest.mock import MagicMock
+
+    from robothor.engine import interrupt_api, session_registry
+    from robothor.engine.health import create_health_app
+
+    key = assistant_session_key(str(uuid.uuid4())) if private else "agent:main:primary"
+    run = SimpleNamespace(id="r", agent_id="a", tenant_id="t", trigger_type=None)
+    session = MagicMock(run=run)
+    run.trigger_detail = f"webchat:{key}"
+    monkeypatch.setattr(session_registry, "lookup", lambda _run_id: session)
+    monkeypatch.setattr(interrupt_api, "_record_intervention", MagicMock())
+    app = create_health_app(engine_config, MagicMock(), restore_sessions=False)
+    (route,) = [r for r in app.routes if getattr(r, "path", "") == "/api/runs/{run_id}/steer"]
+    answer = await route.endpoint("r", {"text": "say something else"})
+    assert answer["found"] is not private and session.steer.called is not private
+
+
 def test_the_engine_serves_it(engine_config) -> None:
     from unittest.mock import MagicMock
 
