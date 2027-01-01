@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
+import threading
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -310,6 +312,73 @@ async def test_the_owner_cannot_approve_a_plan_whose_author_was_disabled(
     assert started.await_count == (1 if author_status == "active" else 0)
 
 
+@pytest.fixture
+def waiting_plan(chatting, people) -> Any:  # noqa: F811
+    """``(owner, author's person, session, started)``: Alice's plan, in a group."""
+    author, person = somebody(people, "active")
+    owner, _ = somebody(people, "active")
+    people.cur.execute(
+        "UPDATE tenant_users SET role = 'owner' WHERE telegram_user_id = %s", (owner,)
+    )
+    session = get_shared_session(chatting.bot._session_key(str(GROUP)))
+    session.active_plan = PlanState(
+        plan_id="p",
+        plan_text="Tidy up",
+        original_message="tidy up",
+        created_at=datetime.now(UTC).isoformat(),
+        creator_sender_info={"telegram_user_id": author, "tenant_id": people.tenant},
+    )
+    started = chatting.bot._execute_approved_plan = AsyncMock()
+    return owner, author, session, started
+
+
+async def test_an_author_who_cannot_be_read_is_not_called_disabled(
+    chatting, waiting_plan, monkeypatch
+):
+    owner, author, session, started = waiting_plan
+    real = resolvers._read_access_ended
+
+    def read(channel: str, identifier: str, tenant_id: str) -> str:
+        if identifier == author:
+            raise ConnectionError("no database")
+        return real(channel, identifier, tenant_id)
+
+    monkeypatch.setattr(resolvers, "_read_access_ended", read)
+    await chatting.send(owner, GROUP, data="plan:approve:p")
+    assert chatting.said() == ["The plan author's account can't be checked right now. Try again."]
+    assert started.await_count == 0
+    assert session.active_plan.status == "pending"
+
+
+@pytest.mark.parametrize("meanwhile", ["approved", "replaced"])
+async def test_checking_the_author_holds_nothing_up(chatting, waiting_plan, monkeypatch, meanwhile):
+    """The read is off the event loop, so the plan may change while it goes on."""
+    owner, author, session, started = waiting_plan
+    real = resolvers._read_access_ended
+    reading, go_on = threading.Event(), threading.Event()
+
+    def read(channel: str, identifier: str, tenant_id: str) -> str:
+        if identifier == author:
+            reading.set()
+            assert go_on.wait(5), "the read held up the event loop"
+            return ""
+        return real(channel, identifier, tenant_id)
+
+    monkeypatch.setattr(resolvers, "_read_access_ended", read)
+    pressed = asyncio.create_task(chatting.send(owner, GROUP, data="plan:approve:p"))
+    assert await asyncio.to_thread(reading.wait, 5)
+    if meanwhile == "approved":
+        session.active_plan.status = "approved"
+    else:
+        session.active_plan = dataclasses.replace(session.active_plan, plan_id="q")
+    go_on.set()
+    await pressed
+    assert started.await_count == 0
+    assert chatting.said() == [
+        "Plan is already being executed" if meanwhile == "approved" else "Plan no longer active"
+    ]
+
+
 # ── An account that cannot be read ───────────────────────────────────────────
 
 
@@ -326,6 +395,84 @@ async def test_a_database_fault_locks_nobody_out(chatting, people, monkeypatch):
     )
     for native in (alice, bob):
         await chatting.send(native, text="still there?")
+    assert await chatting.settled() == 2
+
+
+def take_the_database_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    down = MagicMock(side_effect=ConnectionError("no database"))
+    monkeypatch.setattr(resolvers, "get_connection", down)
+    monkeypatch.setattr(users, "get_connection", down)
+
+
+@pytest.mark.parametrize("operators_chat", [True, False])
+async def test_a_known_person_keeps_the_bot_in_a_group_through_a_fault(
+    chatting,
+    people,  # noqa: F811
+    monkeypatch,
+    operators_chat,
+):
+    """``/stop`` included. Bob is known as well, and was last read as disabled."""
+    if operators_chat:
+        object.__setattr__(chatting.bot.config, "default_chat_id", str(GROUP))
+    stop = AsyncMock()
+
+    async def cmd_stop(self: Any, message: Any) -> None:
+        await stop(str(message.from_user.id))
+
+    monkeypatch.setattr(telegram.TelegramBot, "cmd_stop", cmd_stop)
+    chatting.bot = telegram.TelegramBot(chatting.bot.config, chatting.bot.runner)
+    alice, _ = somebody(people, "active")
+    bob, person = somebody(people, "active")
+    for native in (alice, bob):
+        await chatting.send(native, GROUP, text="hello")
+        await chatting.settled()
+    set_status(people, person, "disabled")
+    await chatting.send(bob, GROUP, text="hello")
+    runs = await chatting.settled()
+
+    take_the_database_away(monkeypatch)
+    for native in (alice, bob):
+        await chatting.send(native, GROUP, text="/stop")
+    assert [call.args for call in stop.await_args_list] == [(alice,)]
+    await chatting.send(alice, GROUP, text="and again")
+    assert await chatting.settled() == runs + 1
+
+
+async def test_somebody_enabled_again_is_let_in_during_a_later_fault(
+    chatting,
+    people,  # noqa: F811
+    monkeypatch,
+):
+    """Being shut out is remembered only until an account is read as in use."""
+    native, person = somebody(people, "disabled")
+    await chatting.send(native, text="one")
+    set_status(people, person, "active")
+    await chatting.send(native, text="two")
+    assert await chatting.settled() == 1
+    take_the_database_away(monkeypatch)
+    await chatting.send(native, text="three")
+    assert await chatting.settled() == 2
+
+
+async def test_a_slow_check_holds_up_nobody_else(chatting, people, monkeypatch):  # noqa: F811
+    alice, _ = somebody(people, "active")
+    bob, _ = somebody(people, "active")
+    real, go_on = access.ended, asyncio.Event()
+
+    async def slow(channel: str, native: str, **kwargs: Any) -> Any:
+        if native == alice:
+            await go_on.wait()
+        return await real(channel, native, **kwargs)
+
+    monkeypatch.setattr(access, "ended", slow)
+    waiting = asyncio.create_task(chatting.send(alice, text="hello"))
+    await asyncio.sleep(0)
+    async with asyncio.timeout(10):
+        await chatting.send(bob, text="hello")
+    assert await chatting.settled() == 1
+    assert not waiting.done()
+    go_on.set()
+    await waiting
     assert await chatting.settled() == 2
 
 
@@ -412,6 +559,14 @@ def slack(people, monkeypatch) -> Any:  # noqa: F811
     write.status = lambda status: people.cur.execute(  # type: ignore[attr-defined]
         "UPDATE user_accounts SET status = %s WHERE id = %s", (status, account)
     )
+    write.revoke = lambda: people.cur.execute(  # type: ignore[attr-defined]
+        "UPDATE user_channel_identities SET revoked_at = NOW() WHERE native_id = %s", (native,)
+    )
+    write.pair_again = lambda: people.cur.execute(  # type: ignore[attr-defined]
+        "INSERT INTO user_channel_identities (tenant_id, user_id, channel, native_id, role, "
+        "paired_by) VALUES (%s, %s, 'slack', %s, 'viewer', 'cli:test')",
+        (people.tenant, account, native),
+    )
     yield write
     resolvers.clear_cache()
 
@@ -424,6 +579,40 @@ async def test_disabling_never_widens_what_a_run_may_do(slack, mode):
     assert await slack(mode) == ["viewer"]
     slack.status("active")
     assert await slack(mode) == ["viewer", "viewer"]
+
+
+@pytest.mark.parametrize("mode", ["open", "allowlist"])
+async def test_nor_does_revoking(slack, mode):
+    """Until they are paired again: the live pairing counts, not the ended one."""
+    assert await slack(mode) == ["viewer"]
+    slack.revoke()
+    resolvers.clear_cache()
+    assert await slack(mode) == ["viewer"]
+    slack.pair_again()
+    assert await slack(mode) == ["viewer", "viewer"]
+
+
+@pytest.mark.parametrize("channel", ["slack", "example-channel"])
+@pytest.mark.parametrize("mode", ["open", "allowlist", "pairing"])
+async def test_somebody_revoked_is_offered_a_code_only_under_pairing(
+    people,  # noqa: F811
+    channel,
+    mode,
+):
+    """By the mode the channel decided on, not the one its settings name."""
+    access.reset_reply_budget()
+    identities.reset_code_memo()
+    resolvers.clear_cache()
+    native = people.paired(channel, people.account("active"))
+    people.cur.execute(
+        "UPDATE user_channel_identities SET revoked_at = NOW() WHERE native_id = %s", (native,)
+    )
+    decision = await access.evaluate(
+        channel, native, tenant_id=people.tenant, mode=mode, allowlist=lambda: True
+    )
+    assert decision.allowed is False
+    assert bool(decision.pairing_code) is (mode == "pairing")
+    assert (decision.refusal == access.ACCESS_ENDED_REPLY) is (mode != "pairing")
 
 
 @pytest.mark.parametrize("mode", ["open", "allowlist"])
