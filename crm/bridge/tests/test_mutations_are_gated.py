@@ -188,9 +188,9 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
         "a task needs the tenant owner/admin role there. test_views_router.py pins it."
     ),
     "/api/assistant": (
-        "One person's own chats, projects, prompts and preferences: bridge:write scope "
-        "+ BridgeMiddleware tenant pinning, and every handler passes _person(request) to "
-        "robothor.assistant.store, which finds rows by tenant AND person and answers 404 "
+        "One person's own chats, files, projects, prompts and preferences: bridge:write "
+        "scope + BridgeMiddleware tenant pinning, and every handler passes _person(request) "
+        "to robothor.assistant.store or .files, which finds rows by tenant AND person and answers 404 "
         "to everyone else, tenant owners, admins and service tokens included. An operator "
         "gate would be wrong here: there is nothing an operator may do. "
         "test_assistant_router.py pins it."

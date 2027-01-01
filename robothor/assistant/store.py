@@ -424,7 +424,7 @@ def update_project(actor: Actor, project_id: Any, changes: Mapping[str, Any]) ->
 
 
 def delete_project(actor: Actor, project_id: Any) -> None:
-    """Delete a project. Its chats stay, in no project."""
+    """Delete a project and its files. Its chats stay, in no project."""
     tenant, user = _person(actor)
     mine = (tenant, user, _id(project_id))
     with _cursor() as cur:

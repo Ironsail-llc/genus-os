@@ -1,4 +1,4 @@
-"""The Assistant's API: one person's chats, projects, search, prompts and preferences.
+"""The Assistant's API: one person's chats, files, projects, search, prompts and preferences.
 
 Thin over ``robothor.assistant.store``, which takes the person with every call
 and answers 404 for anything that is not theirs. An admin, the tenant owner and
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from deps import get_tenant_id
 from fastapi import APIRouter, Body, HTTPException, Query, Request
@@ -26,20 +27,29 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, StrictBool
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from robothor.assistant import store
-from robothor.assistant.errors import AssistantError, AssistantNotFound
+from robothor.assistant import files, store
+from robothor.assistant.errors import (
+    AssistantError,
+    AssistantInvalid,
+    AssistantNotFound,
+    AssistantTooLarge,
+)
 from robothor.rooms.access import Actor
 from routers._audit import audited
 from routers._engine_client import engine_passthrough
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
 
 _PREFIX = "/api/assistant"
+#: HTTP status of a refusal; any other is 422.
+_STATUS: dict[type[AssistantError], int] = {AssistantNotFound: 404, AssistantTooLarge: 413}
 
 
 class _UnsaidSearch(logging.Filter):
@@ -74,8 +84,7 @@ class _AssistantRoute(APIRoute):
             try:
                 response = await handler(request)
             except AssistantError as exc:
-                status = 404 if isinstance(exc, AssistantNotFound) else 422
-                response = _problem(status, exc.code, exc.message)
+                response = _problem(_STATUS.get(type(exc), 422), exc.code, exc.message)
             except RequestValidationError:
                 response = _problem(422, "invalid_request", "The request is not valid.")
             except StarletteHTTPException as exc:
@@ -144,6 +153,7 @@ class PreferenceChanges(_Body):
 
 class MessageBody(_Body):
     content: str
+    fileIds: list[str] = []
 
 
 # ─── chats ───────────────────────────────────────────────────────────────
@@ -224,7 +234,11 @@ async def _own_chat(request: Request, chat_id: str) -> str:
 async def send_message(chat_id: str, request: Request, body: MessageBody = Body(...)) -> Response:
     """Keep the message and stream the answer (server-sent events)."""
     return await _engine(
-        request, "POST", await _own_chat(request, chat_id), "messages", body.model_dump()
+        request,
+        "POST",
+        await _own_chat(request, chat_id),
+        "messages",
+        body.model_dump(exclude_defaults=True),
     )
 
 
@@ -244,6 +258,87 @@ def search(
     request: Request, q: str, limit: int = Query(20, ge=1, le=store.MAX_PAGE)
 ) -> dict[str, Any]:
     return {"results": store.search(_person(request), q, limit=limit)}
+
+
+# ─── files ───────────────────────────────────────────────────────────────
+
+#: What a form adds around the file it carries.
+_FORM_BYTES = 64 * 1024
+
+
+async def _upload(request: Request) -> tuple[UploadFile, str | None]:
+    """The ``file`` and ``projectId`` of the form being sent."""
+    limit = files.MAX_FILE_BYTES + _FORM_BYTES
+    size = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal size
+        async for chunk in request.stream():
+            size += len(chunk)
+            # Past the limit the rest is read and dropped: a browser still
+            # sending would otherwise see a broken connection, not the reason.
+            if size <= limit:
+                yield chunk
+
+    parser = MultiPartParser(request.headers, body(), max_files=1, max_fields=1)
+    parser.spool_max_size = limit  # in memory, never a temporary file
+    try:
+        form = await parser.parse()
+    except (MultiPartException, KeyError, ValueError) as exc:
+        raise (files.too_large() if size > limit else AssistantInvalid("Send a file.")) from exc
+    if size > limit:
+        raise files.too_large()
+    file, project = form.get("file"), form.get("projectId")
+    if not isinstance(file, UploadFile) or isinstance(project, UploadFile):
+        raise AssistantInvalid("Send a file.")
+    return file, project
+
+
+@router.post("/files", status_code=201)
+async def add_file(request: Request) -> dict[str, Any]:
+    """Keep a file: a form with ``file``, and ``projectId`` for one a project keeps."""
+    person = _person(request)
+    upload, project = await _upload(request)
+    kept = await run_in_threadpool(
+        files.add_file,
+        person,
+        name=upload.filename or "",
+        data=await upload.read(),
+        mime=upload.content_type or "",
+        project_id=project,
+    )
+    await run_in_threadpool(audited, request, "assistant.file.add", action=kept["id"])
+    return kept
+
+
+@router.get("/files")
+def list_files(
+    request: Request, projectId: str | None = None, chatId: str | None = None
+) -> dict[str, Any]:
+    return {"files": files.list_files(_person(request), chat_id=chatId, project_id=projectId)}
+
+
+@router.get("/files/{file_id}", response_model=None)
+def get_file(file_id: str, request: Request, download: bool = False) -> dict[str, Any] | Response:
+    """What the file is and how it starts, or the file itself."""
+    if not download:
+        return files.get_file(_person(request), file_id)
+    name, data = files.download(_person(request), file_id)
+    return Response(
+        data,
+        media_type="application/octet-stream",  # never shown as a page of ours
+        headers={
+            "Content-Disposition": f"attachment; filename*=utf-8''{quote(name, safe='')}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/files/{file_id}", status_code=204)
+def delete_file(file_id: str, request: Request) -> Response:
+    files.delete_file(_person(request), file_id)
+    audited(request, "assistant.file.delete", action=file_id)
+    return Response(status_code=204)
 
 
 # ─── projects ────────────────────────────────────────────────────────────
@@ -278,7 +373,7 @@ def update_project(
 
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str, request: Request) -> Response:
-    """Delete a project. Its chats stay."""
+    """Delete a project and its files. Its chats stay."""
     store.delete_project(_person(request), project_id)
     audited(request, "assistant.project.delete", action=project_id)
     return Response(status_code=204)
