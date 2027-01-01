@@ -498,7 +498,7 @@ def test_nothing_is_wrong_in_generated_files(generated, kind) -> None:
 def generated() -> Any:
     from bench.documents.generated import run
 
-    return run(range(40))
+    return run([*range(40), 508, 1788])  # two that were hard to get right
 
 
 class TestOneBadPart:

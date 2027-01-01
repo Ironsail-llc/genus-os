@@ -15,7 +15,7 @@ from collections import Counter
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
 Found = tuple[Counter[str], list[str]]
 
@@ -336,7 +336,7 @@ def _read(raw: bytes) -> str:
     return extract_bytes(raw, "pdf")
 
 
-def run(seeds: range) -> dict[str, Found]:
+def run(seeds: Sequence[int]) -> dict[str, Found]:
     def totals(results: Iterable[Found]) -> Found:
         counts: Counter[str] = Counter()
         wrong: list[str] = []

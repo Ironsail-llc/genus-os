@@ -1262,6 +1262,24 @@ def pdf_statement_with_the_date_once_per_day() -> bytes:
 
 
 @case(
+    "delivery.pdf",
+    row("F102", "Chopped tomatoes 2.5 kg", "24", "24", "0"),
+    row("D011", "Blue roll", "8", "0", "8"),
+)
+def pdf_headings_over_a_line_of_dashes() -> bytes:
+    """One line of headings, parted from its rows by text, is still their headings."""
+
+    def draw(c: Any) -> None:
+        columns = [72, 130, -360, -420, -520]
+        y = _grid(c, 740, columns, [["Code", "Item", "Ordered", "Sent", "Back order"]])
+        c.drawString(72, y, "-" * 110)
+        rows = [["F102", "Chopped tomatoes 2.5 kg", "24", "24", "0"]]
+        _grid(c, y - 20, columns, [*rows, ["D011", "Blue roll", "8", "0", "8"]])
+
+    return _canvas(draw)
+
+
+@case(
     "agree.pdf",
     has("☑ Yes (first: Yes)", "☐ No (second: Off)"),
     absent("☑ No"),
