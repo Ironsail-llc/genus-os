@@ -25,7 +25,7 @@ from robothor.identity import resolve_identity
 
 pytestmark = pytest.mark.integration
 
-SECRET = "the-word-only-alice-knows"
+WORD = "the-word-only-alice-knows"
 #: Where a finished turn of any other chat may leave something behind.
 SHARED = (
     "agent_memory_blocks",
@@ -52,7 +52,8 @@ def _reply(text: str = "", *calls: tuple[str, dict]) -> MagicMock:
     reply.choices[0].message.content = text
     reply.choices[0].message.tool_calls = made or None
     reply.choices[0].message.reasoning_content = None
-    reply.usage = MagicMock(prompt_tokens=10, completion_tokens=5)
+    # Plain numbers: a mock in a count is a step the database refuses to store.
+    reply.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15)
     return reply
 
 
@@ -79,16 +80,16 @@ async def test_it_answers_and_leaves_no_words_behind(
 
     model = AsyncMock(
         side_effect=[
-            _reply("", ("store_memory", {"content": SECRET, "content_type": "conversation"})),
+            _reply("", ("store_memory", {"content": WORD, "content_type": "conversation"})),
             _reply("", ("search_records", {"query": "Alice"})),
-            _reply(f"Done: {SECRET}"),
+            _reply(f"Done: {WORD}"),
         ]
     )
     with patch("litellm.acompletion", model), private_chat():
         run = await AgentRunner(engine_config).execute(
             agent_id="assistant",
-            message=SECRET,
-            typed_message=SECRET,
+            message=WORD,
+            typed_message=WORD,
             trigger_type=TriggerType.WEBCHAT,
             trigger_detail=f"webchat:{key}",
             conversation_history=[],
@@ -99,7 +100,7 @@ async def test_it_answers_and_leaves_no_words_behind(
         )
         await get_task_registry().drain(timeout=10)
 
-    assert (run.status, run.output_text) == (RunStatus.COMPLETED, f"Done: {SECRET}")
+    assert (run.status, run.output_text) == (RunStatus.COMPLETED, f"Done: {WORD}")
     told = json.dumps(model.call_args_list[-1].kwargs["messages"], default=str)
     assert "North" in told, "the lookup was allowed and answered"
     assert {table: rows(table) for table in SHARED} == before
@@ -110,11 +111,11 @@ async def test_it_answers_and_leaves_no_words_behind(
         )
         assert cur.fetchone() == (True, alice.user_id, "webchat")
         cur.execute("SELECT to_jsonb(r)::text FROM agent_runs r WHERE id = %s", (run.id,))
-        assert SECRET not in cur.fetchone()[0]
+        assert WORD not in cur.fetchone()[0]
         cur.execute("SELECT to_jsonb(s)::text FROM agent_run_steps s WHERE run_id = %s", (run.id,))
         steps = [row[0] for row in cur.fetchall()]
         assert any("search_records" in step for step in steps)
-        assert SECRET not in "".join(steps) and "North" not in "".join(steps)
+        assert WORD not in "".join(steps) and "North" not in "".join(steps)
     assert store.owner_of_session_key(run.trigger_detail.removeprefix("webchat:"), ours.tenant) == (
         alice.user_id
     )

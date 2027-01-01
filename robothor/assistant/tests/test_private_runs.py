@@ -15,7 +15,7 @@ from robothor.engine.models import AgentRun, RunStatus, TriggerType
 from robothor.engine.run_finalizer import RunFinalizationMixin
 from robothor.engine.tools import dispatch
 
-SECRET = "the-word-only-alice-knows"
+WORD = "the-word-only-alice-knows"
 PRIVATE = "webchat:agent:assistant:chat:6a1f0c1e-3c55-4a58-9a31-5f0b1c2d3e4f"
 ORDINARY = "webchat:agent:assistant:user:6a1f0c1e-3c55-4a58-9a31-5f0b1c2d3e4f"
 
@@ -25,7 +25,7 @@ def _run(detail: str, **fields) -> AgentRun:
         agent_id="assistant",
         trigger_type=TriggerType.WEBCHAT,
         trigger_detail=detail,
-        output_text=SECRET,
+        output_text=WORD,
         **{"status": RunStatus.COMPLETED, **fields},
     )
 
@@ -109,10 +109,10 @@ def test_a_trace_says_a_private_run_failed_and_not_on_what(detail, told) -> None
         end_run=lambda **kw: sent.append(kw),
         publish_metrics=sent.append,
     )
-    run = _run(detail, status=RunStatus.FAILED, error_message=f"cannot parse {SECRET}")
+    run = _run(detail, status=RunStatus.FAILED, error_message=f"cannot parse {WORD}")
     RunFinalizationMixin._publish_run_telemetry(trace, run)
     assert sent
-    assert (SECRET in str(sent)) is told
+    assert (WORD in str(sent)) is told
     assert (WITHHELD in str(sent)) is not told
 
 
@@ -122,25 +122,26 @@ def test_the_audit_log_says_a_call_failed_and_not_on_what(monkeypatch) -> None:
     rows: list[dict] = []
     writer = SimpleNamespace(submit=lambda _fn, **row: rows.append(row))
     monkeypatch.setattr(event_writer, "get_event_writer", lambda: writer)
-    dispatch._audit_tool_call("search_people", "assistant", "t", status="error", error=SECRET)
+    dispatch._audit_tool_call("search_people", "assistant", "t", status="error", error=WORD)
     with private_chat():
-        dispatch._audit_tool_call("search_people", "assistant", "t", status="error", error=SECRET)
-    assert [row["details"]["error"] for row in rows] == [SECRET, WITHHELD]
+        dispatch._audit_tool_call("search_people", "assistant", "t", status="error", error=WORD)
+    assert [row["details"]["error"] for row in rows] == [WORD, WITHHELD]
     assert rows[1]["action"] == "search_people"
 
 
 @pytest.mark.parametrize("error", [RuntimeError, ValueError, KeyError])
 async def test_a_tool_that_raised_is_logged_without_its_words(caplog, monkeypatch, error) -> None:
     async def broken(_args: dict, _ctx: object) -> dict:
-        raise error(SECRET)
+        raise error(WORD)
 
     monkeypatch.setattr(dispatch, "_get_handlers", lambda: {"search_people": broken})
+    monkeypatch.setattr("robothor.engine.permissions.check_tool_permission", lambda *a, **k: None)
     with caplog.at_level(logging.DEBUG), private_chat():
         result = await dispatch._execute_tool("search_people", {}, user_role="service")
-    assert SECRET in result["error"], "the Assistant itself is told"
+    assert WORD in result["error"], "the Assistant itself is told"
     assert "search_people" in caplog.text
     assert error.__name__ in caplog.text
-    assert SECRET not in caplog.text
+    assert WORD not in caplog.text
 
 
 @pytest.mark.parametrize(("detail", "taken"), [(PRIVATE, False), (ORDINARY, True)])
@@ -161,9 +162,9 @@ async def test_an_installed_hook_is_not_handed_a_private_result() -> None:
         agent_config=SimpleNamespace(id="assistant"),
         session=SimpleNamespace(run=SimpleNamespace(id="r")),
     )
-    call = SimpleNamespace(inner=("search_people", {"query": SECRET}))
+    call = SimpleNamespace(inner=("search_people", {"query": WORD}))
     with private_chat():
-        await ToolTurnMixin._dispatch_post_tool_hook(None, call, req, {"found": SECRET})
+        await ToolTurnMixin._dispatch_post_tool_hook(None, call, req, {"found": WORD})
     assert not hooks.dispatch.called
-    await ToolTurnMixin._dispatch_post_tool_hook(None, call, req, {"found": SECRET})
+    await ToolTurnMixin._dispatch_post_tool_hook(None, call, req, {"found": WORD})
     assert hooks.dispatch.called
