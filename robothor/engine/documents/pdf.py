@@ -47,7 +47,7 @@ _PROSE_WORDS = 3.5
 #: A bullet or clause number standing in a hanging indent.
 _LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
 _RIGHT_TO_LEFT = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
-_AMOUNT = re.compile(r"\d[.,]\d\d(?!\d)")
+_WORDS_AND_AMOUNT = re.compile(r"[^\W\d].*\s\S?\d[\d.,]*[.,]\d\d$")
 _TWO_NUMBERS = re.compile(r"^\S*\d[.,]\d\d\s+\S?\d")  # of two columns, set close together
 #: Text up to a run of blanks, which some programs draw in place of a column.
 _GAP = re.compile(r"\s?(\S(?:\s?\S)*)\s?")
@@ -168,8 +168,8 @@ def _nearest(span: tuple[float, float], text: str, columns: Spans) -> int | None
     """The column a cell stands in. A number has to stand in one and only one."""
     shared = [min(span[1], b) - max(span[0], a) for a, b in columns]
     best = max(shared)
-    if _AMOUNT.search(text) and sum(n > 0 for n in shared) > 1 and not _is_number(text):
-        return None  # words and an amount run together over two columns
+    if _WORDS_AND_AMOUNT.search(text):
+        return None  # perhaps of two columns, set close together
     if (
         _TWO_NUMBERS.search(text)
         or _is_number(text)
@@ -246,16 +246,18 @@ def _columns(lines: list[_Line]) -> Spans | None:
         # or too many. The lines with the most cells say where the columns are.
         full = [line.spans for line in lines if len(line.spans) == widest]
         gaps = [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(widest)]
-    # Numbers of one column stand over one another: others are two columns in one.
+    return gaps if _numbers_agree(lines, gaps) else None
+
+
+def _numbers_agree(lines: list[_Line], columns: Spans) -> bool:
+    """Numbers of one column stand over one another: others are two columns in one."""
     numbers: dict[int | None, Spans] = {}
     for line in lines:
         for span, text in zip(line.spans, line.texts, strict=True):
             if _is_number(text):
-                numbers.setdefault(_nearest(span, text, gaps), []).append(span)
+                numbers.setdefault(_nearest(span, text, columns), []).append(span)
     numbers.pop(None, None)
-    if any(max(a for a, _ in n) >= min(b for _, b in n) for n in numbers.values()):
-        return None
-    return gaps
+    return all(max(a for a, _ in n) < min(b for _, b in n) for n in numbers.values())
 
 
 class _Table:
@@ -314,7 +316,7 @@ class _Table:
         """Where its columns are. Rows that go on after a line of text have no headings:
         theirs are those of the table above, when that is where their numbers stand.
         """
-        if self._before is not None and any(map(_is_number, self._full[0].texts)):
+        if self._before is not None and re.search(r"\d", self._full[0].text):
             over = [
                 any(min(end, b) > max(start, a) for a, b in self._before)
                 for line in self._full
@@ -322,8 +324,16 @@ class _Table:
                 if _is_number(text)
             ]
             if any(over) or not self._before:
-                return self._before if over and all(over) else None
+                sure = all(over) and _numbers_agree(self._full, self._before)
+                return self._before if self._before and sure else None
         return _columns(self._full)
+
+    def is_headings(self) -> bool:
+        return len(self._full) == 1 and not re.search(r"\d", self._full[0].text)
+
+    def headings(self) -> Spans:
+        """The columns for rows further down; none when they are not certain."""
+        return self._full[0].spans if self.is_headings() else self.columns() or []
 
     def rows(self) -> list[str] | None:
         """Tab-separated rows, or None when the lines are only lines."""
@@ -392,7 +402,10 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
         if table is not None:
             rows = table.rows()
             found = found or rows is not None
-            out.extend(rows or [one_line(line.text) for line in table.lines])
+            if rows is None and table.is_headings():
+                out.extend(table_row(line.texts) for line in table.lines)
+            else:
+                out.extend(rows or [one_line(line.text) for line in table.lines])
             out.extend(one_line(line.text) for line in table.left_over)
 
     try:
@@ -402,7 +415,7 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
                 table.add(line)
                 continue
             if table is not None:
-                before = table.columns() or []
+                before = table.headings()
                 close(table)
             table = _Table(line, before) if len(line.spans) > 1 else None
             if table is None:
@@ -425,7 +438,8 @@ def _page_text(page: Any) -> str:
         for line in lines:
             for drawn, meant in line.raised:
                 plain = plain.replace(drawn, meant, 1)
-        text = _with_tables(plain, lines) or plain
+        # By position the letters of Arabic and Hebrew would come in reverse.
+        text = (not _RIGHT_TO_LEFT.search(plain) and _with_tables(plain, lines)) or plain
     except Exception as exc:  # noqa: BLE001 - the plain text is already in hand
         logger.debug("no layout for this pdf page: %s", type(exc).__name__)
         text = plain
@@ -472,10 +486,11 @@ Box = tuple[float, ...]  # left, bottom, right, top
 
 
 def _distance(one: Box, other: Box) -> float:
-    """Between two boxes side by side or one above the other; without end otherwise."""
+    """Between two boxes on one line or one above the other; without end otherwise."""
     across = max(one[0] - other[2], other[0] - one[2])
     up = max(one[1] - other[3], other[1] - one[3])
-    return math.inf if across > 0 and up > 0 else max(across, up, 0)
+    half = min(one[3] - one[1], other[3] - other[1]) / 2
+    return math.inf if across > 0 and up > -half else max(across, up, 0)
 
 
 def _words_beside(page: Any) -> dict[Box, str]:
