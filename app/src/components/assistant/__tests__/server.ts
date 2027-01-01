@@ -156,7 +156,7 @@ export function fakeServer() {
     finish(id: string, message: Message, status = "completed") {
       (state.messages[id] ??= []).push(message);
       state.running[id] = false;
-      answers[id]?.at(-1)?.say("done", { text: message.content, status, messageId: message.id, runId: null });
+      answers[id]?.at(-1)?.say("done", { text: message.content, status, messageId: message.id, runId: null, items: message.items });
     },
   };
 }
