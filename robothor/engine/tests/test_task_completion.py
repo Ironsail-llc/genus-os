@@ -145,6 +145,62 @@ async def test_worker_result_reports_a_hold_only_to_the_same_assignment(monkeypa
         assert "task_hold" not in result
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("retention", ["offload", "thin"])
+async def test_long_worker_hold_survives_retained_result(monkeypatch, batch, retention):
+    from unittest.mock import AsyncMock
+
+    from robothor.engine.models import AgentConfig
+    from robothor.engine.session import AgentSession
+    from robothor.engine.tools.handlers import spawn
+
+    _, context = _assigned_run()
+    _finish_child(context)
+    child = AgentRun(
+        tenant_id="team",
+        task_id="task",
+        parent_run_id="parent",
+        status=RunStatus.COMPLETED,
+        output_text="Verified result. " * 50,
+    )
+    runner = SimpleNamespace(config=object(), execute=AsyncMock(return_value=child))
+    worker = AgentConfig(id="worker", name="Worker")
+    monkeypatch.setattr(
+        "robothor.engine.spawn_release.load_child_config", AsyncMock(return_value=(worker, ""))
+    )
+    monkeypatch.setattr(spawn, "_build_parent_context_block", lambda *_a, **_k: None)
+    token = spawn._current_spawn_context.set(context)
+    try:
+        one = await spawn._handle_spawn_agent(
+            {"agent_id": "worker", "message": "Check the record", "parent_task_id": "task"},
+            agent_id="lead",
+            _runner=runner,
+        )
+        if batch:
+            monkeypatch.setattr(spawn, "_handle_spawn_agent", AsyncMock(return_value=one))
+            result = await spawn._handle_spawn_agents(
+                {"agents": [{"agent_id": "worker", "message": "Check the record"}]},
+                agent_id="lead",
+            )
+        else:
+            result = one
+    finally:
+        spawn._current_spawn_context.reset(token)
+
+    session = AgentSession("lead", tool_offload_threshold=500 if retention == "offload" else 0)
+    session.record_tool_call(
+        "spawn_agents" if batch else "spawn_agent",
+        {},
+        result,
+        "call-1",
+    )
+    if retention == "thin":
+        session.thin_previous_tool_results(len(session.messages))
+    retained = session.messages[-1]["content"]
+    assert "task_hold" in retained
+    assert "Verify" in retained
+
+
 @pytest.mark.parametrize("status", ["pending", "in_progress"])
 def test_later_completed_sibling_cannot_hide_a_pending_delegation(status):
     from robothor.engine.task_completion import keep_completed_task_open
