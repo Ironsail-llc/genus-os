@@ -196,6 +196,7 @@ class CheckpointManager:
     clock: Callable[[], float] = time.monotonic
     _success_count: int = 0
     _checkpoint_count: int = 0
+    _delegation_saved: bool = field(default=False, init=False)
     _last_checkpoint_at: float = field(default=0.0)
 
     def __post_init__(self) -> None:
@@ -291,9 +292,10 @@ class CheckpointManager:
         try:
             from psycopg2.extras import RealDictCursor
 
-            from robothor.db.connection import get_connection
+            from robothor.db.connection import get_connection, tenant_scope
 
-            with get_connection() as conn:
+            scope = tenant_scope(tenant_id) if tenant_id else contextlib.nullcontext()
+            with scope, get_connection() as conn:
                 cur = conn.cursor(cursor_factory=RealDictCursor)
                 cur.execute(
                     """
@@ -318,6 +320,16 @@ class CheckpointManager:
                     if not owner or owner["tenant_id"] != tenant_id:
                         return None
                     result["runtime_context"] = owner.get("runtime_context") or {}
+                    state = result.get("scratchpad") or {}
+                    if "_pending_delegation" in state:
+                        from robothor.engine.task_completion import current_assignment
+
+                        assignment = current_assignment(
+                            cur, run_id, tenant_id, state["_pending_delegation"]
+                        )
+                        if assignment is None:
+                            return None
+                        result["pending_assignment"] = assignment
                 # Skip resume if schema version doesn't match
                 saved_version = result.get("schema_version", 0)
                 if saved_version != CHECKPOINT_SCHEMA_VERSION:
@@ -363,9 +375,14 @@ async def save_iteration(
     TodoList goes with it — Phase 5 — because without it the checklist was
     silently dropped on resume.
     """
-    if not (checkpoint and checkpoint.should_checkpoint()):
+    if not checkpoint:
         return
-    from robothor.engine.task_completion import with_delegation
+    from robothor.engine.task_completion import has_pending_delegation, with_delegation
+
+    # The first handoff can be the only tool call before a restart.
+    pending = has_pending_delegation(getattr(session, "run", None))
+    if not (checkpoint.should_checkpoint() or (pending and not checkpoint._delegation_saved)):
+        return
 
     todo_state: dict[str, Any] | None = None
     if session.todo_list:
@@ -375,7 +392,7 @@ async def save_iteration(
             todo_state = None
     # json.dumps of the whole conversation plus an INSERT: off the loop. The
     # thread gets its own copy of the message list, which the loop may extend.
-    await asyncio.to_thread(
+    saved = await asyncio.to_thread(
         checkpoint.save,
         step_number=session._step_counter,
         messages=list(session.messages),
@@ -383,6 +400,8 @@ async def save_iteration(
         plan=plan_result.raw if plan_result and hasattr(plan_result, "raw") else None,
         todo_list=todo_state,
     )
+    if saved and pending:
+        checkpoint._delegation_saved = True
     if not hook_registry:
         return
     from robothor.engine.hook_registry import HookContext, HookEvent

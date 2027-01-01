@@ -123,7 +123,9 @@ class CurrentRuntime:
                 CheckpointManager.load_latest, request.resume_from, tenant_id=context.tenant_id
             )
             if saved is None:
-                raise ValueError("checkpoint unavailable; refusing to repeat the original request")
+                raise ValueError(
+                    "checkpoint unavailable; reconcile before retrying the original request"
+                )
             from robothor.engine.runtime.controls import stopped
 
             if await asyncio.to_thread(stopped, context.tenant_id, request.resume_from):
@@ -131,6 +133,17 @@ class CurrentRuntime:
             from robothor.engine.runtime.resume_deadline import restore
 
             context = restore(context, saved)
+            # Bind before native setup can create an automatic task. The loader
+            # rechecks the assignment when the session restores its checkpoint.
+            if assignment := saved.get("pending_assignment"):
+                agent, task = assignment
+                if (
+                    request.agent_id != agent
+                    or options.get("run_task_id") not in (None, task)
+                    or options.get("spawn_context") is not None
+                ):
+                    raise ValueError("pending assignment changed; reconcile before retrying")
+                options["run_task_id"] = task
             options["resume_from_run_id"] = request.resume_from
         elif "resume_from_run_id" in options:
             raise ValueError("use the explicit resume contract")

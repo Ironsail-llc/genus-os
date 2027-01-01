@@ -87,6 +87,26 @@ def with_delegation(
     }
 
 
+def current_assignment(
+    cursor: Any, previous_id: str, tenant_id: str, saved: object
+) -> tuple[str, str] | None:
+    """A pending marker can identify a binding but only current records authorize it."""
+    cursor.execute(
+        """
+        SELECT r.agent_id, r.task_id::text AS task_id
+          FROM agent_runs r JOIN crm_tasks t ON t.id = r.task_id AND t.tenant_id = r.tenant_id
+         WHERE r.id = %s AND r.tenant_id = %s AND r.parent_run_id IS NULL
+           AND t.assigned_to_agent = r.agent_id AND t.deleted_at IS NULL
+           AND t.status IN ('TODO', 'IN_PROGRESS', 'REVIEW') AND NOT t.requires_human
+        """,
+        (previous_id, tenant_id),
+    )
+    row = cursor.fetchone()
+    if not row or saved != [previous_id, tenant_id, row["agent_id"], row["task_id"]]:
+        return None
+    return row["agent_id"], row["task_id"]
+
+
 def restore_delegation(run: AgentRun, previous_id: str, scratchpad: dict[str, Any]) -> None:
     """A checkpoint may hold an assigned task open. It cannot assign a task."""
     from robothor.engine.models import TaskDelegation
