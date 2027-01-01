@@ -688,12 +688,20 @@ def load_model_session(
     session_key: str,
     limit: int = 20,
     tenant_id: str = DEFAULT_TENANT,
+    *,
+    reserve_channel: str | None = None,
 ) -> dict[str, Any]:
-    """Load a model's persisted history without changing raw display reads."""
+    """Read visible history. A persistent writer also needs an id on its first turn."""
     safe = load_model_history_if_withdrawn(
         session_key, limit=limit, tenant_id=tenant_id, refresh=True
     )
     if safe is None:
+        if reserve_channel is not None:
+            from robothor.engine.chat_history import HistoryRead
+
+            sid = open_chat_session(session_key, channel=reserve_channel, tenant_id=tenant_id)
+            if sid is not None:
+                return {"history": [], "read": HistoryRead(tenant_id, session_key, sid, 0)}
         return {"history": []}
     read, rows = safe
     return {"history": rows or [], "read": read}

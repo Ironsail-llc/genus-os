@@ -733,6 +733,7 @@ class CronScheduler:
                     session_key,
                     limit=limit if limit > 0 else 20,
                     tenant_id=self.config.tenant_id,
+                    reserve_channel="cron",
                 )
                 if session_data and session_data.get("history"):
                     raw_history = session_data["history"]
@@ -759,7 +760,8 @@ class CronScheduler:
         # Mid-thought fragments and budget-capped runs would poison the next beat
         # by making the model continue a stale chain-of-thought. See
         # delivery._beat_incomplete / _looks_like_mid_thought for the heuristics.
-        if agent_config.session_target == "persistent" and run.output_text:
+        read = session_data.get("read") if session_data else None
+        if read is not None and run.output_text:
             skip_reason = _persistent_save_skip_reason(run)
             if skip_reason:
                 logger.info("Skipped persistent-save for cron:%s: %s", dedup_key, skip_reason)
@@ -767,17 +769,16 @@ class CronScheduler:
                 try:
                     from robothor.engine.chat_store import save_exchange
 
-                    session_key = f"cron:{dedup_key}"
-                    await asyncio.to_thread(
+                    if await asyncio.to_thread(
                         save_exchange,
-                        session_key,
+                        f"cron:{dedup_key}",
                         payload,
                         run.output_text,
                         channel="cron",
                         tenant_id=self.config.tenant_id,
-                        source_read=session_data.get("read") if session_data else None,
-                    )
-                    logger.debug("Saved persistent session for %s", session_key)
+                        source_read=read,
+                    ):
+                        logger.debug("Saved persistent session for %s", dedup_key)
                 except Exception as e:  # noqa: BLE001 - the run already happened; saving is best-effort
                     logger.warning("Failed to save persistent session for %s: %s", dedup_key, e)
 
