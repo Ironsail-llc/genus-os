@@ -244,6 +244,8 @@ class TestOwnServersOnly:
         [
             ("http://192.168.1.20:11434", None, True),
             ("http://ollama:11434", None, True),
+            ("http://134744072:11434", None, False),
+            ("http://0x8080808:11434", None, False),
             ("https://ollama.example.com", None, False),
             ("http://[2001:4860:4860::8888]:11434", None, False),
             ("https://ollama.example.com", "self_hosted_cloud", True),
@@ -265,7 +267,13 @@ class TestOwnServersOnly:
             assert model.images == []
 
     @pytest.mark.parametrize(
-        "name", ["example-vision:235b-cloud", "example-vision:cloud", "endpoint/box/seer:8b-cloud"]
+        "name",
+        [
+            "example-vision:235b-cloud",
+            "example-vision:235B-Cloud",
+            "example-vision:cloud",
+            "endpoint/box/seer:8b-cloud",
+        ],
     )
     async def test_a_model_that_ollama_runs_elsewhere_is_refused(
         self, model, instance, name

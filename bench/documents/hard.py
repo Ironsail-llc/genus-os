@@ -1119,3 +1119,168 @@ def excel_cells_that_cannot_be_read() -> bytes:
     first: list[list[Any]] = [["Name", "Cost"], ["Alice", 10], ["Bob", 20], ["Carol", 30]]
     raw = _save(_book({"First": first, "Second": [["Dan", 40]]}))
     return _edit_zip(raw, {"xl/worksheets/sheet1.xml": change})
+
+
+# ── What stands around a table, and what only looks like one ─────────
+
+
+@case(
+    "bank.pdf",
+    has("Account 7714-2209", "Period 1 October 2026", "Sort code 10-20-30"),
+    row("Date", "Details", "Money out", "Money in", "Balance"),
+    row("1 Oct", "Opening balance", "", "", "2,310.44"),
+    row("2 Oct", "Card payment", "62.18", "", "2,248.26"),
+    row("5 Oct", "Transfer", "", "400.00", "2,648.26"),
+)
+def pdf_facts_above_a_table() -> bytes:
+    """Lines of two facts above the headings are not rows of the table."""
+
+    def draw(c: Any) -> None:
+        for n, pair in enumerate((("Account 7714-2209", "Period 1 October 2026"),
+                                  ("Sort code 10-20-30", "Branch Example Street"))):  # fmt: skip
+            c.drawString(68, 740 - 16 * n, pair[0])
+            c.drawString(185, 740 - 16 * n, pair[1])
+        rows = [
+            ["Date", "Details", "Money out", "Money in", "Balance"],
+            ["1 Oct", "", "", "", "2,310.44"],
+            ["2 Oct", "Card payment", "62.18", "", "2,248.26"],
+            ["5 Oct", "Transfer", "", "400.00", "2,648.26"],
+        ]
+        _grid(c, 706, [72, 135, -400, -480, -560], rows)
+        c.drawString(135, 686, "Opening")
+        c.drawString(185, 686, "balance")
+
+    return _canvas(draw)
+
+
+_CANTEEN = [
+    "From June the canteen opens earlier and",
+    "closes later. Hot food is served until two,",
+    "and prices stay as they are until autumn.",
+    "Please tell the chef about any allergy now.",
+]
+_BIKES = [
+    "The bicycle scheme closes on Friday and",
+    "repayments run over twelve whole months.",
+    "Ask the payroll office for the right form.",
+    "Three people joined the team in April, too.",
+]
+
+
+@case("staff-news.pdf", has(*_CANTEEN, "Cycle scheme", *_CANTEEN, *_BIKES, "front desk."))
+def pdf_two_columns_out_of_step() -> bytes:
+    """Columns whose lines meet by chance here and there are read one after the other."""
+
+    def draw(c: Any) -> None:
+        left = [(700 - 12 * n, text) for n, text in enumerate(_CANTEEN)]
+        left += [(640, "Cycle scheme")]
+        left += [(617 - 12 * n, text) for n, text in enumerate(_CANTEEN)]
+        # The heading and the last line have a neighbour at their height; no other line has.
+        right = [(652, _BIKES[0]), (640, _BIKES[1]), (632, _BIKES[2]), (624, _BIKES[3])]
+        for at, lines in ((40, left), (320, [*right, (617, "front desk.")])):
+            for top, text in lines:
+                c.drawString(at, top, text)
+
+    return _canvas(draw)
+
+
+@case(
+    "terms.pdf",
+    has("Name of the new tenant", "Alice Example of Leeds"),
+    has("Address of the flat let", "Second floor of the mill"),
+    row("Month", "Rent", "Paid"),
+    row("May", "900.00", ""),
+    row("June", "", "900.00"),
+)
+def pdf_two_pairs_of_phrases_and_a_table() -> bytes:
+    """Two lines of phrases side by side are no reason to give up a table below."""
+
+    def draw(c: Any) -> None:
+        pairs = [["Name of the new tenant", "Alice Example of Leeds"]]
+        pairs += [["Address of the flat let", "Second floor of the mill"]]
+        y = _grid(c, 740, [72, 300], pairs)
+        c.drawString(72, y - 10, "What is owed and what has been paid so far this year:")
+        rows = [["Month", "Rent", "Paid"], ["May", "900.00", ""], ["June", "", "900.00"]]
+        _grid(c, y - 40, [72, -250, -350], rows)
+
+    return _canvas(draw)
+
+
+@case(
+    "permit.pdf",
+    has("Account holder (Text1): Alice Example", "Daily limit (Text2): 300"),
+    has("☐ Send paper statements", "☑ Allow overdraft"),
+)
+def pdf_form_fields_by_their_labels() -> bytes:
+    """Nobody knows what Text1 is: the words beside the field say it."""
+
+    def draw(c: Any) -> None:
+        for n, (label, value) in enumerate(
+            (("Account holder", "Alice Example"), ("Daily limit", "300"))
+        ):
+            c.drawString(60, 740 - 30 * n, label)
+            where = {"x": 180, "y": 732 - 30 * n, "width": 200, "height": 20}
+            c.acroForm.textfield(name=f"Text{n + 1}", value=value, **where)
+        for n, label in enumerate(("Send paper statements", "Allow overdraft")):
+            name = f"Check Box{n + 1}"
+            c.acroForm.checkbox(name=name, checked=n == 1, x=60, y=590 - 24 * n, size=14)
+            c.drawString(84, 594 - 24 * n, label)
+
+    return _canvas(draw)
+
+
+@case("target.pdf", has("18 tonnes by 2028³ at the latest"), absent("20283"))
+def pdf_raised_footnote_number() -> bytes:
+    def draw(c: Any) -> None:
+        c.drawString(72, 700, "Our target is 18 tonnes by 2028")
+        at = 72 + c.stringWidth("Our target is 18 tonnes by 2028", "Helvetica", 12)
+        c.setFont("Helvetica", 7)
+        c.drawString(at, 704, "3")
+        c.setFont("Helvetica", 12)
+        c.drawString(at + 5, 700, " at the latest")
+
+    return _canvas(draw)
+
+
+@case("turned.pdf", has("Lathe", "Oil", "columns may be lost"))
+def pdf_turned_table() -> bytes:
+    """A table set sideways cannot be laid out yet, and that is said."""
+
+    def draw(c: Any) -> None:
+        c.translate(300, 100)
+        c.rotate(90)
+        _grid(c, 0, [72, 200, 300], [["Machine", "May", "June"], ["Lathe", "", "Oil"]])
+
+    return _canvas(draw)
+
+
+@case(
+    "checklist.docx",
+    line("- Before the day", "  - Order a laptop", "    - Ask for a bag", "- On the day"),
+)
+def word_bullets_nested_by_style() -> bytes:
+    """Word's own styles List Bullet 2 and 3 are a level each."""
+    d = _doc()
+    for text, style in (
+        ("Before the day", "List Bullet"),
+        ("Order a laptop", "List Bullet 2"),
+        ("Ask for a bag", "List Bullet 3"),
+        ("On the day", "List Bullet"),
+    ):
+        d.add_paragraph(text, style=style)
+    return _save(d)
+
+
+@case(
+    "remarks.xlsx",
+    row("Rent", "900"),
+    line("[Comment on B1 by Alice] until May", "## Sheet: Second"),
+    line("[Comment on A1 by Bob] ask again"),
+)
+def excel_comments() -> bytes:
+    from openpyxl.comments import Comment
+
+    wb = _book({"First": [["Rent", 900]], "Second": [["Heat", 40]]})
+    wb["First"]["B1"].comment = Comment("until\\nMay", "Alice")
+    wb["Second"]["A1"].comment = Comment("ask again", "Bob")
+    return _save(wb)

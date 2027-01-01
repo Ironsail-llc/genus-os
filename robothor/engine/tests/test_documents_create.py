@@ -159,6 +159,41 @@ class TestWord:
 # ── Excel ────────────────────────────────────────────────────────────
 
 
+def _wide(columns: int) -> dict[str, Any]:
+    names = [{"name": "Name"}, *({"name": f"Course {n}"} for n in range(1, columns))]
+    rows = [["Alice Example", *["Done"] * (columns - 1)]]
+    return {"file_name": "a", "blocks": [{"type": "table", "columns": names, "rows": rows}]}
+
+
+class TestWordPage:
+    @pytest.mark.parametrize(("columns", "turned"), [(7, False), (8, True)])
+    def test_a_wide_table_turns_the_page(self, columns, turned) -> None:
+        size = part(create(_wide(columns), "docx").data, "word/document.xml").find(f".//{_W}pgSz")
+        assert size is not None
+        assert (int(size.attrib[f"{_W}w"]) > int(size.attrib[f"{_W}h"])) is turned
+
+    def test_a_column_is_as_wide_as_what_it_holds_needs(self) -> None:
+        long = "Get three quotes for the roof, with scaffolding and waste removal"
+        columns = [{"name": "No."}, {"name": "Action"}]
+        block = {"type": "table", "columns": columns, "rows": [["1", long]]}
+        root = part(create({"file_name": "a", "blocks": [block]}, "docx").data, "word/document.xml")
+        narrow, wide = (int(c.attrib[f"{_W}w"]) for c in root.iter(f"{_W}gridCol"))
+        assert wide > 3 * narrow
+        cells = [int(c.attrib[f"{_W}w"]) for c in root.iter(f"{_W}tcW")]
+        assert cells == [narrow, wide] * 2
+
+    def test_arabic_and_hebrew_run_from_the_right(self) -> None:
+        blocks = [
+            {"type": "paragraph", "text": "يرجى الحضور يوم الأحد"},
+            {"type": "paragraph", "text": "Bring the badge"},
+        ]
+        root = part(create({"file_name": "a", "blocks": blocks}, "docx").data, "word/document.xml")
+        first, second = list(root.iter(f"{_W}p"))[:2]
+        assert first.find(f".//{_W}bidi") is not None
+        assert first.find(f".//{_W}rtl") is not None
+        assert second.find(f".//{_W}bidi") is None
+
+
 def cells(data: bytes, sheet: int = 1) -> dict[str, ET.Element]:
     root = part(data, f"xl/worksheets/sheet{sheet}.xml")
     return {c.attrib["r"]: c for c in root.iter(f"{_S}c")}
@@ -438,6 +473,10 @@ class TestEveryFormat:
             (".env", "env"),
             ("", "document"),
             ("a\x00b\nc", "ab-c"),
+            ("مذكرة داخلية", "مذكرة-داخلية"),
+            ("报告 2027", "报告-2027"),
+            ("हिन्दी", "हिन्दी"),
+            ("报" * 120, "报" * 66),
         ],
     )
     def test_the_file_name_is_only_a_name(self, kind, asked, got) -> None:

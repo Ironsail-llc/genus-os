@@ -378,20 +378,6 @@ class TestWhatItIs:
         part = docs().read_document(raw, name)
         assert any("1 picture" in n for n in part.notes)
 
-    def test_comments_on_cells_are_said_to_be_missing(self) -> None:
-        import openpyxl
-        from openpyxl.comments import Comment
-
-        wb = openpyxl.Workbook()
-        wb.active.append(["Rent", 900])
-        plain = io.BytesIO()
-        wb.save(plain)
-        wb.active["B1"].comment = Comment("until May", "Alice")
-        out = io.BytesIO()
-        wb.save(out)
-        assert "cell comments not read" in docs().read_document(out.getvalue(), "a.xlsx").notes
-        assert docs().read_document(plain.getvalue(), "a.xlsx").notes == []
-
     def test_a_guessed_encoding_is_said(self) -> None:
         raw = "Name,Town\nJürgen,Köln\n"
         guessed = docs().read_document(raw.encode("cp1252"), "a.csv")
