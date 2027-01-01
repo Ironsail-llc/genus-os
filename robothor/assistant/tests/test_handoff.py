@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from robothor.assistant import handoff, store
+from robothor.assistant import files, handoff, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound, AssistantUnavailable
 from robothor.crm import dal
 from robothor.db.connection import get_connection, tenant_scope
@@ -76,7 +76,8 @@ def finish(ours, task_id: str, resolution: str) -> None:
 def test_the_migration_is_registered() -> None:
     manifest = (REPO / "robothor" / "migrations" / "manifest.txt").read_text().split()
     assert "crm/219_assistant_handoffs.sql" in manifest
-    assert "person" in UNTOUCHED_TABLES["assistant_handoffs"]
+    for table in ("assistant_handoffs", "assistant_handoff_files"):
+        assert "person" in UNTOUCHED_TABLES[table]
 
 
 def test_the_agent_gets_the_page_and_no_way_to_the_chat(ours, db_conn, told, chat) -> None:
@@ -224,3 +225,133 @@ def test_another_company_sees_no_hand_off(ours, firms, db_conn, chat) -> None:
     with tenant_scope(firms.theirs.tenant), get_connection() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM assistant_handoffs")
         assert cur.fetchone()[0] == 0
+
+
+# ─── files ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def papers(ours, chat) -> dict[str, str]:
+    """Two files of the chat, by name."""
+    alice = ours.actor("member")
+    made = {n: files.add_file(alice, name=n, data=n.encode())["id"] for n in ("a.txt", "b.txt")}
+    files.attach(alice, chat["id"], list(made.values()))
+    return made
+
+
+def copies(ours, sent) -> list[tuple[str, bytes]]:
+    return [(f.name, f.data) for f in handoff.files_for(ours.tenant, sent["taskId"])]
+
+
+def nothing_was_sent(ours, db_conn, told, chat) -> bool:
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM assistant_handoffs")
+        rows = cur.fetchone()[0]
+    return (rows, tasks(db_conn, ours.tenant), told, len(said(ours, chat))) == (0, [], [], 1)
+
+
+def test_the_agent_gets_the_files_that_were_ticked_and_no_other(ours, db_conn, chat, papers):
+    sent = send(ours.actor("member"), chat, file_ids=[papers["b.txt"]])
+    assert sent["files"] == [{"id": papers["b.txt"], "name": "b.txt"}]
+    assert said(ours, chat)[-1]["items"] == [sent]
+    assert copies(ours, sent) == [("b.txt", b"b.txt")]
+    assert copies(ours, send(ours.actor("member"), chat)) == []
+
+
+def test_a_file_of_the_chats_project_can_go_too(ours, db_conn, told) -> None:
+    alice = ours.actor("member")
+    project = store.create_project(alice, name="Move")["id"]
+    plan = files.add_file(alice, name="plan.txt", data=b"plan", project_id=project)["id"]
+    inside = store.create_chat(alice, project_id=project)
+    assert copies(ours, send(alice, inside, file_ids=[plan])) == [("plan.txt", b"plan")]
+    with pytest.raises(AssistantNotFound):
+        send(alice, store.create_chat(alice), file_ids=[plan])
+
+
+@pytest.mark.parametrize("whose", ["another person's", "another chat's", "unsent", "no id"])
+def test_any_other_file_sends_nothing(ours, db_conn, told, chat, papers, whose) -> None:
+    alice, bob = ours.actor("member"), ours.actor("user")
+    other = str(uuid.uuid4()) if whose != "no id" else "own-file"
+    if whose == "another person's":
+        other = files.add_file(bob, name="c.txt", data=b"c")["id"]
+        files.attach(bob, store.create_chat(bob)["id"], [other])
+    elif whose == "another chat's":
+        other = files.add_file(alice, name="c.txt", data=b"c")["id"]
+        files.attach(alice, store.create_chat(alice)["id"], [other])
+    elif whose == "unsent":
+        other = files.add_file(alice, name="c.txt", data=b"c")["id"]
+    with pytest.raises(AssistantNotFound):
+        send(alice, chat, file_ids=[papers["a.txt"], other])
+    assert nothing_was_sent(ours, db_conn, told, chat)
+
+
+def test_a_file_deleted_before_sending_sends_nothing(ours, db_conn, told, chat, papers) -> None:
+    alice = ours.actor("member")
+    files.delete_file(alice, papers["a.txt"])
+    with pytest.raises(AssistantNotFound):
+        send(alice, chat, file_ids=list(papers.values()))
+    assert nothing_was_sent(ours, db_conn, told, chat)
+
+
+def test_files_are_a_short_list(ours, db_conn, told, chat, papers) -> None:
+    for wrong in ("a.txt", [str(uuid.uuid4()) for _ in range(files.MAX_MESSAGE_FILES + 1)]):
+        with pytest.raises(AssistantInvalid):
+            send(ours.actor("member"), chat, file_ids=wrong)
+    assert nothing_was_sent(ours, db_conn, told, chat)
+
+
+def test_a_retry_says_what_went_even_when_the_file_is_gone(ours, db_conn, chat, papers) -> None:
+    alice, name = ours.actor("member"), str(uuid.uuid4())
+    first = send(alice, chat, handoff_id=name, file_ids=[papers["a.txt"]])
+    files.delete_file(alice, papers["a.txt"])
+    again = send(alice, chat, handoff_id=name, file_ids=list(papers.values()))
+    assert again == first and len(tasks(db_conn, ours.tenant)) == 1
+    assert copies(ours, first) == [("a.txt", b"a.txt")], "the agent has its own copy"
+
+
+@pytest.mark.parametrize("end", ["finished", "deleted"])
+def test_the_copy_goes_when_the_job_ends(
+    ours, db_conn, chat, papers, end, tmp_path, monkeypatch
+) -> None:
+    from robothor.engine import attachments
+
+    monkeypatch.setattr(attachments, "_workspace_root", lambda _w=None: tmp_path)
+    sent = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
+    other = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
+    for job in (sent, other):
+        attachments.save_attachment(
+            chat_id=job["taskId"], file_id="", file_unique_id="1", name="a.txt", data=b"a",
+            kind="document", channel=handoff.TAG,
+        )  # fmt: skip
+    if end == "finished":
+        finish(ours, sent["taskId"], "Done.")
+    else:
+        dal.delete_task(sent["taskId"], tenant_id=ours.tenant)
+    assert copies(ours, sent) == [] and copies(ours, other) != []
+    assert [p.parts[-3] for p in tmp_path.rglob("*a.txt")] == [other["taskId"]]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM assistant_handoff_files WHERE data IS NOT NULL")
+        assert cur.fetchone()[0] == 1
+    assert files.get_file(ours.actor("member"), papers["a.txt"]), "the person's own stays"
+
+
+def test_copies_left_on_another_machine_go_with_the_daily_clean_up(
+    ours, db_conn, chat, papers, tmp_path, monkeypatch
+) -> None:
+    from robothor.engine import attachments
+
+    sent = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
+    monkeypatch.setattr(attachments, "_workspace_root", lambda _w=None: tmp_path / "elsewhere")
+    finish(ours, sent["taskId"], "Done.")
+    monkeypatch.setattr(attachments, "_workspace_root", lambda _w=None: tmp_path)
+    working = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
+    root = tmp_path / "inbox" / handoff.TAG
+    for name in (sent["taskId"], working["taskId"], "not-a-job"):
+        (root / name).mkdir(parents=True)
+    assert handoff.drop_old_copies() == 1
+    assert {p.name for p in root.iterdir()} == {working["taskId"], "not-a-job"}
+
+
+def test_another_company_gets_no_copy(ours, firms, db_conn, chat, papers) -> None:
+    sent = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
+    assert list(handoff.files_for(firms.theirs.tenant, sent["taskId"])) == []
