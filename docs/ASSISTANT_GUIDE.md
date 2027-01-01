@@ -16,6 +16,9 @@ which takes its name from your first message. Shift+Enter starts a new line.
   another place or close the page. When you come back the answer is there, or
   still being written.
 - **Stop** ends an answer and keeps what was said so far.
+- If an answer breaks off, or never comes, the chat says so and offers **Ask
+  again**. What was already written stays.
+- A picture in an answer is shown as a link and is not loaded until you open it.
 - If a message could not be sent, your words stay in the message box.
 
 The list beside the chat holds your chats, newest first. **Search** looks
@@ -23,6 +26,9 @@ through names and messages. The three dots beside a chat rename it, move it into
 or out of a project, archive it or delete it. **Archived chats**, at the foot of
 the list, brings one back. Chats are kept until you delete them. Deleting one
 deletes its messages and files, and cannot be undone.
+
+Somebody whose role only reads (a viewer or an auditor) is not offered the
+Assistant.
 
 ## Saved prompts
 

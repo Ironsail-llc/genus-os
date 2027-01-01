@@ -2,10 +2,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
-import { valuesOf } from "@/lib/assistant/changes";
+import { valuesOf, type ChangeSet } from "@/lib/assistant/changes";
+import type { Connection, Preferences } from "@/lib/assistant/connections";
+import type { StoredFile } from "@/lib/assistant/files";
+import type { HandOff, HandOffAgent } from "@/lib/assistant/handoff";
+import type { Chat, Message, Project, Prompt, SheetItem } from "@/lib/assistant/types";
 import { AssistantPlace } from "../assistant-place";
 import * as REAL from "./real-answers";
 import { fakeServer, reply } from "./server";
+
+/** Checked when this compiles: a field the screens read that the server does not send is an error here. */
+type Read = [Chat, Message, Message, Project, Prompt, Preferences, StoredFile, SheetItem, ChangeSet, HandOff, HandOffAgent, Connection];
+const READ: Read = [
+  REAL.CHAT, REAL.ASKED, REAL.ANSWERED, REAL.PROJECT, REAL.PROMPT, REAL.PREFERENCES,
+  REAL.FILE, REAL.MADE_FILE, REAL.CHANGES, REAL.HAND_OFF, REAL.AGENT, REAL.CONNECTION,
+];
 
 const ID = REAL.CHAT.id;
 let server: ReturnType<typeof fakeServer>;
@@ -33,6 +44,10 @@ afterEach(() => {
 });
 
 describe("what the server really answers", () => {
+  it("has all that the screens read", () => {
+    expect(READ).not.toContain(undefined);
+  });
+
   it("is a chat, its messages and its project", async () => {
     server.state.projects = [REAL.PROJECT];
     open();
