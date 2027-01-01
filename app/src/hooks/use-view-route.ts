@@ -41,6 +41,8 @@ export interface ViewRoute {
   chat?: string;
   /** The Assistant project that is open: `?v=assistant&project={id}`. */
   project?: string;
+  /** The Assistant's page of the person's own accounts, which has an address of its own. */
+  accounts?: true;
   /** A saved view for the canvas: `?v=chat&view={id}`. The shell opens it and takes it out of the address. */
   view?: string;
   /** A search handed to Logs: `?v=admin&tab=logs&q={query}`. */
@@ -51,6 +53,9 @@ export interface ViewRoute {
    */
   since?: string;
 }
+
+/** Where an app sends the browser back to after a sign-in, so it is a path and not a parameter. */
+export const ACCOUNTS_PATH = "/account/connections";
 
 const VIEW_PARAM = "v";
 const TAB_PARAM = "tab";
@@ -177,7 +182,7 @@ export function logsLink(query: string, since?: string): string {
 }
 
 /** What a navigation opens besides the place and the tab. */
-export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "chat" | "project" | "query" | "since">>;
+export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "chat" | "project" | "accounts" | "query" | "since">>;
 
 export interface ViewRouteApi extends ViewRoute {
   navigate: (place: PlaceId, tab?: TabId, extra?: RouteExtra) => void;
@@ -187,36 +192,47 @@ export interface ViewRouteApi extends ViewRoute {
   openLogs: (query: string, since?: string) => void;
 }
 
+const ACCOUNTS_ROUTE: ViewRoute = { place: "assistant", settingsPage: DEFAULT_SETTINGS_PAGE, accounts: true };
+
 function subscribe(onChange: () => void): () => void {
   window.addEventListener("popstate", onChange);
   return () => window.removeEventListener("popstate", onChange);
 }
 
-const readSearch = () => window.location.search;
+/** The query, behind its path only where the path says something itself. */
+const readAddress = () => (window.location.pathname === ACCOUNTS_PATH ? ACCOUNTS_PATH : "") + window.location.search;
 // The server cannot see the query string and renders the default; the real
 // address is adopted right after hydration, so the two renders agree.
-const readServerSearch = () => "";
+const readServerAddress = () => "";
 
 function go(next: ViewRoute) {
-  const params = toParams(window.location.search);
+  const { pathname } = window.location;
+  const inAccounts = pathname === ACCOUNTS_PATH;
+  if (next.accounts) {
+    if (inAccounts) return;
+    window.history.pushState(null, "", ACCOUNTS_PATH);
+    return announce();
+  }
+  const params = toParams(inAccounts ? "" : window.location.search);
   // Somebody going somewhere leaves the record they had open.
   for (const name of Object.keys(RECORD_PARAMS)) params.delete(name);
   const search = formatViewRoute(next, params.toString());
   // Re-selecting where you already are must not stack a history entry —
   // otherwise Back does nothing visible for several presses.
-  if (search === window.location.search) return;
-  window.history.pushState(null, "", `${window.location.pathname}${search}`);
+  if (!inAccounts && search === window.location.search) return;
+  window.history.pushState(null, "", `${inAccounts ? "/" : pathname}${search}`);
   announce();
 }
 
 export function useViewRoute(): ViewRouteApi {
-  const search = useSyncExternalStore(subscribe, readSearch, readServerSearch);
-  const route = useMemo(() => parseViewRoute(search), [search]);
+  const address = useSyncExternalStore(subscribe, readAddress, readServerAddress);
+  const route = useMemo(() => (address.startsWith(ACCOUNTS_PATH) ? ACCOUNTS_ROUTE : parseViewRoute(address)), [address]);
 
   // A link carrying an unknown or old view is rewritten to where it actually
   // landed, so the old address does not survive a copy or a reload. A bare URL
   // is left alone — nothing to correct there.
   useEffect(() => {
+    if (window.location.pathname === ACCOUNTS_PATH) return;
     const current = window.location.search;
     const params = toParams(current);
     if (!params.has(VIEW_PARAM) && !params.has(ROOM_PARAM)) return;
@@ -226,7 +242,7 @@ export function useViewRoute(): ViewRouteApi {
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${canonical}`);
       announce();
     }
-  }, [search]);
+  }, [address]);
 
   const navigate = useCallback((place: PlaceId, tab?: TabId, extra: RouteExtra = {}) => {
     go({ settingsPage: DEFAULT_SETTINGS_PAGE, ...extra, place, ...(tab && { tab }) });

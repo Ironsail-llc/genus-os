@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Archive, ChevronLeft, Folder, Plus, Search } from "lucide-react";
+import { Archive, ChevronLeft, Folder, Plug, Plus, Search } from "lucide-react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -10,7 +10,7 @@ import { changeChat, changeProject, refreshProjects, useChats, useOpenProject, u
 import type { Chat } from "@/lib/assistant/types";
 import { groupChats } from "@/lib/assistant/when";
 import { ChatSearch } from "./chat-search";
-import type { Go, Target } from "./go";
+import { linkTo, type Go, type Target } from "./go";
 import { ListRow, NameBox, ROW } from "./list-row";
 import { CHAT_NAME } from "./names";
 import { Notice } from "./notice";
@@ -181,6 +181,14 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
               Archived chats
             </button>
           )}
+          <a
+            {...linkTo({ accounts: true }, go)}
+            aria-current={open.accounts ? "page" : undefined}
+            className={`${ROW} shrink-0 ${open.accounts ? "bg-sidebar-accent font-semibold" : "hover:bg-sidebar-accent/60"}`}
+          >
+            <Plug aria-hidden />
+            Your accounts
+          </a>
         </>
       )}
     </nav>

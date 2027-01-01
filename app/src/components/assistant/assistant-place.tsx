@@ -12,6 +12,7 @@ import { refreshChats, useOpenTitle } from "@/lib/assistant/queries";
 import { sendOrKeep } from "@/lib/assistant/use-conversation";
 import { notSent } from "@/lib/assistant/words";
 import { QueryProvider, useAppQueryClient } from "@/lib/query/query-client";
+import { AccountsPage } from "./accounts-page";
 import { ChatList } from "./chat-list";
 import { Conversation } from "./conversation";
 import { goWith, type Go, type Target } from "./go";
@@ -34,11 +35,11 @@ export function AssistantPlace({ visible }: { visible: boolean }) {
 const BAR_BUTTON =
   "flex size-11 shrink-0 items-center justify-center rounded-[9px] hover:bg-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-const keyOf = ({ chat, project }: Target) => chat ?? project ?? OPENING;
+const keyOf = ({ chat, project, accounts }: Target) => chat ?? project ?? (accounts ? "accounts" : OPENING);
 
 function Assistant({ visible }: { visible: boolean }) {
   const client = useAppQueryClient();
-  const { place, chat, project, navigate } = useViewRoute();
+  const { place, chat, project, accounts, navigate } = useViewRoute();
   const go = useMemo(() => goWith(navigate), [navigate]);
   const [drafts] = useState<Drafts>(() => new Map());
   // Which screen's message box was last given the focus, and how often.
@@ -46,7 +47,7 @@ function Assistant({ visible }: { visible: boolean }) {
   const giveFocus = (key: string) => setFocus((was) => ({ key, times: was.times + 1 }));
   const focusOf = (key: string) => (focus.key === key ? focus.times : 0);
 
-  const here = place === "assistant" ? keyOf({ chat, project }) : "";
+  const here = place === "assistant" ? keyOf({ chat, project, accounts }) : "";
   const showing = useRef(here);
   useEffect(() => {
     showing.current = here;
@@ -91,7 +92,7 @@ function Assistant({ visible }: { visible: boolean }) {
     return null;
   };
 
-  const list = <ChatList active={visible} open={{ chat, project }} go={phone ? goAndClose : go} onNewChat={newChat} />;
+  const list = <ChatList active={visible} open={{ chat, project, accounts }} go={phone ? goAndClose : go} onNewChat={newChat} />;
 
   return (
     <div className="flex h-full flex-col bg-background md:flex-row" hidden={!visible} data-testid="assistant-place">
@@ -127,8 +128,10 @@ function Assistant({ visible }: { visible: boolean }) {
       ) : (
         <div className="w-[232px] shrink-0 border-r border-border">{list}</div>
       )}
-      <section aria-label={project ? "Project" : "Conversation"} className="min-h-0 min-w-0 flex-1">
-        {chat ? (
+      <section aria-label={accounts ? "Your accounts" : project ? "Project" : "Conversation"} className="min-h-0 min-w-0 flex-1">
+        {accounts ? (
+          <AccountsPage active={visible} />
+        ) : chat ? (
           <Conversation
             key={chat}
             chatId={chat}
