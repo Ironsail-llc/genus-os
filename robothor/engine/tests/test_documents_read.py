@@ -454,6 +454,12 @@ class TestSharedExtractor:
         assert "Annual report" in text
         assert text.endswith("[Page 2]\n(no text on this page)")
 
+    def test_the_typed_words_over_a_scan_are_kept(self) -> None:
+        raw, _ = built("scan_with_typed_stamp")
+        text = file_extract.extract_bytes(raw, "pdf")
+        assert "Received 3 May" in text
+        assert "scanned" in text
+
     def test_a_password_is_asked_for_not_called_damage(self) -> None:
         raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
         for kind in ("docx", "xlsx", "pptx"):
