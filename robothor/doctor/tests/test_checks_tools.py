@@ -710,6 +710,24 @@ class TestAPersonsOwnApps:
         assert ("use_my_app" in str(result)) is named, result
 
 
+@pytest.mark.parametrize(
+    ("agent", "manifest", "named"),
+    [
+        ("assistant", {"tools_allowed": ["get_chat_file"]}, False),
+        ("assistant", {"tools_allowed": ["read_file"]}, True),
+        ("steward", {"tools_allowed": ["get_chat_file"]}, True),
+        ("steward", {}, True),
+    ],
+)
+async def test_only_the_assistant_can_be_granted_a_chats_files(
+    instance: Path, agent: str, manifest: dict, named: bool
+) -> None:
+    """The engine takes them from everybody else, whatever a manifest lists."""
+    _write_agent(instance, agent, manifest, "Call get_chat_file(file_id) to read it.")
+    result = await _run("agents.tools_named_but_not_granted")
+    assert ("get_chat_file" in str(result)) is named, result
+
+
 class TestTheStockTemplatesAreQuiet:
     """A check that fires on a clean install is a check nobody reads.
 
