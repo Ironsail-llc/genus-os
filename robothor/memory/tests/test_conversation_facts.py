@@ -242,6 +242,49 @@ def test_a_cited_value_can_be_stated_again_independently() -> None:
     assert fact["speaker_role"] == "user" and fact["turn_refs"] == [13]
 
 
+@pytest.mark.parametrize("quote", ["My flight is at 14:35 on 2027-03-05.", "flight is at 14:35"])
+def test_a_confirmation_cannot_cost_a_detail_in_the_cited_turn(quote: str) -> None:
+    owner = ConversationTurn(52, "user", "My flight is at 14:35 on 2027-03-05. It's seat 12A.", AT)
+    echo = ConversationTurn(53, "assistant", "Flight on 2027-03-05 at 14:35, seat 12A.", AT)
+    claim = _fact(
+        "The user's flight is at 14:35 on 2027-03-05 in seat 12A.",
+        [1],
+        quote=quote,
+        mentions=[{"surface_form": "Seat 12A", "entity_type": "thing"}],
+        event_time="2027-03-05T14:35",
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [owner, echo])
+    assert fact["turn_refs"] == [52]
+    assert fact["speaker_role"] == "user" and fact["about_user"]
+    assert fact["fact_text"] == claim["fact_text"]
+    assert fact["entities"] == ["Seat 12A"]
+    assert fact["event_time"] == claim["event_time"]
+
+
+@pytest.mark.parametrize(
+    ("when", "keep"),
+    [
+        ("2027-03-05T14:35", True),
+        ("2027-03-05 14:35:00", True),
+        ("2027-03-05T15:34", False),
+        ("2027-03-05T14:35:42", False),
+        ("2027-03-04T14:35", False),
+    ],
+)
+def test_a_narrowed_correction_needs_both_the_day_and_the_clock(when: str, keep: bool) -> None:
+    old = ConversationTurn(11, "user", "My deadline is 2027-03-04.", AT)
+    new = ConversationTurn(12, "user", "My deadline is now 14:35 on 2027-03-05.", AT)
+    claim = _fact(
+        "The user moved their deadline from 2027-03-04 to 14:35 on 2027-03-05.",
+        [2],
+        quote=new.text,
+        event_time=when,
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [new], context=[old])
+    assert "2027-03-04" not in fact["fact_text"] and "14:35" in fact["fact_text"]
+    assert fact["event_time"] == (when if keep else None)
+
+
 def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
     text = "The user's desk number is 87."
     (current,) = _desk_change(None, fact_text=text)
