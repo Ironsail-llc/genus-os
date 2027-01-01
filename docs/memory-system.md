@@ -2024,9 +2024,14 @@ a flight time in one sentence and the seat in the next. A reply that
 repeats the seat should leave both details intact. If a number also
 appeared earlier, a sentence about another subject cannot confirm it
 by matching digits alone. This comparison uses words and values.
-It cannot resolve every ambiguous reference. An assistant's list of
-recommendations can support its item count when the fact names details
-from each bullet. That fact still has the assistant as its source.
+It cannot resolve every ambiguous reference. A bulleted or numbered
+list can support a recommendation count when the fact names details
+from each item. The assistant remains the source of that fact.
+
+A later reply can expand a weekday such as "Fri." into a calendar date.
+If the user wrote "Fri., May 7", the date must match May 7. An explicit
+year must also match. A currency amount such as "$2500" beside a date
+does not supply a year.
 
 The parser compares numbers, ISO dates and clock times in the turns
 supplied for extraction. It checks mentions, relations and event times
