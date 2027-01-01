@@ -611,7 +611,8 @@ def test_stopped_run_never_replaces_a_decision_or_existing_plan(change):
 
 
 @pytest.mark.parametrize("bound", [True, False])
-def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound):
+@pytest.mark.parametrize("has_session", [True, False])
+def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound, has_session):
     from dataclasses import replace
 
     from robothor.engine.task_completion import has_pending_delegation
@@ -626,5 +627,21 @@ def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound):
         error_message="stopped",
     )
     ctx = replace(context, parent_task_id="task" if bound else "other")
-    capture_pending_items(child, SimpleNamespace(todo_list=None), ctx)
+    capture_pending_items(child, SimpleNamespace(todo_list=None) if has_session else None, ctx)
     assert has_pending_delegation(session.run) is bound
+
+
+def test_interrupted_owner_keeps_its_first_concrete_step_after_verification():
+    from robothor.engine.task_completion import keep_completed_task_open
+
+    session, _ = _assigned_run()
+    session.run.budget_exhausted = True
+    session.run.pending_task_items = ["Check the receipt " + "x" * 500, "Next item"]
+    task = {"status": "IN_PROGRESS", "assignedToAgent": "lead"}
+    with patch("robothor.crm.dal.update_task") as update:
+        assert keep_completed_task_open(session.run, task, expected_rev=42)
+    update.assert_called_once()
+    assert update.call_args.kwargs["expected_rev"] == 42
+    step = update.call_args.kwargs["next_action"]
+    assert step.lower().startswith("verify")
+    assert "Check the receipt" in step and len(step) <= 500
