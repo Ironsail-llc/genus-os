@@ -167,6 +167,22 @@ describe("a conversation", () => {
     expect(sent.map((c) => c.body)).toEqual([{ content: "And the rest?" }, { content: "And the rest?" }]);
   });
 
+  it("keeps the words of an answer that broke off, and says that it did", async () => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const live = await stream(A);
+    // All at once, as a line that was slow delivers it.
+    act(() => {
+      live.say("delta", { text: "Three are late, and " });
+      server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed");
+    });
+    const alert = await within(main()).findByRole("alert");
+    expect(alert).toHaveTextContent(/^The answer stopped before it was finished\.\s*Ask again$/);
+    const words = within(main()).getByText("Three are late, and");
+    expect(alert).not.toContainElement(words);
+    expect(within(main()).queryByText(/I could not finish/)).toBeNull();
+  });
+
   it("ticks a step once it has worked, and only then", async () => {
     server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
@@ -187,8 +203,8 @@ describe("a conversation", () => {
     open(`?v=assistant&chat=${A}`);
     await stream(A);
     act(() => server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed"));
-    const alert = await within(main()).findByRole("alert");
-    expect(alert).toHaveTextContent("I could not finish this answer.");
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("No answer came back.");
+    expect(within(main()).queryByText(/I could not finish/)).toBeNull();
     fireEvent.click(await within(main()).findByRole("button", { name: "Ask again" }));
     await stream(A, 2);
     expect(server.calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");

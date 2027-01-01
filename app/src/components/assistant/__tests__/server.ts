@@ -115,12 +115,23 @@ export function fakeServer() {
       const was = Boolean(state.running[id]);
       return reply({ stopped: was });
     }
+    if (kind === "chats" && method === "DELETE") {
+      state.chats = state.chats.filter((c) => c.id !== id);
+      return new Response(null, { status: 204 });
+    }
+    // Its chats stay, in no project.
+    if (kind === "projects" && method === "DELETE") {
+      state.projects = state.projects.filter((p) => p.id !== id);
+      state.chats = state.chats.map((c) => (c.projectId === id ? { ...c, projectId: null } : c));
+      return new Response(null, { status: 204 });
+    }
     if (kind === "chats" && method === "PATCH") {
       state.chats = state.chats.map((c) =>
         c.id !== id ? c : {
           ...c,
           ...("title" in body && { title: String(body.title) }),
           ...("archived" in body && { archived: Boolean(body.archived) }),
+          ...("projectId" in body && { projectId: body.projectId as string | null }),
         },
       );
       return reply(state.chats.find((c) => c.id === id));

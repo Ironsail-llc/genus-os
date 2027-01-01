@@ -126,3 +126,18 @@ describe("the sheet on a phone", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
+
+describe("sending to an agent from a phone", () => {
+  it("is in the sheet's menu", async () => {
+    setWidth(390);
+    server.on("GET /agents", () => new Response(JSON.stringify({ agents: [{ id: "shipping", name: "Shipping agent" }] })));
+    open();
+    fireEvent.click(await card());
+    const over = within(await screen.findByRole("dialog", { name: "A page" }));
+    fireEvent.keyDown(over.getByRole("button", { name: "More" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Send to an agent" }));
+    const hand = within(await screen.findByRole("dialog", { name: "For an agent" }));
+    expect(await hand.findByRole("button", { name: "Send to Shipping agent" })).toBeVisible();
+    expect(hand.queryByRole("button", { name: "More" })).toBeNull();
+  });
+});
