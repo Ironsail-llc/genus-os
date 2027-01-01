@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS assistant_files (
     scans      JSONB NOT NULL DEFAULT '{}',
     -- For a file the Assistant made: the chat_messages row it was answering.
     answers    BIGINT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, id),
     CHECK (chat_id IS NULL OR project_id IS NULL),
     FOREIGN KEY (tenant_id, user_id, chat_id)
