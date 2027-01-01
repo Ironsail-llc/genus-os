@@ -419,7 +419,9 @@ async def test_a_second_root_invitation_names_the_first_and_revoking_it_works(
     child,
     person,  # noqa: F811 - the imported fixture
 ):
-    from robothor.auth import accounts
+    from argparse import Namespace
+
+    from robothor.cli.auth import cmd_auth
 
     email, subject = person
     sibling = tenants["b"]
@@ -434,7 +436,12 @@ async def test_a_second_root_invitation_names_the_first_and_revoking_it_works(
     assert "genus auth revoke-binding" in warning
     assert (await _sso(test_client, email, subject)).status_code == 403
 
-    assert accounts.revoke_binding_grant(first.json()["grant"]["id"], sibling)
+    revoked = cmd_auth(
+        Namespace(
+            auth_command="revoke-binding", grant_id=first.json()["grant"]["id"], tenant=sibling
+        )
+    )
+    assert revoked == 0
     r = await _sso(test_client, email, subject)
     assert r.status_code == 200, r.text
     assert r.json()["user"]["tenant_id"] == child

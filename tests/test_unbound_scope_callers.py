@@ -31,6 +31,10 @@ EXPECTED_CALLERS: set[str] = {
     # Local (password) sign-in: the account for an address may live in any
     # tenant, exactly as an SSO identity may. Reads one address's rows only.
     "robothor/auth/accounts.py::login_account_for_email",
+    # A root operator's invitation, asked in advance what sign-in will answer:
+    # the account or grant in the way is in another tenant. Reads one
+    # address's rows; the bridge calls it for a root operator only.
+    "robothor/auth/accounts.py::root_invitation_obstacle",
 }
 
 

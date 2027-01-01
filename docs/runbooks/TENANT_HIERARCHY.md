@@ -348,6 +348,36 @@ WHERE tenant_id = 'acme-child-a' AND email = 'alice@example.com';
 The person can then sign in with their password, and is signed in to the
 child.
 
+### When a root invitation cannot work
+
+The dashboard tells a root operator, who may see every tenant, when an SSO
+invitation would be wasted. A tenant's own admin is never told any of this.
+
+- **The person has an account in another tenant** that decides where they sign
+  in: one in the tenant their address routes to, or one already bound to the
+  identity provider. The invite is refused and nothing is created. Move the
+  account instead (`genus tenant move-account --email alice@example.com --to
+  acme-child-a`), then choose **Arm an SSO grant** on its row if they have
+  never signed in with SSO.
+- **Another tenant has an open root invitation for them.** With both open,
+  neither is used. List the other with `genus auth grants --tenant <id>` and
+  cancel it with `genus auth revoke-binding <grant id> --tenant <id>`.
+
+**One person, two accounts.** When both tenants already have an account for the
+address, `move-account` refuses. To keep the other one, disable this one. To
+bring the person here, first delete the account here, only if nobody has ever
+used it, as the application role:
+
+```sql
+DELETE FROM user_accounts
+WHERE tenant_id = 'acme-child-a' AND email = 'alice@example.com'
+  AND idp_issuer IS NULL AND password_hash IS NULL AND last_login_at IS NULL;
+```
+
+`DELETE 1` means it was unused and is gone: run `move-account`. `DELETE 0`
+means somebody has used it, so find out which account the person needs before
+changing either.
+
 ## SSO domains: where a new user lands
 
 A brand-new SSO user (someone nobody has added) is provisioned into the tenant

@@ -194,6 +194,9 @@ class FakeAccounts:
         self.grants.append({**kwargs, "id": grant["id"]})
         return grant
 
+    def root_invitation_obstacle(self, email: str, tenant_id: str, issuer: str | None) -> None:
+        return None
+
     def list_binding_grants(self, tenant_id: str, **kwargs) -> list[dict]:
         return [_grant("bob@example.com"), _grant("someone-else@example.com")]
 
@@ -214,6 +217,7 @@ def store(monkeypatch):
         "update_account",
         "revoke_user_sessions",
         "create_binding_grant",
+        "root_invitation_obstacle",
         "list_binding_grants",
     ):
         monkeypatch.setattr(users.accounts, name, getattr(fake, name))

@@ -407,10 +407,75 @@ GRANT_WILL_BE_REFUSED = (
 )
 
 
-def _arm_grant(request: Request, email: str, tenant_id: str, actor: str) -> dict[str, Any]:
+def _is_root_grant(creator: str) -> bool:
+    return creator.startswith(accounts.ROOT_GRANT_PREFIX)
+
+
+def _root_obstacle(email: str, tenant_id: str) -> accounts.InvitationObstacle | None:
+    """What would stop a ROOT invitation here. Root operators only: the answer
+    names another tenant."""
+    try:
+        return accounts.root_invitation_obstacle(email, tenant_id, _issuer_pin())
+    except (psycopg2.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+
+def _grant_warning(creator: str, email: str, tenant_id: str) -> str | None:
+    """Why sign-in will not honour a grant ``creator`` arms here, or None."""
+    if not _is_root_grant(creator):
+        routed_here = accounts.tenant_for_email(email) == tenant_id
+        return None if routed_here else GRANT_WILL_BE_REFUSED
+    obstacle = _root_obstacle(email, tenant_id)
+    if obstacle is None:
+        return None
+    other = obstacle.tenant_id
+    if obstacle.kind == "account":
+        return (
+            f'This invitation will not work: this person also has an account in tenant "{other}", '
+            "which decides where they sign in. Only one of the two can be kept. See "
+            '"One person, two accounts" in docs/runbooks/TENANT_HIERARCHY.md.'
+        )
+    return (
+        f'This invitation will not work yet: tenant "{other}" also has an open invitation for '
+        "this person, and with both open neither is used. To cancel the other one, find its id "
+        f"on the box with `genus auth grants --tenant {other}` and run "
+        f"`genus auth revoke-binding <id> --tenant {other}`."
+    )
+
+
+def _refuse_an_invitation_that_needs_a_move(
+    request: Request, email: str, tenant_id: str, creator: str, role: str
+) -> None:
+    """409 when a root operator invites someone whose account is elsewhere.
+
+    Refused, not warned about, because creating the account is what breaks the
+    remedy: ``move-account`` will not move into a tenant that already has one
+    for the address. An address that already has an account HERE falls through
+    to the ordinary duplicate answer.
+    """
+    if not _is_root_grant(creator):
+        return
+    obstacle = _root_obstacle(email, tenant_id)
+    if obstacle is None or obstacle.kind != "account" or obstacle.account_here:
+        return
+    audited(
+        request, "user.invite", action="-", status="denied", role=role, reason="account_elsewhere"
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f'This person already has an account in tenant "{obstacle.tenant_id}", so an '
+            "invitation here would not work. Nothing was created. To bring them here, run "
+            f"`genus tenant move-account --email {email} --to {tenant_id}` on the box. If they "
+            'have never signed in with SSO, then choose "Arm an SSO grant" on their row here.'
+        ),
+    )
+
+
+def _arm_grant(email: str, tenant_id: str, creator: str) -> dict[str, Any]:
     """Arm one binding grant and describe it: ``{"grant": …}``, plus
-    ``"warning"`` when it is not a root grant and the address routes to another
-    tenant, because ``accounts._jit_provision`` will then refuse the sign-in.
+    ``"warning"`` when ``accounts._jit_provision`` will refuse the sign-in or
+    sign the person in elsewhere (:func:`_grant_warning`).
 
     Turns the DAL's refusals into answers.
 
@@ -418,7 +483,6 @@ def _arm_grant(request: Request, email: str, tenant_id: str, actor: str) -> dict
     three refusals name the account's own address, and the third says nothing
     the operator cannot see on the page already.
     """
-    creator = _grant_creator(request, actor)
     try:
         grant = accounts.create_binding_grant(
             tenant_id=tenant_id,
@@ -444,9 +508,9 @@ def _arm_grant(request: Request, email: str, tenant_id: str, actor: str) -> dict
     except (psycopg2.Error, OSError) as exc:
         raise _unavailable(exc) from exc
     armed: dict[str, Any] = {"grant": _grant_payload(grant)}
-    is_root = creator.startswith(accounts.ROOT_GRANT_PREFIX)
-    if not is_root and accounts.tenant_for_email(email) != tenant_id:
-        armed["warning"] = GRANT_WILL_BE_REFUSED
+    warning = _grant_warning(creator, email, tenant_id)
+    if warning:
+        armed["warning"] = warning
     return armed
 
 
@@ -526,6 +590,9 @@ def invite_user(body: InviteRequest, request: Request) -> JSONResponse:
     )
     display_name = (body.display_name or "").strip() or email.split("@", 1)[0]
     status = "active" if body.sso else "invited"
+    creator = _grant_creator(request, actor) if body.sso else actor
+    if body.sso:
+        _refuse_an_invitation_that_needs_a_move(request, email, tenant_id, creator, role)
 
     try:
         created = accounts.create_account(
@@ -552,7 +619,7 @@ def invite_user(body: InviteRequest, request: Request) -> JSONResponse:
 
     payload: dict[str, Any] = {"user": _account_payload(created)}
     if body.sso:
-        payload.update(_arm_grant(request, email, tenant_id, actor))
+        payload.update(_arm_grant(email, tenant_id, creator))
 
     audited(
         request,
@@ -736,7 +803,8 @@ def arm_binding_grant(user_id: str, request: Request) -> JSONResponse:
             detail="only an owner may arm a binding grant on the owner account",
         )
 
-    armed = _arm_grant(request, accounts.canonical_email(row.get("email")), tenant_id, actor)
+    email = accounts.canonical_email(row.get("email"))
+    armed = _arm_grant(email, tenant_id, _grant_creator(request, actor))
     audited(
         request,
         "user.binding_grant",

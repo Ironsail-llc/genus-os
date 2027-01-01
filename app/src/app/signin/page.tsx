@@ -62,11 +62,8 @@ export default async function SignInPage({
     errorParam: error,
   });
 
-  if (mode === "cf-redirect") {
-    redirect(
-      `/signin/cloudflare?callbackUrl=${encodeURIComponent(callbackUrl || "/")}`,
-    );
-  }
+  const cloudflareSignIn = `/signin/cloudflare?callbackUrl=${encodeURIComponent(callbackUrl || "/")}`;
+  if (mode === "cf-redirect") redirect(cloudflareSignIn);
 
   async function doSignIn() {
     "use server";
@@ -98,6 +95,17 @@ export default async function SignInPage({
         </div>
         {errorMessage && (
           <p className="text-center text-sm text-destructive">{errorMessage}</p>
+        )}
+        {/* The error in the address suppresses the automatic hand-off, so offer
+            it by hand. A plain link: the route signs in, and must not be
+            prefetched. */}
+        {errorMessage && cfEnabled && hasCfHeader && (
+          <a
+            href={cloudflareSignIn}
+            className="text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+          >
+            Sign in again
+          </a>
         )}
         {localEnabled && <LocalSignInForm callbackUrl={callbackUrl || "/"} />}
 

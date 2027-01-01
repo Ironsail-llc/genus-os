@@ -706,6 +706,64 @@ def create_binding_grant(
         return dict(row)
 
 
+@dataclass(frozen=True)
+class InvitationObstacle:
+    """What in another tenant stops a root grant from signing the person in."""
+
+    kind: str  #: ``account`` or ``grant``
+    tenant_id: str
+    #: The inviting tenant already has an account for the address.
+    account_here: bool
+
+
+def root_invitation_obstacle(
+    email: str, tenant_id: str, issuer: str | None
+) -> InvitationObstacle | None:
+    """Why a ROOT grant for ``email`` in ``tenant_id`` would not be honoured.
+
+    ``_jit_provision``'s rules, asked before the sign-in rather than at it:
+
+    * an account in the tenant the address routes to wins over any grant
+      elsewhere, and an account already bound to the identity provider, in any
+      tenant, is where the person signs in;
+    * off-route, two tenants holding a live root grant cancel each other out.
+
+    ``issuer`` is the new grant's pin. Unbound, because the answer is in
+    another tenant; it reads one address's rows. For a root operator only: it
+    names the other tenant.
+    """
+    email = canonical_email(email)
+    routed = tenant_for_email(email)
+    with unbound_scope(), get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """SELECT ua.tenant_id, ua.idp_issuer,
+                      ua.status = 'active' AND ua.idp_issuer IS NULL AND EXISTS (
+                          SELECT 1 FROM sso_binding_grants g
+                          WHERE g.tenant_id = ua.tenant_id AND g.email = ua.email
+                            AND g.used_at IS NULL AND g.revoked_at IS NULL
+                            AND g.expires_at > NOW()
+                            AND (g.issuer IS NULL OR %s::text IS NULL OR g.issuer = %s)
+                            AND (g.created_by = 'cli' OR g.created_by LIKE 'cli:%%'
+                                 OR g.created_by LIKE 'root:%%')
+                      ) AS root_grant
+               FROM user_accounts ua WHERE ua.email = %s ORDER BY ua.tenant_id""",
+            (issuer, issuer, email),
+        )
+        rows = cur.fetchall()
+    here = any(r["tenant_id"] == tenant_id for r in rows)
+    elsewhere = [r for r in rows if r["tenant_id"] != tenant_id]
+    for row in elsewhere:
+        bound = row["idp_issuer"] and issuer in (None, row["idp_issuer"])
+        if row["tenant_id"] == routed or bound:
+            return InvitationObstacle("account", str(row["tenant_id"]), here)
+    if routed != tenant_id:
+        for row in elsewhere:
+            if row["root_grant"]:
+                return InvitationObstacle("grant", str(row["tenant_id"]), here)
+    return None
+
+
 def list_binding_grants(
     tenant_id: str = DEFAULT_TENANT, *, include_inactive: bool = False
 ) -> list[dict[str, Any]]:
