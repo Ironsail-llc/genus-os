@@ -8,6 +8,7 @@ from the access token alone.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -18,7 +19,6 @@ import pytest
 from robothor.connections.tests.fake_app import FakeApp
 
 if TYPE_CHECKING:
-    import threading
     from http.server import BaseHTTPRequestHandler
 
 
@@ -55,6 +55,27 @@ class ToolsApp(FakeApp):
         #: (until ``may_answer``), or an HTTP status.
         self.trouble: str | int | None = None
         self.as_events = False
+        #: A request of the app's own, sent before it answers a change, and the
+        #: status it gives the reply.
+        self.asks_first: dict[str, Any] | None = None
+        self.reply_status = 202
+        self.replied = threading.Event()
+        #: Cleared: it takes the end of a session, and does not answer that.
+        self.may_close = threading.Event()
+        self.may_close.set()
+        self.closed: list[str] = []
+        self.server.RequestHandlerClass.do_DELETE = self._delete  # type: ignore[attr-defined]
+
+    @property
+    def _delete(self) -> Any:
+        app = self
+
+        def do_delete(h: BaseHTTPRequestHandler) -> None:
+            app.closed.append(h.headers.get("Mcp-Session-Id") or "")
+            app.may_close.wait(20)
+            app._send(h, 200, {})
+
+        return do_delete
 
     def sign_in(self, sign_in_id: str = "") -> tuple[str, str]:
         access, refresh = super().sign_in(sign_in_id)
@@ -78,6 +99,9 @@ class ToolsApp(FakeApp):
         person = self.people.get(token)
         if person is None or token in self.dead_tokens:
             return self._send(h, 401, {"error": f"no such token {token}"})
+        if "method" not in message:
+            self.replied.set()
+            return self._send(h, self.reply_status, {})
         method = message["method"]
         self.asked.append((person, method))
         if method == "initialize":
@@ -143,9 +167,19 @@ class ToolsApp(FakeApp):
     ) -> None:
         raw = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result})
         kind = "application/json"
-        if self.as_events:
+        first = self.asks_first if message["method"] == "tools/call" else None
+        if self.as_events or first:
             raw, kind = f"event: message\ndata: {raw}\n\n", "text/event-stream"
         try:
+            if first:
+                h.send_response(200)
+                h.send_header("Content-Type", kind)
+                h.end_headers()
+                h.wfile.write(f"event: message\ndata: {json.dumps(first)}\n\n".encode())
+                h.wfile.flush()
+                self.replied.wait(5)
+                h.wfile.write(raw.encode())
+                return
             h.send_response(200)
             h.send_header("Content-Type", kind)
             if session:
@@ -157,7 +191,9 @@ class ToolsApp(FakeApp):
             return
 
 
-def connect(app: ToolsApp, tenant: str, user: str, name: str, *notes: str) -> str:
+def connect(
+    app: ToolsApp, tenant: str, user: str, name: str, *notes: str, label: str | None = None
+) -> str:
     """``user`` signed in to the app as ``name``, who has ``notes``. The access token."""
     from robothor.connections import store
 
@@ -173,7 +209,7 @@ def connect(app: ToolsApp, tenant: str, user: str, name: str, *notes: str) -> st
             issuer=app.base,
             client_id="genus",
         ),
-        label=f"{name}@example.com",
+        label=f"{name}@example.com" if label is None else label,
         scopes=[],
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
@@ -185,5 +221,6 @@ def tools_app():
     app = ToolsApp()
     yield app
     app.may_answer.set()
+    app.may_close.set()
     app.server.shutdown()
     app.server.server_close()

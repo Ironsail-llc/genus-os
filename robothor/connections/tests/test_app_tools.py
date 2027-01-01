@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from robothor.connections import catalog, service, store, tools
+from robothor.connections import catalog, errors, service, store, tools
 from robothor.connections.errors import (
     Blocked,
     NotConnected,
@@ -104,7 +105,14 @@ def test_without_a_connection_nobody_elses_is_used(world, app):
 
 @pytest.mark.parametrize(
     ("trouble", "state"),
-    [("refuse", "failed"), (403, "failed"), (500, "unknown"), ("hang up", "unknown")],
+    [
+        ("refuse", "failed"),
+        (403, "failed"),
+        (408, "unknown"),
+        (500, "unknown"),
+        (502, "unknown"),
+        ("hang up", "unknown"),
+    ],
 )
 def test_a_change_says_whether_it_was_made(world, app, trouble, state):
     app.trouble = trouble
@@ -112,14 +120,95 @@ def test_a_change_says_whether_it_was_made(world, app, trouble, state):
     assert answer.state == state
     if trouble == "refuse":
         assert answer.text == "The notebook is closed."
-    assert len(app.calls) == (1 if trouble == "hang up" else 0), "never sent again"
+    assert app.asked.count(("alice", "tools/call")) == 1, "never sent again"
+    assert app.token_requests("refresh_token") == []
 
 
 def test_an_app_that_is_down_is_an_error_and_not_a_maybe(world, app):
     app.server.shutdown()
     app.server.server_close()
-    with pytest.raises(TemporarilyUnavailable):
-        change(world, title="New")
+    for ask in (lambda: change(world, title="New"), lambda: look(world)):
+        with pytest.raises(TemporarilyUnavailable, match="That app did not answer"):
+            ask()
+
+
+PING = {"jsonrpc": "2.0", "id": "p1", "method": "ping"}
+
+
+def test_an_app_may_ask_something_before_it_answers(world, app):
+    app.asks_first = PING
+    assert change(world, title="New").state == "done"
+    assert app.replied.is_set() and len(app.calls) == 1
+
+
+def test_a_reply_the_app_refuses_does_not_send_the_change_again(world, app):
+    app.asks_first, app.reply_status = PING, 401
+    assert change(world, title="New").state in ("done", "unknown")
+    assert len(app.calls) == 1 and app.token_requests("refresh_token") == []
+
+
+def test_nobody_waits_for_the_app_to_end_the_session(world, app):
+    app.may_close.clear()
+
+    async def one() -> float:
+        began = time.monotonic()
+        answer = await tools.change(world.ours, world.alice, "notes", "create_note", {"title": "x"})
+        assert answer.state == "done"
+        took = time.monotonic() - began
+        while not app.closed:
+            await asyncio.sleep(0.01)
+        return took
+
+    assert asyncio.run(one()) < 10  # the app holds it for 20
+    assert app.closed[0] in app.sessions
+
+
+def test_an_app_that_hangs_is_given_up_in_time_whatever_it_hangs_on(world, app, monkeypatch):
+    monkeypatch.setattr(tools, "CALL_SECONDS", 2.0)
+    app.trouble = "hold"
+    app.may_answer.clear()
+    app.may_close.clear()
+    began = time.monotonic()
+    assert change(world, title="New").state == "unknown"
+    assert time.monotonic() - began < 10 and len(app.calls) == 1
+
+
+def test_a_long_answer_is_cut_and_an_endless_one_given_up(world, app, monkeypatch):
+    app.notes["alice"] = ["x" * 1_000_000]
+    answer = look(world)[1]
+    assert answer.state == "done" and len(answer.text) < tools.MOST_TEXT + 100
+    assert answer.text.endswith("longer than this.]")
+    monkeypatch.setattr(tools, "MOST_BYTES", 100_000)
+    for app.as_events in (False, True):
+        began = time.monotonic()
+        with pytest.raises(TemporarilyUnavailable, match="too long"):
+            look(world)
+        assert time.monotonic() - began < 10
+
+
+def test_a_change_for_one_account_is_not_made_in_another(world, app):
+    def now() -> service.Account:
+        return service.listing(world.ours, world.alice)[0].account
+
+    def make(account: service.Account):
+        return asyncio.run(
+            tools.change(world.ours, world.alice, "notes", "create_note", {"title": "x"}, account)
+        )
+
+    first = now()
+    assert make(first).state == "done"
+    connect(app, world.ours, world.alice, "alice")
+    assert make(first).state == "done", "signed in again to the same account"
+    connect(app, world.ours, world.alice, "alice-home")
+    with pytest.raises(errors.OtherAccount):
+        make(first)
+    connect(app, world.ours, world.alice, "alice", label="")
+    unnamed = now()
+    assert make(unnamed).state == "done"
+    connect(app, world.ours, world.alice, "alice", label="")
+    with pytest.raises(errors.OtherAccount):
+        make(unnamed)  # no name to tell by
+    assert [who for who, *_ in app.calls] == ["alice"] * 3
 
 
 def test_no_token_reaches_the_log_or_an_error(world, app, caplog):

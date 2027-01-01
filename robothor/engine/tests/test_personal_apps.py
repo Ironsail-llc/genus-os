@@ -398,6 +398,51 @@ async def test_signed_out_meanwhile_it_still_waits_and_says_where_to_sign_in(liv
     assert (await live.approve("alice", made)).json()["items"][0]["result"] == "done"
 
 
+async def test_signed_in_as_someone_else_meanwhile_it_is_not_made(live):
+    made, later = [
+        (await live.say("alice", word, new(word)))["items"][0] for word in ("ALPHA", "BRAVO")
+    ]
+    assert made["account"] == "alice@example.com"
+    world = live.world  # noqa: F811
+    connect(live.app, world.ours, world.alice, "alice-home")
+    (item,) = (await live.approve("alice", made)).json()["items"]
+    assert item["result"] == "failed" and "different account" in item["error"]
+    assert live.app.calls == []
+    connect(live.app, world.ours, world.alice, "alice")
+    (item,) = (await live.approve("alice", later)).json()["items"]
+    assert item["result"] == "done" and live.app.calls[0][0] == "alice"
+
+
+async def test_a_change_that_may_have_been_made_is_not_sent_again_in_the_same_answer(
+    live, monkeypatch
+):
+    from robothor.connections import tools
+
+    monkeypatch.setattr(tools, "CALL_SECONDS", 2.0)
+    store.update_preferences(live.actor("alice"), confirm_changes=False)
+    live.app.trouble = "hold"
+    live.app.may_answer.clear()
+    await live.say("alice", "ALPHA", new("Once", n=1), new("Once", n=1), new("Other"))
+    assert [given["title"] for *_, given in live.app.calls] == ["Once", "Other"]
+    assert live.told("ALPHA").count("not known") == 3
+    await live.say("alice", "BRAVO", new("Once", n=1))
+    assert len(live.app.calls) == 3, "asked for again, it is"
+
+
+async def test_running_out_of_time_never_says_try_again():
+    from robothor.engine.tools.registry import timeout_guidance
+
+    said = timeout_guidance("use_my_app")
+    assert "not known" in said and "Do not" in said and "Retry" not in said
+
+
+@pytest.mark.parametrize("bad", ['{"title": "\\ud800"}', '{"title": NaN}'])
+async def test_what_cannot_be_sent_is_refused_before_anyone_is_asked(live, bad):
+    call = ("use_my_app", {"app": "notes", "tool": "create_note", "arguments": json.loads(bad)})
+    done = await live.say("alice", "ALPHA", call)
+    assert "cannot be sent" in live.told("ALPHA") and "items" not in done
+
+
 async def test_a_person_can_turn_the_question_off(live):
     store.update_preferences(live.actor("alice"), confirm_changes=False)
     done = await live.say("alice", "ALPHA", new("Now"))
@@ -441,6 +486,51 @@ async def test_the_next_answer_knows_how_it_went(live):
     assert "BRAVO please" in [m["content"] for m in page["messages"]], "stored as typed"
 
 
+def proposed(live: Any, state: str = "waiting") -> str:
+    """A change of an answer that was never finished. Its set."""
+    alice = live.actor("alice")
+    asked = actions.Asked(alice.tenant_id, alice.user_id, live.chats["alice"], "run-1")
+    account = service.listing(alice.tenant_id, alice.user_id)[0].account
+    made = actions.begin(
+        asked, "notes", "Notes", account, "create_note", "", {"title": "Lost"},
+        reads=False, state=state,
+    )  # fmt: skip
+    ((set_id,),) = live.world.sql(
+        "SELECT set_id::text FROM assistant_actions WHERE id = %s", (made,)
+    )
+    return set_id
+
+
+async def test_a_change_that_was_never_shown_cannot_be_decided(live):
+    set_id = proposed(live)
+    ((item,),) = live.world.sql(
+        "SELECT id::text FROM assistant_actions WHERE set_id = %s", (set_id,)
+    )
+    refused = await live.decide("alice", set_id, decision="approve", itemIds=[item])
+    assert refused.status_code == 404
+    with pytest.raises(AssistantNotFound):
+        actions.decide(live.actor("alice"), live.chats["alice"], set_id, [item])
+    assert live.app.calls == []
+
+
+async def test_what_a_broken_off_answer_proposed_is_gone(live):
+    set_id = proposed(live)
+    assert "items" not in await live.say("alice", "BRAVO")
+    left = live.world.sql("SELECT 1 FROM assistant_actions WHERE set_id = %s", (set_id,))
+    assert left == [] and live.items("alice") == []
+
+
+@pytest.mark.parametrize(("seconds", "taken"), [(290, True), (310, False)])
+async def test_an_approved_change_is_given_up_after_five_minutes(live, seconds, taken):
+    set_id = proposed(live, "approved")
+    live.world.sql(
+        "UPDATE assistant_actions SET touched_at = clock_timestamp() - %s * interval '1 second' "
+        "WHERE set_id = %s",
+        (seconds, set_id),
+    )
+    assert bool(actions.next_approved(live.actor("alice"), set_id)) is taken
+
+
 # ─── What was done under their name ──────────────────────────────────
 
 
@@ -475,6 +565,38 @@ async def test_deleting_the_chat_deletes_the_words_and_keeps_the_record(live):
     assert [d["text"] for d in actions.activity(live.actor("alice"))] == ["Created 1 note in Notes"]
 
 
+async def test_what_the_app_said_goes_with_the_chat(live):
+    (made, late) = (await live.say("alice", "ALPHA", new("One"), new("x", "delete_note")))["items"]
+    await live.approve("alice", made)
+    live.app.trouble = "hold"
+    live.app.may_answer.clear()
+    asked = asyncio.create_task(live.approve("alice", late))
+    while len(live.app.calls) < 2:
+        await asyncio.sleep(0.01)
+    assert "ok: create_note" in str(live.world.sql("SELECT answer FROM assistant_actions"))
+    store.delete_chat(live.actor("alice"), live.chats["alice"])
+    live.app.may_answer.set()
+    await asked
+    while personal_apps._working:
+        await asyncio.sleep(0.01)
+    rows = live.world.sql(
+        "SELECT state, answer, arguments::text FROM assistant_actions WHERE user_id = %s",
+        (live.world.alice,),
+    )
+    assert rows == [("done", None, "{}")] * 2
+
+
+async def test_what_was_looked_for_is_not_recorded(live):
+    given = {"app": "notes", "tool": "list_notes", "arguments": {"about": "zanzibarite"}}
+    await live.say("alice", "ALPHA", ("use_my_app", given))
+    assert live.app.calls[0][2] == {"about": "zanzibarite"}
+    rows = live.world.sql(
+        "SELECT arguments::text, answer FROM assistant_actions WHERE user_id = %s",
+        (live.world.alice,),
+    )
+    assert rows == [("{}", None)]
+
+
 async def test_nothing_of_it_is_in_any_other_table_or_in_the_log(live, caplog):
     """Every table and every log line, for what was sent and what came back."""
     caplog.set_level(logging.DEBUG)
@@ -484,6 +606,11 @@ async def test_nothing_of_it_is_in_any_other_table_or_in_the_log(live, caplog):
     live.app.trouble = "hang up"
     (made,) = (await live.say("alice", "BRAVO", new("zanzibarite")))["items"]
     await live.approve("alice", made)
+    live.app.trouble = None
+    live.app.asks_first = {"jsonrpc": "2.0", "id": "p1", "method": "zanzibarite"}
+    (made,) = (await live.say("alice", "CHARLIE", new("zanzibarite")))["items"]
+    assert (await live.approve("alice", made)).json()["items"][0]["result"] == "done"
+    assert live.app.replied.is_set()
     assert "zanzibarite" not in caplog.text
     tables = live.world.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     found = {

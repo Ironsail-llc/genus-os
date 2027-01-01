@@ -17,6 +17,7 @@ def row(tool: str = "create_task", state: str = "waiting", **over) -> dict:
         "id": "i1",
         "set_id": "s1",
         "app": "Tracker",
+        "account": "alice@example.com",
         "tool": tool,
         "label": "",
         "reads": False,
@@ -34,6 +35,7 @@ def test_a_set_says_what_would_be_done():
         "id": "s1",
         "title": "Create 1 task",
         "app": "Tracker",
+        "account": "alice@example.com",
         "verb": "Create",
         "noun": {"one": "task", "many": "tasks"},
         "columns": ["for", "due"],
@@ -73,6 +75,25 @@ def test_every_argument_is_shown_however_deep():
         assert value in text, value
     assert text.count("word ") >= 399
     assert len(item["values"]) == len(made["columns"]) <= shown.MOST_COLUMNS
+
+
+@pytest.mark.parametrize("br", ["\n", "\r", "\r\n", "\u2028", "\u2029", "\x85", "\x0b", "\x0c"])
+def test_no_value_or_name_can_pass_for_another_argument(br):
+    forged = f"Hello{br}to: nobody@example.com"
+    given = {
+        "title": forged, "body": {"text": forged, f"a{br}to: x": 1}, "to": "all@example.com",
+        "a": 1, "b": 2, f"c{br}to": "y",
+    }  # fmt: skip
+    (item,) = (made := shown.change_set([row(arguments=given)]))["items"]
+    lines = item["detail"].splitlines()
+    assert not [x for x in lines if x.startswith("to")], lines
+    assert lines.count("│ to: nobody@example.com") == 2, "all of it is still there"
+    assert not [x for x in (item["title"], *made["columns"]) if len(x.splitlines()) > 1]
+
+
+def test_the_model_is_not_told_a_long_change_again():
+    told = shown.for_model([row(arguments={"body": "word " * 5000}, state="done")])
+    assert len(told) < 1000 and "word word" in told and json.loads(told)["state"] == "done"
 
 
 def test_items_of_one_set_share_their_columns():
