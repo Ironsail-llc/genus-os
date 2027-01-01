@@ -104,6 +104,47 @@ def _finish_child(context, *, tenant="team", task="task", root="parent", status=
     )
 
 
+@pytest.mark.parametrize("difference", ["none", "task", "run", "tenant", "no-hold"])
+async def test_worker_result_reports_a_hold_only_to_the_same_assignment(monkeypatch, difference):
+    from unittest.mock import AsyncMock
+
+    from robothor.engine.models import AgentConfig
+    from robothor.engine.tools.handlers import spawn
+
+    _, context = _assigned_run()
+    if difference != "no-hold":
+        _finish_child(context)
+    # The next worker has finished its own list. The first still matters.
+    child = AgentRun(
+        tenant_id="other" if difference == "tenant" else "team",
+        task_id="other" if difference == "task" else "task",
+        parent_run_id="other" if difference == "run" else "parent",
+        status=RunStatus.COMPLETED,
+        output_text="Finished.",
+    )
+    runner = SimpleNamespace(config=object(), execute=AsyncMock(return_value=child))
+    worker = AgentConfig(id="worker", name="Worker")
+    monkeypatch.setattr(
+        "robothor.engine.spawn_release.load_child_config", AsyncMock(return_value=(worker, ""))
+    )
+    monkeypatch.setattr(spawn, "_build_parent_context_block", lambda *_a, **_k: None)
+    token = spawn._current_spawn_context.set(context)
+    try:
+        result = await spawn._handle_spawn_agent(
+            {"agent_id": worker.id, "message": "Check the record", "parent_task_id": child.task_id},
+            agent_id="lead",
+            _runner=runner,
+        )
+    finally:
+        spawn._current_spawn_context.reset(token)
+
+    assert result["status"] == "completed" and result["output_text"] == "Finished."
+    if difference == "none":
+        assert "verify" in result.get("task_hold", "").lower()
+    else:
+        assert "task_hold" not in result
+
+
 @pytest.mark.parametrize("status", ["pending", "in_progress"])
 def test_later_completed_sibling_cannot_hide_a_pending_delegation(status):
     from robothor.engine.task_completion import keep_completed_task_open

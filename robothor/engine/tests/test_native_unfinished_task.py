@@ -181,6 +181,7 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
     assert len(calls) == 2
     assert len(answers) == 1
     assert ("remaining item still needs" in answers[0]) == unfinished
+    assert ("task_hold" in answers[0]) == unfinished
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(
             """SELECT r.agent_id, s.tool_name, s.error_message, r.parent_run_id::text, r.status
