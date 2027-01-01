@@ -72,7 +72,7 @@ Call `todo_write` early in the run with the concrete steps. Mark `in_progress`/`
 **3. Leave unfinished work visible.**
 Mark each item complete only after verifying the result. An assigned task stays open when its own checklist has pending items or a worker reports unfinished items to the same parent run and task. A second worker finishing its list cannot clear the first worker's hold.
 
-When a worker result includes `task_hold`, the lead's turn can finish while the task stays open. Check the current task and verify the outstanding item against the underlying record. If authorized, call `resolve_task` once the work is complete. Otherwise record the next step and arrange follow-up. The hold itself does not schedule a run.
+A worker that fails, times out or is cancelled can leave pending work even before it writes its first checklist. When a worker result includes `task_hold`, the lead's turn can finish while the task stays open. Check the current task and verify the outstanding item against the underlying record. If authorized, call `resolve_task` once the work is complete. Otherwise record the next step and arrange follow-up. The hold itself does not schedule a run.
 
 If a run stops at a limit, verify the last action against the system that owns the result before continuing. A closing summary can describe partial progress. Check the current task before repeating any action or reporting success.
 
