@@ -139,18 +139,35 @@ describe("proposed changes", () => {
 
   it("are left alone while they are being made, then shown as they went", async () => {
     server.on(ROUTE, () => {
-      const running: ChangeSet = { ...CHANGES, status: "running" };
+      const running: ChangeSet = { ...CHANGES, status: "running", items: CHANGES.items.map((i, n) => (n ? i : { ...i, result: "done" })) };
       hold(running);
       return reply(running);
     });
     const sheet = await openSheet();
     fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
     expect(await sheet.findByText("Working on it")).toBeVisible();
+    expect(sheet.getByText("Done")).toBeVisible();
+    expect(sheet.getAllByText("Being made")).toHaveLength(2);
     expect(sheet.queryByRole("checkbox")).toBeNull();
     expect(sheet.queryByRole("button", { name: /Create|Cancel|Ask for a change/ })).toBeNull();
     hold(done(["i1", "i2", "i3"]));
     expect(await sheet.findByText("3 tasks done in Tracker.", undefined, { timeout: 4_000 })).toBeVisible();
   });
+
+  it("are not offered again by an older copy of the chat", async () => {
+    // The chat still reads as it was before the decision.
+    server.on(ROUTE, () => reply({ ...CHANGES, status: "running" }));
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
+    await sheet.findByText("Working on it");
+    const reads = () => server.calls.filter((c) => c.path === `/chats/${A}/messages`).length;
+    const before = reads();
+    await waitFor(() => expect(reads()).toBeGreaterThan(before + 1), { timeout: 6_000 });
+    expect(sheet.getByText("Working on it")).toBeVisible();
+    expect(sheet.queryByRole("button", { name: "Create 3 tasks" })).toBeNull();
+    hold(done(["i1", "i2", "i3"]));
+    expect(await sheet.findByText("3 tasks done in Tracker.", undefined, { timeout: 4_000 })).toBeVisible();
+  }, 15_000);
 
   it("say what they are when nothing would be made", async () => {
     hold({ ...CHANGES, title: "Delete 3 tasks", verb: "Delete" });
