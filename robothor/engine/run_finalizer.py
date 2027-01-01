@@ -41,6 +41,7 @@ from robothor.assistant.privacy import WITHHELD, is_private_run
 from robothor.engine.analytics import is_benchmark_run
 from robothor.engine.early_done import apply_output_policies
 from robothor.engine.fleet_breakers import sync_final_run_cost
+from robothor.engine.handed_over import run_saved
 from robothor.engine.interactive_recency import (  # noqa: F401
     INTERACTIVE_WARMUP_MAX_AGE_S,
     _seconds_since_last_interactive_run,
@@ -51,11 +52,7 @@ from robothor.engine.interactive_recency import (  # noqa: F401
 # llm_client.LLMClient (Phase A / Slice 1). AgentRunner delegates to an
 # instance of it; the historical method surface is preserved via thin
 # delegators/aliases below so existing call sites keep working unchanged.
-from robothor.engine.models import (
-    AgentRun,
-    DeliveryMode,
-    RunStatus,
-)
+from robothor.engine.models import AgentRun, DeliveryMode, RunStatus
 from robothor.engine.reasoning_replay import same_model
 from robothor.engine.run_log import log_run_end
 
@@ -825,6 +822,7 @@ class RunFinalizationMixin:
             logger.warning("Failed to update run in database: %s", _sanitize(e))
 
         self._update_task_for_run(run)
+        run_saved(run)
 
     @staticmethod
     def _update_task_for_run(run: AgentRun) -> None:

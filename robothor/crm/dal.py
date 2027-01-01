@@ -4349,6 +4349,7 @@ def answer_question(
                 )
             conn.commit()
             if ok:
+                _publish_room_task(tenant_id, task_id)
                 _safe_audit(
                     "answer_question",
                     "task",

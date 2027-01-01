@@ -297,7 +297,8 @@ def _drop_copies(task_id: str) -> None:
 
 
 def drop_old_copies() -> int:
-    """Remove the copies of jobs that ended on another machine. Returns how many jobs."""
+    """Remove the copies of jobs that ended on another machine, or that nobody
+    closed in time (``engine/retention.py``). Returns how many jobs."""
     from robothor.engine.attachments import inbox_root
 
     root = inbox_root(channel=TAG)
@@ -307,7 +308,9 @@ def drop_old_copies() -> int:
     with _cursor(read_only=True) as cur:
         cur.execute(
             "SELECT task_id::text AS id FROM assistant_handoffs "
-            "WHERE task_id = ANY(%s::uuid[]) AND answered_at IS NOT NULL",
+            "h WHERE task_id = ANY(%s::uuid[]) AND (answered_at IS NOT NULL OR NOT EXISTS ("
+            "SELECT 1 FROM assistant_handoff_files f WHERE f.tenant_id = h.tenant_id "
+            "AND f.handoff_id = h.id AND f.data IS NOT NULL))",
             (here,),
         )
         ended = [r["id"] for r in cur.fetchall()]
@@ -316,42 +319,113 @@ def drop_old_copies() -> int:
     return len(ended)
 
 
-def task_changed(tenant_id: str, task_id: str) -> None:
-    """Tell the chat how the job ended, once it has. Called for every task."""
+def _runs(which: str) -> str:
+    """The last run of a job, not one a run of it started, that is ``which``."""
+    return (
+        "LEFT JOIN LATERAL (SELECT r.id::text AS id, r.status, r.output_text AS words "
+        "FROM agent_runs r WHERE r.tenant_id = h.tenant_id AND r.task_id = h.task_id "
+        f"AND r.parent_run_id IS NULL AND {which} ORDER BY r.created_at DESC LIMIT 1)"
+    )
+
+
+_STATE = (
+    f"SELECT {_ROW}, h.told_run_id::text AS told, t.status = 'DONE' AS done, "
+    "t.deleted_at IS NOT NULL AS deleted, t.resolution, going.id IS NOT NULL AS going, "
+    "answer.id AS answer_id, answer.words AS answer, "
+    "last.id AS last_id, last.status AS last_status, last.words AS last_words "
+    "FROM assistant_handoffs h "
+    "JOIN crm_tasks t ON t.tenant_id = h.tenant_id AND t.id = h.task_id "
+    + _runs("r.status IN ('pending', 'running')")
+    + " going ON true "
+    + _runs("r.status = 'completed'")
+    + " answer ON true "
+    + _runs("true")
+    + " last ON true "
+    "WHERE h.tenant_id = %s AND h.task_id = %s::uuid AND h.answered_at IS NULL FOR UPDATE OF h"
+)
+
+
+def _the_end(row: dict[str, Any], link: str) -> str | None:
+    """What to say of a job that has ended; None while it has not."""
+    if row["deleted"]:
+        return f"The job for {row['agent_name']} was deleted in Work."
+    if row["going"] or not row["done"]:  # what it says at its end is the answer
+        return None
+    # The run's own words: a resolution keeps only the start of them.
+    if row["answer_id"] and row["answer_id"] != row["told"]:
+        return f"{row['agent_name']} has finished. {link}\n\n{row['answer'] or ''}"
+    said = "was closed in Work" if row["told"] else "has ended"
+    return f"The job for {row['agent_name']} {said}. {link}\n\n{row['resolution'] or ''}"
+
+
+def _still_open(row: dict[str, Any], link: str) -> str | None:
+    """What to say of a run that ended and left its job open. A failed one is
+    tried again, and given up in :func:`could_not_finish`."""
+    if row["going"] or row["last_id"] == row["told"]:
+        return None
+    how = {"completed": "stopped", "cancelled": "was stopped before it finished"}
+    if row["last_status"] not in how:
+        return None
+    return (
+        f"{row['agent_name']} {how[row['last_status']]}. The job is still open. {link}"
+        f"\n\n{row['last_words'] or ''}"
+    )
+
+
+def task_changed(tenant_id: str, task_id: str, *, run_ended: bool = False) -> None:
+    """Tell the chat how the job ended, once it has. Called for every task that
+    changed, and for every task's run once it is stored (``run_ended``), when a
+    job that stays open is said too."""
     task = canonical_uuid(task_id)
     if task is None:
         return
     with tenant_scope(tenant_id), _cursor() as cur:
-        cur.execute(
-            # The last run's own words: a resolution keeps only the start of them.
-            f"SELECT {_ROW}, t.deleted_at, COALESCE("
-            "(SELECT r.output_text FROM agent_runs r WHERE r.tenant_id = h.tenant_id "
-            "AND r.task_id = h.task_id AND r.parent_run_id IS NULL AND r.status = 'completed' "
-            "ORDER BY r.created_at DESC LIMIT 1), t.resolution, '') AS answer "
-            "FROM assistant_handoffs h "
-            "JOIN crm_tasks t ON t.tenant_id = h.tenant_id AND t.id = h.task_id "
-            "WHERE h.tenant_id = %s AND h.task_id = %s::uuid AND h.answered_at IS NULL "
-            "AND (t.status = 'DONE' OR t.deleted_at IS NOT NULL) FOR UPDATE OF h",
-            (tenant_id, task),
-        )
+        cur.execute(_STATE, (tenant_id, task))
         row = cur.fetchone()
         if row is None:
             return
-        text = f"{row['agent_name']} has finished. {_job_link(task)}\n\n{row['answer']}".strip()
-        if row["deleted_at"]:
-            text = f"The job for {row['agent_name']} was deleted in Work."
-        _say(tenant_id, row["chat_id"], text, kind=ANSWER)
-        cur.execute(
-            "UPDATE assistant_handoffs SET answered_at = now() "
-            "WHERE tenant_id = %s AND task_id = %s::uuid",
-            (tenant_id, task),
-        )
-        cur.execute(
-            "UPDATE assistant_handoff_files SET data = NULL "
-            "WHERE tenant_id = %s AND handoff_id = %s::uuid",
-            (tenant_id, row["id"]),
-        )
+        link = _job_link(task)
+        if text := _the_end(row, link):
+            _say(tenant_id, row["chat_id"], text.strip(), kind=ANSWER)
+            cur.execute(
+                "UPDATE assistant_handoffs SET answered_at = now() "
+                "WHERE tenant_id = %s AND task_id = %s::uuid",
+                (tenant_id, task),
+            )
+            cur.execute(
+                "UPDATE assistant_handoff_files SET data = NULL "
+                "WHERE tenant_id = %s AND handoff_id = %s::uuid",
+                (tenant_id, row["id"]),
+            )
+        elif run_ended and (text := _still_open(row, link)):
+            _say(tenant_id, row["chat_id"], text.strip(), kind=ANSWER)
+            cur.execute(
+                "UPDATE assistant_handoffs SET told_run_id = %s::uuid "
+                "WHERE tenant_id = %s AND task_id = %s::uuid",
+                (row["last_id"], tenant_id, task),
+            )
+            return
+        else:
+            return
     _drop_copies(task)
+
+
+def answer_missed() -> int:
+    """Bring back the end of each job whose engine stopped before it could. Returns
+    how many."""
+    with _cursor() as cur:
+        cur.execute(
+            "SELECT h.tenant_id, h.task_id::text AS task_id FROM assistant_handoffs h "
+            "JOIN crm_tasks t ON t.tenant_id = h.tenant_id AND t.id = h.task_id "
+            "WHERE h.answered_at IS NULL AND (t.deleted_at IS NOT NULL OR t.status = 'DONE' "
+            "AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.tenant_id = h.tenant_id "
+            "AND r.task_id = h.task_id AND r.parent_run_id IS NULL "
+            "AND r.status IN ('pending', 'running')))"
+        )
+        missed = [(r["tenant_id"], r["task_id"]) for r in cur.fetchall()]
+    for tenant_id, task_id in missed:
+        task_changed(tenant_id, task_id)
+    return len(missed)
 
 
 def could_not_finish(tenant_id: str, task_id: str, agent_id: str) -> None:

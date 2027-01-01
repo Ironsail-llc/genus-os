@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS assistant_handoffs (
     task_id     UUID NOT NULL,
     agent_id    TEXT NOT NULL,
     agent_name  TEXT NOT NULL,
+    -- When the agent was sent for. Empty: whoever sent it stopped halfway, and
+    -- sending it again starts from nothing.
+    sent_at     TIMESTAMPTZ,
+    -- The run whose words the chat has, while the job is still open.
+    told_run_id UUID,
     -- When the chat was told how the job ended.
     answered_at TIMESTAMPTZ,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -30,6 +35,8 @@ CREATE TABLE IF NOT EXISTS assistant_handoff_files (
     name       TEXT NOT NULL,
     type       TEXT NOT NULL,
     data       BYTEA,
+    -- A job nobody closes loses its copies some days after this (engine/retention.py).
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, handoff_id, position),
     FOREIGN KEY (tenant_id, handoff_id)
         REFERENCES assistant_handoffs (tenant_id, id) ON DELETE CASCADE

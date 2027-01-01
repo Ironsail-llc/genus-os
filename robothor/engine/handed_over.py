@@ -18,6 +18,8 @@ from robothor.engine import attachments
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from robothor.engine.models import AgentRun
+
 logger = logging.getLogger(__name__)
 
 
@@ -77,6 +79,18 @@ async def given_up(tenant_id: str, task_id: str, agent_id: str) -> None:
         await asyncio.to_thread(could_not_finish, tenant_id, task_id, agent_id)
     except Exception as exc:  # noqa: BLE001 - the event is dead-lettered all the same
         logger.warning("Could not tell a person their job failed: %s", type(exc).__name__)
+
+
+def run_saved(run: AgentRun) -> None:
+    """A run of some task is stored: its words are the answer, if a person asked."""
+    from robothor.assistant.handoff import task_changed
+
+    if not run.task_id or run.parent_run_id:
+        return
+    try:
+        task_changed(run.tenant_id, run.task_id, run_ended=True)
+    except Exception as exc:  # noqa: BLE001 - the run is stored; the daily clean-up looks again
+        logger.warning("Could not answer a hand-off: %s", type(exc).__name__)
 
 
 def as_data(message: dict[str, Any]) -> dict[str, Any]:
