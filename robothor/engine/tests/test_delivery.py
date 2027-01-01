@@ -102,6 +102,44 @@ class TestFailedRunDelivery:
         assert run.output_text is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["diagnostic", "budget", "note"])
+    async def test_unconfirmed_schedule_delivers_only_the_reconciliation_notice(
+        self, _register_mock_sender, case
+    ):
+        from robothor.engine.delivery import deliver
+        from robothor.engine.models import RunStep, StepType, TriggerType
+        from robothor.engine.scheduled_completion import confirm_scheduled_run
+
+        run = _make_run(
+            trigger_type=TriggerType.CRON,
+            trigger_detail="scheduled" if case == "note" else "heartbeat:0 * * * *",
+            output_text="Unconfirmed result",
+            budget_exhausted=case == "budget",
+        )
+        step = RunStep(
+            run_id=run.id,
+            step_type=StepType.TOOL_CALL,
+            tool_name="create_note",
+            tool_input={"body": "Private saved note. " * 20},
+        )
+        run.steps.append(step)
+        if case == "diagnostic":
+            run.steps.append(
+                RunStep(run_id=run.id, step_type=StepType.ERROR, error_message="Private diagnostic")
+            )
+
+        with patch("robothor.engine.tracking.get_run", return_value=None):
+            result = await confirm_scheduled_run(run, run.tenant_id, run.agent_id)
+        assert result.status == RunStatus.FAILED and result.output_text is None
+        assert await deliver(_make_config(), result)
+        _register_mock_sender.assert_awaited_once()
+        text = _register_mock_sender.await_args.args[1]
+        assert "Private" not in text and "Unconfirmed result" not in text
+        assert "Reconcile prior actions before retrying." in text
+        assert run.steps[0] is step and run.output_text == "Unconfirmed result"
+        assert run.budget_exhausted == (case == "budget")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("persist_first", [True, False])
     async def test_failed_run_records_raw_output_in_either_order(
         self, _register_mock_sender, persist_first
