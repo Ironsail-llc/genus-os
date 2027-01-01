@@ -229,6 +229,8 @@ def run_identity(run: Any) -> dict[str, Any]:
     }
     if context and context.resumed_run_ids:
         identity["resumed_run_ids"] = list(context.resumed_run_ids)
+    if context and context.resumed_request_ids:
+        identity["resumed_request_ids"] = list(context.resumed_request_ids)
     if getattr(run, "agent_mode", ""):  # off / shadow / live (robothor/engine/agent_mode.py)
         identity["mode"] = run.agent_mode
     if getattr(run, "capability_tier", ""):
@@ -283,6 +285,7 @@ def runtime_entrypoint(
             budget_id=inherited.budget_id if inherited else None,
             deadline=inherited.deadline if inherited else None,
             parent_goal_id=inherited.parent_goal_id if inherited else None,
+            resumed_request_ids=inherited.resumed_request_ids if inherited else (),
         )
         resume = values.pop("resume_from_run_id", None)
         request = RunRequest(

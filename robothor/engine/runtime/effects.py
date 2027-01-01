@@ -324,7 +324,7 @@ def begin(
     ):
         _lock(cur, context)
         if tool_name not in NEVER_REPLAYED_TOOLS:
-            if context.resumed_run_ids:
+            if context.resumed_run_ids or context.resumed_request_ids:
                 from robothor.engine.runtime.resume_effects import previous_receipt
 
                 previous = previous_receipt(cur, context, agent_id, digest, refresh)
