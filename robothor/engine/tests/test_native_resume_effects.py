@@ -34,6 +34,8 @@ class Worker:
         resume_from_run_id=None,
         trigger_type=TriggerType.EVENT,
         confirmed=True,
+        delegates=(),
+        spawn_context=None,
     ):
         context = active_context.get()
         self.requests.append(context.request_id)
@@ -42,12 +44,26 @@ class Worker:
             tenant_id=tenant_id,
             user_id=user_id,
             resume_from_run_id=resume_from_run_id,
+            parent_run_id=getattr(spawn_context, "parent_run_id", None),
             status=RunStatus.CANCELLED,
             trigger_type=trigger_type,
         )
         # The checkpoint predates this iteration's write. Do not include its
         # result in the saved messages: only the real journal can supply it.
         self.saved[run.id] = {"messages": [], "runtime_context": run_identity(run)}
+        if delegates:
+            await self.execute(
+                delegates[0],
+                message,
+                user_id=user_id,
+                tenant_id=tenant_id,
+                trigger_type=TriggerType.SUB_AGENT,
+                correlation_id=correlation_id,
+                spawn_context=SimpleNamespace(parent_run_id=run.id),
+                delegates=delegates[1:],
+                confirmed=confirmed,
+            )
+            return run
         tool = ToolContext(agent_id=agent_id, tenant_id=tenant_id, user_id=user_id, run_id=run.id)
 
         async def write():
@@ -115,3 +131,27 @@ async def test_other_work_and_other_arguments_still_run(worker):
     second = await worker.execute("worker", "two", resume_from_run_id=first.id)
     independent = await worker.execute("worker", "one")
     assert worker.writes == [first.id, second.id, independent.id]
+
+
+@pytest.mark.parametrize("delegates", [("writer",), ("other",), ("lead", "writer"), ()])
+async def test_resumed_family_reconciles_a_child_action_without_disclosing_it(worker, delegates):
+    first = await worker.execute("parent", "one", user_id="person", delegates=("writer",))
+    assert len(worker.writes) == 1
+    second = await worker.execute(
+        "parent", "one", user_id="person", delegates=delegates, resume_from_run_id=first.id
+    )
+    await worker.execute(
+        "parent", "one", user_id="person", delegates=delegates, resume_from_run_id=second.id
+    )
+    assert len(worker.writes) == 1
+    for refusal in worker.answers[1:]:
+        assert refusal["not_sent"] and not refusal["retryable"]
+        assert "reconcil" in refusal["error"].lower()
+        assert "original-note" not in str(refusal)
+
+
+async def test_new_delegated_job_and_new_arguments_still_run(worker):
+    first = await worker.execute("parent", "one", delegates=("worker",))
+    await worker.execute("parent", "two", delegates=("worker",), resume_from_run_id=first.id)
+    await worker.execute("parent", "one", delegates=("worker",))
+    assert len(worker.writes) == 3
