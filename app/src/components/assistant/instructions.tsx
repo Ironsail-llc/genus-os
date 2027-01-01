@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { whyNot } from "@/lib/assistant/queries";
+import { useAppQueryClient } from "@/lib/query/query-client";
 import { Notice } from "./notice";
 
 /** The most the server keeps (`robothor/assistant/store.py`). */
@@ -18,7 +20,9 @@ export function Instructions({ label, placeholder, saved, onSave }: {
   onSave: (words: string) => Promise<void>;
 }) {
   const [text, setText] = useState(saved);
-  const [state, setState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const [problem, setProblem] = useState<string | null>(null);
+  const client = useAppQueryClient();
   const changed = text !== saved;
 
   const save = async () => {
@@ -26,11 +30,13 @@ export function Instructions({ label, placeholder, saved, onSave }: {
     const words = text.trim();
     setText(words);
     setState("saving");
+    setProblem(null);
     try {
       await onSave(words);
       setState("saved");
-    } catch {
-      setState("failed");
+    } catch (error) {
+      setState("idle");
+      setProblem(whyNot(client, error, "Your words were not saved. They are still here."));
     }
   };
   return (
@@ -44,6 +50,7 @@ export function Instructions({ label, placeholder, saved, onSave }: {
           onChange={(e) => {
             setText(e.target.value);
             setState("idle");
+            setProblem(null);
           }}
           placeholder={placeholder}
           className={TEXT_FIELD}
@@ -56,7 +63,7 @@ export function Instructions({ label, placeholder, saved, onSave }: {
           </Button>
         )}
         {!changed && state === "saved" && <span role="status" className="text-[13px] text-muted-foreground">Saved</span>}
-        {state === "failed" && <Notice>Your words were not saved. They are still here.</Notice>}
+        {problem && <Notice>{problem}</Notice>}
       </div>
     </div>
   );

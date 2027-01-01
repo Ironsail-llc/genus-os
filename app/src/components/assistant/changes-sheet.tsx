@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AssistantError } from "@/lib/assistant/api";
-import { argumentsIn, decide, makesNew, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
+import { argumentsIn, decide, makesNew, useFate, valuesOf, type Change, type ChangeSet, type Decision } from "@/lib/assistant/changes";
 import { signInPage } from "@/lib/assistant/connections";
 import { leaveInNewTab } from "@/lib/assistant/leave";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -48,9 +48,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
   const set = item as ChangeSet;
   const client = useAppQueryClient();
   const [left, setLeft] = useState<ReadonlySet<string>>(new Set());
-  const [deciding, setDeciding] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const [signIn, setSignIn] = useState<"no" | "needed" | "begun">("no");
+  const { deciding, problem, signIn, change: setFate, isDeciding } = useFate(set.id);
   const waiting = set.status === "waiting";
   const ticked = set.items.filter((i) => !left.has(i.id));
 
@@ -61,23 +59,22 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
       return next;
     });
   const send = async (decision: Decision) => {
-    if (deciding) return;
-    setDeciding(true);
-    setProblem(null);
-    setSignIn("no");
+    if (isDeciding()) return;
+    setFate({ deciding: true, problem: null, signIn: "no" });
     try {
-      await decide(client, chatId, set, decision);
+      await decide(client, chatId, set, decision, (words) => setFate({ problem: words }));
+      setFate({ deciding: false, problem: null });
     } catch (error) {
       const { status = 0, said = null, code = null } = error instanceof AssistantError ? error : {};
-      // It goes on waiting: once signed in, the same press works.
-      if (code === "not_connected") setSignIn("needed");
-      setProblem(
-        status === 0 || status >= 500
-          ? `There was no answer, and nothing shows as done. Look in ${set.app} before you try again.`
-          : `Nothing was done.${said ? ` ${said}` : ""}`,
-      );
-    } finally {
-      setDeciding(false);
+      setFate({
+        deciding: false,
+        // It goes on waiting: once signed in, the same press works.
+        ...(code === "not_connected" && { signIn: "needed" }),
+        problem:
+          status === 0 || status >= 500
+            ? `There was no answer, and nothing shows as done. Look in ${set.app} before you try again.`
+            : `Nothing was done.${said ? ` ${said}` : ""}`,
+      });
     }
   };
 
@@ -85,11 +82,10 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
     const tab = leaveInNewTab();
     try {
       tab.go(await signInPage(set.app));
-      setProblem(null);
-      setSignIn("begun");
+      setFate({ problem: null, signIn: "begun" });
     } catch (error) {
       tab.close();
-      setProblem((error instanceof AssistantError && error.said) || `The sign-in to ${set.app} could not be started.`);
+      setFate({ problem: (error instanceof AssistantError && error.said) || `The sign-in to ${set.app} could not be started.` });
     }
   };
 

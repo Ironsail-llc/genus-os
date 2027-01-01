@@ -15,6 +15,7 @@ import {
   type Connection,
 } from "@/lib/assistant/connections";
 import { leaveFor } from "@/lib/assistant/leave";
+import { whyNot } from "@/lib/assistant/queries";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { Activity } from "./activity";
@@ -78,7 +79,7 @@ function Apps({ active }: { active: boolean }) {
     try {
       await work();
     } catch (error) {
-      setProblem(reason(error, otherwise));
+      setProblem(whyNot(client, error, reason(error, otherwise)));
     } finally {
       setBusy(null);
     }
@@ -175,13 +176,13 @@ function AppButton({ app, busy, onSignIn, onEnd }: {
 function AskFirst({ active }: { active: boolean }) {
   const client = useAppQueryClient();
   const preferences = usePreferences(active);
-  const [problem, setProblem] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   const choose = async (confirmChanges: boolean) => {
-    setProblem(false);
+    setProblem(null);
     try {
       await changePreferences(client, { confirmChanges });
-    } catch {
-      setProblem(true);
+    } catch (error) {
+      setProblem(whyNot(client, error, "Your choice was not saved."));
     }
   };
   return (
@@ -207,7 +208,7 @@ function AskFirst({ active }: { active: boolean }) {
           </label>
         ))
       )}
-      {problem && <Notice>Your choice was not saved.</Notice>}
+      {problem && <Notice>{problem}</Notice>}
     </fieldset>
   );
 }

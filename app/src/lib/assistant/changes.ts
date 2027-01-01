@@ -1,8 +1,10 @@
 "use client";
 
-import type { QueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, type QueryClient } from "@tanstack/react-query";
+import { useAppQueryClient } from "@/lib/query/query-client";
 import { AssistantError, call, chatUrl } from "./api";
-import { chatKey } from "./queries";
+import { look } from "./look-again";
+import { chatKey, chatQuery } from "./queries";
 import type { ChatDetail, SheetItem } from "./types";
 
 /** One proposed change, and how it went once decided. */
@@ -61,7 +63,7 @@ export type Decision = { decision: "approve"; itemIds: string[] } | { decision: 
  * as decided. When the reply is lost the chat is read again: the changes may
  * have been made, and asking twice could make them twice.
  */
-export async function decide(client: QueryClient, chatId: string, set: ChangeSet, decision: Decision): Promise<void> {
+export async function decide(client: QueryClient, chatId: string, set: ChangeSet, decision: Decision, unseen: (words: string) => void): Promise<void> {
   const key = chatKey(chatId);
   try {
     const answer = await call<ChangeSet>(chatUrl(chatId, `/changes/${encodeURIComponent(set.id)}`), { method: "POST", body: decision });
@@ -80,11 +82,38 @@ export async function decide(client: QueryClient, chatId: string, set: ChangeSet
     );
   } catch (error) {
     if (!(error instanceof AssistantError) || (error.status !== 0 && error.status < 500)) throw error;
-    await client.refetchQueries({ queryKey: key });
-    const now = client
-      .getQueryData<ChatDetail>(key)
-      ?.messages.flatMap((m) => m.items ?? [])
+    const read = async () => {
+      // One already on its way is older than the decision.
+      await client.cancelQueries({ queryKey: key });
+      return client.fetchQuery({ ...chatQuery(chatId, true), retry: false });
+    };
+    const { messages } = await look(read, "this was done", unseen).catch(() => {
+      // The chat is gone, and with it the only place that would say.
+      throw error;
+    });
+    const now = messages
+      .flatMap((m) => m.items ?? [])
       .find((i) => i.id === set.id) as ChangeSet | undefined;
     if (!now || now.status === "waiting") throw error;
   }
+}
+
+/** How a decision goes. Outlives the sheet: closed and opened again, it is not asked for twice. */
+export interface Fate {
+  deciding: boolean;
+  problem: string | null;
+  signIn: "no" | "needed" | "begun";
+}
+const UNDECIDED: Fate = { deciding: false, problem: null, signIn: "no" };
+
+export function useFate(setId: string) {
+  const client = useAppQueryClient();
+  const queryKey = ["assistant", "fate", setId];
+  const { data = UNDECIDED } = useQuery<Fate>({ queryKey, queryFn: skipToken, gcTime: Infinity }, client);
+  return {
+    ...data,
+    change: (changes: Partial<Fate>) => void client.setQueryData<Fate>(queryKey, (held = UNDECIDED) => ({ ...held, ...changes })),
+    /** As of now: a second press may come before the screen is drawn again. */
+    isDeciding: () => client.getQueryData<Fate>(queryKey)?.deciding ?? false,
+  };
 }

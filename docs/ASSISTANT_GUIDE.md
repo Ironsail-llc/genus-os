@@ -21,7 +21,9 @@ which takes its name from your first message. Shift+Enter starts a new line.
 - If an answer breaks off, or never comes, the chat says so and offers **Ask
   again**. What was already written stays.
 - A picture in an answer is shown as a link and is not loaded until you open it.
-- If a message could not be sent, your words stay in the message box.
+- If a message could not be sent, your words are put back in the message box. If
+  nobody can say yet whether it arrived, the chat says that, looks again, and only
+  then offers it back.
 
 The list beside the chat holds your chats, newest first. **Search** looks
 through names and messages. The three dots beside a chat rename it, move it into

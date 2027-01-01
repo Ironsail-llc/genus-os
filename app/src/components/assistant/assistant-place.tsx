@@ -85,7 +85,8 @@ function Assistant({ visible }: { visible: boolean }) {
     // A file still on its way up arrives where it was added.
     drafts.set(origin, { text: "", adding: since?.adding });
     // Refused or not, the chat exists and holds the words: it is where to go on.
-    const sent = sendOrKeep(client, drafts, id, text, files);
+    // That is known once it was sent or refused, or while nobody can say which.
+    const sent = new Promise<void>((known) => void sendOrKeep(client, drafts, id, text, files, known).then(() => known()));
     // So is anything typed or added while it was being made.
     const typed = since?.text.trim() ?? "";
     redraft(drafts, id, {

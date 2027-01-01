@@ -5,6 +5,7 @@ import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { FetchRefused } from "@/lib/query/fetch-refused";
 import { deleteChat, deleteProject, fetchChat, fetchChats, fetchProjects, patchChat, patchProject, type ChatChanges } from "./api";
+import { noAnswer } from "./look-again";
 import type { Chat, ChatDetail, Project, SheetItem } from "./types";
 
 const CHAT = ["assistant", "chat"] as const;
@@ -91,6 +92,16 @@ export async function changeChat(client: QueryClient, id: string, changes: ChatC
 export async function changeProject(client: QueryClient, id: string, changes: { name?: string; instructions?: string }) {
   await patchProject(id, changes);
   await refreshProjects(client);
+}
+
+/**
+ * Why something was not done. Without an answer nobody can say that it was
+ * not: what is on screen is read again, for the person to see.
+ */
+export function whyNot(client: QueryClient, error: unknown, otherwise: string): string {
+  if (!noAnswer(error)) return otherwise;
+  void client.invalidateQueries({ queryKey: ["assistant"] });
+  return "There was no answer, so this may have been done. Look before you try again.";
 }
 
 /** Deleted now or already: either way it is gone. */

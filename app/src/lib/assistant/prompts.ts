@@ -4,6 +4,7 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ASSISTANT_API, AssistantError, call, fetchPrompts } from "./api";
+import { whyNot } from "./queries";
 import type { Prompt } from "./types";
 
 const PROMPTS = ["assistant", "prompts"] as const;
@@ -29,7 +30,7 @@ export async function removePrompt(client: QueryClient, id: string) {
 }
 
 /** Why a prompt was not kept, for the person. */
-export function notKept(error: unknown): string {
+export function notKept(client: QueryClient, error: unknown): string {
   const said = error instanceof AssistantError && error.status < 500 ? error.said : null;
-  return `The prompt was not saved.${said ? ` ${said}` : ""}`;
+  return whyNot(client, error, `The prompt was not saved.${said ? ` ${said}` : ""}`);
 }

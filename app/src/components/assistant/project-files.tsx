@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { FileText, Plus, X } from "lucide-react";
 import { addToProject, removeFromProject, useProjectFiles } from "@/lib/assistant/files";
+import { whyNot } from "@/lib/assistant/queries";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { cn } from "@/lib/utils";
 import { FileButton } from "./attach";
@@ -25,8 +26,8 @@ export function ProjectFiles({ projectId, active }: { projectId: string; active:
     setProblem(null);
     try {
       await removeFromProject(client, projectId, id);
-    } catch {
-      setProblem(`${name} was not removed.`);
+    } catch (error) {
+      setProblem(whyNot(client, error, `${name} was not removed.`));
     }
   };
   return (

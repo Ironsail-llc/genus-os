@@ -435,10 +435,7 @@ describe("a message whose reply was lost", () => {
     const sendLost = async (kept: boolean) => {
       server.on(`POST /chats/${A}/messages`, (body) => {
         down = true;
-        if (kept) {
-          server.state.messages[A].push(said(5, "user", String(body.content)));
-          server.state.running[A] = true;
-        }
+        if (kept) server.state.messages[A].push(said(5, "user", String(body.content)));
         return Promise.reject(new TypeError("offline"));
       });
       await sendIt();
@@ -459,11 +456,24 @@ describe("a message whose reply was lost", () => {
       await goTo("Late orders");
       expect(await within(main()).findByRole("alert")).toHaveTextContent("Nobody knows yet");
       expect(sendButton()).toBeDisabled();
+      server.state.running[A] = true;
       down = false;
       await waitFor(() => expect(within(main()).queryByRole("alert")).toBeNull(), LOOKS);
       expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
       expect(box()).toHaveValue("Next question");
       expect(sends()).toHaveLength(1);
+    });
+
+    it("is seen in the stream of its answer", async () => {
+      await sendLost(true);
+      server.state.running[A] = true;
+      await goTo("Price sheet");
+      await within(main()).findByText("What does ink cost?");
+      await goTo("Late orders");
+      await stream(A);
+      await waitFor(() => expect(within(main()).queryByRole("alert")).toBeNull(), LOOKS);
+      expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
+      expect(box()).toHaveValue("");
     });
 
     it("gives it back once the chat is seen not to have it", async () => {

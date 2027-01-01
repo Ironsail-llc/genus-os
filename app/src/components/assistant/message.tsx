@@ -87,7 +87,7 @@ export function LiveRow({ answer, reconnecting }: { answer: LiveAnswer; reconnec
       {text ? <ChatMarkdown content={text} /> : <TypingDots />}
       {reconnecting && (
         <p role="status" className="mt-2 text-[13px] text-muted-foreground">
-          The connection was lost. The answer is still being written; connecting again.
+          The connection was lost. Connecting again.
         </p>
       )}
     </div>

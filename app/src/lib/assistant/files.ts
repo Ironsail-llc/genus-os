@@ -3,6 +3,7 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ask, ASSISTANT_API, AssistantError, call, list } from "./api";
+import { noAnswer } from "./look-again";
 import { redraft, useDraft, type Draft, type Drafts } from "./drafts";
 
 /** What a file's start looks like, when it can be shown. `more`: there is more in the file. */
@@ -37,7 +38,9 @@ export async function uploadFile(file: File, projectId?: string): Promise<Stored
   return (await (await ask("/api/assistant/files", { method: "POST", body: form })).json()) as StoredFile;
 }
 
-const notAdded = (name: string, error: unknown) => {
+const notAdded = (name: string, error: unknown, projectId?: string) => {
+  // One for a message is added by this screen; what a project holds is for the list to show.
+  if (projectId && noAnswer(error)) return `There was no answer, so ${name} may have been added. Look before you try again.`;
   const said = error instanceof AssistantError ? error.said : null;
   return `${name} was not added.${said ? ` ${said}` : ""}`;
 };
@@ -49,7 +52,7 @@ async function uploadEach(files: File[], done: (file: StoredFile) => void, proje
     try {
       done(await uploadFile(file, projectId));
     } catch (error) {
-      failures.push(notAdded(file.name, error));
+      failures.push(notAdded(file.name, error, projectId));
     }
   }
   return failures.join(" ") || null;

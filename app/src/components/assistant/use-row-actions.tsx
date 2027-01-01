@@ -5,7 +5,7 @@ import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { AssistantError } from "@/lib/assistant/api";
-import { changeChat, changeProject, removeChat, removeProject } from "@/lib/assistant/queries";
+import { changeChat, changeProject, removeChat, removeProject, whyNot } from "@/lib/assistant/queries";
 import type { Chat, Project } from "@/lib/assistant/types";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import type { Go, Target } from "./go";
@@ -45,7 +45,7 @@ export function useRowActions({ open, go, rest }: {
       return true;
     } catch (error) {
       const why = error instanceof AssistantError && error.status === 403 ? error.said : null;
-      setProblem(why ? `${failure} ${why}` : failure);
+      setProblem(whyNot(client, error, why ? `${failure} ${why}` : failure));
       return false;
     }
   };
@@ -128,14 +128,18 @@ function ConfirmDelete({ name, says, work, from, rest, onClose }: Deletion & {
   rest?: RefObject<HTMLElement | null>;
   onClose: (gone: boolean) => void;
 }) {
-  const [state, setState] = useState<"asking" | "deleting" | "failed">("asking");
+  const [state, setState] = useState<"asking" | "deleting">("asking");
+  const [problem, setProblem] = useState<string | null>(null);
+  const client = useAppQueryClient();
   const remove = async () => {
     setState("deleting");
+    setProblem(null);
     try {
       await work();
       onClose(true);
-    } catch {
-      setState("failed");
+    } catch (error) {
+      setState("asking");
+      setProblem(whyNot(client, error, `${name} was not deleted.`));
     }
   };
   return (
@@ -151,7 +155,7 @@ function ConfirmDelete({ name, says, work, from, rest, onClose }: Deletion & {
       >
         <DialogTitle className="min-w-0 break-words leading-6">Delete {name}?</DialogTitle>
         <DialogDescription>{says} This cannot be undone.</DialogDescription>
-        {state === "failed" && <Notice>{name} was not deleted.</Notice>}
+        {problem && <Notice>{problem}</Notice>}
         <div className="flex justify-end gap-2">
           <Button variant="ghost" autoFocus disabled={state === "deleting"} onClick={() => onClose(false)} className="h-11 rounded-[9px]">
             Cancel

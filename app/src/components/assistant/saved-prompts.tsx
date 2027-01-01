@@ -5,6 +5,7 @@ import { Pencil, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { notKept, keepPrompt, removePrompt, usePrompts } from "@/lib/assistant/prompts";
+import { whyNot } from "@/lib/assistant/queries";
 import type { Prompt } from "@/lib/assistant/types";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { MOST_WORDS, TEXT_FIELD } from "./instructions";
@@ -46,8 +47,8 @@ function Prompts() {
     setProblem(null);
     try {
       await removePrompt(client, prompt.id);
-    } catch {
-      setProblem(`${prompt.title} was not deleted.`);
+    } catch (error) {
+      setProblem(whyNot(client, error, `${prompt.title} was not deleted.`));
     }
     setDeleting(null);
   };
@@ -106,7 +107,7 @@ function PromptForm({ prompt, onDone }: { prompt: Partial<Prompt>; onDone: () =>
       await keepPrompt(client, { id: prompt.id, title: title.trim(), body });
       onDone();
     } catch (error) {
-      setProblem(notKept(error));
+      setProblem(notKept(client, error));
       setSaving(false);
     }
   };

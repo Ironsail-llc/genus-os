@@ -14,6 +14,7 @@ import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
 import { redraft, type Drafts } from "./drafts";
+import { look, nextTry, noAnswer } from "./look-again";
 import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, SheetItem, Step } from "./types";
 import { notSent } from "./words";
@@ -26,9 +27,6 @@ const NO_MESSAGES: Message[] = [];
 const NOTHING_YET: LiveAnswer = { text: "", steps: [] };
 
 type Files = NonNullable<Message["files"]>;
-
-/** How long to wait before the nth try to read an answer again. */
-const WAITS_MS = [0, 1_000, 2_000, 5_000, 10_000];
 
 /** Changes a chat as it is held, if it is. A read already on its way is older than the change. */
 async function amend(client: QueryClient, chatId: string, change: (messages: Message[]) => Message[]) {
@@ -55,47 +53,48 @@ export function unanswered(messages: Message[]): Message | null {
   return at < 0 || messages.slice(at + 1).some((m) => !besides(m)) ? null : messages[at];
 }
 
-/** Whether a message whose reply was lost arrived all the same. */
-async function arrived(chatId: string, content: string, known: ReadonlySet<Message["id"]>): Promise<Message | null> {
-  try {
-    const { messages } = await fetchMessages(chatId);
-    return messages.findLast((m) => m.role === "user" && m.content === content && !known.has(m.id)) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** Nobody answered, or a proxy did for a server that may have gone on. */
-const LOST = [0, 502, 504];
-
-/** Puts a message into a chat and waits for the server to keep it. Any failure is the caller's. */
-async function deliver(client: QueryClient, chatId: string, content: string, files: Files) {
+async function deliver(client: QueryClient, chatId: string, content: string, files: Files, unseen: (words: string) => void) {
   const local = `local-${crypto.randomUUID()}`;
   const before = client.getQueryData<ChatDetail>(chatKey(chatId))?.messages ?? [];
   await amend(client, chatId, adding({ id: local, role: "user", content, files }));
-  let kept: Message | null = null;
+  let kept: Message;
   try {
-    kept = await sendMessage(chatId, content, files.map((f) => f.id));
+    kept = await sendMessage(chatId, content, files.map((f) => f.id)).catch(async (error) => {
+      if (!noAnswer(error)) throw error;
+      const known = new Set(before.map((m) => m.id));
+      const among = (messages: Message[] = []) =>
+        messages.findLast((m) => m.role === "user" && typeof m.id === "number" && m.content === content && !known.has(m.id));
+      // The stream of its answer may have brought it in already.
+      const read = async () =>
+        among(client.getQueryData<ChatDetail>(chatKey(chatId))?.messages) ?? among((await fetchMessages(chatId)).messages);
+      const arrived = await look(read, "your message arrived", unseen);
+      if (!arrived) throw error;
+      return arrived;
+    });
   } catch (error) {
-    if (error instanceof AssistantError && LOST.includes(error.status)) {
-      kept = await arrived(chatId, content, new Set(before.map((m) => m.id)));
-    }
-    if (!kept) {
-      await amend(client, chatId, (messages) => messages.filter((m) => m.id !== local));
-      throw error;
-    }
+    await amend(client, chatId, (messages) => messages.filter((m) => m.id !== local));
+    throw error;
   }
   await amend(client, chatId, adding(kept, local));
   // The first message names its chat, and any message moves it up.
   void refreshChats(client);
 }
 
-/** Sends; the reason when that failed, which is kept with the chat's draft. The words and files in the message box are left alone. */
-export async function sendAgain(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
+/**
+ * Sends; the reason when that failed, which is kept with the chat's draft. The
+ * words and files in the message box are left alone. `unseen` is told when
+ * nobody can say yet whether it arrived.
+ */
+export async function sendAgain(
+  client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = [], unseen?: () => void,
+): Promise<string | null> {
   redraft(drafts, chatId, { sending: true, problem: null });
   let problem: string | null = null;
   try {
-    await deliver(client, chatId, text, files);
+    await deliver(client, chatId, text, files, (words) => {
+      redraft(drafts, chatId, { problem: words });
+      unseen?.();
+    });
   } catch (error) {
     if (error instanceof AssistantError && error.status === 404) {
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
@@ -107,9 +106,11 @@ export async function sendAgain(client: QueryClient, drafts: Drafts, chatId: str
 }
 
 /** Sends what is in the message box, and on failure puts it back there, before anything typed or added since. */
-export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
+export async function sendOrKeep(
+  client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = [], unseen?: () => void,
+): Promise<string | null> {
   redraft(drafts, chatId, { text: "", files: [], filesProblem: null });
-  const problem = await sendAgain(client, drafts, chatId, text, files);
+  const problem = await sendAgain(client, drafts, chatId, text, files, unseen);
   if (problem) {
     const since = drafts.get(chatId);
     redraft(drafts, chatId, {
@@ -212,7 +213,7 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
         }
         if (signal.aborted) return;
         if (drops > 0) setReconnecting(true);
-        await new Promise((next) => setTimeout(next, WAITS_MS[Math.min(drops, WAITS_MS.length - 1)]));
+        await nextTry(drops);
         drops += 1;
       }
     })();
