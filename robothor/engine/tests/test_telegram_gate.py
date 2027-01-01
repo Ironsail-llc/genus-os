@@ -21,8 +21,8 @@ from aiogram import Bot
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import Chat, Update, User
 
-from robothor.engine import telegram
-from robothor.engine.channels import access, identities
+from robothor.engine import telegram, users
+from robothor.engine.channels import access, identities, inbound
 from robothor.engine.chat import _sessions, get_shared_session
 from robothor.engine.models import AgentRun, PlanState, RunStatus
 from robothor.identity import resolvers
@@ -380,6 +380,76 @@ async def test_the_shared_gate_refuses_a_disabled_person_in_every_mode(
     assert (await decide(native, access.GROUP_SURFACE)) == access.AccessDecision(allowed=False)
     stranger = await decide("U0STRANGER")
     assert stranger.allowed is (mode != "pairing")
+
+
+@pytest.fixture
+def slack(people, monkeypatch) -> Any:  # noqa: F811
+    """``slack(mode)``: a paired viewer writes in a room; the roles of the runs so far."""
+    access.reset_reply_budget()
+    resolvers.clear_cache()
+    account = people.account("active")
+    native = people.paired("slack", account)
+    people.cur.execute(
+        "UPDATE user_channel_identities SET role = 'viewer' WHERE native_id = %s", (native,)
+    )
+    runner = MagicMock()
+    runner.execute = AsyncMock(return_value=MagicMock(output_text=""))
+
+    async def write(mode: str) -> list[str]:
+        await inbound.handle_message(
+            channel="slack",
+            native_id=native,
+            text="hello",
+            runner=runner,
+            tenant_id=people.tenant,
+            session_key="slack:C1",
+            surface=access.GROUP_SURFACE,
+            mode=mode,
+            allowlist=lambda: True,
+        )
+        return [call.kwargs["user_role"] for call in runner.execute.await_args_list]
+
+    write.status = lambda status: people.cur.execute(  # type: ignore[attr-defined]
+        "UPDATE user_accounts SET status = %s WHERE id = %s", (status, account)
+    )
+    yield write
+    resolvers.clear_cache()
+
+
+@pytest.mark.parametrize("mode", ["open", "allowlist"])
+async def test_disabling_never_widens_what_a_run_may_do(slack, mode):
+    """An unknown sender runs as ``user``, which may do what a ``viewer`` may not."""
+    assert await slack(mode) == ["viewer"]
+    slack.status("disabled")
+    assert await slack(mode) == ["viewer"]
+    slack.status("active")
+    assert await slack(mode) == ["viewer", "viewer"]
+
+
+@pytest.mark.parametrize("mode", ["open", "allowlist"])
+async def test_nor_does_a_database_fault(slack, mode, monkeypatch):
+    slack.status("disabled")
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            resolvers, "get_connection", MagicMock(side_effect=ConnectionError("no database"))
+        )
+        assert await slack(mode) == []
+    slack.status("active")
+    assert await slack(mode) == ["viewer"]
+
+
+async def test_an_unreadable_sender_is_not_a_stranger_in_a_telegram_group(
+    chatting,
+    people,  # noqa: F811
+    monkeypatch,
+):
+    """Where a stranger gets a role. Their private chat stays open to them."""
+    native, _ = somebody(people, "disabled")
+    fault = MagicMock(side_effect=ConnectionError("no database"))
+    monkeypatch.setattr(resolvers, "get_connection", fault)
+    monkeypatch.setattr(users, "get_connection", fault)
+    await chatting.send(native, GROUP, text="hello")
+    assert await chatting.settled() == 0
 
 
 # ── Revoking a Telegram pairing ──────────────────────────────────────────────
