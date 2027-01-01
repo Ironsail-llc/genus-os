@@ -6,7 +6,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useViewRoute } from "@/hooks/use-view-route";
 import { createChat } from "@/lib/assistant/api";
-import type { Drafts } from "@/lib/assistant/drafts";
+import { Drafts } from "@/lib/assistant/drafts";
 import type { AttachedFile } from "@/lib/assistant/files";
 import { refreshChats, useOpenTitle } from "@/lib/assistant/queries";
 import { sendOrKeep } from "@/lib/assistant/use-conversation";
@@ -41,7 +41,7 @@ function Assistant({ visible }: { visible: boolean }) {
   const client = useAppQueryClient();
   const { place, chat, project, accounts, navigate } = useViewRoute();
   const go = useMemo(() => goWith(navigate), [navigate]);
-  const [drafts] = useState<Drafts>(() => new Map());
+  const [drafts] = useState(() => new Drafts());
   // Which screen's message box was last given the focus, and how often.
   const [focus, setFocus] = useState({ key: "", times: 0 });
   const giveFocus = (key: string) => setFocus((was) => ({ key, times: was.times + 1 }));

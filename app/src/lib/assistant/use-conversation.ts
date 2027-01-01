@@ -8,7 +8,7 @@
  * server keeps writing whether or not anybody reads: leaving closes the stream
  * and coming back opens it again, from the answer's first word.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
@@ -22,6 +22,7 @@ export interface LiveAnswer {
   text: string;
   steps: Step[];
 }
+const NO_MESSAGES: Message[] = [];
 const NOTHING_YET: LiveAnswer = { text: "", steps: [] };
 
 type Files = NonNullable<Message["files"]>;
@@ -47,6 +48,13 @@ function lookAgain(messages: Message[] = []): number | false {
   return sent > messages.filter((m) => m.kind === "handoff_answer").length ? 15_000 : false;
 }
 
+/** The person's last message, while no answer to it is stored. How a job went is no answer to it, nor is that one was sent. */
+export function unanswered(messages: Message[]): Message | null {
+  const at = messages.findLastIndex((m) => m.role === "user");
+  const besides = (m: Message) => m.kind === "handoff_answer" || m.items?.some((i) => i.kind === "handoff" && i.status === "sent");
+  return at < 0 || messages.slice(at + 1).some((m) => !besides(m)) ? null : messages[at];
+}
+
 /** Whether a message whose reply was lost arrived all the same. */
 async function arrived(chatId: string, content: string, known: ReadonlySet<Message["id"]>): Promise<Message | null> {
   try {
@@ -57,6 +65,9 @@ async function arrived(chatId: string, content: string, known: ReadonlySet<Messa
   }
 }
 
+/** Nobody answered, or a proxy did for a server that may have gone on. */
+const LOST = [0, 502, 504];
+
 /** Puts a message into a chat and waits for the server to keep it. Any failure is the caller's. */
 async function deliver(client: QueryClient, chatId: string, content: string, files: Files) {
   const local = `local-${crypto.randomUUID()}`;
@@ -66,7 +77,7 @@ async function deliver(client: QueryClient, chatId: string, content: string, fil
   try {
     kept = await sendMessage(chatId, content, files.map((f) => f.id));
   } catch (error) {
-    if (error instanceof AssistantError && error.status === 0) {
+    if (error instanceof AssistantError && LOST.includes(error.status)) {
       kept = await arrived(chatId, content, new Set(before.map((m) => m.id)));
     }
     if (!kept) {
@@ -79,29 +90,43 @@ async function deliver(client: QueryClient, chatId: string, content: string, fil
   void refreshChats(client);
 }
 
-/** Sends, and on failure leaves the words and the reason in the chat's draft. */
-export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
-  drafts.set(chatId, { text: "" });
+/** Sends; the reason when that failed. What is in the chat's message box is left alone. */
+export async function sendAgain(client: QueryClient, chatId: string, text: string, files: Files = []): Promise<string | null> {
   try {
     await deliver(client, chatId, text, files);
     return null;
   } catch (error) {
-    const problem = notSent(error);
-    // Something typed since is not overwritten.
-    drafts.set(chatId, { text: drafts.get(chatId)?.text || text, files, problem });
     if (error instanceof AssistantError && error.status === 404) {
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
     }
-    return problem;
+    return notSent(error);
   }
+}
+
+/** Sends what is in the message box, and on failure puts it back there with the reason. */
+export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
+  drafts.set(chatId, { text: "" });
+  const problem = await sendAgain(client, chatId, text, files);
+  if (problem) {
+    // Something typed or added since is not overwritten.
+    const since = drafts.get(chatId);
+    drafts.set(chatId, { ...since, text: since?.text || text, files: [...files, ...(since?.files ?? [])], problem });
+  }
+  return problem;
 }
 
 export function useConversation(chatId: string, active: boolean, onAnswer?: (message: Message) => void) {
   const client = useAppQueryClient();
   const query = useQuery({ ...chatQuery(chatId, active), refetchInterval: ({ state }) => lookAgain(state.data?.messages) }, client);
   const loaded = query.data !== undefined;
+  const messages = query.data?.messages ?? NO_MESSAGES;
+  /** The last thing asked that the server holds. A new one, from here or another tab, is being answered. */
+  const asked = messages.findLast((m) => m.role === "user" && typeof m.id === "number")?.id;
   /** The answer being written; null when none is, as far as is known. */
   const [live, setLive] = useState<LiveAnswer | null>(null);
+  /** An answer that nobody is writing and that is not stored: what was heard of it, and the message it was for. */
+  const [lost, setLost] = useState<{ to: Message["id"]; answer: Message } | null>(null);
+  const [finished, setFinished] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [reads, setReads] = useState(0);
 
@@ -119,12 +144,23 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
       ...(failed && { failed }),
     };
     await amend(client, chatId, adding(message));
+    setFinished(data.status === "completed");
     onAnswer?.(message);
     void refreshChats(client);
   });
   /** No answer is being written. One that ended since the chat was read is read now. */
   const settled = useStableCallback(async () => {
-    if (query.data?.messages.at(-1)?.role === "user") await query.refetch();
+    if (!unanswered(messages)) return;
+    const heard = live;
+    const { data, error } = await query.refetch();
+    if (error) throw error;
+    const question = unanswered(data?.messages ?? []);
+    if (typeof question?.id !== "number") return;
+    const steps = heard?.steps.filter((s) => s.state !== "running");
+    setLost({
+      to: question.id,
+      answer: { id: `lost-${question.id}`, role: "assistant", content: heard?.text ?? "", ...(steps?.length && { steps }), failed: true },
+    });
   });
 
   useEffect(() => {
@@ -182,13 +218,20 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
       setReconnecting(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `query` is new on every render; its refetch is not
-  }, [active, loaded, reads, chatId, client, settle, settled]);
+  }, [active, loaded, asked, reads, chatId, client, settle, settled]);
 
+  const waiting = unanswered(messages);
   return {
     query,
-    live,
+    /** What was said, with an answer that was lost in its place. */
+    messages: useMemo(() => (lost && lost.to === waiting?.id ? [...messages, lost.answer] : messages), [lost, waiting?.id, messages]),
+    /** The answer being written, until it is stored: never both, not for a frame. */
+    live: waiting ? live : null,
+    answering: live !== null,
+    /** The last answer came to its end here. */
+    finished: finished && !live,
     reconnecting,
-    /** Look for an answer being written: a message has just been sent, or refused because one is. */
+    /** Look for an answer being written: a message was refused, perhaps because one is. */
     follow: () => setReads((n) => n + 1),
     stop: () => stopAnswer(chatId),
     /** Brings in the page before the first message held. */

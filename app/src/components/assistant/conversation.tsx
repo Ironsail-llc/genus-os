@@ -10,8 +10,8 @@ import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import { handOffFrom } from "@/lib/assistant/handoff";
-import { sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
-import type { Message, SheetItem } from "@/lib/assistant/types";
+import { sendAgain, sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
+import type { SheetItem } from "@/lib/assistant/types";
 import { Composer } from "./composer";
 import { LiveRow, MessageRow } from "./message";
 import { CHAT_NAME } from "./names";
@@ -21,7 +21,6 @@ import { SHEETS } from "./sheet-kinds";
 
 /** As in the sheet's own classes. */
 const ROOM_FOR_BOTH = 860;
-const NO_MESSAGES: Message[] = [];
 const COLUMN = "mx-auto w-full max-w-[760px]";
 
 interface ConversationProps {
@@ -47,7 +46,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     const room = root.current?.clientWidth ?? 0;
     return titled || (room > 0 && room < ROOM_FOR_BOTH);
   };
-  const { query, live, reconnecting, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
+  const { query, messages, live, answering, finished, reconnecting, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
     const made = answer.items?.findLast((item) => SHEETS[item.kind]?.opensItself);
     // One that would hide the answer waits to be opened.
     if (made && !sheetCovers()) setOpen({ id: made.id, byPerson: false });
@@ -58,28 +57,23 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   const [sending, setSending] = useState(false);
   const [sentCount, setSentCount] = useState(0);
 
-  const messages = query.data?.messages ?? NO_MESSAGES;
   const [earlier, setEarlier] = useState<"idle" | "loading" | "failed">("idle");
   const { containerRef, onScroll } = usePinnedScroll<HTMLDivElement>([messages, live], sentCount, true);
 
-  const send = async (words: string, files: AttachedFile[]) => {
-    if (sending || live) return;
+  /** `again`: asked from an answer, so what is in the box stays there. */
+  const send = async (words: string, files: AttachedFile[], again = false) => {
+    if (sending || answering) return;
     setSending(true);
     setProblem(null);
-    const typed = text;
     setSentCount((n) => n + 1);
-    const delivery = sendOrKeep(client, drafts, chatId, words, files);
-    // Asked again from an answer, what is in the box stays there.
-    setText(typed.trim() === words ? "" : typed);
-    attachments.reread();
+    const delivery = again ? sendAgain(client, chatId, words, files) : sendOrKeep(client, drafts, chatId, words, files);
+    if (!again) setText("");
     const failure = await delivery;
     setSending(false);
     setProblem(failure);
+    if (!failure) return;
     follow();
-    if (failure) {
-      setText(drafts.get(chatId)?.text ?? "");
-      attachments.reread();
-    }
+    if (!again) setText(drafts.get(chatId)?.text ?? "");
   };
   const showEarlier = async () => {
     setEarlier("loading");
@@ -101,7 +95,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   const openItem = useStableCallback((made: SheetItem) => setOpen({ id: made.id, byPerson: true }));
   const askAgain = useStableCallback(() => {
     const last = messages.findLast((m) => m.role === "user");
-    if (last) void send(last.content, last.files ?? []);
+    if (last) void send(last.content, last.files ?? [], true);
   });
 
   if (query.isError && !query.data) {
@@ -153,11 +147,11 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
                 message={message}
                 openId={message.items?.some((i) => i.id === item?.id) ? item!.id : null}
                 onOpen={openItem}
-                onAskAgain={message.failed && message === last && !live ? askAgain : undefined}
+                onAskAgain={message.failed && message === last && !answering ? askAgain : undefined}
               />
             ))}
-            {/* Once the answer is stored it stands there itself: never both, not for a frame. */}
-            {live && last?.role !== "assistant" && <LiveRow answer={live} reconnecting={reconnecting} />}
+            {live && <LiveRow answer={live} reconnecting={reconnecting} />}
+            <p role="status" className="sr-only">{finished && "Answer finished"}</p>
           </div>
         </div>
         <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">
@@ -170,8 +164,8 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
               onSend={(words) => void send(words, attachments.files)}
               attachments={attachments}
               placeholder={item ? "Ask for a change" : "Ask anything"}
-              onStop={live ? () => void halt() : undefined}
-              waiting={live ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
+              onStop={answering ? () => void halt() : undefined}
+              waiting={answering ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
               focus={focus + asks}
             />
           </div>

@@ -1,10 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useSyncExternalStore } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ask, ASSISTANT_API, AssistantError, call, list } from "./api";
-import type { Drafts } from "./drafts";
+import type { Draft, Drafts } from "./drafts";
 
 /** What a file's start looks like, when it can be shown. `more`: there is more in the file. */
 export type Preview =
@@ -58,35 +58,28 @@ async function uploadEach(files: File[], done: (file: StoredFile) => void, proje
 
 export type AttachedFile = Pick<StoredFile, "id" | "name">;
 
+const NONE: never[] = [];
+
 /** The files that go with a message not sent yet. Held with its words, under the same key. */
 export function useAttachments(drafts: Drafts, key: string) {
-  const held = () => drafts.get(key)?.files ?? [];
-  const [files, setFiles] = useState<AttachedFile[]>(held);
-  const [adding, setAdding] = useState<string[]>([]);
-  const [problem, setProblem] = useState<string | null>(null);
-
-  const keep = (next: AttachedFile[]) => {
-    drafts.set(key, { ...(drafts.get(key) ?? { text: "" }), files: next });
-    setFiles(next);
-  };
+  const held = () => drafts.get(key);
+  const draft = useSyncExternalStore(drafts.subscribe, held, held);
+  const change = (changes: Partial<Draft>) => void drafts.set(key, { text: "", ...held(), ...changes });
   return {
-    files,
+    files: draft?.files ?? NONE,
     /** Names of the ones on their way. */
-    adding,
-    problem,
+    adding: draft?.adding ?? NONE,
+    problem: draft?.filesProblem ?? null,
     add: async (chosen: FileList | File[]) => {
       const list = [...chosen];
       if (!list.length) return;
-      const names = list.map((f) => f.name);
-      setAdding((was) => [...was, ...names]);
-      setProblem(null);
-      const failure = await uploadEach(list, ({ id, name }) => keep([...held(), { id, name }]));
-      setAdding((was) => was.filter((name) => !names.includes(name)));
-      setProblem(failure);
+      change({ adding: [...(held()?.adding ?? []), ...list.map((f) => f.name)], filesProblem: null });
+      const failure = await uploadEach(list, ({ id, name }) => change({ files: [...(held()?.files ?? []), { id, name }] }));
+      const adding = [...(held()?.adding ?? [])];
+      for (const { name } of list) if (adding.includes(name)) adding.splice(adding.indexOf(name), 1);
+      change({ adding, filesProblem: failure });
     },
-    remove: (id: string) => keep(held().filter((f) => f.id !== id)),
-    /** Shows what the draft holds: nothing once sent, the same files when that failed. */
-    reread: () => setFiles(held()),
+    remove: (id: string) => change({ files: held()?.files?.filter((f) => f.id !== id) }),
   };
 }
 export type Attachments = ReturnType<typeof useAttachments>;

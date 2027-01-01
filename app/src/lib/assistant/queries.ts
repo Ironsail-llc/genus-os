@@ -36,8 +36,11 @@ function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
 /** One chat's read. Always fresh when its screen opens. */
 export const chatQuery = (id: string, enabled: boolean) => ({
   queryKey: chatKey(id),
-  queryFn: async ({ client, signal }: { client: QueryClient; signal: AbortSignal }): Promise<ChatDetail> =>
-    joined(client.getQueryData<ChatDetail>(chatKey(id)), await fetchChat(id, signal)),
+  queryFn: async ({ client, signal }: { client: QueryClient; signal: AbortSignal }): Promise<ChatDetail> => {
+    const latest = await fetchChat(id, signal);
+    // Looked at last: earlier messages may have been brought in meanwhile.
+    return joined(client.getQueryData<ChatDetail>(chatKey(id)), latest);
+  },
   enabled,
   staleTime: 0,
 });

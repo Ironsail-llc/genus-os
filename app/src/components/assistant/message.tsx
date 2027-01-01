@@ -8,6 +8,7 @@ import { TypingDots } from "@/components/chat/typing-dots";
 import { useThrottle } from "@/hooks/use-throttle";
 import type { Message, SheetItem, Step } from "@/lib/assistant/types";
 import type { LiveAnswer } from "@/lib/assistant/use-conversation";
+import { cn } from "@/lib/utils";
 import { Notice } from "./notice";
 import { ItemCards } from "./sheet";
 
@@ -63,7 +64,7 @@ export const MessageRow = memo(function MessageRow({ message, openId, onOpen, on
       <Steps steps={message.steps} />
       {message.content && <ChatMarkdown content={message.content} />}
       {message.failed && (
-        <Notice onRetry={onAskAgain} retry="Ask again" className={message.content ? "mt-2" : undefined}>
+        <Notice onRetry={onAskAgain} retry="Ask again" className={cn("text-muted-foreground", message.content && "mt-2")}>
           {message.content ? "The answer stopped before it was finished." : "No answer came back."}
         </Notice>
       )}
