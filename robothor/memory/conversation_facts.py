@@ -431,14 +431,6 @@ def _normalised(text: str) -> str:
     return text.translate(_INVISIBLE).replace("&gt;", ">   ")
 
 
-def _lines(text: str) -> list[tuple[int, str]]:
-    out, pos = [], 0
-    for line in text.splitlines(keepends=True):
-        out.append((pos, line))
-        pos += len(line)
-    return out
-
-
 def _lead_in_end(
     line: str, labels: frozenset[str] = frozenset(), next_line: str = ""
 ) -> int | None:
@@ -498,7 +490,7 @@ def _lead_in_end(
     return None
 
 
-def _quotation_spans(text: str) -> list[tuple[int, int]]:
+def _quotation_spans(text: str, lines: list[str]) -> list[tuple[int, int]]:
     """Quotations: from the first double mark of the turn to its last, one
     unclosed opening mark to the end, single quotes, 「」, backticks and code
     fences. Long enough to be a message (:data:`QUOTATION_MIN_WORDS`), or
@@ -520,14 +512,18 @@ def _quotation_spans(text: str) -> list[tuple[int, int]]:
             for m in pattern.finditer(text)
             if pattern is _CJK_QUOTED or len(m.group(0).split()) >= QUOTATION_MIN_WORDS
         ]
+    if "```" not in text:
+        return out
     fence_open = None
-    for pos, line in _lines(text):
+    pos = 0
+    for line in lines:
         if line.lstrip().startswith("```"):
             if fence_open is None:
                 fence_open = pos
             else:
                 out.append((fence_open, pos + len(line)))
                 fence_open = None
+        pos += len(line)
     if fence_open is not None and text[fence_open:].strip().strip("`").strip():
         out.append((fence_open, len(text)))
     return out
@@ -543,19 +539,22 @@ def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
     headers = 0
     first_header = 0
     ends_with_lead_in = False
-    lines = _lines(norm)
+    lines = norm.splitlines(keepends=True)
     # Names labelling two or more lines: a transcript's speakers.
     seen: dict[str, int] = {}
-    for _, line in lines:
+    for line in lines:
         m = _SPEAKER_LABEL.match(line[:_LINE_PROBE])
         if m is not None:
             name = " ".join(m.group("name").casefold().replace(".", " ").split())
             seen[name] = seen.get(name, 0) + 1
     labels = frozenset(k for k, v in seen.items() if v > 1)
-    for n, (pos, line) in enumerate(lines):
+    line_end = 0
+    for n, line in enumerate(lines):
+        pos = line_end
+        line_end += len(line)
         body = line.strip()
         if body.startswith(">"):
-            spans.append((pos, pos + len(line)))
+            spans.append((pos, line_end))
             continue
         probe = line[:_LINE_PROBE]
         if _FROM_HEADER.match(probe) or _SEPARATOR_LINE.search(probe):
@@ -569,18 +568,18 @@ def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
                 to_end = first_header
                 break
             continue
-        nxt = lines[n + 1][1] if n + 1 < len(lines) else ""
+        nxt = lines[n + 1] if n + 1 < len(lines) else ""
         end = _lead_in_end(line, labels, nxt)
         if end is not None:
             if norm[pos + end :].strip():
                 to_end = pos + end
                 break
-            last = n == len(lines) - 1 or not "".join(r for _, r in lines[n + 1 :]).strip()
+            last = not norm[line_end:].strip()
             if last and line.rstrip().endswith((":", "-", "–", "—")):
                 ends_with_lead_in = True
     if to_end is not None:
         spans.append((to_end, len(text)))
-    spans += _quotation_spans(norm)
+    spans += _quotation_spans(norm, lines)
     return tuple(sorted(set(spans))), ends_with_lead_in
 
 
