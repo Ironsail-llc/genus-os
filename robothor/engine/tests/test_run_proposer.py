@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from robothor.engine.models import RunStatus, TriggerType
+from robothor.engine.models import AgentRun, RunStatus, TriggerType
 from robothor.engine.runner import AgentRunner
 
 USER = str(uuid.uuid4())
@@ -59,10 +59,30 @@ async def _run_once(runner, mock_litellm_response, **execute: Any):
         calls["n"] += 1
         return first if calls["n"] == 1 else done
 
+    # Cron confirms the final write before returning. Read back only the
+    # scoped row that the runner and its background writer actually saved.
+    row: dict[str, Any] = {}
+
+    def create(run: AgentRun) -> str:
+        row.update(id=run.id, tenant_id=run.tenant_id, agent_id=run.agent_id)
+        return run.id
+
+    def finish(run_id: str, **fields: Any) -> bool:
+        assert row["id"] == run_id
+        row.update(fields)
+        return True
+
+    def read(run_id: str, *, tenant_id: str) -> dict[str, Any] | None:
+        if (run_id, tenant_id) == (row["id"], row["tenant_id"]):
+            return row.copy()
+        return None
+
     runner.registry.execute = _tool
     with (
-        patch("robothor.engine.runner.create_run"),
+        patch("robothor.engine.runner.create_run", create),
         patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.update_run", finish),
+        patch("robothor.engine.tracking.get_run", read),
         patch("robothor.engine.run_finalizer.create_step"),
         patch("litellm.acompletion", side_effect=_completion),
     ):
