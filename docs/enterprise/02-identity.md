@@ -112,8 +112,10 @@ Set `GENUS_SSO_INVITATION_ONLY=true` on the Bridge (chart:
   [Inviting people](#inviting-people) with SSO, or by `genus user add --sso`
   and `genus auth grant-binding`. The person joins the tenant that invited
   them. In an instance with child tenants,
-  `docs/runbooks/TENANT_HIERARCHY.md` in the repository says which invitations
-  count.
+  an owner or admin of the root tenant can switch into a child and invite
+  anyone there, while a child's own admin can invite only addresses on the
+  child's claimed domains; `docs/runbooks/TENANT_HIERARCHY.md` in the
+  repository has the detail.
 - People already bound to the identity provider sign in as before.
 - An expired, used or revoked invitation, one pinned to another issuer, a
   disabled account and an unknown address all get the same answer, so a
@@ -181,9 +183,9 @@ from; the other five:
 | Route | What it does |
 |---|---|
 | `GET /api/users` | Every account in the tenant: address, name, role, status, whether it is bound to an identity provider, whether MFA is enrolled, last sign-in. Never a hash, a secret or an IdP subject |
-| `POST /api/users` | Creates the account row. `{"sso": true}` also arms a one-shot binding grant |
+| `POST /api/users` | Creates the account row. `{"sso": true}` also arms a one-shot binding grant, and the reply carries a `warning` when that sign-in will be refused |
 | `PATCH /api/users/{id}` | Role, display name, `status: active` or `disabled` |
-| `POST /api/users/{id}/binding-grant` | Arms a fresh one-hour grant for an existing account |
+| `POST /api/users/{id}/binding-grant` | Arms a fresh grant for an existing account (seven days unless `GENUS_INVITE_GRANT_TTL_SECONDS` says otherwise), with the same `warning` |
 | `GET /api/users/{id}/binding-grants` | Every grant armed for that account, live or spent |
 
 **Nothing here sends mail.** An invited person has to be told out of band —

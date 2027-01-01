@@ -53,10 +53,9 @@ automatically, so it works with RLS enforcing.
 4a. Add the child's people (see [Add people to a child](#add-people-to-a-child)).
     A binding grant armed by the root operator signs the person in to the
     tenant that holds the account; grants armed by a child admin apply only
-    to addresses routed to that child. A routing-override grant for a CHILD
-    account is armed from the CLI (`genus auth grant-binding`); dashboard
-    invites arm grants that apply only to addresses routed to the inviting
-    tenant.
+    to addresses routed to that child. The root operator arms one from the CLI
+    (`genus auth grant-binding`) or by switching into the child in the
+    dashboard and inviting there.
 5. Move any account that already exists in the wrong tenant, BEFORE claiming
    its domain (see [Move an account](#move-an-account-to-another-tenant)).
 6. Optional: claim the child's SSO domains, so that NEW people nobody has
@@ -316,13 +315,13 @@ binds the account to their IdP identity, and signs them in to the child.
 
 A binding grant armed by the root operator signs the person in to the tenant
 that holds the account; grants armed by a child admin apply only to addresses
-routed to that child. A routing-override grant for a CHILD account is armed
-from the CLI (`genus auth grant-binding`); dashboard invites arm grants that
-apply only to addresses routed to the inviting tenant. The dashboard's invite
-and re-arm routes create a grant in the tenant the caller is acting in, so a
-root owner who switches into a child and invites there gets a grant with the
-child's rules, and that sign-in is refused unless the address routes to the
-child. A root grant overrides domain
+routed to that child. "Root operator" means a shell on the appliance
+(`genus auth grant-binding`), or an owner or admin whose home is the platform
+tenant using the dashboard, at home or switched into the child. The dashboard's
+invite and re-arm routes create the grant in the tenant the caller is acting
+in, and read a switched-in operator's account again at that moment: one
+disabled or demoted since switching arms a grant with the child's rules. A root
+grant overrides domain
 routing only when the tenant the address routes to has no account for it at
 all, so it can never take a sign-in that routing already names an account
 for. When it does override, the bridge writes an `auth.sso.grant_bound` audit
@@ -404,9 +403,10 @@ The same list is `settings.sso_domains` on `PATCH /api/tenants/{id}`.
   acme-child-a`) from a root shell, for an account added with `--sso`, is
   spent by that person's first SSO sign-in, which signs them in to
   `acme-child-a` whatever any claim says, unless the tenant the address routes
-  to already holds an account for it. A grant armed from the dashboard (by
-  anyone, including a root owner acting in a child) is spent only when the
-  address routes to the tenant it was armed in.
+  to already holds an account for it. A grant a root owner or admin arms from
+  the dashboard while switched into `acme-child-a` does the same. One that
+  tenant's own admin arms is spent only when the address routes to it, and the
+  dashboard warns when it does not.
 
 ### Joining by invitation only
 
@@ -416,11 +416,16 @@ decides whose invitations count:
 
 | Invitation armed by | Honoured |
 |---|---|
-| The root operator, from a root shell | Whatever the address's domain, unless the tenant the address routes to already holds an account for it |
+| The root operator: from a root shell, or an owner or admin of the platform tenant switched into the child in the dashboard | Whatever the address's domain, unless the tenant the address routes to already holds an account for it |
 | A tenant's own admin, from the dashboard | Only when the address routes to that tenant: the tenant claims the domain, or it is the default tenant and nobody does |
 
 So for a child's admins to invite their own people, claim the child's domain
-first. For one person on any other domain, arm the grant from a root shell.
+first. For one person on any other domain, a root owner or admin switches into
+the child and invites them there. If the child's admin has already invited
+them, the account exists: switch in and choose **Arm an SSO grant** on their
+row instead. The dashboard tells the child's admin this when they make an
+invitation that will be refused. It does not say whether another tenant claims
+the domain.
 
 A child admin's invitation to any other address is refused even when it is the
 only one and the person has no account elsewhere. The first sign-in binds the
