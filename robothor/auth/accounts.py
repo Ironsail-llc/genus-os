@@ -1055,12 +1055,15 @@ def _room_memberships(cur: Any, source: str, user_id: str, *, remove: bool) -> i
 
 
 #: A person's private chats and what goes with them. They stay: the answers in
-#: them quote the source tenant's records. Every table has ``tenant_id`` and ``user_id``.
+#: them quote the source tenant's records. So do their connected apps, which that
+#: tenant offered, and what was done in them. Every table has ``tenant_id`` and ``user_id``.
 LEFT_BEHIND_TABLES = (
     "assistant_chats",
     "assistant_projects",
     "assistant_prompts",
     "assistant_preferences",
+    "assistant_actions",
+    "user_connections",
 )
 
 
