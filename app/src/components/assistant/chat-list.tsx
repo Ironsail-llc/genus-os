@@ -38,9 +38,9 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
   const newChatButton = useRef<HTMLButtonElement>(null);
   const actions = useRowActions({ open, go, rest: newChatButton });
 
-  const makeProject = async (name: string | null) => {
+  const makeProject = async (name: string | null, byKey: boolean) => {
     flushSync(() => setNaming(false));
-    newProjectButton.current?.focus();
+    if (byKey) newProjectButton.current?.focus();
     if (!name) return;
     const making = createProject(name);
     if (!(await actions.attempt(making, "The project was not made."))) return;
@@ -100,7 +100,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
                         <Plus aria-hidden className="size-3.5" />
                       </button>
                     </div>
-                    {naming && <NameBox label="Project name" onDone={(name) => void makeProject(name)} />}
+                    {naming && <NameBox label="Project name" onDone={(name, byKey) => void makeProject(name, byKey)} />}
                     {projects.data.map((project) => (
                       <ListRow
                         key={project.id}

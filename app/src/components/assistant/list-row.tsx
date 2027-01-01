@@ -12,16 +12,16 @@ export const ROW =
 export function NameBox({ label, initial = "", onDone }: {
   label: string;
   initial?: string;
-  /** The new name, or null when there is nothing to change. */
-  onDone: (name: string | null) => void;
+  /** The new name, or null when there is nothing to change. `byKey`: the focus is still here, and needs a place to go. */
+  onDone: (name: string | null, byKey: boolean) => void;
 }) {
   const [name, setName] = useState(initial);
   const done = useRef(false);
-  const finish = (keep: boolean) => {
+  const finish = (keep: boolean, byKey = false) => {
     if (done.current) return;
     done.current = true;
     const next = name.trim();
-    onDone(keep && next && next !== initial ? next : null);
+    onDone(keep && next && next !== initial ? next : null, byKey);
   };
   return (
     <input
@@ -34,8 +34,10 @@ export function NameBox({ label, initial = "", onDone }: {
       onBlur={() => finish(true)}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
-        if (e.key === "Enter") finish(true);
-        if (e.key === "Escape") finish(false);
+        if (e.key !== "Enter" && e.key !== "Escape") return;
+        // Else the browser gives the same key to whatever has the focus next, and presses it.
+        e.preventDefault();
+        finish(e.key === "Enter", true);
       }}
       className="min-h-9 w-full rounded-lg border border-ring bg-card px-2.5 text-[13px] focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     />
@@ -63,8 +65,8 @@ export function ListRow({ name, target, go, current, around = false, icon, onRen
       <NameBox
         label="New name"
         initial={name}
-        onDone={(next) => {
-          takeFocus.current = true;
+        onDone={(next, byKey) => {
+          takeFocus.current = byKey;
           setEditing(false);
           if (next) onRename(next);
         }}
