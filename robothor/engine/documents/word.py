@@ -243,6 +243,8 @@ class _Reader:
             text = raised(text)
         if is_on(child_of(look, "strike")) or is_on(child_of(look, "dstrike")):
             text = struck(text)
+        if is_on(child_of(look, "vanish")):
+            text = f"[hidden text: {text}]"
         return text
 
     def _link(self, element: Any) -> str:
