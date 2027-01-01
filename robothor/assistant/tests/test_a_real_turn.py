@@ -60,7 +60,7 @@ def _reply(text: str = "", *calls: tuple[str, dict]) -> MagicMock:
 async def test_it_answers_and_leaves_no_words_behind(
     ours,
     db_conn,
-    engine_config,
+    engine_config,  # noqa: F811
     role,  # noqa: F811
 ) -> None:
     def rows(table: str) -> int:
