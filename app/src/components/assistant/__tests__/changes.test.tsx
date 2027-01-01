@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 
 import type { ChangeSet } from "@/lib/assistant/changes";
 import { AssistantPlace } from "../assistant-place";
+import { NOT_DONE, REFUSED, UNKNOWN } from "./real-answers";
 import { A, chat, fakeServer, refuse, reply, said } from "./server";
 
 const CHANGES: ChangeSet = {
@@ -115,6 +116,22 @@ describe("proposed changes", () => {
     fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
     expect(await sheet.findByText("The order is closed.")).toBeVisible();
     expect(sheet.getByText("2 tasks done in Tracker. Look at the other one.")).toBeVisible();
+  });
+
+  it.each([
+    ["Create", [REFUSED, NOT_DONE, REFUSED], "Tracker refused all 3 tasks. Nothing was made."],
+    ["Close", [REFUSED, { result: "skipped" as const }, NOT_DONE], "Tracker refused all 2 tasks. Nothing was changed."],
+    ["Create", [REFUSED, { result: "skipped" as const }, { result: "skipped" as const }], "Tracker refused the task. Nothing was made."],
+    ["Create", [REFUSED, UNKNOWN, REFUSED], "No task is known to be done in Tracker."],
+    ["Create", [UNKNOWN, UNKNOWN, UNKNOWN], "No task is known to be done in Tracker."],
+  ])("say plainly when nothing was done (%s, %#)", async (verb, went, words) => {
+    hold({ ...CHANGES, verb, status: "done", items: CHANGES.items.map((item, n) => ({ ...item, ...went[n] })) });
+    const sheet = await openSheet();
+    expect(sheet.getByText(words)).toBeVisible();
+    // Only what nobody knows is for the person to look into.
+    const unknown = went.filter((w) => w === UNKNOWN).length;
+    expect(sheet.queryAllByText("Look at this")).toHaveLength(unknown);
+    expect(sheet.queryAllByText("Not done")).toHaveLength(went.filter((w) => w.result === "failed").length - unknown);
   });
 
   it("looks again when the answer was lost, rather than asking for a second try", async () => {

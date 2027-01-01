@@ -37,6 +37,10 @@ export const CHANGES = {
   columns: ["for", "due"], status: "waiting" as const,
   items: [{ id: "i1", title: "Print label", detail: "", values: ["Alice", "Tomorrow"] }],
 };
+/** robothor/assistant/shown.py `_item`: an app's refusal in its own words, its silence, and an outcome nobody knows. */
+export const REFUSED = { result: "failed" as const, error: "The order is closed." };
+export const NOT_DONE = { result: "failed" as const, error: "The app did not do this." };
+export const UNKNOWN = { result: "failed" as const, error: "It is not known whether this was done. Look in Tracker before you ask for it again." };
 /** The same file: `test_the_activity_list_says_what_was_done_and_how_it_went`. */
 export const DEED = { id: "s1", at: AT, text: "Created 1 task in Tracker. 1 did not work" };
 
