@@ -1,6 +1,6 @@
 /** A stand-in for the Assistant's routes: what the screens ask for, and an answer a test writes by hand. */
 import { vi } from "vitest";
-import type { Chat, ChatDetail, Message, Project, Prompt, SearchResult } from "@/lib/assistant/types";
+import type { Chat, Message, Project, Prompt, SearchResult } from "@/lib/assistant/types";
 
 export const A = "aaaaaaaa-1111-4111-8111-111111111111";
 export const B = "bbbbbbbb-1111-4111-8111-111111111111";
@@ -8,10 +8,10 @@ export const NEW = "cccccccc-1111-4111-8111-111111111111";
 export const P = "dddddddd-1111-4111-8111-111111111111";
 
 export const chat = (id: string, title: string, extra: Partial<Chat> = {}): Chat => ({
-  id, title, project_id: null, archived_at: null, last_message_at: new Date().toISOString(), ...extra,
+  id, title, projectId: null, archived: false, lastMessageAt: new Date().toISOString(), ...extra,
 });
-export const said = (id: string, role: Message["role"], content: string, extra: Partial<Message> = {}): Message => ({
-  id, role, content, created_at: new Date().toISOString(), ...extra,
+export const said = (id: Message["id"], role: Message["role"], content: string, extra: Partial<Message> = {}): Message => ({
+  id, role, content, ...extra,
 });
 
 export interface Answer {
@@ -24,13 +24,19 @@ export interface Answer {
 type Reply = Response | Promise<Response>;
 type Handler = (body: Record<string, unknown>, url: URL) => Reply | undefined;
 
+export const refuse = (status: number, error: string, message: string) =>
+  new Response(JSON.stringify({ detail: { error, message, field: null } }), { status });
+
 export const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 export function fakeServer() {
   const state = {
     chats: [] as Chat[],
     messages: {} as Record<string, Message[]>,
-    running: {} as Record<string, string | null>,
+    /** Chats with an answer being written. */
+    running: {} as Record<string, boolean>,
+    /** Chats with more before the page they answer with. */
+    earlier: {} as Record<string, Message[]>,
     projects: [] as Project[],
     prompts: [] as Prompt[],
     results: [] as SearchResult[],
@@ -39,21 +45,35 @@ export function fakeServer() {
   const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   const overrides: Record<string, Handler> = {};
 
-  const detail = (id: string): ChatDetail | null => {
+  const detail = (id: string, before: string | null) => {
     const found = state.chats.find((c) => c.id === id);
-    return found ? { chat: found, messages: [...(state.messages[id] ?? [])], running: state.running[id] ?? null } : null;
+    if (!found) return null;
+    const earlier = state.earlier[id] ?? [];
+    return before
+      ? { chat: found, messages: earlier, hasMore: false }
+      : { chat: found, messages: [...(state.messages[id] ?? [])], hasMore: earlier.length > 0 };
   };
+  const event = (name: string, data: unknown) => new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
 
   const openAnswer = (id: string, signal?: AbortSignal | null): Response => {
     let out!: ReadableStreamDefaultController<Uint8Array>;
     let open = true;
     const body = new ReadableStream<Uint8Array>({ start: (c) => void (out = c) });
+    // As the engine does: a running answer is told from its start, and no answer is said too.
+    const asked = state.messages[id]?.findLast((m) => m.role === "user");
+    if (state.running[id]) out.enqueue(event("turn", { chatId: id, message: asked }));
+    else {
+      out.enqueue(event("idle", {}));
+      out.close();
+      open = false;
+      return new Response(body);
+    }
     signal?.addEventListener("abort", () => {
       if (open) out.error(new DOMException("aborted", "AbortError"));
       open = false;
     });
     (answers[id] ??= []).push({
-      say: (event, data) => out.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)),
+      say: (name, data) => out.enqueue(event(name, data)),
       close: () => {
         open = false;
         out.close();
@@ -74,37 +94,42 @@ export function fakeServer() {
 
     const [, kind, id, rest] = path.split("/");
     if (kind === "chats" && !id && method === "GET") {
-      const project = url.searchParams.get("project_id");
+      const project = url.searchParams.get("projectId");
       const archived = url.searchParams.get("archived") === "true";
       return reply({
-        chats: state.chats.filter((c) => Boolean(c.archived_at) === archived && (!project || c.project_id === project)),
+        chats: state.chats.filter((c) => c.archived === archived && (!project || c.projectId === project)),
+        hasMore: false,
       });
     }
     if (kind === "chats" && !id) {
-      const made = chat(NEW, "", { project_id: (body.project_id as string) ?? null });
+      const made = chat(NEW, "", { projectId: (body.projectId as string) ?? null });
       state.chats = [made, ...state.chats];
       return reply(made, 201);
     }
     if (kind === "chats" && rest === "stream") return openAnswer(id, init.signal);
     if (kind === "chats" && rest === "messages") {
-      const message = said(`u-${calls.length}`, "user", String(body.text));
+      const message = said(1000 + calls.length, "user", String(body.content));
       (state.messages[id] ??= []).push(message);
-      state.running[id] = `t-${calls.length}`;
-      return reply({ message, running: state.running[id] }, 202);
+      state.running[id] = true;
+      return new Response(event("turn", { chatId: id, message }));
+    }
+    if (kind === "chats" && rest === "stop") {
+      const was = Boolean(state.running[id]);
+      return reply({ stopped: was });
     }
     if (kind === "chats" && method === "PATCH") {
       state.chats = state.chats.map((c) =>
         c.id !== id ? c : {
           ...c,
           ...("title" in body && { title: String(body.title) }),
-          ...("archived" in body && { archived_at: body.archived ? new Date().toISOString() : null }),
+          ...("archived" in body && { archived: Boolean(body.archived) }),
         },
       );
       return reply(state.chats.find((c) => c.id === id));
     }
     if (kind === "chats") {
-      const found = detail(id);
-      return found ? reply(found) : reply({ detail: "not found" }, 404);
+      const found = detail(id, url.searchParams.get("before"));
+      return found ? reply(found) : refuse(404, "not_found", "That is not here, or you don't have access to it.");
     }
     if (kind === "projects" && method === "GET") return reply({ projects: state.projects });
     if (kind === "projects" && method === "POST") {
@@ -118,7 +143,7 @@ export function fakeServer() {
     }
     if (kind === "prompts") return reply({ prompts: state.prompts });
     if (kind === "search") return reply({ results: state.results });
-    return reply({ detail: "not found" }, 404);
+    return refuse(404, "not_found", "That is not here, or you don't have access to it.");
   });
 
   return {
@@ -129,10 +154,10 @@ export function fakeServer() {
     answers: (id: string) => answers[id] ?? [],
     /** Take one route over: `on("PATCH /chats/…", () => reply(…, 500))`. Return nothing to let it through. */
     on: (route: string, handler: Handler) => void (overrides[route] = handler),
-    finish(id: string, message: Message) {
+    finish(id: string, message: Message, status = "completed") {
       (state.messages[id] ??= []).push(message);
-      state.running[id] = null;
-      answers[id]?.at(-1)?.say("done", { message });
+      state.running[id] = false;
+      answers[id]?.at(-1)?.say("done", { text: message.content, status, messageId: message.id, runId: null });
     },
   };
 }

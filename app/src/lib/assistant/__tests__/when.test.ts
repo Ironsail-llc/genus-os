@@ -6,7 +6,7 @@ import type { Chat } from "../types";
 const now = new Date(2030, 4, 15, 12, 0); // a Wednesday
 const at = (day: number, hour = 9) => new Date(2030, 4, day, hour).toISOString();
 const chat = (id: string, last: string, extra: Partial<Chat> = {}): Chat => ({
-  id, title: id, project_id: null, archived_at: null, last_message_at: last, ...extra,
+  id, title: id, projectId: null, archived: false, lastMessageAt: last, ...extra,
 });
 
 describe("when", () => {
@@ -27,8 +27,8 @@ describe("groupChats", () => {
         chat("old", at(3)),
         chat("early", at(15, 8)),
         chat("late", at(15, 11)),
-        chat("in-project", at(15), { project_id: "p" }),
-        chat("gone", at(15), { archived_at: at(15) }),
+        chat("in-project", at(15), { projectId: "p" }),
+        chat("gone", at(15), { archived: true }),
       ],
       now,
     );

@@ -15,7 +15,7 @@ const page = () => screen.getByRole("region", { name: "Project" });
 beforeEach(() => {
   server = fakeServer();
   server.state.projects = [{ id: P, name: "Handbook", instructions: "Be brief." }];
-  server.state.chats = [chat(A, "Who is off on Monday", { project_id: P }), chat(B, "Something else")];
+  server.state.chats = [chat(A, "Who is off on Monday", { projectId: P }), chat(B, "Something else")];
   vi.stubGlobal("fetch", server.fetchMock);
 });
 afterEach(() => {
@@ -38,7 +38,7 @@ describe("a project's page", () => {
     fireEvent.change(await within(page()).findByRole("textbox", { name: "Message" }), { target: { value: "Hello" } });
     fireEvent.click(within(page()).getByRole("button", { name: "Send" }));
     await waitFor(() => expect(window.location.search).toBe(`?v=assistant&chat=${NEW}`));
-    expect(server.calls.find((c) => c.method === "POST")?.body).toEqual({ project_id: P });
+    expect(server.calls.find((c) => c.method === "POST")?.body).toEqual({ projectId: P });
     // The list still says where the person is: in that project.
     expect(within(list()).getByRole("link", { name: "Handbook" })).toHaveAttribute("aria-current", "true");
   });
@@ -69,7 +69,7 @@ describe("a project's page", () => {
     const view = open();
     expect(await within(page()).findByText("No chats yet.")).toBeVisible();
     view.unmount();
-    server.on("GET /chats", (_, url) => (url.searchParams.has("project_id") ? reply({}, 500) : undefined));
+    server.on("GET /chats", (_, url) => (url.searchParams.has("projectId") ? reply({}, 500) : undefined));
     open();
     expect(await within(page()).findByText("This project's chats could not be loaded.")).toBeVisible();
   });

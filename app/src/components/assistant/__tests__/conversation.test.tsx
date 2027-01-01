@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
-import { A, B, NEW, chat, fakeServer, reply, said } from "./server";
+import { A, B, NEW, chat, fakeServer, refuse, reply, said } from "./server";
 
 vi.mock("@/hooks/use-throttle", () => ({ useThrottle: <T,>(value: T) => value }));
 vi.mock("next-auth/react", () => ({
@@ -30,8 +30,8 @@ beforeEach(() => {
   server = fakeServer();
   server.state.chats = [chat(A, "Late orders"), chat(B, "Price sheet")];
   server.state.messages = {
-    [A]: [said("a1", "user", "Which orders are late?"), said("a2", "assistant", "**Three** are late.", { steps: [{ id: "s", label: "Looked at 214 orders" }] })],
-    [B]: [said("b1", "user", "What does ink cost?")],
+    [A]: [said(1, "user", "Which orders are late?"), said(2, "assistant", "**Three** are late.")],
+    [B]: [said(3, "user", "What does ink cost?"), said(4, "assistant", "Twelve.")],
   };
   vi.stubGlobal("fetch", server.fetchMock);
 });
@@ -51,9 +51,9 @@ describe("the opening screen", () => {
   });
 
   it("puts a suggestion in the message box and sends nothing", async () => {
-    server.state.prompts = [{ id: "p", text: "Sum up these notes", hint: "Paste them in" }];
+    server.state.prompts = [{ id: "p", title: "Sum up my notes", body: "Sum up these notes" }];
     open();
-    fireEvent.click(await within(main()).findByRole("button", { name: /Sum up these notes/ }));
+    fireEvent.click(await within(main()).findByRole("button", { name: /Sum up my notes/ }));
     expect(box()).toHaveValue("Sum up these notes");
     expect(box()).toHaveFocus();
     expect(posts()).toEqual([]);
@@ -71,7 +71,7 @@ describe("the opening screen", () => {
     act(() => answer.say("delta", { text: "Three are " }));
     expect(await within(main()).findByText("Three are")).toBeVisible();
     expect(within(main()).getByText("Looked at 214 orders")).toBeVisible();
-    act(() => server.finish(NEW, said("m", "assistant", "Three are late.")));
+    act(() => server.finish(NEW, said(9, "assistant", "Three are late.")));
     expect(await within(main()).findByText("Three are late.")).toBeVisible();
     expect(within(main()).queryByText("Three are")).toBeNull();
     expect(box()).toHaveFocus();
@@ -113,12 +113,11 @@ describe("the opening screen", () => {
 });
 
 describe("a conversation", () => {
-  it("shows the chat, its answers as formatted text and what was done for them", async () => {
+  it("shows the chat and its answers as formatted text", async () => {
     open(`?v=assistant&chat=${A}`);
     expect(screen.getByRole("status", { name: "Loading this chat" })).toBeInTheDocument();
     expect(await within(main()).findByText("Three")).toContainHTML("<strong>Three</strong>");
     expect(screen.getByRole("heading", { level: 1, name: "Late orders" })).toBeVisible();
-    expect(within(main()).getByText("Looked at 214 orders")).toBeVisible();
   });
 
   it("says a chat is not there, whoever it belongs to, and offers a new one", async () => {
@@ -140,7 +139,7 @@ describe("a conversation", () => {
   });
 
   it("waits for the answer before taking the next message, and keeps what is typed", async () => {
-    server.state.running[A] = "t1";
+    server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
     await stream(A);
     write("And the rest?");
@@ -148,40 +147,99 @@ describe("a conversation", () => {
     fireEvent.keyDown(box(), { key: "Enter" });
     expect(posts()).toEqual([]);
     expect(box()).toHaveValue("And the rest?");
-    act(() => server.finish(A, said("a3", "assistant", "Done.")));
+    act(() => server.finish(A, said(5, "assistant", "Done.")));
     await waitFor(() => expect(sendButton()).toBeEnabled());
   });
 
   it("gives the words back when a message was refused, and sends the same one again", async () => {
     let down = true;
-    server.on(`POST /chats/${A}/messages`, () => (down ? reply({ detail: "The model is not available." }, 503) : undefined));
+    server.on(`POST /chats/${A}/messages`, () => (down ? refuse(503, "unavailable", "The assistant is not ready yet. Try again.") : undefined));
     open(`?v=assistant&chat=${A}`);
     await within(main()).findByText("Which orders are late?");
     write("And the rest?");
     fireEvent.click(sendButton());
-    expect(await within(main()).findByRole("alert")).toHaveTextContent("The model is not available.");
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("The assistant is not ready yet.");
     expect(box()).toHaveValue("And the rest?");
     down = false;
     fireEvent.click(sendButton());
     await stream(A);
-    const [first, second] = server.calls.filter((c) => c.path.endsWith("/messages"));
-    expect(second.body).toEqual(first.body);
+    const sent = server.calls.filter((c) => c.path.endsWith("/messages"));
+    expect(sent.map((c) => c.body)).toEqual([{ content: "And the rest?" }, { content: "And the rest?" }]);
   });
 
   it("says an answer did not finish, and asks again", async () => {
-    server.state.messages[A].push(said("a3", "assistant", "I was", { failed: true, error: "The model stopped." }));
+    server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
-    const alert = await within(main()).findByRole("alert");
-    expect(alert).toHaveTextContent("The model stopped.");
-    fireEvent.click(within(alert).getByRole("button", { name: "Ask again" }));
     await stream(A);
-    expect(server.calls.find((c) => c.path.endsWith("/messages"))?.body.text).toBe("Which orders are late?");
+    act(() => server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed"));
+    const alert = await within(main()).findByRole("alert");
+    expect(alert).toHaveTextContent("I could not finish this answer.");
+    fireEvent.click(await within(main()).findByRole("button", { name: "Ask again" }));
+    await stream(A, 2);
+    expect(server.calls.find((c) => c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");
+  });
+});
+
+describe("a message whose reply was lost", () => {
+  const lose = (kept: boolean) =>
+    server.on(`POST /chats/${A}/messages`, (body) => {
+      if (kept) {
+        server.state.messages[A].push(said(5, "user", String(body.content)));
+        server.state.running[A] = true;
+      }
+      return Promise.reject(new TypeError("offline"));
+    });
+  const sendIt = async () => {
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText("Which orders are late?");
+    write("And the rest?");
+    fireEvent.click(sendButton());
+  };
+
+  it("is found in the chat and not offered again", async () => {
+    lose(true);
+    await sendIt();
+    await stream(A, 1 + server.answers(A).length);
+    expect(within(main()).getAllByText("And the rest?")).toHaveLength(1);
+    expect(box()).toHaveValue("");
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
+  it("is given back when the chat does not have it", async () => {
+    lose(false);
+    await sendIt();
+    expect(await within(main()).findByRole("alert")).toHaveTextContent("was not sent");
+    expect(box()).toHaveValue("And the rest?");
+  });
+});
+
+describe("more of a conversation", () => {
+  it("stops an answer, and keeps what was said", async () => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const answer = await stream(A);
+    act(() => answer.say("delta", { text: "Once upon" }));
+    fireEvent.click(await within(main()).findByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(posts()).toEqual([`/chats/${A}/stop`]));
+    act(() => server.finish(A, said(5, "assistant", "Once upon"), "stopped"));
+    expect(await within(main()).findByRole("button", { name: "Send" })).toBeInTheDocument();
+    expect(within(main()).getByText("Once upon")).toBeVisible();
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
+  it("brings in earlier messages above the ones on screen", async () => {
+    server.state.earlier[A] = [said(0, "user", "The very first thing")];
+    open(`?v=assistant&chat=${A}`);
+    fireEvent.click(await within(main()).findByRole("button", { name: "Show earlier messages" }));
+    const first = await within(main()).findByText("The very first thing");
+    expect(first.compareDocumentPosition(within(main()).getByText("Which orders are late?"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(within(main()).queryByRole("button", { name: "Show earlier messages" })).toBeNull();
   });
 });
 
 describe("answers and chats never mix", () => {
   it("leaves one chat's answer out of the other, both ways", async () => {
-    server.state.running = { [A]: "ta", [B]: "tb" };
+    server.state.running = { [A]: true, [B]: true };
     open(`?v=assistant&chat=${A}`);
     const first = await stream(A);
     act(() => first.say("delta", { text: "Answer for A" }));
@@ -205,7 +263,7 @@ describe("answers and chats never mix", () => {
   it("puts a late reply to a message in the chat it was sent in", async () => {
     let arrive!: () => void;
     server.on(`POST /chats/${A}/messages`, () =>
-      new Promise<void>((done) => (arrive = done)).then(() => reply({ message: said("a3", "user", "Only for A"), running: "ta" }, 202)),
+      new Promise<void>((done) => (arrive = done)).then(() => new Response(`event: turn\ndata: ${JSON.stringify({ chatId: A, message: said(5, "user", "Only for A") })}\n\n`)),
     );
     open(`?v=assistant&chat=${A}`);
     await within(main()).findByText("Which orders are late?");
@@ -215,7 +273,6 @@ describe("answers and chats never mix", () => {
     await within(main()).findByText("What does ink cost?");
     await act(async () => arrive());
     expect(within(main()).queryByText("Only for A")).toBeNull();
-    expect(server.answers(B)).toHaveLength(0);
   });
 
   it("keeps an unsent message with its own chat", async () => {
@@ -232,7 +289,7 @@ describe("answers and chats never mix", () => {
 
 describe("leaving and coming back", () => {
   it("lets go of the answer while another place has the screen, and picks it up again", async () => {
-    server.state.running[A] = "ta";
+    server.state.running[A] = true;
     window.history.replaceState(null, "", `/?v=assistant&chat=${A}`);
     const view = render(<AssistantPlace visible />);
     const first = await stream(A);
@@ -245,19 +302,19 @@ describe("leaving and coming back", () => {
   });
 
   it("shows an answer that finished meanwhile", async () => {
-    server.state.running[A] = "ta";
+    server.state.running[A] = true;
     window.history.replaceState(null, "", `/?v=assistant&chat=${A}`);
     const view = render(<AssistantPlace visible />);
     await stream(A);
     view.rerender(<AssistantPlace visible={false} />);
-    server.state.messages[A].push(said("a9", "assistant", "Finished while away."));
-    server.state.running[A] = null;
+    server.state.messages[A].push(said(7, "assistant", "Finished while away."));
+    server.state.running[A] = false;
     view.rerender(<AssistantPlace visible />);
     expect(await within(main()).findByText("Finished while away.")).toBeVisible();
   });
 
   it("connects again when the line drops, without doubling what was written", async () => {
-    server.state.running[A] = "ta";
+    server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
     const first = await stream(A);
     act(() => first.say("delta", { text: "Three are" }));
@@ -270,11 +327,11 @@ describe("leaving and coming back", () => {
   });
 
   it("shows the stored answer when the line dropped at its very end", async () => {
-    server.state.running[A] = "ta";
+    server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
     const first = await stream(A);
-    server.state.messages[A].push(said("a9", "assistant", "The whole answer."));
-    server.state.running[A] = null;
+    server.state.messages[A].push(said(7, "assistant", "The whole answer."));
+    server.state.running[A] = false;
     act(() => first.close());
     expect(await within(main()).findByText("The whole answer.")).toBeVisible();
     await waitFor(() => expect(sendButton()).toBeInTheDocument());

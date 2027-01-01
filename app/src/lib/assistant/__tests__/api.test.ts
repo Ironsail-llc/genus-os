@@ -14,6 +14,7 @@ import {
   readAnswer,
   searchChats,
   sendMessage,
+  stopAnswer,
 } from "../api";
 
 const CHAT = "11111111-1111-4111-8111-111111111111";
@@ -36,23 +37,26 @@ afterEach(() => {
 
 describe("chats", () => {
   it("lists the caller's chats, a project's, or the archived ones", async () => {
-    answer({ chats: [{ id: CHAT, title: "Late orders" }] });
+    answer({ chats: [{ id: CHAT, title: "Late orders" }], hasMore: false });
     expect(await fetchChats()).toHaveLength(1);
-    expect(sent().url).toBe(`${BASE}/chats`);
+    expect(sent().url).toBe(`${BASE}/chats?limit=100&offset=0`);
     answer({ chats: [] });
     await fetchChats({ projectId: PROJECT });
-    expect(sent().url).toBe(`${BASE}/chats?project_id=${PROJECT}`);
+    expect(sent().url).toBe(`${BASE}/chats?limit=100&offset=0&projectId=${PROJECT}`);
     answer({ chats: [] });
     await fetchChats({ archived: true });
-    expect(sent().url).toBe(`${BASE}/chats?archived=true`);
+    expect(sent().url).toBe(`${BASE}/chats?limit=100&offset=0&archived=true`);
   });
 
   it("starts, reads, renames and archives a chat", async () => {
     answer({ id: CHAT });
     await createChat(PROJECT);
-    expect(sent()).toEqual({ url: `${BASE}/chats`, method: "POST", body: { project_id: PROJECT } });
-    answer({ chat: { id: CHAT }, messages: [], running: null });
-    expect((await fetchChat(CHAT)).running).toBeNull();
+    expect(sent()).toEqual({ url: `${BASE}/chats`, method: "POST", body: { projectId: PROJECT } });
+    answer({ chat: { id: CHAT }, messages: [], hasMore: true });
+    expect((await fetchChat(CHAT)).hasMore).toBe(true);
+    answer({ chat: { id: CHAT }, messages: [], hasMore: false });
+    await fetchChat(CHAT, 12);
+    expect(sent().url).toBe(`${BASE}/chats/${CHAT}?before=12`);
     answer({ id: CHAT, title: "New" });
     await patchChat(CHAT, { title: "New" });
     expect(sent()).toEqual({ url: `${BASE}/chats/${CHAT}`, method: "PATCH", body: { title: "New" } });
@@ -61,10 +65,28 @@ describe("chats", () => {
     expect(sent().body).toEqual({ archived: true });
   });
 
-  it("sends a message with the id that makes a second try safe", async () => {
-    answer({ message: { id: "m1" }, running: "t1" }, 202);
-    expect((await sendMessage(CHAT, { text: "Hello", request_id: "r1" })).running).toBe("t1");
-    expect(sent()).toEqual({ url: `${BASE}/chats/${CHAT}/messages`, method: "POST", body: { text: "Hello", request_id: "r1" } });
+  it("reads every page of a long list", async () => {
+    answer({ chats: [{ id: "1" }, { id: "2" }], hasMore: true });
+    answer({ chats: [{ id: "3" }], hasMore: false });
+    expect((await fetchChats()).map((c) => c.id)).toEqual(["1", "2", "3"]);
+    expect(sent().url).toBe(`${BASE}/chats?limit=100&offset=2`);
+  });
+
+  it("sends a message, and has it back once the server has kept it", async () => {
+    fetchMock.mockResolvedValueOnce(new Response('event: turn\ndata: {"chatId":"c","message":{"id":7,"role":"user","content":"Hello"}}\n\n'));
+    expect(await sendMessage(CHAT, "Hello")).toMatchObject({ id: 7 });
+    expect(sent()).toEqual({ url: `/api/assistant/chats/${CHAT}/messages`, method: "POST", body: { content: "Hello" } });
+  });
+
+  it("does not take a message for kept when the server never said so", async () => {
+    fetchMock.mockResolvedValueOnce(new Response(""));
+    expect(await sendMessage(CHAT, "Hello").catch((e) => e)).toMatchObject({ status: 0 });
+  });
+
+  it("stops an answer", async () => {
+    answer({ stopped: true });
+    await stopAnswer(CHAT);
+    expect(sent()).toMatchObject({ url: `${BASE}/chats/${CHAT}/stop`, method: "POST" });
   });
 
   it("searches with the words escaped", async () => {
@@ -87,17 +109,17 @@ describe("projects and prompts", () => {
   });
 
   it("reads saved prompts", async () => {
-    answer({ prompts: [{ id: "p1", text: "Sum up my notes", hint: "Paste them in" }] });
-    expect((await fetchPrompts())[0].text).toBe("Sum up my notes");
+    answer({ prompts: [{ id: "p1", title: "Notes", body: "Sum up my notes" }] });
+    expect((await fetchPrompts())[0].body).toBe("Sum up my notes");
   });
 });
 
 describe("refusals", () => {
   it("carry the status and the server's own words", async () => {
-    answer({ detail: "This chat is already answering." }, 409);
-    const refused = await sendMessage(CHAT, { text: "x", request_id: "r" }).catch((e) => e);
+    answer({ detail: { error: "busy", message: "The assistant is still answering in this chat.", field: null } }, 409);
+    const refused = await sendMessage(CHAT, "x").catch((e) => e);
     expect(refused).toBeInstanceOf(AssistantError);
-    expect(refused).toMatchObject({ status: 409, said: "This chat is already answering." });
+    expect(refused).toMatchObject({ status: 409, said: "The assistant is still answering in this chat." });
   });
 
   it("are status 0 when nothing answered, or the answer was not one", async () => {
@@ -113,14 +135,14 @@ describe("refusals", () => {
 describe("readAnswer", () => {
   it("yields what the stream says, from the dashboard's own streaming route", async () => {
     fetchMock.mockResolvedValueOnce(
-      new Response('event: delta\ndata: {"text":"Hi"}\n\nevent: done\ndata: {"message":{"id":"m2"}}\n\n'),
+      new Response('event: delta\ndata: {"text":"Hi"}\n\nevent: done\ndata: {"text":"Hi","status":"completed"}\n\n'),
     );
     const events = [];
     for await (const event of readAnswer(CHAT, new AbortController().signal)) events.push(event);
     expect(sent().url).toBe(`/api/assistant/chats/${CHAT}/stream`);
     expect(events).toEqual([
       { event: "delta", data: { text: "Hi" } },
-      { event: "done", data: { message: { id: "m2" } } },
+      { event: "done", data: { text: "Hi", status: "completed" } },
     ]);
   });
 

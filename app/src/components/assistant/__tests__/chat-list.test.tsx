@@ -19,7 +19,7 @@ async function choose(name: string, item: string) {
 
 beforeEach(() => {
   server = fakeServer();
-  server.state.chats = [chat(A, "Late orders"), chat(B, "Price sheet", { last_message_at: "2020-01-01T09:00:00Z" })];
+  server.state.chats = [chat(A, "Late orders"), chat(B, "Price sheet", { lastMessageAt: "2020-01-01T09:00:00Z" })];
   server.state.projects = [{ id: P, name: "Handbook", instructions: "" }];
   vi.stubGlobal("fetch", server.fetchMock);
 });
@@ -132,7 +132,7 @@ describe("archiving", () => {
   });
 
   it("keeps archived chats where they can be found and restored", async () => {
-    server.state.chats = [chat(A, "Late orders", { archived_at: "2020-01-01T09:00:00Z" })];
+    server.state.chats = [chat(A, "Late orders", { archived: true})];
     open();
     await within(list()).findByText("Your chats will be listed here.");
     fireEvent.click(within(list()).getByRole("button", { name: "Archived chats" }));
@@ -155,7 +155,7 @@ describe("searching", () => {
 
   it("finds words in the caller's chats and opens one", async () => {
     server.state.messages[B] = [said("m", "user", "the price of ink")];
-    server.state.results = [{ chat_id: B, title: "Price sheet", snippet: "the price of ink", last_message_at: "2020-01-01T09:00:00Z" }];
+    server.state.results = [{ chat: chat(B, "Price sheet"), snippet: "the price of ink" }];
     await search("ink");
     const found = await within(list()).findByRole("link", { name: /Price sheet.*the price of ink/ });
     expect(server.calls.filter((c) => c.path.startsWith("/search")).map((c) => c.path)).toEqual(["/search?q=ink"]);
