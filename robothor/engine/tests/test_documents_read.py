@@ -1,0 +1,381 @@
+"""Reading Word, Excel, PowerPoint, CSV and PDF files without losing anything silently.
+
+The corpus (``bench/documents``) says how faithful the text is. This file says
+what happens at the edges: long files in parts, and files that are encrypted,
+broken, hostile or too large.
+"""
+
+from __future__ import annotations
+
+import io
+import time
+import tracemalloc
+import zipfile
+import zlib
+from typing import Any
+
+import pytest
+
+from bench.documents.corpus import CASES
+from bench.documents.score import check, run, run_case
+from robothor.engine import file_extract
+
+BY_ID = {c.id: c for c in CASES}
+
+
+def docs() -> Any:
+    from robothor.engine import documents
+
+    return documents
+
+
+def built(case_id: str) -> tuple[bytes, str]:
+    case = BY_ID[case_id]
+    return case.build(), case.filename
+
+
+def zip_bytes(parts: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return out.getvalue()
+
+
+# ── The score ────────────────────────────────────────────────────────
+
+
+class TestCorpus:
+    def test_at_least_forty_documents_and_95_percent_read_right(self) -> None:
+        score = run()
+        assert score["documents"] >= 40
+        assert score["documents_percent"] >= 95, score["failures"]
+        assert score["facts_percent"] >= 95, score["failures"]
+
+    def test_the_scorer_notices_missing_misplaced_and_forbidden_text(self) -> None:
+        case = BY_ID["word_table"]
+        good = "Costs for the year\n\nItem\tOwner\tCost\nChairs\tBob\t1200\nLamps\t\t80\n\nAll figures include tax."
+        assert check(good, case.facts) == []
+        assert check(good.replace("1200", "120"), case.facts)
+        assert check("\n".join(reversed(good.split("\n"))), case.facts)
+        assert check("The fee is 100 dollars", BY_ID["word_tracked_changes"].facts)
+
+    def test_a_reader_that_raises_scores_nothing(self, monkeypatch) -> None:
+        def broken(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError("no")
+
+        monkeypatch.setattr(docs(), "read_document", broken)
+        assert run_case(CASES[0]).right == 0
+
+
+# ── Long files, in parts ─────────────────────────────────────────────
+
+
+class TestParts:
+    @pytest.mark.parametrize(
+        "case_id",
+        ["word_long", "excel_many_rows", "slides_long", "csv_many_rows", "pdf_thirty_pages"],
+    )
+    def test_the_parts_join_into_exactly_the_whole(self, case_id) -> None:
+        raw, name = built(case_id)
+        whole = docs().read_document(raw, name, max_chars=10_000_000)
+        assert whole.next_cursor is None
+        assert whole.omitted == ""
+        joined, cursor, parts = "", None, 0
+        while True:
+            part = docs().read_document(raw, name, cursor=cursor, max_chars=5_000)
+            assert 0 < len(part.text) <= 5_000
+            joined += part.text
+            parts += 1
+            cursor = part.next_cursor
+            if cursor is None:
+                break
+            assert part.omitted
+        assert parts > 1
+        assert joined == whole.text
+
+    def test_a_part_says_where_it_starts_ends_and_what_is_left(self) -> None:
+        raw, name = built("pdf_thirty_pages")
+        part = docs().read_document(raw, name, max_chars=5_000)
+        assert part.starts_at == "page 1"
+        assert part.ends_at.startswith("page ")
+        assert part.total == "30 pages"
+        assert "30" in part.omitted
+        assert "cursor" in part.omitted
+
+    def test_a_sheet_names_the_row_it_stopped_at(self) -> None:
+        raw, name = built("excel_many_rows")
+        part = docs().read_document(raw, name, max_chars=5_000)
+        assert "Big" in part.ends_at
+        assert "row " in part.ends_at
+        assert part.total == "2 sheets"
+
+    def test_one_paragraph_longer_than_a_part_is_split_not_cut(self) -> None:
+        import docx
+
+        d = docx.Document()
+        text = " ".join(f"word{i}" for i in range(3_000))
+        d.add_paragraph(text)
+        out = io.BytesIO()
+        d.save(out)
+        first = docs().read_document(out.getvalue(), "a.docx", max_chars=1_000)
+        assert first.next_cursor
+        joined, cursor = first.text, first.next_cursor
+        while cursor:
+            part = docs().read_document(out.getvalue(), "a.docx", cursor=cursor, max_chars=1_000)
+            joined, cursor = joined + part.text, part.next_cursor
+        assert joined == text
+
+    def test_a_cursor_from_another_file_is_refused(self) -> None:
+        raw, name = built("csv_many_rows")
+        cursor = docs().read_document(raw, name, max_chars=500).next_cursor
+        other, other_name = built("word_long")
+        with pytest.raises(docs().DocumentError, match="another file"):
+            docs().read_document(other, other_name, cursor=cursor)
+
+    @pytest.mark.parametrize("cursor", ["", "x", "1:2", "a:b:c:d", "00000000:9999:0:0"])
+    def test_a_made_up_cursor_is_refused(self, cursor) -> None:
+        raw, name = built("csv_plain")
+        with pytest.raises(docs().DocumentError, match="cursor"):
+            docs().read_document(raw, name, cursor=cursor)
+
+    def test_later_pdf_pages_do_not_read_the_earlier_ones(self, monkeypatch) -> None:
+        import pypdf
+
+        raw, name = built("pdf_thirty_pages")
+        cursor = docs().read_document(raw, name, max_chars=20_000).next_cursor
+        seen: list[int] = []
+        real = pypdf.PageObject.extract_text
+
+        def counting(self: Any, *a: Any, **k: Any) -> str:
+            seen.append(self.page_number)
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(pypdf.PageObject, "extract_text", counting)
+        docs().read_document(raw, name, cursor=cursor, max_chars=2_000)
+        assert min(seen) > 10
+
+
+# ── Files that cannot or must not be read ────────────────────────────
+
+
+def encrypted_pdf() -> bytes:
+    import pypdf
+
+    writer = pypdf.PdfWriter(clone_from=io.BytesIO(BY_ID["pdf_two_pages"].build()))
+    writer.encrypt("secret", algorithm="AES-256")
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
+
+
+class TestRefusals:
+    def code(self, raw: bytes, name: str, **kw: Any) -> str:
+        with pytest.raises(docs().DocumentError) as err:
+            docs().read_document(raw, name, **kw)
+        assert str(err.value)
+        # The callers of file_extract already handle this type.
+        assert isinstance(err.value, file_extract.ExtractionError)
+        return str(err.value.code)
+
+    def test_encrypted_pdf(self) -> None:
+        assert self.code(encrypted_pdf(), "a.pdf") == "encrypted"
+
+    def test_encrypted_office_file(self) -> None:
+        raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
+        assert self.code(raw, "a.xlsx") == "encrypted"
+
+    def test_old_binary_office_file_says_what_to_do(self) -> None:
+        with pytest.raises(docs().DocumentError, match="docx") as err:
+            docs().read_document(_OLE, "old.doc")
+        assert err.value.code == "unsupported"
+
+    @pytest.mark.parametrize(
+        ("case_id", "name"),
+        [("word_long", "a.docx"), ("excel_many_rows", "a.xlsx"), ("slides_long", "a.pptx")],
+    )
+    def test_half_an_office_file(self, case_id, name) -> None:
+        raw, _ = built(case_id)
+        assert self.code(raw[: len(raw) // 2], name) == "corrupt"
+
+    def test_a_pdf_that_is_not_one(self) -> None:
+        assert self.code(b"%PDF-1.7\nnothing here", "a.pdf") == "corrupt"
+
+    def test_damaged_xml_inside_a_good_package(self) -> None:
+        raw, _ = built("word_table")
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        parts["word/document.xml"] = parts["word/document.xml"][:-40]
+        assert self.code(zip_bytes(parts), "a.docx") == "corrupt"
+
+    @pytest.mark.parametrize("raw", [b"", b"   "])
+    def test_empty_file(self, raw) -> None:
+        assert self.code(raw, "a.docx") == "empty"
+
+    def test_macro_file_is_refused_unless_asked_for(self) -> None:
+        raw, name = built("word_macro_enabled")
+        assert self.code(raw, name) == "macros"
+        # Renaming it does not hide the macros.
+        assert self.code(raw, "harmless.docx") == "macros"
+        part = docs().read_document(raw, name, allow_macros=True)
+        assert "Price list" in part.text
+        assert any("macro" in n for n in part.notes)
+
+    def test_zip_bomb_is_refused_before_it_is_unpacked(self) -> None:
+        raw, _ = built("word_table")
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for n, data in parts.items():
+                if n != "word/document.xml":
+                    z.writestr(n, data)
+            with z.open("word/document.xml", "w", force_zip64=True) as big:
+                block = b" " * (1 << 20)
+                for _ in range(300):
+                    big.write(block)
+        bomb = out.getvalue()
+        tracemalloc.start()
+        started = time.monotonic()
+        assert self.code(bomb, "a.docx") == "too_large"
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak < 20_000_000
+        assert time.monotonic() - started < 5
+
+    def test_too_many_parts(self) -> None:
+        parts = {f"junk/{i}": b"" for i in range(20_001)}
+        parts["[Content_Types].xml"] = b"<Types/>"
+        assert self.code(zip_bytes(parts), "a.docx") == "too_large"
+
+    def test_pdf_stream_bomb_is_bounded(self) -> None:
+        packer = zlib.compressobj(9)
+        block = b"\x00" * (1 << 20)
+        stream = b"".join(packer.compress(block) for _ in range(300)) + packer.flush()
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            b"<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream),
+        ]
+        out, offsets = io.BytesIO(), []
+        out.write(b"%PDF-1.4\n")
+        for i, body in enumerate(objects, start=1):
+            offsets.append(out.tell())
+            out.write(b"%d 0 obj\n%s\nendobj\n" % (i, body))
+        xref = out.tell()
+        out.write(b"xref\n0 5\n0000000000 65535 f \n")
+        out.writelines(b"%010d 00000 n \n" % o for o in offsets)
+        out.write(b"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+        tracemalloc.start()
+        assert self.code(out.getvalue(), "a.pdf") in {"too_large", "corrupt"}
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak < 250_000_000
+
+    def test_file_over_the_size_limit(self, monkeypatch) -> None:
+        from robothor.engine.documents import package
+
+        monkeypatch.setattr(package, "MAX_FILE_BYTES", 1_000)
+        raw, name = built("word_table")
+        assert self.code(raw, name) == "too_large"
+
+    def test_xml_with_its_own_entities_is_refused(self) -> None:
+        raw, _ = built("word_table")
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        parts["word/document.xml"] = (
+            b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a SYSTEM "file:///etc/hosts">]>'
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:t>&a;</w:t></w:r></w:p></w:body></w:document>"
+        )
+        assert self.code(zip_bytes(parts), "a.docx") == "corrupt"
+
+    def test_unknown_format(self) -> None:
+        assert self.code(b"\x7fELF\x00\x00\x00\x00", "a.bin") == "unsupported"
+
+    def test_huge_picture_is_refused_before_it_is_decoded(self) -> None:
+        import struct
+
+        ihdr = struct.pack(">IIBBBBB", 60_000, 60_000, 8, 2, 0, 0, 0)
+        png = b"\x89PNG\r\n\x1a\n"
+        for tag, data in ((b"IHDR", ihdr), (b"IDAT", zlib.compress(b"\x00")), (b"IEND", b"")):
+            body = tag + data
+            png += struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+        assert self.code(png, "a.png") == "too_large"
+
+    def test_work_stops_at_the_deadline(self) -> None:
+        raw, name = built("excel_many_rows")
+        assert self.code(raw, name, max_chars=10_000_000, max_seconds=0.0) == "timeout"
+
+
+class TestWhatItIs:
+    def test_the_content_decides_not_the_name(self) -> None:
+        raw, _ = built("word_table")
+        assert docs().read_document(raw, "wrong.pdf").format == "docx"
+        pdf, _ = built("pdf_two_pages")
+        assert docs().read_document(pdf, "no-extension").format == "pdf"
+
+    def test_what_was_not_read_is_said(self) -> None:
+        raw, name = built("slides_picture_description")
+        part = docs().read_document(raw, name)
+        assert any("1 picture" in n for n in part.notes)
+
+    def test_an_empty_document_says_so(self) -> None:
+        import docx
+
+        out = io.BytesIO()
+        docx.Document().save(out)
+        part = docs().read_document(out.getvalue(), "blank.docx")
+        assert part.text == ""
+        assert any("no text" in n for n in part.notes)
+
+
+class TestIsolated:
+    """The same answers from a child process that can be stopped."""
+
+    def test_same_result(self) -> None:
+        raw, name = built("word_table")
+        alone = docs().read_document_isolated(raw, name)
+        assert alone == docs().read_document(raw, name)
+
+    def test_same_error(self) -> None:
+        with pytest.raises(docs().DocumentError) as err:
+            docs().read_document_isolated(encrypted_pdf(), "a.pdf")
+        assert err.value.code == "encrypted"
+
+    def test_it_is_stopped_at_the_time_limit(self) -> None:
+        raw, name = built("word_table")
+        with pytest.raises(docs().DocumentError) as err:
+            docs().read_document_isolated(raw, name, max_seconds=0.01)
+        assert err.value.code == "timeout"
+
+    def test_it_gets_none_of_the_engines_secrets(self, monkeypatch) -> None:
+        from robothor.engine.documents import isolated
+
+        monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
+        assert "EXAMPLE_API_KEY" not in isolated.child_env()
+
+
+# ── read_file and the channels get the same text ─────────────────────
+
+
+class TestSharedExtractor:
+    def test_headings_lists_and_formulas_reach_the_old_entry_point(self) -> None:
+        raw, _ = built("word_legal_numbering")
+        assert "1.1. Work" in file_extract.extract_bytes(raw, "docx")
+        raw, _ = built("word_headings")
+        assert "## Staff" in file_extract.extract_bytes(raw, "docx")
+        raw, _ = built("excel_formula_never_calculated")
+        assert "=SUM(B1:B2)" in file_extract.extract_bytes(raw, "xlsx")
+        raw, _ = built("slides_chart")
+        assert "Jan\t10\t7" in file_extract.extract_bytes(raw, "pptx")
+
+    def test_a_scanned_page_among_typed_ones_is_mentioned(self) -> None:
+        raw, _ = built("scan_between_typed_pages")
+        text = file_extract.extract_bytes(raw, "pdf")
+        assert "[Page 2" in text
+        assert "scanned" in text
