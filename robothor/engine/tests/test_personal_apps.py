@@ -240,7 +240,7 @@ async def test_the_person_sees_what_it_is_doing(live):
         new("x", tool="no_such_tool"), ("use_my_app", {"app": "zanzibarite", "tool": "x"}),
     )  # fmt: skip
     steps = [data for name, data in live.events if name == "step"]
-    assert all(set(step) == {"id", "label"} for step in steps)
+    assert all(set(step) == {"id", "label", "state"} for step in steps)
     assert "zanzibarite" not in str(steps), "where, never what"
     latest = {step["id"]: step["label"] for step in steps}
     assert len(steps) == 2 * len(latest), "each says it began and how it ended"
@@ -251,6 +251,17 @@ async def test_the_person_sees_what_it_is_doing(live):
         "Could not use Notes",
         "Could not use your app",
     ]
+    ended = {step["id"]: step for step in steps}
+    assert [step["state"] for step in ended.values()] == ["done"] * 3 + ["failed"] * 2
+    assert [s["state"] for s in steps].count("running") == len(ended)
+    answer = store.list_messages(live.actor("alice"), live.chats["alice"])["messages"][-1]
+    assert answer["steps"] == list(ended.values()), "and they are there when it is opened again"
+    await live.say("alice", "BRAVO")
+    assert not [m for m in live.seen["BRAVO"][0]["messages"] if "steps" in m]
+    plain = store.list_messages(live.actor("alice"), live.chats["alice"])["messages"][-1]
+    assert "steps" not in plain
+    store.delete_chat(live.actor("alice"), live.chats["alice"])
+    assert live.world.sql("SELECT 1 FROM chat_messages WHERE message::text LIKE '%%Notes%%'") == []
 
 
 # ─── A change waits, and is made once ────────────────────────────────
@@ -396,6 +407,19 @@ async def test_signed_out_meanwhile_it_still_waits_and_says_where_to_sign_in(liv
     assert "Your accounts" in refused.json()["detail"]["message"]
     connect(live.app, world.ours, world.alice, "alice")
     assert (await live.approve("alice", made)).json()["items"][0]["result"] == "done"
+
+
+async def test_a_sign_in_that_ended_meanwhile_leaves_it_waiting(live):
+    (made,) = (await live.say("alice", "ALPHA", [new("One"), new("Two")]))["items"]
+    live.app.dead_tokens.update(live.app.people)  # the app ended them, and Genus
+    live.app.refreshes.clear()  # does not know it yet
+    refused = await live.approve("alice", made, 0)
+    assert (refused.status_code, refused.json()["detail"]["error"]) == (409, "not_connected")
+    assert "sign in" in refused.json()["detail"]["message"]
+    assert live.items("alice") == [made] and live.app.calls == []
+    connect(live.app, live.world.ours, live.world.alice, "alice")
+    after = (await live.approve("alice", made, 0)).json()
+    assert [i["result"] for i in after["items"]] == ["done", "skipped"]
 
 
 async def test_signed_in_as_someone_else_meanwhile_it_is_not_made(live):

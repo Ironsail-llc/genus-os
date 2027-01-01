@@ -95,6 +95,7 @@ def test_a_person_connects_an_app_sees_it_and_disconnects(signed_in, notes, audi
         {
             "connector": "notes",
             "name": "Notes",
+            "description": "",
             "state": "not_connected",
             "accountLabel": "",
             "scopes": [],
@@ -118,6 +119,20 @@ def test_a_person_connects_an_app_sees_it_and_disconnects(signed_in, notes, audi
         "connection.connected",
         "connection.disconnected",
     ]
+
+
+def test_an_app_may_have_a_line_of_description(signed_in, notes, world):  # noqa: F811
+    from robothor.connections import catalog
+
+    line = "Your notes. Ask Bob before you share one."
+    offer = notes.declaration(description=line)
+    catalog.put(world.ours, catalog.Connector.model_validate(offer))
+    alice = signed_in()
+    assert connect(alice, notes).json()["connection"]["description"] == line
+    (listed,) = alice.get("/api/connections").json()["connections"]
+    assert (listed["state"], listed["description"]) == ("connected", line)
+    with pytest.raises(ValueError):
+        catalog.Connector.model_validate(notes.declaration(description="x" * 201))
 
 
 def test_no_answer_audit_row_or_log_line_holds_a_token(signed_in, notes, audits, caplog):

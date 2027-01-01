@@ -230,6 +230,22 @@ def test_a_persons_own_chats(as_role, mine) -> None:
     assert me.get(f"{API}/search", params={"q": "only-alice"}).json() == {"results": []}
 
 
+def test_an_instance_may_have_a_line_under_the_message_box(as_role, monkeypatch) -> None:
+    from robothor.settings import reset_settings
+
+    monkeypatch.setenv("GENUS_ASSISTANT_NOTE", "  Check what it says.\n Ask Bob if unsure. ")
+    reset_settings()
+    try:
+        me = as_role("member")
+        said = me.get(f"{API}/preferences").json()
+        assert said["note"] == "Check what it says. Ask Bob if unsure."
+        assert me.patch(f"{API}/preferences", json={"confirmChanges": True}).json() == said
+        assert me.patch(f"{API}/preferences", json={"note": "Mine"}).status_code == 422
+    finally:
+        monkeypatch.undo()
+        reset_settings()
+
+
 def test_projects_prompts_and_preferences(as_role, mine) -> None:
     me = as_role("member")
     project = f"{API}/projects/{mine['project']}"
@@ -246,10 +262,10 @@ def test_projects_prompts_and_preferences(as_role, mine) -> None:
     assert me.delete(f"{API}/prompts/{mine['prompt']}").status_code == 204
 
     preferences = f"{API}/preferences"
-    assert me.get(preferences).json() == {"instructions": "", "confirmChanges": True}
+    assert me.get(preferences).json() == {"instructions": "", "confirmChanges": True, "note": ""}
     said = me.patch(preferences, json={"instructions": "In French", "confirmChanges": False})
-    assert said.json() == {"instructions": "In French", "confirmChanges": False}
-    assert as_role("owner").get(preferences).json() == {"instructions": "", "confirmChanges": True}
+    assert said.json() == {"instructions": "In French", "confirmChanges": False, "note": ""}
+    assert as_role("owner").get(preferences).json()["instructions"] == ""
 
 
 def test_a_message_and_its_answer_go_through_as_the_person(as_role, engine, mine) -> None:
