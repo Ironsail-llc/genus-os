@@ -385,6 +385,7 @@ async def test_search_keeps_a_gap_when_a_middle_exchange_is_withdrawn(pg, append
 
     untouched = _windows(pg.cur, B)
     retained = [w["text"] for w in _windows(pg.cur) if w["exchange_ref"] != older[2]]
+    later_position = _windows(pg.cur)[-1]["conversation_seq"]
     pg.seen.clear()
     assert [w["segment_start"] for w in _windows(pg.cur)] == [older[0], older[0], newer[0]]
     with pg.connect() as conn, conn.cursor() as cur:
@@ -403,6 +404,8 @@ async def test_search_keeps_a_gap_when_a_middle_exchange_is_withdrawn(pg, append
     ordered = sorted(hits, key=lambda r: r["conversation_seq"])
     assert [r["exchange_ref"] for r in ordered] == expected
     assert [r["text"] for r in ordered[:2]] == retained
+    # One removed exchange leaves one free position. Do not shift the intact tail.
+    assert ordered[1]["conversation_seq"] == later_position
     packed = pack_rows(hits, None)
     assert len(packed) == 2
     assert retained[0] in {r["text"] for r in packed}
