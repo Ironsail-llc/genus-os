@@ -231,6 +231,8 @@ async def test_first_worker_hold_is_saved_immediately_and_retried_until_written(
         "reassigned",
         "human",
         "closed",
+        "reopened",
+        "older-closure",
         "deleted",
         "spawn",
         "mismatch",
@@ -278,6 +280,15 @@ async def test_resume_rechecks_the_current_assignment_before_entering_the_runner
         error_message="daemon_restart",
     )
     create_run(source)
+    if condition in {"reopened", "older-closure"}:
+        with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO crm_task_history(task_id,tenant_id,from_status,to_status,created_at)
+                   SELECT task_id,tenant_id,'DONE','TODO', created_at + %s * INTERVAL '1 second'
+                     FROM agent_runs WHERE id=%s AND tenant_id=%s""",
+                (0 if condition == "reopened" else -60, source.id, tenant),
+            )
+            assert cur.rowcount == 1
     saved_task = str(uuid4()) if condition == "mismatch" else task
     assert CheckpointManager(source.id).save(
         2,
@@ -299,7 +310,7 @@ async def test_resume_rechecks_the_current_assignment_before_entering_the_runner
     )
     execute = AsyncMock(return_value=AgentRun(status=RunStatus.COMPLETED))
     runtime = CurrentRuntime(execute)
-    if condition in {"current", "explicit"}:
+    if condition in {"current", "explicit", "older-closure"}:
         await runtime.run(request)
         execute.assert_awaited_once()
         assert execute.await_args.kwargs["run_task_id"] == task
@@ -311,7 +322,9 @@ async def test_resume_rechecks_the_current_assignment_before_entering_the_runner
 
 
 @pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.COMPLETED])
-@pytest.mark.parametrize("change", ["same", "other-agent", "human", "closed", "missing"])
+@pytest.mark.parametrize(
+    "change", ["same", "other-agent", "human", "closed", "missing", "reopened"]
+)
 def test_restarted_run_respects_assignment_changes_at_finalization(status, change):
     session, context = _assigned_run()
     _finish_child(context)
@@ -326,18 +339,59 @@ def test_restarted_run_respects_assignment_changes_at_finalization(status, chang
         "tags": ["keep", "failed"] if status == RunStatus.COMPLETED else ["keep"],
     }
     with (
+        patch("robothor.db.connection.get_connection") as checkout,
         patch("robothor.crm.dal.get_task", return_value=None if change == "missing" else task),
         patch("robothor.crm.dal.update_task") as update,
         patch("robothor.crm.dal.resolve_task") as resolve,
     ):
+        cursor = checkout.return_value.__enter__.return_value.cursor.return_value
+        cursor.fetchone.return_value = (
+            None
+            if change == "reopened"
+            else {"agent_id": run.agent_id, "task_id": run.task_id, "revision": 412}
+        )
         RunFinalizationMixin._update_task_for_run(run)
     resolve.assert_not_called()
     if change != "same":
         update.assert_not_called()
-    elif status == RunStatus.FAILED:
-        update.assert_called_once()
+        return
+    update.assert_called_once()
+    assert update.call_args.kwargs["expected_rev"] == 412
+    if status == RunStatus.FAILED:
         assert update.call_args.kwargs["status"] == "TODO"
         assert set(update.call_args.kwargs["tags"]) == {"keep", "lead", "failed"}
     else:
-        update.assert_called_once()
         assert update.call_args.kwargs["tags"] == ["keep"]
+
+
+def test_restarted_run_records_its_own_pending_step_and_tags_in_one_conditional_write():
+    session, context = _assigned_run()
+    _finish_child(context)
+    run = session.run
+    run.resume_from_run_id = "earlier"
+    run.trigger_detail = "resume:earlier"
+    run.pending_task_items = ["Verify the second result"]
+    task = {"status": "IN_PROGRESS", "tags": ["keep", "failed"], "assignedToAgent": run.agent_id}
+    with (
+        patch("robothor.db.connection.get_connection") as checkout,
+        patch("robothor.crm.dal.get_task", return_value=task),
+        patch("robothor.crm.dal.update_task", return_value=False) as update,
+        patch("robothor.crm.dal.set_next_action") as next_action,
+        patch("robothor.crm.dal.resolve_task") as resolve,
+    ):
+        cursor = checkout.return_value.__enter__.return_value.cursor.return_value
+        cursor.fetchone.return_value = {
+            "agent_id": run.agent_id,
+            "task_id": run.task_id,
+            "revision": 24,
+        }
+        RunFinalizationMixin._update_task_for_run(run)
+    update.assert_called_once()
+    fields = update.call_args.kwargs
+    assert fields["expected_rev"] == 24
+    assert fields["tags"] == ["keep"]
+    assert fields["next_action"] == "Continue: Verify the second result"
+    assert fields["next_action_agent"] == run.agent_id
+    assert "status" not in fields
+    next_action.assert_not_called()
+    resolve.assert_not_called()
