@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import re
+import zipfile
 from typing import Any
 
 from bench.documents.corpus import (
@@ -880,8 +882,7 @@ def _charts(*charts: tuple[str, Any, tuple[str, str] | None]) -> bytes:
 
 @case(
     "kinds.pptx",
-    line("[Slide 1]", "[Slide 2]", "[Slide 3]", "[Slide 4]"),
-    *(row(f"North {n}", str(n)) for n in range(1, 5)),
+    *(f for n in range(1, 5) for f in (line(f"[Slide {n}]"), row(f"North {n}", str(n)))),
 )
 def slides_every_kind_of_chart() -> bytes:
     """Three-dimensional, stock and surface charts hold the same numbers as any other."""
@@ -928,8 +929,8 @@ def slides_scatter_and_bubble() -> bytes:
 
 @case(
     "broken-parts.pptx",
-    line("[Slide 1]", "Before", "[Not read: Chart 3]", "After"),
-    line("[Not read: Diagram 4]"),
+    line("[Slide 1]", "Before", "[Not read: Chart 3]"),
+    line("[Not read: Diagram 4]", "After"),
 )
 def slides_with_parts_that_cannot_be_read() -> bytes:
     """One damaged drawing costs its own words, not the deck."""
@@ -962,3 +963,24 @@ def slides_chart_over_dates() -> bytes:
     data.categories = [dt.date(2026, 5, 4), dt.date(2026, 5, 11)]
     data.add_series("Done", (0.4, 0.55))
     return _charts(("LINE", data, None))
+
+
+@case("gaps.pptx", row("", "Typed name"), row("North", "#N/A"), row("South", "5"))
+def slides_chart_with_an_error_value() -> bytes:
+    """A missing value is stored as a word; a name may be typed into the chart."""
+    from pptx.chart.data import CategoryChartData
+
+    data: Any = CategoryChartData()  # type: ignore[no-untyped-call]
+    data.categories = ["North", "South"]
+    data.add_series("May", (3, 5))
+    space = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+    def change(xml: bytes) -> bytes:
+        name = re.compile(rb"<c:tx>.*?</c:tx>", re.DOTALL)
+        xml = name.sub(f'<c:tx xmlns:c="{space}"><c:v>Typed name</c:v></c:tx>'.encode(), xml, 1)
+        return re.sub(rb"<c:v>3(\.0)?</c:v>", b"<c:v>#N/A</c:v>", xml, count=1)
+
+    raw = _charts(("COLUMN_CLUSTERED", data, None))
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        part = next(n for n in z.namelist() if re.fullmatch(r"ppt/charts/chart\w*\.xml", n))
+    return _edit_zip(raw, {part: change})
