@@ -1,12 +1,14 @@
 -- A person's own sign-ins to other apps (robothor/connections).
 --
--- connector_catalog: which apps an admin offers, and where they live. It holds
--- no secret. Kept here, not in a file, because the engine and the bridge both
--- read it and share nothing else.
+-- connector_catalog: which apps an admin offers, and where they live. Kept here,
+-- not in a file, because the engine and the bridge both read it and share
+-- nothing else. The declaration holds no secret. An app that wants a client
+-- secret has it in sealed_client_secret, bound to the tenant and the connector.
 CREATE TABLE IF NOT EXISTS connector_catalog (
     tenant_id   TEXT NOT NULL REFERENCES crm_tenants(id),
     connector   TEXT NOT NULL CHECK (connector ~ '^[a-z][a-z0-9-]{0,39}$'),
     declaration JSONB NOT NULL CHECK (jsonb_typeof(declaration) = 'object'),
+    sealed_client_secret BYTEA,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, connector)

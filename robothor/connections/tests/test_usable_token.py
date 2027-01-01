@@ -239,7 +239,7 @@ def test_no_clear_answer_keeps_the_connection_and_does_not_ask_twice(
 
 def test_a_refusal_that_is_not_about_the_sign_in_can_be_retried_at_once(world, notes):
     connect(world, notes)
-    notes.token_answer = (401, {"error": "invalid_client"})
+    notes.token_answer = (429, {"error": "slow_down"})
     with pytest.raises(TemporarilyUnavailable):
         use(world)
     notes.token_answer = None

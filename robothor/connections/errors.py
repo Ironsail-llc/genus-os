@@ -50,6 +50,13 @@ class NotSetUp(ConnectionsError):  # noqa: N818 - says what is so
     message = "Connecting apps is not set up on this instance. Ask an admin."
 
 
+class AppSetupProblem(ConnectionsError):  # noqa: N818 - says what is so
+    """The app refuses Genus itself, or cannot be asked: nobody's sign-in is at fault."""
+
+    code = "app_setup_problem"
+    message = "This app is not set up correctly here. Ask your administrator."
+
+
 class SignInRefused(ConnectionsError):  # noqa: N818 - says what is so
     code = "sign_in_refused"
     message = "This sign-in could not be finished. Start it again."

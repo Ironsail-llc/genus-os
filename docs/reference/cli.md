@@ -1142,7 +1142,7 @@ Usage: `genus vault rotate-resources`
 
 Manage the apps people may connect their own account to.
 
-Usage: `genus connector {set,list,remove}`
+Usage: `genus connector {set,secret,list,remove}`
 
 ### `genus connector set`
 
@@ -1156,6 +1156,22 @@ Usage: `genus connector set <file> [--tenant TENANT]`
 
 | Flag | Takes | Default | Description |
 | --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
+
+### `genus connector secret`
+
+Set an app's client secret, read from stdin and never shown.
+
+Usage: `genus connector secret <id> [--from-env NAME] [--clear] [--tenant TENANT]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `id` | yes | The app's id |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--from-env` | `NAME` | — | Read it from this environment variable instead |
+| `--clear` | — | off | Forget it |
 | `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
 
 ### `genus connector list`

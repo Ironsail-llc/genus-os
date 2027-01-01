@@ -16,6 +16,10 @@ caller then tries the stored refresh token once. If the app never got the first
 request it works. If it did, the app refuses, the tokens are dropped and the
 person is asked to sign in again. The same happens when the app's answer was
 lost on the way.
+
+**A wrong or expired client secret** is the admin's to fix. The app refuses Genus
+before it looks at anyone's refresh token, so everyone keeps theirs, and
+connections work again as soon as the secret is right.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from mcp.client.auth.utils import issuers_match
 from robothor.connections import catalog, oauth, store
 from robothor.connections.errors import (
     AccountInactive,
+    AppSetupProblem,
     ConnectionsError,
     NotConnected,
     NotSetUp,
@@ -135,9 +140,10 @@ async def usable_token(
             if held.refresh is None:
                 await asyncio.to_thread(store.lost, owner, row.rev)
                 raise SignInRequired
+            secret = await asyncio.to_thread(catalog.client_secret, tenant_id, connector_id)
             claimed = await asyncio.to_thread(store.claim, owner, row.rev)
             if claimed is not None:
-                await _renew(owner, connector, held, claimed)
+                await _renew(owner, connector, held, secret, claimed)
                 renewed_here = True
                 continue
         if time.monotonic() > give_up:
@@ -146,10 +152,12 @@ async def usable_token(
         pause = min(pause * 2, 0.5)
 
 
-async def _renew(owner: Owner, connector: Connector, held: Tokens, claimed: int) -> None:
+async def _renew(
+    owner: Owner, connector: Connector, held: Tokens, secret: str | None, claimed: int
+) -> None:
     """Run the renewal to its end even if the caller is stopped half way: a new
     pair that nobody saves is a lost connection."""
-    task = asyncio.create_task(_renewal(owner, connector, held, claimed))
+    task = asyncio.create_task(_renewal(owner, connector, held, secret, claimed))
     _renewals.add(task)
     task.add_done_callback(_renewed)
     await asyncio.shield(task)
@@ -161,9 +169,11 @@ def _renewed(task: asyncio.Task[None]) -> None:
         task.exception()  # seen here, in case the caller has gone
 
 
-async def _renewal(owner: Owner, connector: Connector, held: Tokens, claimed: int) -> None:
+async def _renewal(
+    owner: Owner, connector: Connector, held: Tokens, secret: str | None, claimed: int
+) -> None:
     try:
-        grant = await oauth.refresh(connector, held)
+        grant = await oauth.refresh(connector, held, secret)
     except oauth.GrantRefused:
         logger.warning("connections: a sign-in to %s has ended", connector.id)
         await asyncio.to_thread(store.lost, owner, claimed)
@@ -172,20 +182,26 @@ async def _renewal(owner: Owner, connector: Connector, held: Tokens, claimed: in
         # The refresh token may be spent. Leave the claim to lapse, so that
         # nobody sends it again while the app may still be working on it.
         raise
-    except TemporarilyUnavailable:
+    except (AppSetupProblem, TemporarilyUnavailable):
         await asyncio.to_thread(store.release, owner, claimed)
         raise
     await _keep(
         owner,
         connector,
         replace(held, access=grant.access, refresh=grant.refresh or held.refresh),
+        secret,
         claimed,
         grant,
     )
 
 
 async def _keep(
-    owner: Owner, connector: Connector, tokens: Tokens, claimed: int, grant: oauth.Grant
+    owner: Owner,
+    connector: Connector,
+    tokens: Tokens,
+    secret: str | None,
+    claimed: int,
+    grant: oauth.Grant,
 ) -> None:
     for attempt in range(1, SAVE_TRIES + 1):
         try:
@@ -211,7 +227,7 @@ async def _keep(
         raise TemporarilyUnavailable
     if not saved and await asyncio.to_thread(store.load, owner) is None:
         # The person disconnected meanwhile: this pair must not outlive that.
-        await oauth.revoke(connector, tokens)
+        await oauth.revoke(connector, tokens, secret)
 
 
 def ends_at(grant: oauth.Grant) -> datetime | None:
@@ -258,6 +274,7 @@ async def start(tenant_id: str, user_id: str, connector_id: str) -> Started:
     owner = _owner(tenant_id, user_id, connector_id)
     await asyncio.to_thread(store.require_active, owner.tenant_id, owner.user_id)
     connector = await asyncio.to_thread(catalog.get, tenant_id, connector_id)
+    secret = await asyncio.to_thread(catalog.client_secret, tenant_id, connector_id)
     redirect = _redirect_url()
     try:
         async with asyncio.timeout(LOOKUP_SECONDS):
@@ -268,6 +285,7 @@ async def start(tenant_id: str, user_id: str, connector_id: str) -> Started:
     if not where.s256 or not connector.may_call(where.authorization_endpoint):
         logger.warning("connections: %s's sign-in server cannot be used safely", connector.id)
         raise TemporarilyUnavailable
+    oauth.client_proof(connector, secret, where.token_auth)  # or nobody is sent away
     pkce = PKCEParameters.generate()
     state = secrets.token_urlsafe(32)
     ends = await asyncio.to_thread(
@@ -325,10 +343,12 @@ async def finish(
     connector = await asyncio.to_thread(catalog.get, tenant_id, owner.connector)
     if (connector.mcp_url, connector.client_id) != (pending.mcp_url, pending.client_id):
         raise SignInRefused
+    secret = await asyncio.to_thread(catalog.client_secret, tenant_id, owner.connector)
     try:
         grant = await oauth.exchange(
             connector,
             pending.issuer,
+            secret,
             code=code,
             verifier=pending.verifier,
             redirect=pending.redirect,
@@ -355,7 +375,7 @@ async def finish(
             expires_at=ends_at(grant),
         )
     except AccountInactive:
-        await oauth.revoke(connector, tokens)
+        await oauth.revoke(connector, tokens, secret)
         raise
     return Listed(connector.id, connector.name, "connected", grant.label, scopes, datetime.now(UTC))
 
@@ -371,7 +391,10 @@ async def disconnect(tenant_id: str, user_id: str, connector_id: str) -> bool:
         return False
     try:
         connector = await asyncio.to_thread(catalog.get, tenant_id, connector_id)
+        if held.client_id != connector.client_id:
+            return False  # given to a client Genus no longer is there
+        secret = await asyncio.to_thread(catalog.client_secret, tenant_id, connector_id)
         async with asyncio.timeout(LOOKUP_SECONDS):
-            return await oauth.revoke(connector, held)
+            return await oauth.revoke(connector, held, secret)
     except (ConnectionsError, TimeoutError):
         return False

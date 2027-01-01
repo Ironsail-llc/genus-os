@@ -34,6 +34,7 @@ _STATUS = {
     "sign_in_refused": 400,
     "sign_in_required": 409,
     "not_set_up": 503,
+    "app_setup_problem": 503,
     "temporarily_unavailable": 503,
 }
 

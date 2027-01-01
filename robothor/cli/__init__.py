@@ -1172,12 +1172,21 @@ def _build_parser() -> argparse.ArgumentParser:
     connector_sub = connector_parser.add_subparsers(dest="connector_command")
     connector_set_p = connector_sub.add_parser("set", help="Offer an app, or change one")
     connector_set_p.add_argument("file", help="YAML declaration; it must hold no secret")
+    connector_secret_p = connector_sub.add_parser(
+        "secret", help="Set an app's client secret, read from stdin and never shown"
+    )
+    connector_secret_p.add_argument("id", help="The app's id")
+    connector_secret_from = connector_secret_p.add_mutually_exclusive_group()
+    connector_secret_from.add_argument(
+        "--from-env", metavar="NAME", help="Read it from this environment variable instead"
+    )
+    connector_secret_from.add_argument("--clear", action="store_true", help="Forget it")
     connector_list_p = connector_sub.add_parser("list", help="List the offered apps")
     connector_remove_p = connector_sub.add_parser(
         "remove", help="Stop offering an app; connections to it stop working at once"
     )
     connector_remove_p.add_argument("id", help="The app's id")
-    for connector_p in (connector_set_p, connector_list_p, connector_remove_p):
+    for connector_p in (connector_set_p, connector_secret_p, connector_list_p, connector_remove_p):
         connector_p.add_argument("--tenant", default=None, help="Tenant (default: this instance's)")
 
     # secrets — the two stores, and how to move between them. Distinct from

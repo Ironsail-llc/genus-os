@@ -116,7 +116,7 @@ def _cursor(tenant_id: str) -> Iterator[Any]:
         yield cur
 
 
-def _keyring() -> Keyring:
+def keyring() -> Keyring:
     try:
         return AutonomyStore().resource_keyring()
     except (FileNotFoundError, PermissionError) as exc:
@@ -132,7 +132,7 @@ def _row(found: dict[str, Any]) -> Row:
 def _seal(owner: Owner, tokens: Tokens) -> bytes:
     return seal(
         json.dumps(asdict(tokens)),
-        _keyring(),
+        keyring(),
         owner.tenant_id,
         owner.user_id,
         connection_record(owner.connector),
@@ -143,7 +143,7 @@ def open_tokens(owner: Owner, row: Row) -> Tokens:
     """Raises :class:`CannotOpen` for a row that was not sealed for ``owner``."""
     text = row.sealed and unseal(
         row.sealed,
-        _keyring()[1],
+        keyring()[1],
         owner.tenant_id,
         owner.user_id,
         connection_record(owner.connector),
@@ -296,7 +296,7 @@ def begin(owner: Owner, state: str, pending: Pending) -> datetime:
                 _hash(state),
                 seal(
                     json.dumps(asdict(pending)),
-                    _keyring(),
+                    keyring(),
                     owner.tenant_id,
                     owner.user_id,
                     _sign_in_record(owner.connector),
@@ -321,7 +321,7 @@ def take(tenant_id: str, user_id: str, state: str) -> tuple[Owner, Pending] | No
         return None
     text = unseal(
         bytes(found["sealed"]),
-        _keyring()[1],
+        keyring()[1],
         tenant_id,
         user_id,
         _sign_in_record(found["connector"]),

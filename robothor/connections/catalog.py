@@ -5,20 +5,26 @@ each engine (tool calls) read the same rows, and share no files. An admin sets
 them with ``genus connector``, which needs a shell on the instance: a
 declaration names addresses the server itself will call.
 
-A declaration holds no secret. Genus signs in as a public client, with PKCE.
+A declaration holds no secret. Genus always uses PKCE; an app that wants a
+client secret too has it set apart, sealed, and read only when it is sent.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import logging
 from typing import Annotated
 from urllib.parse import urlsplit
 
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
-from robothor.connections.errors import UnknownConnector
+from robothor.connections.errors import AppSetupProblem, UnknownConnector
+from robothor.connections.seal import client_secret_record, seal, unseal
+from robothor.connections.store import keyring
 from robothor.db import connection
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 
@@ -103,14 +109,21 @@ def get(tenant_id: str, connector_id: str) -> Connector:
 
 
 def put(tenant_id: str, connector: Connector) -> None:
+    """Offer an app, or change one. Its client secret stays only while the client
+    and the sign-in servers it was set for do: it must not go anywhere new."""
     with (
         connection.tenant_scope(tenant_id),
         connection.get_connection() as conn,
         conn.cursor() as cur,
     ):
         cur.execute(
-            "INSERT INTO connector_catalog (tenant_id, connector, declaration) "
+            "INSERT INTO connector_catalog AS c (tenant_id, connector, declaration) "
             "VALUES (%s, %s, %s) ON CONFLICT (tenant_id, connector) DO UPDATE SET "
+            "sealed_client_secret = CASE "
+            "WHEN c.declaration->'client_id' = EXCLUDED.declaration->'client_id' "
+            "AND c.declaration->'authorization_servers' "
+            "= EXCLUDED.declaration->'authorization_servers' "
+            "THEN c.sealed_client_secret END, "
             "declaration = EXCLUDED.declaration, updated_at = now()",
             (tenant_id, connector.id, Json(connector.model_dump())),
         )
@@ -129,3 +142,54 @@ def remove(tenant_id: str, connector_id: str) -> bool:
             (tenant_id, connector_id),
         )
         return bool(cur.rowcount)
+
+
+def set_client_secret(tenant_id: str, connector_id: str, secret: str | None) -> None:
+    """Keep the secret this app gave Genus, sealed; None forgets it. Nobody has to
+    sign in again: it is no part of anyone's connection."""
+    sealed = None
+    if secret is not None:
+        sealed = seal(secret, keyring(), tenant_id, None, client_secret_record(connector_id))
+    with (
+        connection.tenant_scope(tenant_id),
+        connection.get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "UPDATE connector_catalog SET sealed_client_secret = %s, updated_at = now() "
+            "WHERE tenant_id = %s AND connector = %s",
+            (sealed, tenant_id, connector_id),
+        )
+        if cur.rowcount != 1:
+            raise UnknownConnector
+
+
+def _sealed_client_secrets(tenant_id: str) -> dict[str, bytes]:
+    with (
+        connection.tenant_scope(tenant_id),
+        connection.get_connection() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "SELECT connector, sealed_client_secret FROM connector_catalog "
+            "WHERE tenant_id = %s AND sealed_client_secret IS NOT NULL",
+            (tenant_id,),
+        )
+        return {connector: bytes(sealed) for connector, sealed in cur.fetchall()}
+
+
+def with_client_secret(tenant_id: str) -> set[str]:
+    """The apps that have one."""
+    return set(_sealed_client_secrets(tenant_id))
+
+
+def client_secret(tenant_id: str, connector_id: str) -> str | None:
+    """The secret to send, or None when none is set."""
+    sealed = _sealed_client_secrets(tenant_id).get(connector_id)
+    if sealed is None:
+        return None
+    secret = unseal(sealed, keyring()[1], tenant_id, None, client_secret_record(connector_id))
+    if secret is None:
+        logger.error("connections: the client secret of %s does not open", connector_id)
+        raise AppSetupProblem
+    return secret

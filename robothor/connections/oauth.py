@@ -5,7 +5,7 @@ Its ``OAuthClientProvider`` is not used: it runs the whole sign-in inside one
 process and guards a refresh with an in-process lock, while here a sign-in spans
 two web requests and a refresh is shared by several processes.
 
-Nothing raised or logged here carries a token, a code, or text the other server
+Nothing raised or logged here carries a token, a code, a client secret, or text the other server
 wrote: servers echo rejected credentials in ``error_description``.
 """
 
@@ -17,7 +17,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 from mcp.client.auth.utils import (
@@ -30,7 +30,7 @@ from mcp.shared.auth import OAuthMetadata, OAuthToken, ProtectedResourceMetadata
 from mcp.shared.auth_utils import check_resource_allowed
 from pydantic import ValidationError
 
-from robothor.connections.errors import TemporarilyUnavailable
+from robothor.connections.errors import AppSetupProblem, TemporarilyUnavailable
 
 if TYPE_CHECKING:
     from robothor.connections.catalog import Connector
@@ -61,6 +61,9 @@ class Server:
     authorization_endpoint: str
     token_endpoint: str
     revocation_endpoint: str | None
+    #: How a client may prove itself at each, as far as the server says.
+    token_auth: list[str] | None
+    revocation_auth: list[str] | None
     s256: bool
     #: It promises to name itself in the answer the browser brings back.
     names_itself: bool
@@ -86,7 +89,11 @@ def _client(url: str) -> httpx.AsyncClient:
 
 
 async def _call(
-    connector: Connector, method: str, url: str, form: dict[str, str] | None = None
+    connector: Connector,
+    method: str,
+    url: str,
+    form: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[httpx.Response, Any]:
     """One request to a declared address: the answer and its JSON body (or None)."""
     if not connector.may_call(url):
@@ -100,7 +107,7 @@ async def _call(
             asyncio.timeout(REQUEST_SECONDS),
             _client(url) as client,
             client.stream(
-                method, url, data=form, headers={"Accept": "application/json"}
+                method, url, data=form, headers={"Accept": "application/json", **(headers or {})}
             ) as response,
         ):
             answer = response
@@ -170,11 +177,15 @@ async def server(connector: Connector, issuer: str) -> Server:
         except ValidationError:
             continue
         revoke = said.get("revocation_endpoint")
+        token_auth = said.get("token_endpoint_auth_methods_supported")
         found = Server(
             issuer=said["issuer"],
             authorization_endpoint=said["authorization_endpoint"],
             token_endpoint=said["token_endpoint"],
             revocation_endpoint=revoke if revoke and connector.may_call(revoke) else None,
+            token_auth=token_auth,
+            # Few servers list this apart; then they take what they take for tokens.
+            revocation_auth=said.get("revocation_endpoint_auth_methods_supported") or token_auth,
             s256="S256" in (said.get("code_challenge_methods_supported") or []),
             names_itself=said.get("authorization_response_iss_parameter_supported") is True,
         )
@@ -186,12 +197,42 @@ async def server(connector: Connector, issuer: str) -> Server:
     raise TemporarilyUnavailable
 
 
-async def _token_request(connector: Connector, url: str, form: dict[str, str]) -> Grant:
-    answer, said = await _call(connector, "POST", url, {**form, "client_id": connector.client_id})
+def client_proof(
+    connector: Connector, secret: str | None, methods: list[str] | None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The form fields and headers that say who is asking. One way only, as the
+    server lists it: by header when it lists both or says nothing."""
+    if secret is None:
+        return {"client_id": connector.client_id}, {}
+    if not methods or "client_secret_basic" in methods:
+        pair = f"{quote(connector.client_id, safe='')}:{quote(secret, safe='')}"
+        return {}, {"Authorization": f"Basic {base64.b64encode(pair.encode()).decode()}"}
+    if "client_secret_post" in methods:
+        return {"client_id": connector.client_id, "client_secret": secret}, {}
+    logger.error("connections: %s's sign-in server takes no client secret", connector.id)
+    raise AppSetupProblem
+
+
+async def _token_request(
+    connector: Connector, where: Server, secret: str | None, form: dict[str, str]
+) -> Grant:
+    who, headers = client_proof(connector, secret, where.token_auth)
+    answer, said = await _call(connector, "POST", where.token_endpoint, {**form, **who}, headers)
     status = answer.status_code
     if 400 <= status < 500:
-        if isinstance(said, dict) and said.get("error") == "invalid_grant":
+        error = said.get("error") if isinstance(said, dict) else None
+        if error == "invalid_grant":
             raise GrantRefused
+        if status == 401 or error in ("invalid_client", "unauthorized_client"):
+            # Genus was refused before anyone's code or refresh token was looked at.
+            logger.error(
+                "connections: %s's sign-in server refused the client id or secret (HTTP %d); "
+                "set it with 'genus connector secret %s'",
+                connector.id,
+                status,
+                connector.id,
+            )
+            raise AppSetupProblem
         logger.warning(
             "connections: %s's sign-in server refused a request (HTTP %d)", connector.id, status
         )
@@ -238,13 +279,21 @@ def authorization_url(where: Server, **params: str) -> str:
 
 
 async def exchange(
-    connector: Connector, issuer: str, *, code: str, verifier: str, redirect: str, resource: str
+    connector: Connector,
+    issuer: str,
+    secret: str | None,
+    *,
+    code: str,
+    verifier: str,
+    redirect: str,
+    resource: str,
 ) -> Grant:
     """Trade the code the browser brought back for tokens."""
     where = await server(connector, issuer)
     return await _token_request(
         connector,
-        where.token_endpoint,
+        where,
+        secret,
         {
             "grant_type": "authorization_code",
             "code": code,
@@ -255,12 +304,13 @@ async def exchange(
     )
 
 
-async def revoke(connector: Connector, held: Tokens) -> bool:
+async def revoke(connector: Connector, held: Tokens, secret: str | None) -> bool:
     """Ask the app to end these tokens. False when it has no way to, or did not."""
     try:
         where = await server(connector, held.issuer)
         if where.revocation_endpoint is None:
             return False
+        who, headers = client_proof(connector, secret, where.revocation_auth)
         ended = True
         for token, kind in ((held.refresh, "refresh_token"), (held.access, "access_token")):
             if token:
@@ -268,24 +318,26 @@ async def revoke(connector: Connector, held: Tokens) -> bool:
                     connector,
                     "POST",
                     where.revocation_endpoint,
-                    {"token": token, "token_type_hint": kind, "client_id": held.client_id},
+                    {"token": token, "token_type_hint": kind, **who},
+                    headers,
                 )
                 ended = ended and answer.status_code == 200
         return ended
-    except TemporarilyUnavailable:
+    except (AppSetupProblem, TemporarilyUnavailable):
         return False
 
 
-async def refresh(connector: Connector, held: Tokens) -> Grant:
+async def refresh(connector: Connector, held: Tokens, secret: str | None = None) -> Grant:
     """Trade a refresh token for a new pair. The old one may be spent after this.
 
     :class:`NoAnswer` means it may have been spent and nobody knows; any other
-    :class:`TemporarilyUnavailable` means it was not.
+    :class:`TemporarilyUnavailable`, and :class:`AppSetupProblem`, mean it was not.
     """
     where = await _before_sending(server(connector, held.issuer))
     return await _token_request(
         connector,
-        where.token_endpoint,
+        where,
+        secret,
         {
             "grant_type": "refresh_token",
             "refresh_token": held.refresh or "",
