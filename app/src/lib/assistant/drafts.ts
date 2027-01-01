@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useSyncExternalStore } from "react";
 
 /** What is typed and not sent, by the screen it was typed on. Lives as long as the Assistant is open. */
 export interface Draft {
@@ -10,7 +10,10 @@ export interface Draft {
   adding?: string[];
   /** Why a file was not taken. */
   filesProblem?: string | null;
-  problem?: string;
+  /** A message from here is on its way. */
+  sending?: boolean;
+  /** Why the last message was not sent, or that nobody knows yet. */
+  problem?: string | null;
 }
 
 /** Every change is told to whoever is looking. */
@@ -36,12 +39,16 @@ export class Drafts extends Map<string, Draft> {
   }
 }
 
-/** The screen's text. `key` must not change while it is mounted: give the screen that key. */
+/** What is held for one screen. */
+export function useDraft(drafts: Drafts, key: string) {
+  const held = () => drafts.get(key);
+  return useSyncExternalStore(drafts.subscribe, held, held);
+}
+
+export const redraft = (drafts: Drafts, key: string, changes: Partial<Draft>) =>
+  void drafts.set(key, { text: "", ...drafts.get(key), ...changes });
+
+/** The screen's text. */
 export function useDraftText(drafts: Drafts, key: string) {
-  const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
-  const write = (next: string) => {
-    drafts.set(key, { ...drafts.get(key), text: next });
-    setText(next);
-  };
-  return [text, write] as const;
+  return [useDraft(drafts, key)?.text ?? "", (text: string) => redraft(drafts, key, { text })] as const;
 }

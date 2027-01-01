@@ -7,7 +7,7 @@ import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { cn } from "@/lib/utils";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { FetchRefused } from "@/lib/query/fetch-refused";
-import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
+import { useDraft, useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import { handOffFrom } from "@/lib/assistant/handoff";
 import { sendAgain, sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
@@ -53,8 +53,8 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   });
   const [text, setText] = useDraftText(drafts, chatId);
   const attachments = useAttachments(drafts, chatId);
-  const [problem, setProblem] = useState(() => drafts.get(chatId)?.problem ?? null);
-  const [sending, setSending] = useState(false);
+  const { problem = null, sending = false } = useDraft(drafts, chatId) ?? {};
+  const [notStopped, setNotStopped] = useState(false);
   const [sentCount, setSentCount] = useState(0);
 
   const [earlier, setEarlier] = useState<"idle" | "loading" | "failed">("idle");
@@ -63,17 +63,9 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   /** `again`: asked from an answer, so what is in the box stays there. */
   const send = async (words: string, files: AttachedFile[], again = false) => {
     if (sending || answering) return;
-    setSending(true);
-    setProblem(null);
+    setNotStopped(false);
     setSentCount((n) => n + 1);
-    const delivery = again ? sendAgain(client, chatId, words, files) : sendOrKeep(client, drafts, chatId, words, files);
-    if (!again) setText("");
-    const failure = await delivery;
-    setSending(false);
-    setProblem(failure);
-    if (!failure) return;
-    follow();
-    if (!again) setText(drafts.get(chatId)?.text ?? "");
+    if (await (again ? sendAgain : sendOrKeep)(client, drafts, chatId, words, files)) follow();
   };
   const showEarlier = async () => {
     setEarlier("loading");
@@ -85,13 +77,14 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     }
   };
   const halt = async () => {
-    setProblem(null);
+    setNotStopped(false);
     try {
       await stop();
     } catch {
-      setProblem("The answer could not be stopped.");
+      setNotStopped(true);
     }
   };
+  const trouble = problem ?? (notStopped ? "The answer could not be stopped." : attachments.problem);
   const openItem = useStableCallback((made: SheetItem) => setOpen({ id: made.id, byPerson: true }));
   const askAgain = useStableCallback(() => {
     const last = messages.findLast((m) => m.role === "user");
@@ -156,7 +149,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
         </div>
         <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">
           <div className={`${COLUMN} space-y-2`}>
-            {(problem ?? attachments.problem) && <Notice>{problem ?? attachments.problem}</Notice>}
+            {trouble && <Notice>{trouble}</Notice>}
             <Composer
               active={active}
               rows={1}

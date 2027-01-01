@@ -13,7 +13,7 @@ import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
-import type { Drafts } from "./drafts";
+import { redraft, type Drafts } from "./drafts";
 import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, SheetItem, Step } from "./types";
 import { notSent } from "./words";
@@ -90,27 +90,32 @@ async function deliver(client: QueryClient, chatId: string, content: string, fil
   void refreshChats(client);
 }
 
-/** Sends; the reason when that failed. What is in the chat's message box is left alone. */
-export async function sendAgain(client: QueryClient, chatId: string, text: string, files: Files = []): Promise<string | null> {
+/** Sends; the reason when that failed, which is kept with the chat's draft. The words and files in the message box are left alone. */
+export async function sendAgain(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
+  redraft(drafts, chatId, { sending: true, problem: null });
+  let problem: string | null = null;
   try {
     await deliver(client, chatId, text, files);
-    return null;
   } catch (error) {
     if (error instanceof AssistantError && error.status === 404) {
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
     }
-    return notSent(error);
+    problem = notSent(error);
   }
+  redraft(drafts, chatId, { sending: false, problem });
+  return problem;
 }
 
-/** Sends what is in the message box, and on failure puts it back there with the reason. */
+/** Sends what is in the message box, and on failure puts it back there, before anything typed or added since. */
 export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: string, text: string, files: Files = []): Promise<string | null> {
-  drafts.set(chatId, { text: "" });
-  const problem = await sendAgain(client, chatId, text, files);
+  redraft(drafts, chatId, { text: "", files: [], filesProblem: null });
+  const problem = await sendAgain(client, drafts, chatId, text, files);
   if (problem) {
-    // Something typed or added since is not overwritten.
     const since = drafts.get(chatId);
-    drafts.set(chatId, { ...since, text: since?.text || text, files: [...files, ...(since?.files ?? [])], problem });
+    redraft(drafts, chatId, {
+      text: since?.text.trim() ? `${text}\n\n${since.text}` : text,
+      files: [...files, ...(since?.files ?? [])],
+    });
   }
   return problem;
 }

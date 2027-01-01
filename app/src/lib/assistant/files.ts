@@ -1,10 +1,9 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { ask, ASSISTANT_API, AssistantError, call, list } from "./api";
-import type { Draft, Drafts } from "./drafts";
+import { redraft, useDraft, type Draft, type Drafts } from "./drafts";
 
 /** What a file's start looks like, when it can be shown. `more`: there is more in the file. */
 export type Preview =
@@ -63,8 +62,8 @@ const NONE: never[] = [];
 /** The files that go with a message not sent yet. Held with its words, under the same key. */
 export function useAttachments(drafts: Drafts, key: string) {
   const held = () => drafts.get(key);
-  const draft = useSyncExternalStore(drafts.subscribe, held, held);
-  const change = (changes: Partial<Draft>) => void drafts.set(key, { text: "", ...held(), ...changes });
+  const draft = useDraft(drafts, key);
+  const change = (changes: Partial<Draft>) => redraft(drafts, key, changes);
   return {
     files: draft?.files ?? NONE,
     /** Names of the ones on their way. */

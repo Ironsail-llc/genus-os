@@ -6,7 +6,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useViewRoute } from "@/hooks/use-view-route";
 import { createChat } from "@/lib/assistant/api";
-import { Drafts } from "@/lib/assistant/drafts";
+import { Drafts, redraft } from "@/lib/assistant/drafts";
 import type { AttachedFile } from "@/lib/assistant/files";
 import { refreshChats, useOpenTitle } from "@/lib/assistant/queries";
 import { sendOrKeep } from "@/lib/assistant/use-conversation";
@@ -81,9 +81,18 @@ function Assistant({ visible }: { visible: boolean }) {
     } catch (error) {
       return notSent(error);
     }
-    drafts.delete(origin);
+    const since = drafts.get(origin);
+    // A file still on its way up arrives where it was added.
+    drafts.set(origin, { text: "", adding: since?.adding });
     // Refused or not, the chat exists and holds the words: it is where to go on.
-    await sendOrKeep(client, drafts, id, text, files);
+    const sent = sendOrKeep(client, drafts, id, text, files);
+    // So is anything typed or added while it was being made.
+    const typed = since?.text.trim() ?? "";
+    redraft(drafts, id, {
+      text: typed.startsWith(text) ? typed.slice(text.length).trimStart() : typed,
+      files: since?.files?.filter((f) => !files.some((s) => s.id === f.id)),
+    });
+    await sent;
     void refreshChats(client);
     if (showing.current === origin) {
       go({ chat: id });
