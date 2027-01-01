@@ -292,11 +292,12 @@ that record can finish a simple sequence of local transforms or no-ops.
 If the next step needs a tool, an agent or a routing decision, check the
 run and any earlier actions before starting a replacement.
 
-**When a source changes while you decide.** For a local hook or cron
-workflow, Genus checks the saved results before it continues after an
-approval. It compares the recorded memory rows, team articles, standing
-instructions and skills used in completed steps with their current
-versions. It does not repeat a completed search or agent step.
+**When a source changes while you decide.** Before using saved results
+after approval, Genus checks the memory rows, team articles, standing
+instructions and skills used in completed steps against their current
+versions. This includes results read by an agent in a manual, API or
+fleet run. Only a local hook or cron run can restore a scheduled service
+role. Genus does not repeat the completed search or agent step.
 
 A changed fact, a withdrawn article or a missing skill can stop the run.
 If a saved fact now conflicts with another current fact the workflow can
