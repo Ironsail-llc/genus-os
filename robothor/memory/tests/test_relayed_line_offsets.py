@@ -40,3 +40,38 @@ def test_fences_after_a_forwarded_header_keep_their_own_offsets() -> None:
         (len(intro), len(text)),
         (len(intro + lead), len(text)),
     ]
+
+
+def test_facts_share_clause_analysis_only_within_the_current_window() -> None:
+    import json
+
+    text = "I bought a road bike. I live in Lakeside."
+    question = "Do I live in Lakeside?"
+    window = [
+        facts.ConversationTurn(31, "user", text, None),
+        facts.ConversationTurn(32, "user", question, None),
+    ]
+    proposals = [
+        ("The user bought a road bike.", 1),
+        ("The user purchased a bicycle.", 1),
+        ("The user lives in Lakeside.", 1),
+        ("The user lives in Lakeside.", 2),
+    ]
+    proposals_json = [
+        {"fact_text": claim, "turns": [turn], "speaker": "user", "about_user": True}
+        for claim, turn in proposals
+    ]
+    raw = json.dumps({"facts": proposals_json})
+    with patch.object(facts, "_clauses", wraps=facts._clauses) as split:
+        for call in (1, 2):
+            rows = facts.parse_conversation_response(raw, window)
+            assert len(rows) == 4
+            assert rows[0]["speaker_role"] == "user"
+            assert rows[1]["speaker_role"] == "assistant"
+            assert rows[1]["unconfirmed_statement"] is True
+            assert rows[2]["speaker_role"] == "user"
+            assert rows[3]["speaker_role"] != "user"
+            assert not rows[3].get("unconfirmed_statement")
+            analyzed = [request.args[0] for request in split.call_args_list]
+            assert analyzed.count(text) == call
+            assert analyzed.count(question) == call
