@@ -266,8 +266,8 @@ def _list(levels: str) -> str:
 def word_clauses_that_never_restart() -> bytes:
     levels = _level(0, "upperRoman", "Part %1")
     levels += _level(1, "decimal", "%2.", '<w:lvlRestart w:val="0"/>')
-    clauses = ((0, "General"), (1, "Definitions"), (1, "Notices"))
-    clauses += ((0, "Payment"), (1, "Invoices"), (1, "Interest"))
+    clauses = [(0, "General"), (1, "Definitions"), (1, "Notices")]
+    clauses += [(0, "Payment"), (1, "Invoices"), (1, "Interest")]
     return _word("".join(_clause(*c) for c in clauses), _list(levels))
 
 

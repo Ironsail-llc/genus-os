@@ -7,8 +7,18 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from robothor.engine.documents.blocks import Block, Section, Source, count, one_line, table_row
+from robothor.engine.documents.blocks import (
+    Block,
+    Section,
+    Source,
+    count,
+    merged_row,
+    one_line,
+    struck,
+    table_row,
+)
 from robothor.engine.documents.package import relabel_as_plain
+from robothor.engine.documents.symbols import glyph, is_symbol_font, raised
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -17,6 +27,9 @@ if TYPE_CHECKING:
 #: away under tracked changes, field codes, and the second copy of a text box
 #: that Word keeps for old programs.
 _SKIP = {"del", "moveFrom", "delText", "instrText", "pPr", "rPr", "sdtPr", "Fallback", "tblPr"}
+
+#: What Word allows in one table.
+_MAX_COLUMNS = 63
 
 
 def _tag(element: Any) -> str:
@@ -33,6 +46,11 @@ def _val(element: Any, name: str = "val") -> str | None:
     if element is None:
         return None
     return next((v for k, v in element.attrib.items() if k.rsplit("}", 1)[-1] == name), None)
+
+
+def _on(element: Any) -> bool:
+    """A yes/no property: present means yes, unless it says otherwise."""
+    return element is not None and _val(element) not in {"0", "false", "off", "none"}
 
 
 def _int(text: str | None, default: int = 0) -> int:
@@ -72,6 +90,10 @@ class _Level:
     start: int
     style: str
     text: str
+    #: The level (from 1) whose numbers start this one again; 0 for none.
+    restarts_after: int
+    #: Written as 2.01 whatever the style of the levels above.
+    legal: bool
 
 
 class _Numbering:
@@ -79,6 +101,8 @@ class _Numbering:
 
     def __init__(self, root: Any) -> None:
         abstract: dict[str | None, dict[int, _Level]] = {}
+        styled: dict[str | None, str | None] = {}  # a list style and where it is defined
+        points_at: dict[str | None, str | None] = {}
         self._levels: dict[str, dict[int, _Level]] = {}
         self._group: dict[str, str] = {}
         self._restart: dict[str, dict[int, int]] = {}
@@ -88,12 +112,17 @@ class _Numbering:
             return
         for element in root:
             if _tag(element) == "abstractNum":
-                abstract[_val(element, "abstractNumId")] = self._read_levels(element)
+                number = _val(element, "abstractNumId")
+                abstract[number] = self._read_levels(element)
+                styled.setdefault(_val(_child(element, "styleLink")), number)
+                points_at[number] = _val(_child(element, "numStyleLink"))
         for element in root:
             if _tag(element) != "num":
                 continue
             num_id = _val(element, "numId") or ""
             group = _val(_child(element, "abstractNumId"))
+            if points_at.get(group):
+                group = styled.get(points_at[group], group)
             levels = dict(abstract.get(group, {}))
             restart: dict[int, int] = {}
             for override in element:
@@ -114,6 +143,8 @@ class _Numbering:
                 _int(_val(_child(lvl, "start")), 1),
                 _val(_child(lvl, "numFmt")) or "decimal",
                 _val(_child(lvl, "lvlText")) or "",
+                _int(_val(_child(lvl, "lvlRestart")), 99),
+                _on(_child(lvl, "isLgl")),
             )
             for lvl in parent
             if _tag(lvl) == "lvl"
@@ -131,7 +162,8 @@ class _Numbering:
                 counters[at] = start - 1
         counters[level] = counters.get(level, levels[level].start - 1) + 1
         for deeper in [k for k in counters if k > level]:
-            del counters[deeper]
+            if deeper not in levels or level < levels[deeper].restarts_after:
+                del counters[deeper]
         spec = levels[level]
         if spec.style == "bullet":
             return "-"
@@ -140,7 +172,8 @@ class _Numbering:
         text = spec.text
         for i, other in levels.items():
             shown = counters.get(i, other.start)
-            text = text.replace(f"%{i + 1}", number_label(shown, other.style))
+            style = "decimal" if spec.legal and other.style != "decimalZero" else other.style
+            text = text.replace(f"%{i + 1}", number_label(shown, style))
         return text.strip()
 
 
@@ -226,8 +259,13 @@ class _Reader:
                 out.append(f"[^e{_val(child, 'id')}]")
             elif tag == "sym":
                 code = _int_hex(_val(child, "char"))
-                # Symbol fonts use a private range; the character has no meaning alone.
-                out.append(chr(code) if code and not 0xE000 <= code <= 0xF8FF else "•")
+                out.append(glyph(_val(child, "font") or "", code) if code else "")
+            elif tag == "r":
+                out.append(self._run(child))
+            elif tag == "fldChar":
+                out.append(_form_field(_child(child, "ffData")))
+            elif tag == "oMath":
+                out.append(_maths(child))
             elif tag == "txbxContent":
                 self._boxes.append(child)
             elif tag == "docPr":
@@ -238,7 +276,22 @@ class _Reader:
                 out.append(self._link(child))
             else:
                 out.append(self.inline(child))
-        return "".join(out)
+        return "".join(out).replace("~~~~", "")  # one struck text in several runs
+
+    def _run(self, element: Any) -> str:
+        """Text with the looks that change what it says."""
+        text = self.inline(element)
+        look = _child(element, "rPr")
+        if look is None or not text:
+            return text
+        font = _val(_child(look, "rFonts"), "ascii") or ""
+        if is_symbol_font(font) or any("\uf000" <= c <= "\uf0ff" for c in text):
+            text = "".join(c if c.isspace() else glyph(font, ord(c)) for c in text)
+        if _val(_child(look, "vertAlign")) == "superscript":
+            text = raised(text)
+        if _on(_child(look, "strike")) or _on(_child(look, "dstrike")):
+            text = struck(text)
+        return text
 
     def _link(self, element: Any) -> str:
         text = self.inline(element)
@@ -257,7 +310,11 @@ class _Reader:
         level = self._styles.heading(style_id)
         if outline is not None:
             level = _int(_val(outline), 9) + 1 if _int(_val(outline), 9) < 9 else 0
-        label, depth = self._label(properties, style_id) if text else (None, 0)
+        # An empty numbered paragraph takes a number too, unless it was deleted.
+        gone = not text and _child(_child(properties, "rPr"), "del") is not None
+        label, depth = (None, 0) if gone else self._label(properties, style_id)
+        if not text:
+            return "", 0, False
         if level:
             shown = f"{label} {text}" if label and label != "-" else text
             return f"{'#' * min(level, 6)} {one_line(shown)}", level, False
@@ -283,23 +340,33 @@ class _Reader:
 
     # ── Tables ───────────────────────────────────────────────────────
 
-    def _rows(self, table: Any) -> Iterator[list[str]]:
+    def _rows(self, table: Any, above: dict[int, tuple[int, str]] | None = None) -> Iterator[Any]:
+        """Each row's cells. ``above`` holds the cells that reach down into the next row."""
+        above = {} if above is None else above
         for child in table:
             tag = _tag(child)
             if tag in {"sdt", "sdtContent", "ins", "customXml"}:
-                yield from self._rows(child)
+                yield from self._rows(child, above)
             if tag != "tr" or _child(_child(child, "trPr"), "del") is not None:
                 continue
             properties = _child(child, "trPr")
-            cells = [""] * _int(_val(_child(properties, "gridBefore")))
+            cells = [""] * min(_int(_val(_child(properties, "gridBefore"))), _MAX_COLUMNS)
+            merges = []
             for cell in self._cells(child):
                 shape = _child(cell, "tcPr")
+                at = len(cells)
+                end = at + min(max(_int(_val(_child(shape, "gridSpan")), 1), 1), _MAX_COLUMNS)
                 merge = _child(shape, "vMerge")
-                # A cell merged into the one above holds nothing of its own.
-                covered = merge is not None and _val(merge) != "restart"
-                cells.append("" if covered else self._cell_text(cell))
-                cells += [""] * (_int(_val(_child(shape, "gridSpan")), 1) - 1)
-            yield cells
+                covered = merge is not None and _val(merge) != "restart" and at in above
+                text = above[at][1] if covered else self._cell_text(cell)
+                if merge is None:
+                    above.pop(at, None)
+                else:
+                    above[at] = end, text
+                if end > at + 1 or covered:
+                    merges.append((at, end, text, covered))
+                cells += ["" if covered else text, *[""] * (end - at - 1)]
+            yield merged_row(cells, merges)
 
     def _cells(self, parent: Any) -> Iterator[Any]:
         for child in parent:
@@ -393,6 +460,55 @@ class _Reader:
         yield from self._edges("footer")
 
 
+def _form_field(data: Any) -> str:
+    """A tick box or a choice of the older kind, which is not in the text."""
+    box, choice = _child(data, "checkBox"), _child(data, "ddList")
+    if box is not None:
+        state = _child(box, "checked")
+        return "☒" if _on(state if state is not None else _child(box, "default")) else "☐"
+    if choice is not None:
+        entries = [_val(e) or "" for e in choice if _tag(e) == "listEntry"]
+        picked = _child(choice, "result")
+        at = _int(_val(picked if picked is not None else _child(choice, "default")))
+        return entries[at] if 0 <= at < len(entries) else ""
+    return ""
+
+
+def _maths(element: Any) -> str:
+    """A formula on one line: 1/2, x², √(a+b)."""
+
+    def part(name: str) -> str:
+        found = _child(element, name)
+        return _maths(found) if found is not None else ""
+
+    def grouped(name: str) -> str:
+        text = part(name)
+        return text if text.isalnum() else f"({text})" if text else ""
+
+    tag = _tag(element)
+    if tag == "t":
+        return element.text or ""
+    if tag == "f":
+        return f"{grouped('num')}/{grouped('den')}"
+    if tag in {"sSup", "sSub", "sSubSup"}:
+        low, high = grouped("sub"), part("sup")
+        power = raised(high)
+        power = f"^{grouped('sup')}" if power == high and high else power
+        return grouped("e") + (f"_{low}" if low else "") + power
+    if tag == "rad":
+        return f"{raised(part('deg'))}√{grouped('e')}"
+    if tag == "nary":
+        sign = _val(_child(_child(element, "naryPr"), "chr")) or "∫"
+        low, high = grouped("sub"), grouped("sup")
+        return sign + (f"_{low}" if low else "") + (f"^{high}" if high else "") + " " + part("e")
+    if tag == "d":
+        shape = _child(element, "dPr")
+        first, last = (_val(_child(shape, k)) for k in ("begChr", "endChr"))
+        inside = ", ".join(_maths(e) for e in element if _tag(e) == "e")
+        return f"{'(' if first is None else first}{inside}{')' if last is None else last}"
+    return "".join(_maths(child) for child in element if _tag(child) not in _SKIP)
+
+
 def _int_hex(text: str | None) -> int:
     try:
         return int(text or "", 16)
@@ -414,5 +530,7 @@ def open_docx(raw: bytes) -> Source:
         notes.append(f"{count(charts, 'chart')} not read")
     if any(_tag(e) in {"del", "moveFrom"} for e in body.iter()):
         notes.append("text deleted under tracked changes is left out")
+    if any(_tag(e) in {"vMerge", "gridSpan"} for e in body.iter()):
+        notes.append("the value of a merged table cell is repeated in each cell it covers")
     # A new reader each time: list numbers are counted while reading.
     return Source([Section(lambda: _Reader(document).blocks())], notes=notes)
