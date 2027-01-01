@@ -19,8 +19,10 @@ which takes its name from your first message. Shift+Enter starts a new line.
 - If a message could not be sent, your words stay in the message box.
 
 The list beside the chat holds your chats, newest first. **Search** looks
-through names and messages. The three dots beside a chat rename or archive it;
-**Archived chats**, at the foot of the list, brings one back.
+through names and messages. The three dots beside a chat rename it, move it into
+or out of a project, archive it or delete it. **Archived chats**, at the foot of
+the list, brings one back. Chats are kept until you delete them. Deleting one
+deletes its messages and files, and cannot be undone.
 
 ## Saved prompts
 
@@ -58,13 +60,14 @@ under your name, whether the Assistant asks before it changes something, and hol
 A project keeps chats about one thing together, with instructions of its own.
 Use the **+** beside Projects to make one. What you write under **How to work
 here** is followed in every chat of that project, and the files under **It always knows**
-can be used in them.
+can be used in them. Deleting a project deletes its files and instructions; its
+chats stay, outside any project.
 
 ## On a phone
 
 The chat takes the screen. The button at the top left opens your list. A file or a
-list of changes opens over the chat. Sending to an agent from one needs a wider
-screen.
+list of changes opens over the chat. **Send to an agent** is under the
+three dots there.
 
 ## Links
 

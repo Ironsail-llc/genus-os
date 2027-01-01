@@ -61,13 +61,14 @@ export const MessageRow = memo(function MessageRow({ message, openId, onOpen, on
     <div className="group [&_.prose]:text-foreground [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
       <span className="sr-only">Assistant: </span>
       <Steps steps={message.steps} />
-      {message.failed ? (
-        <Notice onRetry={onAskAgain} retry="Ask again">{message.content}</Notice>
-      ) : (
-        <ChatMarkdown content={message.content} />
+      {message.content && <ChatMarkdown content={message.content} />}
+      {message.failed && (
+        <Notice onRetry={onAskAgain} retry="Ask again" className={message.content ? "mt-2" : undefined}>
+          {message.content ? "The answer stopped before it was finished." : "No answer came back."}
+        </Notice>
       )}
       <ItemCards items={message.items} openId={openId} onOpen={onOpen} />
-      {!message.failed && (
+      {message.content && (
         <div className="mt-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
           <MessageActions role="assistant" content={message.content} busy={false} />
         </div>

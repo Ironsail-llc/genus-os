@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { useDraftText, type Drafts } from "@/lib/assistant/drafts";
@@ -9,11 +9,14 @@ import { changeProject, useChats, useProjects } from "@/lib/assistant/queries";
 import { latestFirst, usedAt, when } from "@/lib/assistant/when";
 import { Composer } from "./composer";
 import { linkTo, type Go } from "./go";
+import { NameBox } from "./list-row";
 import { CHAT_NAME } from "./names";
 import { Instructions } from "./instructions";
 import { Notice } from "./notice";
 import { ProjectFiles } from "./project-files";
+import { RowMenu } from "./row-menu";
 import type { Start } from "./opening";
+import { useRowActions } from "./use-row-actions";
 
 interface ProjectPageProps {
   projectId: string;
@@ -94,10 +97,15 @@ export function ProjectPage({ projectId, active, drafts, focus, go, onStart }: P
 
 function ProjectChats({ projectId, active, go }: { projectId: string; active: boolean; go: Go }) {
   const chats = useChats(active, { projectId });
+  const projects = useProjects(active).data ?? [];
+  const project = projects.find((p) => p.id === projectId);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const actions = useRowActions({ open: { project: projectId }, go, rest: heading });
+  const [renaming, setRenaming] = useState<string | null>(null);
   const rows = [...(chats.data ?? [])].sort(latestFirst);
   return (
     <section className="min-w-0 flex-[1.3_1_420px]">
-      <h2 className="mb-3 text-base font-semibold leading-[44px]">Chats</h2>
+      <h2 ref={heading} tabIndex={-1} className="mb-3 text-base font-semibold leading-[44px] focus:outline-none">Chats</h2>
       {chats.isError ? (
         <Notice onRetry={() => void chats.refetch()}>This project&apos;s chats could not be loaded.</Notice>
       ) : chats.isPending ? (
@@ -107,18 +115,40 @@ function ProjectChats({ projectId, active, go }: { projectId: string; active: bo
       ) : (
         <ul className="border-b border-border">
           {rows.map((chat) => (
-            <li key={chat.id} className="border-t border-border">
-              <a
-                {...linkTo({ chat: chat.id }, go)}
-                className="flex gap-3 rounded py-[13px] text-sm leading-[21px] hover:bg-accent/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <span className="min-w-0 truncate">{chat.title || CHAT_NAME}</span>{" "}
-                <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">{when(usedAt(chat))}</span>
-              </a>
+            <li key={chat.id} className="flex min-h-[47px] items-center gap-2 border-t border-border">
+              {renaming === chat.id ? (
+                <NameBox
+                  label="New name"
+                  initial={chat.title || CHAT_NAME}
+                  onDone={(title) => {
+                    setRenaming(null);
+                    if (title) actions.renameChat(chat, title);
+                  }}
+                />
+              ) : (
+                <>
+                  <a
+                    {...linkTo({ chat: chat.id }, go)}
+                    className="flex min-w-0 flex-1 gap-3 rounded py-[13px] text-sm leading-[21px] hover:bg-accent/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <span className="min-w-0 truncate">{chat.title || CHAT_NAME}</span>{" "}
+                    <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">{when(usedAt(chat))}</span>
+                  </a>
+                  <RowMenu
+                    name={chat.title || CHAT_NAME}
+                    onRename={() => setRenaming(chat.id)}
+                    move={{ projects, from: project, onMove: (to) => void actions.move(chat, project, to) }}
+                    onArchive={() => void actions.archive(chat)}
+                    onDelete={(from) => actions.deleteChat(chat, from)}
+                  />
+                </>
+              )}
             </li>
           ))}
         </ul>
       )}
+      {actions.outcome}
+      {actions.dialog}
     </section>
   );
 }

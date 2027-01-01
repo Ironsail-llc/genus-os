@@ -1,15 +1,9 @@
 "use client";
 
 import { useRef, useState, type ReactNode } from "react";
-import { MoreHorizontal } from "lucide-react";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { linkTo, type Go, type Target } from "./go";
+import { RowMenu, type RowMenuProps } from "./row-menu";
 
 export const ROW =
   "flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-[13px] leading-[18px] transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11 [&>svg]:size-[15px] [&>svg]:shrink-0 [&>svg]:text-muted-foreground";
@@ -48,8 +42,7 @@ export function NameBox({ label, initial = "", onDone }: {
   );
 }
 
-interface ListRowProps {
-  name: string;
+interface ListRowProps extends Pick<RowMenuProps, "name" | "move" | "onArchive" | "onDelete"> {
   target: Target;
   go: Go;
   current: boolean;
@@ -57,11 +50,10 @@ interface ListRowProps {
   around?: boolean;
   icon?: ReactNode;
   onRename: (name: string) => void;
-  onArchive?: () => void;
 }
 
 /** One chat or project in the list, with its menu. */
-export function ListRow({ name, target, go, current, around = false, icon, onRename, onArchive }: ListRowProps) {
+export function ListRow({ name, target, go, current, around = false, icon, onRename, ...menu }: ListRowProps) {
   const [editing, setEditing] = useState(false);
   // After an edit the focus returns to the row it was made on.
   const takeFocus = useRef(false);
@@ -93,18 +85,12 @@ export function ListRow({ name, target, go, current, around = false, icon, onRen
         {icon}
         <span className="truncate">{name}</span>
       </a>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          aria-label={`Options for ${name}`}
-          className="absolute right-1 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-background hover:text-foreground focus:outline-none focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring group-hover:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:size-9"
-        >
-          <MoreHorizontal aria-hidden className="size-4" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => setEditing(true)}>Rename</DropdownMenuItem>
-          {onArchive && <DropdownMenuItem onSelect={onArchive}>Archive</DropdownMenuItem>}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <RowMenu
+        {...menu}
+        name={name}
+        onRename={() => setEditing(true)}
+        className="absolute right-1 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
+      />
     </div>
   );
 }

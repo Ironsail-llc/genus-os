@@ -1,12 +1,12 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Archive, ChevronLeft, Folder, Plug, Plus, Search } from "lucide-react";
+import { Archive, ChevronLeft, Folder, Plug, Plus, Search, Trash2 } from "lucide-react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
 import { createProject } from "@/lib/assistant/api";
-import { changeChat, changeProject, refreshProjects, useChats, useOpenProject, useProjects } from "@/lib/assistant/queries";
+import { refreshProjects, useChats, useOpenProject, useProjects } from "@/lib/assistant/queries";
 import type { Chat } from "@/lib/assistant/types";
 import { groupChats } from "@/lib/assistant/when";
 import { ChatSearch } from "./chat-search";
@@ -14,6 +14,7 @@ import { linkTo, type Go, type Target } from "./go";
 import { ListRow, NameBox, ROW } from "./list-row";
 import { CHAT_NAME } from "./names";
 import { Notice } from "./notice";
+import { useRowActions } from "./use-row-actions";
 
 const HEADING = "mx-2.5 mb-1 mt-4 text-xs font-medium text-muted-foreground";
 
@@ -30,39 +31,19 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
   const chats = useChats(active);
   const projects = useProjects(active);
   const [face, setFace] = useState<"chats" | "search" | "archive">("chats");
-  const [problem, setProblem] = useState<string | null>(null);
-  const [archived, setArchived] = useState<Chat | null>(null);
   const [naming, setNaming] = useState(false);
   const around = useOpenProject(open.chat);
   const newProjectButton = useRef<HTMLButtonElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
-
-  const attempt = async (work: Promise<unknown>, failure: string) => {
-    setProblem(null);
-    try {
-      await work;
-      return true;
-    } catch {
-      setProblem(failure);
-      return false;
-    }
-  };
-  const rename = (work: Promise<unknown>) => void attempt(work, "The name was not changed.");
-  const archive = async (chat: Chat) => {
-    if (!(await attempt(changeChat(client, chat.id, { archived: true }), "The chat was not archived."))) return;
-    setArchived(chat);
-    if (open.chat === chat.id) go({});
-  };
-  const restore = async (chat: Chat) => {
-    if (await attempt(changeChat(client, chat.id, { archived: false }), "The chat was not restored.")) setArchived(null);
-  };
+  const newChatButton = useRef<HTMLButtonElement>(null);
+  const actions = useRowActions({ open, go, rest: newChatButton });
 
   const makeProject = async (name: string | null) => {
     flushSync(() => setNaming(false));
     newProjectButton.current?.focus();
     if (!name) return;
     const making = createProject(name);
-    if (!(await attempt(making, "The project was not made."))) return;
+    if (!(await actions.attempt(making, "The project was not made."))) return;
     await refreshProjects(client);
     go({ project: (await making).id });
   };
@@ -83,7 +64,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
       ) : (
         <>
           <div className="flex items-center gap-1.5">
-            <Button variant="outline" onClick={onNewChat} className="h-11 rounded-[9px] bg-card shadow-none">
+            <Button ref={newChatButton} variant="outline" onClick={onNewChat} className="h-11 rounded-[9px] bg-card shadow-none">
               <Plus aria-hidden />
               New chat
             </Button>
@@ -98,7 +79,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
             </button>
           </div>
           {face === "archive" ? (
-            <ArchivedChats active={active} onBack={() => setFace("chats")} onRestore={(chat) => void restore(chat)} />
+            <ArchivedChats active={active} onBack={() => setFace("chats")} onRestore={(chat) => void actions.restore(chat)} onDelete={actions.deleteChat} />
           ) : (
             <div className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 pb-2">
               {projects.isError ? (
@@ -129,7 +110,8 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
                         go={go}
                         current={open.project === project.id}
                         around={around === project.id}
-                        onRename={(name) => rename(changeProject(client, project.id, { name }))}
+                        onRename={(name) => actions.renameProject(project, name)}
+                        onDelete={(from) => actions.deleteProject(project, from)}
                       />
                     ))}
                   </section>
@@ -145,8 +127,10 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
                       target={{ chat: chat.id }}
                       go={go}
                       current={open.chat === chat.id}
-                      onRename={(title) => rename(changeChat(client, chat.id, { title }))}
-                      onArchive={() => void archive(chat)}
+                      onRename={(title) => actions.renameChat(chat, title)}
+                      move={{ projects: projects.data ?? [], onMove: (to) => void actions.move(chat, undefined, to) }}
+                      onArchive={() => void actions.archive(chat)}
+                      onDelete={(from) => actions.deleteChat(chat, from)}
                     />
                   ))}
                 </section>
@@ -162,19 +146,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
               )}
             </div>
           )}
-          {problem && <Notice className="mx-2.5 my-1">{problem}</Notice>}
-          {archived && face === "chats" && (
-            <p role="status" className="mx-2.5 my-1 flex items-center gap-2 text-[13px] text-muted-foreground">
-              <span className="min-w-0 truncate">Archived {archived.title || CHAT_NAME}.</span>
-              <button
-                type="button"
-                onClick={() => void restore(archived)}
-                className="min-h-9 shrink-0 rounded font-medium text-foreground underline underline-offset-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                Undo
-              </button>
-            </p>
-          )}
+          <div className="mx-2.5">{actions.outcome}</div>
           {face === "chats" && (
             <button type="button" onClick={() => setFace("archive")} className={`${ROW} shrink-0 hover:bg-sidebar-accent/60`}>
               <Archive aria-hidden />
@@ -191,6 +163,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
           </a>
         </>
       )}
+      {actions.dialog}
     </nav>
   );
 }
@@ -205,10 +178,11 @@ function ListLoading({ label }: { label: string }) {
   );
 }
 
-function ArchivedChats({ active, onBack, onRestore }: {
+function ArchivedChats({ active, onBack, onRestore, onDelete }: {
   active: boolean;
   onBack: () => void;
   onRestore: (chat: Chat) => void;
+  onDelete: (chat: Chat, from: HTMLElement) => void;
 }) {
   const chats = useChats(active, { archived: true });
   return (
@@ -231,6 +205,14 @@ function ArchivedChats({ active, onBack, onRestore }: {
             <Button size="sm" variant="ghost" aria-label={`Restore ${chat.title || CHAT_NAME}`} onClick={() => onRestore(chat)}>
               Restore
             </Button>
+            <button
+              type="button"
+              aria-label={`Delete ${chat.title || CHAT_NAME}`}
+              onClick={(e) => onDelete(chat, e.currentTarget)}
+              className="-ml-1 flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:size-11"
+            >
+              <Trash2 aria-hidden className="size-4" />
+            </button>
           </div>
         ))
       )}

@@ -103,8 +103,14 @@ export async function fetchChat(id: string, signal?: AbortSignal): Promise<ChatD
   return { chat, ...page };
 }
 
-export const patchChat = (id: string, changes: { title?: string; archived?: boolean }) =>
+/** `projectId` null takes a chat out of its project. */
+export type ChatChanges = { title?: string; archived?: boolean; projectId?: string | null };
+
+export const patchChat = (id: string, changes: ChatChanges) =>
   call<Chat>(chatUrl(id), { method: "PATCH", body: changes });
+
+/** With every message and file in it. */
+export const deleteChat = (id: string) => call<void>(chatUrl(id), { method: "DELETE" });
 
 /** Stops the answer being written. What was said so far stays. */
 export const stopAnswer = (id: string) => call<{ stopped: boolean }>(chatUrl(id, "/stop"), { method: "POST" });
@@ -119,6 +125,9 @@ export const createProject = (name: string) =>
 
 export const patchProject = (id: string, changes: { name?: string; instructions?: string }) =>
   call<Project>(projectUrl(id), { method: "PATCH", body: changes });
+
+/** With its files. Its chats stay, in no project. */
+export const deleteProject = (id: string) => call<void>(projectUrl(id), { method: "DELETE" });
 
 export const fetchPrompts = (signal?: AbortSignal) => list<Prompt>(`${ASSISTANT_API}/prompts`, "prompts", signal);
 

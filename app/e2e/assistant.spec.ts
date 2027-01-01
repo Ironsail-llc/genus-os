@@ -83,6 +83,10 @@ async function open(page: Page, path: string) {
     }
     if (kind === "chats" && !id) return json(route, { chats: url.searchParams.has("projectId") ? [] : chats, hasMore: false });
     const chat = chats.find((c) => c.id === id);
+    if (chat && request.method() === "DELETE") {
+      chats.splice(chats.indexOf(chat), 1);
+      return route.fulfill({ status: 204 });
+    }
     return chat
       ? json(route, rest === "messages" ? { messages: messages[id], hasMore: false } : chat)
       : json(route, { detail: { error: "not_found", message: "That is not here.", field: null } }, 404);
@@ -178,6 +182,23 @@ for (const width of [1440, 390]) {
       await expect(page.getByRole("heading", { name: "Your accounts" })).toBeVisible();
       expect(asked).toHaveLength(2);
       expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    });
+
+    test("deleting the open chat asks first, then leads to the opening screen", async ({ page }) => {
+      await open(page, `/?v=assistant&chat=${ORDERS}`);
+      await expect(page.getByText("Which orders are late?")).toBeVisible();
+      if (width < 500) await page.getByRole("button", { name: "Your chats" }).click();
+      await page.getByRole("link", { name: "Late orders" }).hover();
+      await page.getByRole("button", { name: "Options for Late orders" }).click();
+      await page.getByRole("menuitem", { name: "Delete" }).click();
+      const ask = page.getByRole("alertdialog", { name: "Delete Late orders?" });
+      await expect(ask.getByText("This cannot be undone.")).toBeVisible();
+      await ask.getByRole("button", { name: "Delete" }).click();
+      await expect(page.getByRole("heading", { name: "What do you need done, Alice?" })).toBeVisible();
+      await expect(page).toHaveURL(/\?v=assistant$/);
+      if (width < 500) await page.getByRole("button", { name: "Your chats" }).click();
+      await expect(page.getByRole("link", { name: "Price sheet" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Late orders" })).toHaveCount(0);
     });
 
     test("a prompt is saved, offered, and put in the message box", async ({ page }) => {

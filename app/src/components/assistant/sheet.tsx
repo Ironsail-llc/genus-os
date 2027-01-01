@@ -2,8 +2,9 @@
 
 /** The sheet beside a chat: a file, a list of changes, a hand-off. */
 import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
-import { Bot, FileText, X } from "lucide-react";
+import { Bot, FileText, MoreHorizontal, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import type { SheetItem } from "@/lib/assistant/types";
 import { cn } from "@/lib/utils";
@@ -82,11 +83,26 @@ export function SheetHead({ title, sub, children }: { title: string; sub?: React
       </div>
       <div className="ml-auto flex items-center gap-1">
         {children}
-        {onHandOff && (
-          <Button variant="outline" onClick={onHandOff} className="hidden h-11 rounded-[9px] bg-card md:inline-flex">
+        {onHandOff && !phone && (
+          <Button variant="outline" onClick={onHandOff} className="h-11 rounded-[9px] bg-card">
             <Bot aria-hidden />
             Send to an agent
           </Button>
+        )}
+        {onHandOff && phone && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label="More" className="size-11 rounded-[9px]">
+                <MoreHorizontal aria-hidden className="size-[18px]" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={onHandOff}>
+                <Bot aria-hidden />
+                Send to an agent
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
         <Button variant="ghost" size="icon" aria-label="Close" onClick={onClose} className="size-11 rounded-[9px]">
           <X aria-hidden className="size-[18px]" />

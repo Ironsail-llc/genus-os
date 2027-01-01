@@ -96,6 +96,7 @@ describe("deleting a chat", () => {
     fireEvent.click(await list().findByRole("button", { name: "Archived chats" }));
     fireEvent.click(await list().findByRole("button", { name: "Delete Late orders" }));
     fireEvent.click(within(await screen.findByRole("alertdialog", { name: "Delete Late orders?" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(await list().findByText("Nothing is archived.")).toBeVisible();
   });
 });

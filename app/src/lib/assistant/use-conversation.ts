@@ -105,16 +105,18 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
   const [reconnecting, setReconnecting] = useState(false);
   const [reads, setReads] = useState(0);
 
-  const settle = useStableCallback(async (data: Record<string, unknown>) => {
+  const settle = useStableCallback(async (data: Record<string, unknown>, heard: LiveAnswer) => {
     // One cut off by the end of the answer went nowhere.
-    const steps = live?.steps.filter((s) => s.state !== "running") ?? [];
+    const steps = heard.steps.filter((s) => s.state !== "running");
+    const failed = data.status === "failed";
     const message: Message = {
       id: (data.messageId as number | null) ?? `local-${crypto.randomUUID()}`,
       role: "assistant",
-      content: String(data.text ?? ""),
+      // What it said before it broke off; the text that comes with it is an apology.
+      content: failed ? heard.text : String(data.text ?? ""),
       ...(steps.length && { steps }),
       ...(Array.isArray(data.items) && { items: data.items as SheetItem[] }),
-      ...(data.status === "failed" && { failed: true }),
+      ...(failed && { failed }),
     };
     await amend(client, chatId, adding(message));
     onAnswer?.(message);
@@ -137,7 +139,7 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
         if (signal.aborted) return true;
         heard();
         if (event === "idle" || event === "done") {
-          await (event === "done" ? settle(data) : settled());
+          await (event === "done" ? settle(data, answer) : settled());
           if (!signal.aborted) setLive(null);
           return true;
         }

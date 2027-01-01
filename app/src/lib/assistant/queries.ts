@@ -3,12 +3,14 @@
 /** The Assistant's reads, through the dashboard's one cache, and the writes that change them. */
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { fetchChat, fetchChats, fetchProjects, patchChat, patchProject } from "./api";
+import { FetchRefused } from "@/lib/query/fetch-refused";
+import { deleteChat, deleteProject, fetchChat, fetchChats, fetchProjects, patchChat, patchProject, type ChatChanges } from "./api";
 import type { Chat, ChatDetail, Project, SheetItem } from "./types";
 
+const CHAT = ["assistant", "chat"] as const;
 const CHATS = ["assistant", "chats"] as const;
 const PROJECTS = ["assistant", "projects"] as const;
-export const chatKey = (id: string) => ["assistant", "chat", id] as const;
+export const chatKey = (id: string) => [...CHAT, id] as const;
 
 /** A set of changes once decided never waits again: a read that says so is older than the decision. */
 function decided(held: SheetItem[] | undefined, latest: SheetItem): SheetItem {
@@ -23,7 +25,9 @@ function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
   // What only the screen knows of an answer stays with it: its steps, and that it failed.
   const messages = latest.messages.map((m) => {
     const was = held?.messages.find((h) => h.id === m.id);
-    return { ...was, ...m, ...(m.items && { items: m.items.map((i) => decided(was?.items, i)) }) };
+    // The server keeps an apology for an answer that broke off; the screen heard its words.
+    const content = was?.failed ? was.content : m.content;
+    return { ...was, ...m, content, ...(m.items && { items: m.items.map((i) => decided(was?.items, i)) }) };
   });
   if (!held || meets < 1) return { ...latest, messages };
   return { ...latest, messages: [...held.messages.slice(0, meets), ...messages], hasMore: held.hasMore };
@@ -75,7 +79,7 @@ export const refreshChats = (client: QueryClient) => client.invalidateQueries({ 
 
 export const refreshProjects = (client: QueryClient) => client.invalidateQueries({ queryKey: PROJECTS });
 
-export async function changeChat(client: QueryClient, id: string, changes: { title?: string; archived?: boolean }) {
+export async function changeChat(client: QueryClient, id: string, changes: ChatChanges) {
   const chat = await patchChat(id, changes);
   client.setQueryData<ChatDetail>(chatKey(id), (held) => held && { ...held, chat: { ...held.chat, ...chat } });
   await refreshChats(client);
@@ -84,4 +88,29 @@ export async function changeChat(client: QueryClient, id: string, changes: { tit
 export async function changeProject(client: QueryClient, id: string, changes: { name?: string; instructions?: string }) {
   await patchProject(id, changes);
   await refreshProjects(client);
+}
+
+/** Deleted now or already: either way it is gone. */
+async function gone(work: Promise<void>) {
+  try {
+    await work;
+  } catch (error) {
+    if (!(error instanceof FetchRefused && error.status === 404)) throw error;
+  }
+}
+
+/** Deletes a chat. `leave` is called before anything is read again, so its screen does not ask for it. */
+export async function removeChat(client: QueryClient, id: string, leave: () => void) {
+  await gone(deleteChat(id));
+  leave();
+  client.removeQueries({ queryKey: chatKey(id) });
+  await refreshChats(client);
+}
+
+/** Deletes a project. Its chats are listed with the others from then on. */
+export async function removeProject(client: QueryClient, id: string, leave: () => void) {
+  await gone(deleteProject(id));
+  leave();
+  void client.invalidateQueries({ queryKey: CHAT });
+  await Promise.all([refreshProjects(client), refreshChats(client)]);
 }
