@@ -43,3 +43,13 @@ class TemporarilyUnavailable(ConnectionsError):  # noqa: N818 - says what is so
 
 class CannotOpen(SignInRequired):
     """The stored bytes were not sealed for this row, or are damaged."""
+
+
+class NotSetUp(ConnectionsError):  # noqa: N818 - says what is so
+    code = "not_set_up"
+    message = "Connecting apps is not set up on this instance. Ask an admin."
+
+
+class SignInRefused(ConnectionsError):  # noqa: N818 - says what is so
+    code = "sign_in_refused"
+    message = "This sign-in could not be finished. Start it again."

@@ -34,6 +34,8 @@ class FakeApp:
         #: Changes to what the discovery documents say.
         self.metadata: dict[str, Any] = {}
         self.resource_metadata: dict[str, Any] = {}
+        #: Where that document is. The MCP address names it when it refuses.
+        self.resource_path = "/.well-known/oauth-protected-resource/mcp"
         #: (status, body) to answer /token with instead of working.
         self.token_answer: tuple[int, Any] | None = None
         #: Cleared: /token does its work, then holds its answer until set.
@@ -101,7 +103,7 @@ class FakeApp:
     def _get(self, h: BaseHTTPRequestHandler) -> None:
         path = urlsplit(h.path).path
         self.requests.append(("GET", path, {}))
-        if path == "/.well-known/oauth-protected-resource/mcp":
+        if path == self.resource_path:
             return self._send(
                 h,
                 200,
@@ -125,7 +127,7 @@ class FakeApp:
                     **self.metadata,
                 },
             )
-        return self._send(h, 404, {})
+        return self._send(h, 401 if path == "/mcp" else 404, {})
 
     def _post(self, h: BaseHTTPRequestHandler) -> None:
         raw = h.rfile.read(int(h.headers.get("Content-Length") or 0)).decode()
@@ -172,14 +174,18 @@ class FakeApp:
             body["refresh_token"] = refresh
         return 200, body
 
-    @staticmethod
-    def _send(h: BaseHTTPRequestHandler, status: int, body: Any) -> None:
+    def _send(self, h: BaseHTTPRequestHandler, status: int, body: Any) -> None:
         raw = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         try:
             h.send_response(status)
             h.send_header("Content-Type", "application/json")
             if status in (301, 302, 307):
                 h.send_header("Location", json.loads(raw)["to"])
+            if status == 401:
+                h.send_header(
+                    "WWW-Authenticate",
+                    f'Bearer resource_metadata="{self.base}{self.resource_path}"',
+                )
             h.send_header("Content-Length", str(len(raw)))
             h.end_headers()
             h.wfile.write(raw)

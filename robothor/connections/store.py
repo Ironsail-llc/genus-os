@@ -6,6 +6,7 @@ so row-level security refuses what a wrong WHERE would let through.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from contextlib import contextmanager
@@ -32,6 +33,9 @@ RENEW_BEFORE_SECONDS = 30
 #: process that claimed it is taken for dead and another may try.
 RENEWAL_SECONDS = 90
 
+#: How long a person has to finish signing in.
+SIGN_IN_SECONDS = 600
+
 
 @dataclass(frozen=True)
 class Owner:
@@ -53,6 +57,21 @@ class Tokens:
     resource: str
     issuer: str
     client_id: str
+
+
+@dataclass(frozen=True)
+class Pending:
+    """A sign-in under way: what its answer must match."""
+
+    verifier: str = field(repr=False)
+    redirect: str
+    mcp_url: str
+    resource: str
+    issuer: str
+    client_id: str
+    scopes: list[str]
+    #: The sign-in server promised to name itself in its answer.
+    names_itself: bool
 
 
 @dataclass(frozen=True)
@@ -138,16 +157,24 @@ def load(owner: Owner) -> Row | None:
     return _row(found) if found else None
 
 
+def require_active(tenant_id: str, user_id: str) -> None:
+    with _cursor(tenant_id) as cur:
+        _require_active(cur, tenant_id, user_id)
+
+
+def _require_active(cur: Any, tenant_id: str, user_id: str) -> None:
+    cur.execute(
+        "SELECT 1 FROM user_accounts WHERE tenant_id = %s AND id = %s::uuid AND status = 'active'",
+        (tenant_id, user_id),
+    )
+    if cur.fetchone() is None:
+        raise AccountInactive
+
+
 def current(owner: Owner) -> Row:
     """The connection as it is now, for an account that is active now."""
     with _cursor(owner.tenant_id) as cur:
-        cur.execute(
-            "SELECT 1 FROM user_accounts WHERE tenant_id = %s AND id = %s::uuid "
-            "AND status = 'active'",
-            (owner.tenant_id, owner.user_id),
-        )
-        if cur.fetchone() is None:
-            raise AccountInactive
+        _require_active(cur, owner.tenant_id, owner.user_id)
         cur.execute(f"SELECT {_COLUMNS} FROM user_connections WHERE {_MINE}", _key(owner))
         found = cur.fetchone()
     if not found:
@@ -247,6 +274,65 @@ def save(
         )
         if cur.rowcount != 1:
             raise AccountInactive
+
+
+def begin(owner: Owner, state: str, pending: Pending) -> datetime:
+    """Remember a started sign-in; only a hash of ``state`` is kept. Returns when
+    it ends. It replaces an unfinished one for the same app."""
+    with _cursor(owner.tenant_id) as cur:
+        cur.execute(
+            "INSERT INTO connection_sign_ins "
+            "(tenant_id, user_id, connector, state_hash, sealed, expires_at) "
+            f"VALUES (%s, %s, %s, %s, %s, now() + interval '{SIGN_IN_SECONDS} seconds') "
+            "ON CONFLICT (tenant_id, user_id, connector) DO UPDATE SET "
+            "state_hash = EXCLUDED.state_hash, sealed = EXCLUDED.sealed, "
+            "expires_at = EXCLUDED.expires_at RETURNING expires_at",
+            (
+                *_key(owner),
+                _hash(state),
+                seal(
+                    json.dumps(asdict(pending)),
+                    _keyring(),
+                    owner.tenant_id,
+                    owner.user_id,
+                    _sign_in_record(owner.connector),
+                ),
+            ),
+        )
+        ends: datetime = cur.fetchone()["expires_at"]
+    return ends
+
+
+def take(tenant_id: str, user_id: str, state: str) -> tuple[Owner, Pending] | None:
+    """The sign-in this person started with ``state``, once. None when there is
+    none, it has ended, or somebody else started it (theirs is left alone)."""
+    with _cursor(tenant_id) as cur:
+        cur.execute(
+            "DELETE FROM connection_sign_ins WHERE state_hash = %s AND tenant_id = %s "
+            "AND user_id = %s::uuid RETURNING connector, sealed, expires_at > now() AS live",
+            (_hash(state), tenant_id, user_id),
+        )
+        found = cur.fetchone()
+    if not found or not found["live"]:
+        return None
+    text = unseal(
+        bytes(found["sealed"]),
+        _keyring()[1],
+        tenant_id,
+        user_id,
+        _sign_in_record(found["connector"]),
+    )
+    if text is None:
+        return None
+    return Owner(tenant_id, user_id, found["connector"]), Pending(**json.loads(text))
+
+
+def _hash(state: str) -> bytes:
+    return hashlib.sha256(state.encode()).digest()
+
+
+def _sign_in_record(connector: str) -> str:
+    return f"sign-in:{connector}"
 
 
 def delete(owner: Owner) -> tuple[bool, Tokens | None]:

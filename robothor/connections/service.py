@@ -22,18 +22,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from mcp.client.auth import PKCEParameters
+from mcp.client.auth.utils import issuers_match
+
 from robothor.connections import catalog, oauth, store
 from robothor.connections.errors import (
     AccountInactive,
+    ConnectionsError,
+    NotConnected,
+    NotSetUp,
+    SignInRefused,
     SignInRequired,
     TemporarilyUnavailable,
 )
-from robothor.connections.store import Owner, Tokens
+from robothor.connections.store import Owner, Pending, Tokens
 from robothor.rooms.keys import canonical_uuid
 
 if TYPE_CHECKING:
@@ -43,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 #: How long a caller waits for another caller's renewal.
 WAIT_SECONDS = 25.0
+#: How long looking an app up, or telling it to forget tokens, may take in all.
+LOOKUP_SECONDS = 20.0
 SAVE_TRIES = 5
 SAVE_PAUSE_SECONDS = 0.5
 
@@ -57,6 +67,26 @@ class UsableToken:
     access_token: str = field(repr=False)
     mcp_url: str
     connector: str
+
+
+@dataclass(frozen=True)
+class Listed:
+    """One app as its owner sees it. Holds no token."""
+
+    connector: str
+    name: str
+    #: connected, needs_sign_in, not_connected, or not_offered (an admin removed
+    #: the app; the person can still disconnect).
+    state: str
+    label: str = ""
+    scopes: list[str] = field(default_factory=list)
+    connected_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Started:
+    authorization_url: str = field(repr=False)
+    expires_at: datetime
 
 
 def _owner(tenant_id: str, user_id: str, connector_id: str) -> Owner:
@@ -147,16 +177,19 @@ async def _renewal(owner: Owner, connector: Connector, held: Tokens, claimed: in
         raise
     await _keep(
         owner,
+        connector,
         replace(held, access=grant.access, refresh=grant.refresh or held.refresh),
         claimed,
         grant,
     )
 
 
-async def _keep(owner: Owner, tokens: Tokens, claimed: int, grant: oauth.Grant) -> None:
+async def _keep(
+    owner: Owner, connector: Connector, tokens: Tokens, claimed: int, grant: oauth.Grant
+) -> None:
     for attempt in range(1, SAVE_TRIES + 1):
         try:
-            await asyncio.to_thread(
+            saved = await asyncio.to_thread(
                 store.renewed,
                 owner,
                 claimed,
@@ -164,7 +197,7 @@ async def _keep(owner: Owner, tokens: Tokens, claimed: int, grant: oauth.Grant) 
                 scopes=grant.scopes,
                 expires_at=ends_at(grant),
             )
-            return
+            break
         except Exception as exc:  # noqa: BLE001 - this pair exists nowhere else: try again
             logger.warning(
                 "connections: could not save a renewed sign-in to %s (%s), try %d of %d",
@@ -174,10 +207,171 @@ async def _keep(owner: Owner, tokens: Tokens, claimed: int, grant: oauth.Grant) 
                 SAVE_TRIES,
             )
         await asyncio.sleep(SAVE_PAUSE_SECONDS * attempt)
-    raise TemporarilyUnavailable
+    else:
+        raise TemporarilyUnavailable
+    if not saved and await asyncio.to_thread(store.load, owner) is None:
+        # The person disconnected meanwhile: this pair must not outlive that.
+        await oauth.revoke(connector, tokens)
 
 
 def ends_at(grant: oauth.Grant) -> datetime | None:
     if grant.expires_in is None:
         return None
     return datetime.now(UTC) + timedelta(seconds=grant.expires_in)
+
+
+def listing(tenant_id: str, user_id: str) -> list[Listed]:
+    """Every app offered to this person, and their own connection to it. Blocking."""
+    person = _owner(tenant_id, user_id, "").user_id
+    mine = {row.connector: row for row in store.for_person(tenant_id, person)}
+    offered = {c.id: c.name for c in catalog.offered(tenant_id)}
+    found = []
+    for connector_id in sorted({*offered, *mine}):
+        row = mine.get(connector_id)
+        if row is None:
+            found.append(Listed(connector_id, offered[connector_id], "not_connected"))
+            continue
+        found.append(
+            Listed(
+                connector_id,
+                offered.get(connector_id, connector_id),
+                row.state if connector_id in offered else "not_offered",
+                row.label,
+                row.scopes,
+                row.connected_at,
+            )
+        )
+    return found
+
+
+def _redirect_url() -> str:
+    from robothor.settings import get_settings
+
+    url = get_settings().auth.connections_redirect_url.strip()
+    if catalog.origin(url) is None:
+        raise NotSetUp
+    return url
+
+
+async def start(tenant_id: str, user_id: str, connector_id: str) -> Started:
+    """Begin a sign-in. The person's browser goes to ``authorization_url``."""
+    owner = _owner(tenant_id, user_id, connector_id)
+    await asyncio.to_thread(store.require_active, owner.tenant_id, owner.user_id)
+    connector = await asyncio.to_thread(catalog.get, tenant_id, connector_id)
+    redirect = _redirect_url()
+    try:
+        async with asyncio.timeout(LOOKUP_SECONDS):
+            resource, issuer = await oauth.resource(connector)
+            where = await oauth.server(connector, issuer)
+    except TimeoutError:
+        raise TemporarilyUnavailable from None
+    if not where.s256 or not connector.may_call(where.authorization_endpoint):
+        logger.warning("connections: %s's sign-in server cannot be used safely", connector.id)
+        raise TemporarilyUnavailable
+    pkce = PKCEParameters.generate()
+    state = secrets.token_urlsafe(32)
+    ends = await asyncio.to_thread(
+        store.begin,
+        owner,
+        state,
+        Pending(
+            verifier=pkce.code_verifier,
+            redirect=redirect,
+            mcp_url=connector.mcp_url,
+            resource=resource,
+            issuer=issuer,
+            client_id=connector.client_id,
+            scopes=connector.scopes,
+            names_itself=where.names_itself,
+        ),
+    )
+    params = {
+        "response_type": "code",
+        "client_id": connector.client_id,
+        "redirect_uri": redirect,
+        "state": state,
+        "code_challenge": pkce.code_challenge,
+        "code_challenge_method": "S256",
+        "resource": resource,
+    }
+    if connector.scopes:
+        params["scope"] = " ".join(connector.scopes)
+    return Started(oauth.authorization_url(where, **params), ends)
+
+
+async def finish(
+    tenant_id: str,
+    user_id: str,
+    *,
+    state: str,
+    code: str | None = None,
+    iss: str | None = None,
+    error: str | None = None,
+) -> Listed:
+    """Take the answer the browser brought back. Only the person who started the
+    sign-in can finish it, once."""
+    person = _owner(tenant_id, user_id, "").user_id
+    await asyncio.to_thread(store.require_active, tenant_id, person)
+    taken = await asyncio.to_thread(store.take, tenant_id, person, state)
+    if taken is None:
+        raise SignInRefused("This sign-in has ended or is not yours. Start it again.")
+    owner, pending = taken
+    if (iss is None and pending.names_itself) or (
+        iss is not None and not issuers_match(iss, pending.issuer)
+    ):
+        raise SignInRefused
+    if error or not code:
+        raise SignInRefused("The other app did not allow this sign-in.")
+    connector = await asyncio.to_thread(catalog.get, tenant_id, owner.connector)
+    if (connector.mcp_url, connector.client_id) != (pending.mcp_url, pending.client_id):
+        raise SignInRefused
+    try:
+        grant = await oauth.exchange(
+            connector,
+            pending.issuer,
+            code=code,
+            verifier=pending.verifier,
+            redirect=pending.redirect,
+            resource=pending.resource,
+        )
+    except oauth.GrantRefused:
+        raise SignInRefused from None
+    tokens = Tokens(
+        access=grant.access,
+        refresh=grant.refresh,
+        mcp_url=connector.mcp_url,
+        resource=pending.resource,
+        issuer=pending.issuer,
+        client_id=connector.client_id,
+    )
+    scopes = pending.scopes if grant.scopes is None else grant.scopes
+    try:
+        await asyncio.to_thread(
+            store.save,
+            owner,
+            tokens,
+            label=grant.label,
+            scopes=scopes,
+            expires_at=ends_at(grant),
+        )
+    except AccountInactive:
+        await oauth.revoke(connector, tokens)
+        raise
+    return Listed(connector.id, connector.name, "connected", grant.label, scopes, datetime.now(UTC))
+
+
+async def disconnect(tenant_id: str, user_id: str, connector_id: str) -> bool:
+    """Delete the tokens, then ask the app to end them. Returns whether it did;
+    the connection is gone here either way."""
+    owner = _owner(tenant_id, user_id, connector_id)
+    found, held = await asyncio.to_thread(store.delete, owner)
+    if not found:
+        raise NotConnected
+    if held is None:
+        return False
+    try:
+        connector = await asyncio.to_thread(catalog.get, tenant_id, connector_id)
+        async with asyncio.timeout(LOOKUP_SECONDS):
+            return await oauth.revoke(connector, held)
+    except (ConnectionsError, TimeoutError):
+        return False

@@ -66,6 +66,11 @@ def test_signing_in_gives_a_token_that_works(world, notes):
     assert use(world).access_token in notes.secrets
 
 
+def test_an_app_may_say_where_its_description_is_when_it_refuses(world, notes):
+    notes.resource_path = "/about"
+    assert finish(world, notes.approve(start(world))).state == "connected"
+
+
 def test_the_app_may_grant_less_than_was_asked(world, notes):
     notes.extra_token_fields = {"scope": "notes.read"}
     assert finish(world, notes.approve(start(world))).scopes == ["notes.read"]

@@ -12,18 +12,22 @@ wrote: servers echo rejected credentials in ``error_description``.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
+    build_protected_resource_metadata_discovery_urls,
+    extract_field_from_www_auth,
     issuers_match,
 )
-from mcp.shared.auth import OAuthMetadata, OAuthToken
+from mcp.shared.auth import OAuthMetadata, OAuthToken, ProtectedResourceMetadata
+from mcp.shared.auth_utils import check_resource_allowed
 from pydantic import ValidationError
 
 from robothor.connections.errors import TemporarilyUnavailable
@@ -35,7 +39,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: The longest one request may take, answer included.
-REQUEST_SECONDS = 10.0
+REQUEST_SECONDS = 8.0
 MAX_ANSWER_BYTES = 256 * 1024
 #: Longer lifetimes than this are read as this.
 MAX_LIFETIME_SECONDS = 365 * 24 * 3600
@@ -68,6 +72,8 @@ class Grant:
     refresh: str | None = field(repr=False)
     expires_in: int | None
     scopes: list[str] | None
+    #: The account's name at the other app, to show its owner. Not verified.
+    label: str = ""
 
 
 def _client(url: str) -> httpx.AsyncClient:
@@ -81,13 +87,13 @@ def _client(url: str) -> httpx.AsyncClient:
 
 async def _call(
     connector: Connector, method: str, url: str, form: dict[str, str] | None = None
-) -> tuple[int, Any]:
-    """One request to a declared address: its status and JSON body (or None)."""
+) -> tuple[httpx.Response, Any]:
+    """One request to a declared address: the answer and its JSON body (or None)."""
     if not connector.may_call(url):
         logger.warning("connections: %s names an address that is not declared", connector.id)
         raise TemporarilyUnavailable
     body = b""
-    status = 0
+    answer: httpx.Response | None = None
     problem: TemporarilyUnavailable | None = None
     try:
         async with (
@@ -97,7 +103,7 @@ async def _call(
                 method, url, data=form, headers={"Accept": "application/json"}
             ) as response,
         ):
-            status = response.status_code
+            answer = response
             async for chunk in response.aiter_bytes():
                 body += chunk
                 if len(body) > MAX_ANSWER_BYTES:
@@ -107,14 +113,48 @@ async def _call(
         problem = TemporarilyUnavailable()
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
         problem = NoAnswer()
-    if problem is not None:
+    if problem is not None or answer is None:
         # Raised out here so the request, and the token in it, is not chained on.
         logger.warning("connections: %s did not answer at its sign-in address", connector.id)
-        raise problem
+        raise problem or NoAnswer()
     try:
-        return status, json.loads(body)
+        return answer, json.loads(body)
     except ValueError:
-        return status, None
+        return answer, None
+
+
+async def resource(connector: Connector) -> tuple[str, str]:
+    """What the app calls itself, and which declared sign-in server it uses."""
+    urls = build_protected_resource_metadata_discovery_urls(None, connector.mcp_url)
+    for url in urls:
+        found = await _resource_at(connector, url)
+        if found:
+            return found
+    # An app may say where its description is only when it refuses a request.
+    refused, _ = await _call(connector, "GET", connector.mcp_url)
+    named = extract_field_from_www_auth(refused, "resource_metadata")
+    found = await _resource_at(connector, named) if named else None
+    if found:
+        return found
+    logger.warning("connections: %s does not say how to sign in to it", connector.id)
+    raise TemporarilyUnavailable
+
+
+async def _resource_at(connector: Connector, url: str) -> tuple[str, str] | None:
+    answer, said = await _call(connector, "GET", url)
+    if answer.status_code != 200 or not isinstance(said, dict):
+        return None
+    try:
+        ProtectedResourceMetadata.model_validate(said)
+    except ValidationError:
+        return None
+    name = said["resource"]
+    if check_resource_allowed(connector.mcp_url, name):
+        for declared in connector.authorization_servers:
+            if any(issuers_match(declared, listed) for listed in said["authorization_servers"]):
+                return name, declared
+    logger.warning("connections: %s describes itself differently from its entry", connector.id)
+    raise TemporarilyUnavailable
 
 
 async def server(connector: Connector, issuer: str) -> Server:
@@ -122,8 +162,8 @@ async def server(connector: Connector, issuer: str) -> Server:
     if not any(issuers_match(issuer, declared) for declared in connector.authorization_servers):
         raise TemporarilyUnavailable
     for url in build_oauth_authorization_server_metadata_discovery_urls(issuer, connector.mcp_url):
-        status, said = await _call(connector, "GET", url)
-        if status != 200 or not isinstance(said, dict):
+        answer, said = await _call(connector, "GET", url)
+        if answer.status_code != 200 or not isinstance(said, dict):
             continue
         try:
             OAuthMetadata.model_validate(said)
@@ -147,7 +187,8 @@ async def server(connector: Connector, issuer: str) -> Server:
 
 
 async def _token_request(connector: Connector, url: str, form: dict[str, str]) -> Grant:
-    status, said = await _call(connector, "POST", url, {**form, "client_id": connector.client_id})
+    answer, said = await _call(connector, "POST", url, {**form, "client_id": connector.client_id})
+    status = answer.status_code
     if 400 <= status < 500:
         if isinstance(said, dict) and said.get("error") == "invalid_grant":
             raise GrantRefused
@@ -172,7 +213,67 @@ async def _token_request(connector: Connector, url: str, form: dict[str, str]) -
         refresh=token.refresh_token or None,
         expires_in=None if lifetime is None else max(0, min(lifetime, MAX_LIFETIME_SECONDS)),
         scopes=token.scope.split() if token.scope else None,
+        label=_label(said.get("id_token")),
     )
+
+
+def _label(id_token: Any) -> str:
+    """The name in an identity token. It came straight from the sign-in server and
+    is only shown to its owner, so its signature is not checked."""
+    try:
+        part = id_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        names = [claims.get(k) for k in ("email", "preferred_username", "name")]
+    except (AttributeError, IndexError, ValueError):
+        return ""
+    label = next((n for n in names if isinstance(n, str) and n.strip()), "")
+    return "".join(ch for ch in label if ch.isprintable()).strip()[:200]
+
+
+def authorization_url(where: Server, **params: str) -> str:
+    """Where to send the person's browser."""
+    parts = urlsplit(where.authorization_endpoint)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k not in params]
+    return urlunsplit(parts._replace(query=urlencode([*query, *params.items()]), fragment=""))
+
+
+async def exchange(
+    connector: Connector, issuer: str, *, code: str, verifier: str, redirect: str, resource: str
+) -> Grant:
+    """Trade the code the browser brought back for tokens."""
+    where = await server(connector, issuer)
+    return await _token_request(
+        connector,
+        where.token_endpoint,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": redirect,
+            "resource": resource,
+        },
+    )
+
+
+async def revoke(connector: Connector, held: Tokens) -> bool:
+    """Ask the app to end these tokens. False when it has no way to, or did not."""
+    try:
+        where = await server(connector, held.issuer)
+        if where.revocation_endpoint is None:
+            return False
+        ended = True
+        for token, kind in ((held.refresh, "refresh_token"), (held.access, "access_token")):
+            if token:
+                answer, _ = await _call(
+                    connector,
+                    "POST",
+                    where.revocation_endpoint,
+                    {"token": token, "token_type_hint": kind, "client_id": held.client_id},
+                )
+                ended = ended and answer.status_code == 200
+        return ended
+    except TemporarilyUnavailable:
+        return False
 
 
 async def refresh(connector: Connector, held: Tokens) -> Grant:
