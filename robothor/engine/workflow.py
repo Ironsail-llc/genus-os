@@ -2215,9 +2215,9 @@ class WorkflowEngine:
     ) -> None:
         """Only a continuation can consume an old result or need a service role."""
         scheduled = _scheduled_for_resume(run)
-        if scheduled and not run.user_role and not _legacy_local_resume(run, wf, gate.step_id):
+        if not run.user_role and not _local_only_resume(run, wf, gate.step_id):
             raise ValueError(
-                "Scheduled service role could not be verified. Check completed actions "
+                "Workflow service role could not be verified. Check completed actions "
                 "before starting a replacement."
             )
         rejected = (gate.tool_output or {}).get("approved") is False
@@ -2357,9 +2357,11 @@ class WorkflowEngine:
                 return None
 
             cur.execute(
-                """SELECT step_id, step_type, status, started_at
+                """SELECT step_id, step_type, status, started_at,
+                          CASE WHEN step_id = %s AND step_type = 'approval' AND status = 'waiting'
+                               THEN tool_output END
                      FROM workflow_run_steps WHERE run_id = %s ORDER BY started_at""",
-                (run_id,),
+                (resume_step_id, run_id),
             )
             prior = cur.fetchall()
 
@@ -2370,20 +2372,19 @@ class WorkflowEngine:
             trigger_type=row[2],
             trigger_detail=row[3] or "",
             correlation_id=row[4],
-            # Resume is engine-driven; the original caller is long gone. A
-            # narrow service identity is the honest attribution.
-            user_id=f"service:workflow-resume:{row[0]}",
-            user_role="service",
+            user_id=f"service:workflow:{row[0]}",
             status=RunStatus.AWAITING_APPROVAL,
             started_at=row[7],
             context=context,
         )
-        if _scheduled_for_resume(run):
-            # The approval gate pauses this scheduled request, not its
-            # service's identity. Keep the effect fence shared with the
-            # original run and later intervals of this workflow.
-            run.user_id = f"service:workflow:{run.workflow_id}"
-            run.user_role = _saved_service_role(run)
+        # Only local schedules had a host-owned context marker before the
+        # upgrade. For other triggers, trust only the waiting gate's own row.
+        marker = (
+            context.get("_resume")
+            if _scheduled_for_resume(run)
+            else next((step[4] for step in prior if step[4] is not None), None)
+        )
+        run.user_role = _saved_service_role(marker)
         # Keep the attempt ledger for inspection, including the waiting
         # row used for reconciliation. Count its logical outcomes just once.
         if all(value is not None for value in row[8:11]):
@@ -2467,6 +2468,11 @@ class WorkflowEngine:
         req = await asyncio.to_thread(get_approval, run.id, step.id, tenant_id=run.tenant_id)
         if req is None or req.is_pending:
             result.status = WorkflowStepStatus.WAITING
+            if (
+                not _scheduled_for_resume(run)
+                and run.user_id == f"service:workflow:{run.workflow_id}"
+            ):
+                result.tool_output = {"service_role": run.user_role}
             result.output_text = f"Awaiting approval: {prompt}"
             return
 
@@ -3353,15 +3359,14 @@ def _begin_approval_evidence(run: WorkflowRun, wf: WorkflowDef) -> None:
 
 
 def _evidence_marker(run: WorkflowRun) -> dict[str, Any] | None:
-    """All approval workflows record sources. Only local schedules regain a service role."""
+    """Every approval workflow records the sources it used."""
     return run.context.get("_resume")
 
 
-def _saved_service_role(run: WorkflowRun) -> str:
+def _saved_service_role(marker: Any) -> str:
     """Current permissions still apply when the tool runs."""
     from robothor.auth.tokens import HUMAN_ROLES
 
-    marker = run.context.get("_resume")
     if not isinstance(marker, dict) or marker.get("resumable") is False:
         return ""
     role = marker.get("service_role")
@@ -3374,9 +3379,9 @@ def _saved_service_role(run: WorkflowRun) -> str:
     return role
 
 
-def _legacy_local_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
-    """An unmarked old wait may finish only sequential local work, without a role."""
-    if "_resume" in run.context:
+def _local_only_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
+    """Without a service role only sequential, in-process work may finish."""
+    if _scheduled_for_resume(run) and "_resume" in run.context:
         return False
     for index, step in enumerate(wf.steps):
         if step.id != step_id:
