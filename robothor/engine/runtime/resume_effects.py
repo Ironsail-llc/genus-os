@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,13 @@ def previous_receipt(
     cur: Any, context: ExecutionContext, run_id: str, agent_id: str, digest: str, refresh: bool
 ) -> dict[str, Any] | None:
     """Check an identical call in the resumed runs under the admission lock."""
+    # A service and an operator can resume the same work under different
+    # principal locks. Serialize only admission of an identical resumed
+    # action. The subsequent statement sees the winning reservation before
+    # either process can dispatch a duplicate. No lock spans a tool call.
+    scope = json.dumps(["resume-effect", context.tenant_id, digest])
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (scope,))
+
     # A delegated action has the old request ID but a distinct run. A
     # restarted parent cannot prove which sibling to credit. Reconcile it
     # without exposing its result or authorizing a second dispatch.
