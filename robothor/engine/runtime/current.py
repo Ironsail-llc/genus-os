@@ -124,7 +124,7 @@ class CurrentRuntime:
             )
             if saved is None:
                 raise ValueError(
-                    "checkpoint unavailable; reconcile before retrying the original request"
+                    "Checkpoint unavailable. The runtime is refusing to retry. Please reconcile first."
                 )
             from robothor.engine.runtime.controls import stopped
 

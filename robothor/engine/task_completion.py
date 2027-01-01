@@ -129,19 +129,24 @@ def has_pending_delegation(run: AgentRun) -> bool:
 
 
 def handed_off(run: AgentRun) -> bool:
-    """A task.assigned run whose task is now someone else's: another agent, or a person.
+    """Do not finalize an assignment after another agent or a person took it.
 
     The run was started for the task, and may hand it on (assign another
     agent, or ask for a person); its end then neither closes nor reopens it.
     """
-    if not run.task_id or run.trigger_detail != "crm:task.assigned":
+    # Restart changes the trigger detail. Ownership can change again after
+    # the checkpoint was admitted, even during the final model call.
+    resumed = bool(run.resume_from_run_id)
+    if not run.task_id or (not resumed and run.trigger_detail != "crm:task.assigned"):
         return False
     from robothor.constants import DEFAULT_TENANT
     from robothor.crm import dal
 
     task = dal.get_task(run.task_id, tenant_id=run.tenant_id or DEFAULT_TENANT)
     if task is None:
-        return False
+        return resumed
+    if resumed and str(task.get("status") or "").upper() in _CLOSED_STATUSES:
+        return True
     return task.get("assignedToAgent") != run.agent_id or bool(task.get("requiresHuman"))
 
 

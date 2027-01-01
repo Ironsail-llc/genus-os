@@ -380,7 +380,8 @@ async def save_iteration(
     from robothor.engine.task_completion import has_pending_delegation, with_delegation
 
     # The first handoff can be the only tool call before a restart.
-    pending = has_pending_delegation(getattr(session, "run", None))
+    run = getattr(session, "run", None)
+    pending = run is not None and has_pending_delegation(run)
     if not (checkpoint.should_checkpoint() or (pending and not checkpoint._delegation_saved)):
         return
 
