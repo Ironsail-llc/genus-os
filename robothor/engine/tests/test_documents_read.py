@@ -313,6 +313,44 @@ class TestRefusals:
         raw, name = built("excel_many_rows")
         assert self.code(raw, name, max_chars=10_000_000, max_seconds=0.0) == "timeout"
 
+    def test_pictures_shared_by_every_form_of_a_pdf_are_counted_once(self) -> None:
+        """Forms that share one resource list point at each other without end."""
+        import pypdf
+        from pypdf.generic import (
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+        )
+
+        writer = pypdf.PdfWriter(clone_from=io.BytesIO(built("pdf_two_pages")[0]))
+        objects = DictionaryObject()
+        shared = writer._add_object(DictionaryObject({NameObject("/XObject"): objects}))
+        for i in range(60):
+            form = DecodedStreamObject()
+            form.set_data(b"q Q")
+            form[NameObject("/Subtype")] = NameObject("/Form")
+            form[NameObject("/Resources")] = shared
+            objects[NameObject(f"/X{i}")] = writer._add_object(form)
+        picture = DecodedStreamObject()
+        picture.set_data(b"")
+        picture[NameObject("/Subtype")] = NameObject("/Image")
+        picture[NameObject("/Width")] = picture[NameObject("/Height")] = NumberObject(100)
+        objects[NameObject("/Im")] = writer._add_object(picture)
+        from robothor.engine.documents.pdf import _picture_pixels
+
+        reads = 0
+
+        class Counting(DictionaryObject):
+            def values(self) -> Any:
+                nonlocal reads
+                reads += 1
+                assert reads < 5, "the same resources were walked again"
+                return super().values()
+
+        shared.get_object()[NameObject("/XObject")] = Counting(objects)
+        assert _picture_pixels(shared) == 10_000
+
 
 class TestWhatItIs:
     def test_the_content_decides_not_the_name(self) -> None:
