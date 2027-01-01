@@ -1,0 +1,225 @@
+"""PDF pages: text, tables rebuilt from their layout, filled-in form fields.
+
+A PDF stores words at positions, not rows and columns. The plain text order is
+right for prose; only a page whose words line up in columns is rebuilt as a
+table, and only when that loses nothing the plain text has.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+from collections import Counter
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+from robothor.engine.documents.blocks import Block, Section, Source, count, one_line, table_row
+from robothor.engine.documents.package import DocumentError
+from robothor.engine.documents.pictures import scan_block
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+logger = logging.getLogger(__name__)
+
+#: A page with less text than this and a large picture is a scan.
+_SCAN_MAX_CHARS = 100
+#: Pixels that make a picture large: a page at 72 dots per inch.
+_SCAN_MIN_PIXELS = 400_000
+#: Words per cell above which columns are newspaper columns, not a table.
+_PROSE_WORDS = 3.5
+
+_GAP = re.compile(r"\S(?: ?\S)*")
+
+
+# ── Tables ───────────────────────────────────────────────────────────
+
+
+def _columns(lines: list[str]) -> list[tuple[int, int]]:
+    """The spans of text left between gaps that run through every line."""
+    width = max(map(len, lines))
+    used = [any(i < len(text) and text[i] != " " for text in lines) for i in range(width)]
+    spans: list[tuple[int, int]] = []
+    start = None
+    for i, on in enumerate([*used, False, False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None and not any(used[i : i + 2]):
+            spans.append((start, i))
+            start = None
+    return spans
+
+
+def _as_rows(lines: list[str]) -> list[list[str]] | None:
+    """Aligned lines as table cells; None when they are not a table."""
+    spans = _columns(lines)
+    if len(lines) < 2 or len(spans) < 2:
+        return None
+    return [[text[a:b].strip() for a, b in spans] for text in lines]
+
+
+def _is_prose(rows: list[list[str]]) -> bool:
+    words = [len(c.split()) for row in rows for c in row if c]
+    return len(rows) >= 3 and sum(words) / len(words) > _PROSE_WORDS
+
+
+def tables_from_layout(plain: str, layout: str) -> str | None:
+    """``layout`` with its aligned lines as tab-separated rows.
+
+    None when there is no table, when the page is set in columns of prose, or
+    when the layout lost characters that the plain text has.
+    """
+    missing = Counter("".join(plain.split())) - Counter("".join(layout.split()))
+    if missing:
+        return None
+    out: list[str] = []
+    group: list[str] = []
+    found = False
+
+    def close() -> bool:
+        """Write the open group. False when it turns out to be prose."""
+        nonlocal found
+        rows = _as_rows(group) if group else None
+        if rows and _is_prose(rows):
+            return False
+        if rows:
+            found = True
+            out.extend(table_row(r) for r in rows)
+        else:
+            out.extend(one_line(text) for text in group)
+        group.clear()
+        return True
+
+    for text in layout.split("\n"):
+        if not text.strip():
+            continue
+        if len(_GAP.findall(text)) >= 2:
+            group.append(text)
+            continue
+        if not close():
+            return None
+        out.append(one_line(text))
+    return "\n".join(out) if close() and found else None
+
+
+def _page_text(page: Any) -> str:
+    plain = str(page.extract_text() or "")
+    if plain.count("\n") < 1:
+        return plain
+    try:
+        layout = str(
+            page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
+        )
+    except Exception as exc:  # noqa: BLE001 - the plain text is already in hand
+        logger.debug("no layout for this pdf page: %s", type(exc).__name__)
+        return plain
+    return tables_from_layout(plain, layout) or plain
+
+
+# ── Forms, comments and pictures ─────────────────────────────────────
+
+
+def _inherited(field: Any, key: str) -> Any:
+    """A form field's value, which may be stored on a parent."""
+    for _ in range(20):
+        if field is None:
+            return None
+        if key in field:
+            return field[key]
+        parent = field.get("/Parent")
+        field = parent.get_object() if parent is not None else None
+    return None
+
+
+def _annotations(page: Any) -> Iterator[str]:
+    """What people typed into form fields or wrote on top of the page."""
+    seen: set[str] = set()
+    for reference in page.get("/Annots") or ():
+        item = reference.get_object()
+        if item.get("/Subtype") == "/Widget":
+            name, value = _inherited(item, "/T"), _inherited(item, "/V")
+            if hasattr(value, "get_object"):
+                value = value.get_object()
+            if not name or value is None or hasattr(value, "get_data") or str(name) in seen:
+                continue
+            seen.add(str(name))
+            values = value if isinstance(value, list) else [value]
+            shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
+            if shown:
+                yield f"{one_line(str(name))}: {shown}"
+        elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
+            yield f"[Comment] {one_line(str(item['/Contents']))}"
+
+
+def _picture_pixels(resources: Any, depth: int = 0) -> int:
+    """Pixels of all the pictures a page draws, without decoding any."""
+    objects = resources.get_object().get("/XObject") if resources is not None else None
+    total = 0
+    for reference in (objects.get_object() if objects is not None else {}).values():
+        item = reference.get_object()
+        if item.get("/Subtype") == "/Image":
+            total += int(item.get("/Width", 0)) * int(item.get("/Height", 0))
+        elif item.get("/Subtype") == "/Form" and depth < 3:
+            total += _picture_pixels(item.get("/Resources"), depth + 1)
+    return total
+
+
+def _page_block(page: Any, number: int) -> Block:
+    from pypdf.errors import LimitReachedError
+
+    try:
+        text = _page_text(page).strip()
+    except LimitReachedError as exc:
+        raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
+    where = f"page {number}"
+    pixels = 0
+    if hasattr(page, "get"):
+        try:
+            extra = "\n".join(_annotations(page))
+            pixels = _picture_pixels(page.get("/Resources"))
+        except LimitReachedError as exc:
+            raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
+        except Exception as exc:  # noqa: BLE001 - a broken annotation must not cost the page text
+            logger.debug("pdf page %d extras not read: %s", number, type(exc).__name__)
+            extra = ""
+        text = f"{text}\n{extra}".strip() if extra else text
+    if len(text) < _SCAN_MAX_CHARS and pixels >= _SCAN_MIN_PIXELS:
+        return scan_block(number, text)
+    if not text:
+        return Block(f"[Page {number}]\n(blank page)", sep="\n\n", where=where, kind="blank")
+    return Block(f"[Page {number}]\n{text}", sep="\n\n", where=where)
+
+
+def open_pdf(raw: bytes) -> Source:
+    import pypdf
+
+    reader = pypdf.PdfReader(io.BytesIO(raw))
+    # An owner password only restricts printing and copying: such a file opens
+    # with an empty one. Anything else needs a password nobody gave.
+    if getattr(reader, "is_encrypted", False) and not reader.decrypt(""):
+        raise DocumentError(
+            "encrypted", "the PDF is password-protected; ask for a copy without a password"
+        )
+    pages = reader.pages
+    total = len(pages)
+    if not total:
+        raise DocumentError("corrupt", "the PDF has no pages; it is damaged")
+
+    def blocks(index: int) -> Iterator[Block]:
+        number = index + 1
+        try:
+            yield _page_block(pages[index], number)
+        except DocumentError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bad page must not hide the others
+            logger.debug("pdf page %d not read", number, exc_info=True)
+            yield Block(
+                f"[Page {number}]\n(this page is damaged and could not be read: "
+                f"{type(exc).__name__})",
+                sep="\n\n",
+                where=f"page {number}",
+                kind="blank",
+            )
+
+    return Source([Section(partial(blocks, i)) for i in range(total)], count(total, "page"))

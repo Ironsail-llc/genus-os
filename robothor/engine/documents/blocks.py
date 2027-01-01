@@ -1,0 +1,55 @@
+"""The one shape every format is read into: sections of text blocks, in order."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
+
+@dataclass(frozen=True)
+class Block:
+    """A heading, a paragraph, one table row, or a marker such as ``[Page 3]``."""
+
+    text: str
+    #: What separates it from the block before. A table's rows sit one per line.
+    sep: str = "\n"
+    #: Where it is, for a person: ``page 3``, ``sheet 'Sales' row 12``.
+    where: str = ""
+    #: ``scan`` marks a page that is a picture of text, ``blank`` an empty page.
+    kind: Literal["text", "scan", "blank"] = "text"
+    page: int = 0
+
+
+@dataclass(frozen=True)
+class Section:
+    """A page, slide or sheet. Opened only when it is reached."""
+
+    blocks: Callable[[], Iterator[Block]]
+
+
+@dataclass(frozen=True)
+class Source:
+    """An opened document."""
+
+    sections: list[Section]
+    #: How much there is: ``30 pages``. Empty when the format does not say.
+    total: str = ""
+    #: What the reader saw and did not turn into text.
+    notes: list[str] = field(default_factory=list)
+
+
+def count(n: int, thing: str) -> str:
+    return f"{n} {thing}" if n == 1 else f"{n} {thing}s"
+
+
+def one_line(text: str) -> str:
+    """Text as it may stand in a table cell, where tabs and newlines mean structure."""
+    return " ".join(text.split())
+
+
+def table_row(cells: Iterable[str]) -> str:
+    """Cells joined by tabs, with empty ones at the end dropped."""
+    return "\t".join(one_line(c) for c in cells).rstrip("\t")
