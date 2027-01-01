@@ -214,7 +214,8 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         skill_origin,
     )
 
-    name = (args.get("name") or "").strip()
+    # The lean catalog displays /name. Check the same visible skills for either spelling.
+    name = (args.get("name") or "").strip().removeprefix("/")
     if not name:
         return {"error": "name is required"}
 
