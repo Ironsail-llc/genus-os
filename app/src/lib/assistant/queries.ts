@@ -14,8 +14,10 @@ export const chatKey = (id: string) => ["assistant", "chat", id] as const;
 function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
   const first = latest.messages[0]?.id;
   const meets = held?.messages.findIndex((m) => m.id === first) ?? -1;
-  if (!held || meets < 1) return latest;
-  return { ...latest, messages: [...held.messages.slice(0, meets), ...latest.messages], hasMore: held.hasMore };
+  // What only the screen knows of an answer stays with it: its steps, and that it failed.
+  const messages = latest.messages.map((m) => ({ ...held?.messages.find((h) => h.id === m.id), ...m }));
+  if (!held || meets < 1) return { ...latest, messages };
+  return { ...latest, messages: [...held.messages.slice(0, meets), ...messages], hasMore: held.hasMore };
 }
 
 /** One chat's read. Always fresh when its screen opens. */

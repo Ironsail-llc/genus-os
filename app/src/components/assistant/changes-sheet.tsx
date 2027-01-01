@@ -15,15 +15,24 @@ const count = (set: ChangeSet, n: number) => `${n} ${n === 1 ? set.noun.one : se
 function outcome(set: ChangeSet): string {
   if (set.status === "cancelled") return "Cancelled. Nothing was done.";
   const of = (result: Change["result"]) => set.items.filter((i) => i.result === result).length;
-  const failed = of("failed");
-  return `${count(set, of("done"))} done in ${set.app}.${failed ? ` ${failed} ${failed === 1 ? "was" : "were"} not.` : ""}`;
+  const [done, failed] = [of("done"), of("failed")];
+  if (!done && failed) return `No ${set.noun.one} is known to be done in ${set.app}.`;
+  // Not "were not done": of some nobody knows, and each says so itself.
+  const others = failed === 1 ? " Look at the other one." : failed ? ` Look at the other ${failed}.` : "";
+  return `${count(set, done)} done in ${set.app}.${others}`;
 }
 
 const RESULT = {
   done: ["Done", "text-[color-mix(in_oklch,var(--success),var(--foreground)_35%)]"],
-  failed: ["Not done", "text-destructive"],
+  failed: ["Look at this", "text-destructive"],
   skipped: ["Left out", "text-muted-foreground"],
 } as const;
+
+/** What the person is told before they approve. */
+const before = (set: ChangeSet) =>
+  ["Create", "Add"].includes(set.verb)
+    ? `Nothing is saved yet. These will show in ${set.app} as created by you.`
+    : `Nothing is done yet. This will be done in ${set.app} as you.`;
 
 /** A list of changes that waits for an OK, item by item. */
 export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
@@ -73,7 +82,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           </thead>
           <tbody className="block md:table-row-group">
             {set.items.map((change) => {
-              const [word, tone] = RESULT[change.result ?? "skipped"];
+              const [word, tone] = change.result ? RESULT[change.result] : [];
               const label = `change-${set.id}-${change.id}`;
               return (
                 <tr key={change.id} className="flex items-start gap-3.5 border-b border-border py-3.5 md:table-row md:py-0 [&>td]:md:h-[52px] [&>td]:md:px-3 [&>td]:md:py-2">
@@ -88,13 +97,13 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
                         onChange={() => flip(change.id)}
                         className="mt-1 size-5 accent-primary md:mt-0 md:size-[18px]"
                       />
-                    ) : set.status === "done" ? (
+                    ) : word ? (
                       <span className={cn("whitespace-nowrap text-[13px]", tone)}>{word}</span>
                     ) : null}
                   </td>
                   <td className="min-w-0 flex-1">
                     <label htmlFor={label} className="block break-words font-medium">{change.title}</label>
-                    <div className="break-words text-xs leading-[17px] text-muted-foreground">
+                    <div className="whitespace-pre-line break-words text-xs leading-[17px] text-muted-foreground">
                       {change.detail}
                       <span className="md:hidden">
                         {change.values.filter(Boolean).map((value, n) => `${change.detail || n ? ", " : ""}${value}`).join("")}
@@ -113,7 +122,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
         {waiting ? (
           <>
             <div className="min-w-0 md:flex-1">
-              Nothing is saved yet. These will show in {set.app} as created by you.
+              {before(set)}
               {problem && <Notice className="mt-1">{problem}</Notice>}
             </div>
             <Button variant="ghost" disabled={deciding} onClick={() => void send({ decision: "cancel" })} className="order-3 h-11 rounded-[9px] md:order-none">
@@ -131,7 +140,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
             </Button>
           </>
         ) : (
-          <p role="status" className="min-h-11 content-center">{outcome(set)}</p>
+          <p role="status" className="min-h-11 content-center">{set.status === "running" ? "Working on it" : outcome(set)}</p>
         )}
       </SheetFoot>
     </>

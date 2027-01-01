@@ -39,6 +39,12 @@ const adding = (message: Message, insteadOf?: string) => (messages: Message[]) =
   message,
 ];
 
+/** How soon to read a chat again for what is going on without an answer being written; false for nothing. */
+function lookAgain(messages: Message[] = []): number | false {
+  const items = messages.flatMap((m) => m.items ?? []) as Array<SheetItem & { status?: string }>;
+  return items.some((i) => i.kind === "changes" && i.status === "running") ? 2_000 : false;
+}
+
 /** Whether a message whose reply was lost arrived all the same. */
 async function arrived(chatId: string, content: string, known: ReadonlySet<Message["id"]>): Promise<Message | null> {
   try {
@@ -90,7 +96,7 @@ export async function sendOrKeep(client: QueryClient, drafts: Drafts, chatId: st
 
 export function useConversation(chatId: string, active: boolean, onAnswer?: (message: Message) => void) {
   const client = useAppQueryClient();
-  const query = useQuery(chatQuery(chatId, active), client);
+  const query = useQuery({ ...chatQuery(chatId, active), refetchInterval: ({ state }) => lookAgain(state.data?.messages) }, client);
   const loaded = query.data !== undefined;
   /** The answer being written; null when none is, as far as is known. */
   const [live, setLive] = useState<LiveAnswer | null>(null);

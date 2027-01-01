@@ -13,7 +13,7 @@ export interface Change {
   /** One per column. */
   values: string[];
   result?: "done" | "failed" | "skipped";
-  /** Why it failed, in words for the person. */
+  /** Why it failed, or that nobody knows whether it did, in words for the person. */
   error?: string;
 }
 
@@ -26,7 +26,7 @@ export interface ChangeSet extends SheetItem {
   verb: string;
   noun: { one: string; many: string };
   columns: string[];
-  status: "waiting" | "done" | "cancelled";
+  status: "waiting" | "running" | "done" | "cancelled";
   items: Change[];
 }
 
