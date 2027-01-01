@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 import type { SheetItem } from "@/lib/assistant/types";
+import { ChangesSheet } from "./changes-sheet";
 
 export interface SheetProps {
   chatId: string;
@@ -17,4 +18,6 @@ export interface SheetKind {
 }
 
 /** What the sheet can show, by the item's `kind`. An item of another kind has no card. */
-export const SHEETS: Record<string, SheetKind> = {};
+export const SHEETS: Record<string, SheetKind> = {
+  changes: { Body: ChangesSheet, opensItself: true },
+};

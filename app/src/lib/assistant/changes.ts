@@ -1,0 +1,64 @@
+"use client";
+
+import type { QueryClient } from "@tanstack/react-query";
+import { AssistantError, call, chatUrl } from "./api";
+import { chatKey } from "./queries";
+import type { ChatDetail, SheetItem } from "./types";
+
+/** One proposed change, and how it went once decided. */
+export interface Change {
+  id: string;
+  title: string;
+  detail: string;
+  /** One per column. */
+  values: string[];
+  result?: "done" | "failed" | "skipped";
+  /** Why it failed, in words for the person. */
+  error?: string;
+}
+
+/** Changes that wait for the person's OK. */
+export interface ChangeSet extends SheetItem {
+  kind: "changes";
+  /** The app they would be made in. */
+  app: string;
+  /** "Create" three "tasks". */
+  verb: string;
+  noun: { one: string; many: string };
+  columns: string[];
+  status: "waiting" | "done" | "cancelled";
+  items: Change[];
+}
+
+export type Decision = { decision: "approve"; itemIds: string[] } | { decision: "cancel" };
+
+/**
+ * `POST /api/assistant/chats/{chat}/changes/{set}`, which answers with the set
+ * as decided. When the reply is lost the chat is read again: the changes may
+ * have been made, and asking twice could make them twice.
+ */
+export async function decide(client: QueryClient, chatId: string, set: ChangeSet, decision: Decision): Promise<void> {
+  const key = chatKey(chatId);
+  try {
+    const decided = await call<ChangeSet>(chatUrl(chatId, `/changes/${encodeURIComponent(set.id)}`), { method: "POST", body: decision });
+    await client.cancelQueries({ queryKey: key });
+    client.setQueryData<ChatDetail>(
+      key,
+      (held) =>
+        held && {
+          ...held,
+          messages: held.messages.map((m) =>
+            m.items?.some((i) => i.id === set.id) ? { ...m, items: m.items.map((i) => (i.id === set.id ? decided : i)) } : m,
+          ),
+        },
+    );
+  } catch (error) {
+    if (!(error instanceof AssistantError) || (error.status !== 0 && error.status < 500)) throw error;
+    await client.refetchQueries({ queryKey: key });
+    const now = client
+      .getQueryData<ChatDetail>(key)
+      ?.messages.flatMap((m) => m.items ?? [])
+      .find((i) => i.id === set.id) as ChangeSet | undefined;
+    if (!now || now.status === "waiting") throw error;
+  }
+}
