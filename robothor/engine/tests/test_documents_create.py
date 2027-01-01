@@ -382,6 +382,42 @@ def request_for(kind: str) -> dict[str, Any]:
     return BOOK if kind == "xlsx" else REPORT
 
 
+CHARGES: dict[str, Any] = {
+    "columns": [
+        {"name": "Rate", "format": "percent"},
+        {"name": "Price", "format": "currency"},
+        {"name": "Hours", "format": "integer"},
+        {"name": "Length", "format": "number"},
+        {"name": "Rounded", "format": "percent", "decimals": 0},
+    ],
+    "rows": [[0.175, 0.0125, 2.5, 1.2345, 0.175], [0.07, 9, 3, 2, 0.07], [1 / 3, 1, 1, 1, 1]],
+}
+
+
+class TestDigits:
+    """Without ``decimals`` a value keeps its digits; only a number asked for rounds."""
+
+    @pytest.mark.parametrize("kind", ["docx", "pdf"])
+    def test_printed(self, kind) -> None:
+        request = {"file_name": "a", "blocks": [{"type": "table", **CHARGES}]}
+        text = read_document(create(request, kind).data).text
+        assert "17.5%\t$0.0125\t2.5\t1.2345\t18%" in text
+        assert "7%\t$9.00\t3\t2.00\t7%" in text
+        assert "33.3333333333333%" in text
+
+    def test_in_a_workbook(self) -> None:
+        import openpyxl
+
+        rows = [*CHARGES["rows"], [{"formula": "=A2/3"}, None, None, None, None]]
+        request = {"file_name": "a", "sheets": [{"name": "x", **CHARGES, "rows": rows}]}
+        sheet = openpyxl.load_workbook(io.BytesIO(create(request, "xlsx").data)).active
+        formats = [[c.number_format for c in r] for r in sheet.iter_rows(min_row=2)]
+        assert formats[0] == ["0.0%", '"$"#,##0.0000', "#,##0.0", "#,##0.0000", "0%"]
+        assert formats[1] == ["0%", '"$"#,##0.00', "#,##0", "#,##0.00", "0%"]
+        # Nobody knows yet what a formula gives: two digits rather than none.
+        assert formats[3][0] == "0.00%"
+
+
 @pytest.mark.parametrize("kind", ["docx", "xlsx", "pdf"])
 class TestEveryFormat:
     def test_the_same_request_gives_the_same_bytes(self, kind, monkeypatch) -> None:
@@ -410,9 +446,9 @@ class TestEveryFormat:
 
     def test_control_characters_do_not_break_the_file(self, kind) -> None:
         request = (
-            book(["a\x00b\x0bc\ud800d", 1])
+            book(["a\x00b\x0bc\ud800\ufffe\uffffd", 1])
             if kind == "xlsx"
-            else text_request("a\x00b\x0bc\ud800d")
+            else text_request("a\x00b\x0bc\ud800\ufffe\uffffd")
         )
         assert "abcd" in read_document(create(request, kind).data).text
 
