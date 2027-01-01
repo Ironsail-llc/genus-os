@@ -27,6 +27,12 @@ export function useProjects(active: boolean) {
   );
 }
 
+/** The project the open chat is in, from the chat as the screen already holds it. */
+export function useOpenProject(chatId: string | undefined): string | null {
+  const held = useQuery<ChatDetail>({ queryKey: chatKey(chatId ?? ""), enabled: false }, useAppQueryClient());
+  return (chatId && held.data?.chat.project_id) || null;
+}
+
 /** Every list of chats is read again; resolves when the ones on screen have been. */
 export const refreshChats = (client: QueryClient) => client.invalidateQueries({ queryKey: CHATS });
 

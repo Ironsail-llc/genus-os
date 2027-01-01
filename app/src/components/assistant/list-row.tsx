@@ -53,13 +53,15 @@ interface ListRowProps {
   target: Target;
   go: Go;
   current: boolean;
+  /** The open chat is in this project. */
+  around?: boolean;
   icon?: ReactNode;
   onRename: (name: string) => void;
   onArchive?: () => void;
 }
 
 /** One chat or project in the list, with its menu. */
-export function ListRow({ name, target, go, current, icon, onRename, onArchive }: ListRowProps) {
+export function ListRow({ name, target, go, current, around = false, icon, onRename, onArchive }: ListRowProps) {
   const [editing, setEditing] = useState(false);
   // After an edit the focus returns to the row it was made on.
   const takeFocus = useRef(false);
@@ -78,14 +80,14 @@ export function ListRow({ name, target, go, current, icon, onRename, onArchive }
     );
   }
   return (
-    <div className={cn("group relative flex items-center rounded-lg", current ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/60")}>
+    <div className={cn("group relative flex items-center rounded-lg", current || around ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/60")}>
       <a
         {...linkTo(target, go)}
         ref={(el) => {
           if (el && takeFocus.current) el.focus();
           takeFocus.current = false;
         }}
-        aria-current={current ? "page" : undefined}
+        aria-current={current ? "page" : around ? "true" : undefined}
         className={cn(ROW, "pr-9", current && "font-semibold")}
       >
         {icon}

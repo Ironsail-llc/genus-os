@@ -12,6 +12,7 @@ import { ChatList } from "./chat-list";
 import { Conversation } from "./conversation";
 import { goWith, type Target } from "./go";
 import { Opening, OPENING } from "./opening";
+import { ProjectPage } from "./project-page";
 
 /**
  * The Assistant: the signed-in person's own chats and projects. What is open is
@@ -73,7 +74,7 @@ function Assistant({ visible }: { visible: boolean }) {
       <div className="w-[232px] shrink-0 border-r border-border">
         <ChatList active={visible} open={{ chat, project }} go={go} onNewChat={newChat} />
       </div>
-      <section aria-label="Conversation" className="min-w-0 flex-1">
+      <section aria-label={project ? "Project" : "Conversation"} className="min-w-0 flex-1">
         {chat ? (
           <Conversation
             key={chat}
@@ -82,6 +83,16 @@ function Assistant({ visible }: { visible: boolean }) {
             drafts={drafts}
             focus={focusOf(chat)}
             onNewChat={newChat}
+          />
+        ) : project ? (
+          <ProjectPage
+            key={project}
+            projectId={project}
+            active={visible}
+            drafts={drafts}
+            focus={focusOf(project)}
+            go={go}
+            onStart={start({ project })}
           />
         ) : (
           <Opening

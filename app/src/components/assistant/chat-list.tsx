@@ -5,12 +5,13 @@ import { Archive, ChevronLeft, Folder, Plus, Search } from "lucide-react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { changeChat, changeProject, useChats, useProjects } from "@/lib/assistant/queries";
+import { createProject } from "@/lib/assistant/api";
+import { changeChat, changeProject, refreshProjects, useChats, useOpenProject, useProjects } from "@/lib/assistant/queries";
 import type { Chat } from "@/lib/assistant/types";
 import { groupChats } from "@/lib/assistant/when";
 import { ChatSearch } from "./chat-search";
 import type { Go, Target } from "./go";
-import { ListRow, ROW } from "./list-row";
+import { ListRow, NameBox, ROW } from "./list-row";
 import { CHAT_NAME } from "./names";
 import { Notice } from "./notice";
 
@@ -31,6 +32,9 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
   const [face, setFace] = useState<"chats" | "search" | "archive">("chats");
   const [problem, setProblem] = useState<string | null>(null);
   const [archived, setArchived] = useState<Chat | null>(null);
+  const [naming, setNaming] = useState(false);
+  const around = useOpenProject(open.chat);
+  const newProjectButton = useRef<HTMLButtonElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
 
   const attempt = async (work: Promise<unknown>, failure: string) => {
@@ -51,6 +55,16 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
   };
   const restore = async (chat: Chat) => {
     if (await attempt(changeChat(client, chat.id, { archived: false }), "The chat was not restored.")) setArchived(null);
+  };
+
+  const makeProject = async (name: string | null) => {
+    flushSync(() => setNaming(false));
+    newProjectButton.current?.focus();
+    if (!name) return;
+    const making = createProject(name);
+    if (!(await attempt(making, "The project was not made."))) return;
+    await refreshProjects(client);
+    go({ project: (await making).id });
   };
 
   const loading = chats.isPending || projects.isPending;
@@ -90,9 +104,22 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
               {projects.isError ? (
                 <Notice className="mx-2.5 mt-4" onRetry={() => void projects.refetch()}>Your projects could not be loaded.</Notice>
               ) : (
-                projects.data && projects.data.length > 0 && (
+                projects.data && (
                   <section>
-                    <h2 className={HEADING}>Projects</h2>
+                    <div className="mt-3 flex items-center justify-between">
+                      <h2 className="mx-2.5 text-xs font-medium text-muted-foreground">Projects</h2>
+                      <button
+                        ref={newProjectButton}
+                        type="button"
+                        aria-label="New project"
+                        title="New project"
+                        onClick={() => setNaming(true)}
+                        className="mr-1 flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:size-11"
+                      >
+                        <Plus aria-hidden className="size-3.5" />
+                      </button>
+                    </div>
+                    {naming && <NameBox label="Project name" onDone={(name) => void makeProject(name)} />}
                     {projects.data.map((project) => (
                       <ListRow
                         key={project.id}
@@ -101,6 +128,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
                         target={{ project: project.id }}
                         go={go}
                         current={open.project === project.id}
+                        around={around === project.id}
                         onRename={(name) => rename(changeProject(client, project.id, { name }))}
                       />
                     ))}
@@ -128,7 +156,7 @@ export function ChatList({ active, open, go, onNewChat }: ChatListProps) {
               ) : loading ? (
                 <ListLoading label="Loading your chats" />
               ) : (
-                groups.length === 0 && (
+                groups.length === 0 && !naming && (
                   <p className="mx-2.5 mt-4 text-[13px] text-muted-foreground">Your chats will be listed here.</p>
                 )
               )}
