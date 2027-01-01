@@ -285,6 +285,72 @@ def test_a_narrowed_correction_needs_both_the_day_and_the_clock(when: str, keep:
     assert fact["event_time"] == (when if keep else None)
 
 
+@pytest.mark.parametrize(
+    ("words", "reply", "text", "quote", "when"),
+    [
+        (
+            "I have a dog. He is 3 years old.",
+            "A 3-year-old dog is a great age!",
+            "The user has a 3-year-old dog.",
+            "I have a dog",
+            None,
+        ),
+        (
+            "I booked a cab. It comes at 14:35.",
+            "A cab at 14:35.",
+            "The user booked a cab for 14:35.",
+            "I booked a cab.",
+            None,
+        ),
+        (
+            "My deadline is May 3.",
+            "Your deadline is 2027-05-03.",
+            "The user's deadline is 2027-05-03.",
+            "My deadline",
+            "2027-05-03",
+        ),
+    ],
+)
+def test_an_echo_cannot_remove_a_supported_fact(
+    words: str, reply: str, text: str, quote: str, when: str | None
+) -> None:
+    at = AT.replace(year=2027, month=4)
+    owner = ConversationTurn(51, "user", words, at)
+    echo = ConversationTurn(52, "assistant", reply, at)
+    answer = _answer(_fact(text, [1], quote=quote, event_time=when))
+    original = parse_conversation_response(answer, [owner])
+    assert len(original) == 1 and original[0]["event_time"] == when
+    assert parse_conversation_response(answer, [owner, echo]) == original
+
+
+def test_a_recommendation_can_count_the_list_in_a_cited_reply() -> None:
+    request = ConversationTurn(31, "user", "Give me 3 quiet cafes.", AT)
+    response = ConversationTurn(32, "assistant", "Try these:\n- Alpha\n- Beta\n- Gamma", AT)
+    claim = _fact(
+        "The assistant recommended 3 cafes: Alpha, Beta, Gamma.",
+        [2],
+        speaker="assistant",
+        kind="recommendation",
+        about_user=False,
+        quote="Try these:",
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [request, response])
+    assert fact["speaker_role"] == "assistant" and fact["turn_refs"] == [32]
+    assert fact["fact_text"] == claim["fact_text"]
+
+    shorter = ConversationTurn(33, "assistant", "Try these:\n- Alpha\n- Beta", AT)
+    assert not parse_conversation_response(_answer(claim), [request, shorter])
+
+
+def test_a_short_confirmation_cannot_own_an_uncited_time() -> None:
+    question = ConversationTurn(21, "assistant", "Is your appointment at 14:30?", AT)
+    consent = ConversationTurn(22, "user", "Yes.", AT)
+    claim = _fact("The user's appointment is at 14:30.", [2], quote="Yes.")
+    (fact,) = parse_conversation_response(_answer(claim), [consent], context=[question])
+    assert fact["speaker_role"] == "assistant" and fact["turn_refs"] == [22]
+    assert "unconfirmed_statement" not in fact
+
+
 def test_a_correction_only_describing_the_current_value_stays_intact() -> None:
     text = "The user's desk number is 87."
     (current,) = _desk_change(None, fact_text=text)
