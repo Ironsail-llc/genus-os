@@ -21,7 +21,17 @@ def schedule(monkeypatch, engine_config):
         output_text="Result\nThe check passed.",
         attachments=["report"],
     )
-    runner = Mock(execute=AsyncMock(return_value=run))
+
+    from robothor.engine.runtime.current import runtime_entrypoint
+
+    class Worker:
+        config = engine_config
+
+        @runtime_entrypoint
+        async def execute(self, agent_id, message, trigger_type, **kwargs):
+            return run
+
+    runner = Worker()
     cron = scheduler.CronScheduler(engine_config, runner)
     agent = AgentConfig(id=run.agent_id, name="Worker", session_target="persistent")
     cron._build_payload = lambda _: "Check the record"
@@ -96,10 +106,12 @@ async def test_no_success_or_follow_on_job_without_saved_outcome(schedule, missi
         saved["output_text"] = "Another answer"
     else:
         monkeypatch.setattr(tracking, "get_run", Mock(side_effect=OSError("private detail")))
+    run.outcome_assessment = "successful"
     result = await execute()
     await asyncio.sleep(0)
     assert result.id == run.id and result.status == RunStatus.FAILED
     assert not result.output_text and not result.attachments
+    assert result.outcome_assessment != "successful"
     assert "reconcile" in result.error_message.lower()
     assert "private detail" not in result.error_message
     assert run.status == RunStatus.COMPLETED and run.output_text == "Result\nThe check passed."
@@ -128,3 +140,46 @@ async def test_cancelling_the_schedule_does_not_cancel_its_save(schedule):
     finally:
         gate.set()
         await asyncio.gather(job, writer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("saved", [False, True, "error"])
+def test_scheduled_task_finalization_requires_a_successful_run_write(monkeypatch, saved):
+    from robothor.engine import run_finalizer
+
+    finalizer = run_finalizer.RunFinalizationMixin()
+    run = AgentRun(
+        task_id="assigned",
+        agent_id="worker",
+        trigger_type=TriggerType.CRON,
+        status=RunStatus.COMPLETED,
+        output_text="Report created.",
+    )
+    publish = Mock()
+    write = Mock(side_effect=OSError()) if saved == "error" else Mock(return_value=saved)
+    monkeypatch.setattr(run_finalizer, "update_run", write)
+    monkeypatch.setattr(finalizer, "_update_task_for_run", publish)
+    finalizer._persist_run_sync(run)
+    write.assert_called_once()
+    if saved is True:
+        publish.assert_called_once_with(run)
+    else:
+        publish.assert_not_called()
+
+
+async def test_user_schedule_holds_its_slot_until_the_run_write_finishes(schedule, monkeypatch):
+    cron, _, run, _, _ = schedule
+    release = AsyncMock()
+    monkeypatch.setattr(scheduler, "try_acquire", AsyncMock(return_value=True))
+    monkeypatch.setattr(scheduler, "release", release)
+    gate = asyncio.Event()
+    writer = get_task_registry().spawn(gate.wait(), name=f"persist-run:{run.id}")
+    job = asyncio.create_task(cron._run_user_cronjob(run.agent_id, "Check", "scheduled"))
+    try:
+        await asyncio.wait({job}, timeout=0.15)
+        assert not job.done()
+        release.assert_not_awaited()
+    finally:
+        gate.set()
+        await asyncio.gather(writer, job, return_exceptions=True)
+    await job
+    release.assert_awaited_once_with(run.agent_id)
