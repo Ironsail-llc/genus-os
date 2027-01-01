@@ -290,6 +290,11 @@ async def test_slow_crm_route_does_not_block_the_event_loop(test_client):
         release.wait(timeout=1.0)
         return []
 
+    # The first request also builds every route, and a garbage collection may fall
+    # into that. It is not what is timed here.
+    with patch("routers.conversations.list_conversations", return_value=[]):
+        assert (await test_client.get("/api/conversations")).status_code == 200
+
     # A timer makes the test self-releasing even if a regression runs the DAL
     # call on the event loop. In that case the sleep below resumes only after
     # the timer, making the elapsed-time assertion fail deterministically.
