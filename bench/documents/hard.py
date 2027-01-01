@@ -739,3 +739,21 @@ def pdf_letter_placed_word_by_word() -> bytes:
                 at += c.stringWidth(word, "Helvetica", 12) + free / (len(words) - 1)
 
     return _canvas(draw)
+
+
+@case(
+    "centred-headings.pdf",
+    row("Item", "Qty", "Unit", "Total"),
+    row("Paper", "12", "4.50", "54.00"),
+    row("Toner", "2", "61.25", "122.50"),
+)
+def pdf_headings_centred_over_narrow_columns() -> bytes:
+    """Headings that nearly touch and line up with nothing below them."""
+
+    def draw(c: Any) -> None:
+        for at, text in ((75, "Item"), (119, "Qty"), (147, "Unit"), (185, "Total")):
+            c.drawCentredString(at, 740, text)
+        rows = [["Paper", "12", "4.50", "54.00"], ["Toner", "2", "61.25", "122.50"]]
+        _grid(c, 720, [58, 109, 134, 166], rows)
+
+    return _canvas(draw)
