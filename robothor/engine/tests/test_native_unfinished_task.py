@@ -10,10 +10,11 @@ import psycopg2
 import pytest
 
 from robothor.crm import dal
-from robothor.engine.models import RunStatus, SpawnContext, TriggerType
+from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runner import AgentRunner
 from robothor.engine.runtime import effects
 from robothor.engine.task_registry import get_task_registry
+from robothor.engine.tools.handlers import spawn
 
 pytestmark = pytest.mark.integration
 
@@ -27,15 +28,10 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
     if "host=/tmp/runtime-migrated-" not in dsn:
         pytest.skip("requires disposable canonical migration harness")
     tenant = "default" if tenant_kind == "default" else "unfinished-" + uuid4().hex
-    parent_run = str(uuid4())
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO crm_tenants(id,display_name) VALUES (%s,%s) ON CONFLICT DO NOTHING",
             (tenant, tenant),
-        )
-        cur.execute(
-            "INSERT INTO agent_runs(id,tenant_id,agent_id,trigger_type,status) VALUES (%s,%s,'main','manual','running')",
-            (parent_run, tenant),
         )
     monkeypatch.setattr(dal, "get_connection", effects.get_connection)
     monkeypatch.setattr(dal, "_safe_audit", lambda *a, **k: None)
@@ -48,12 +44,13 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
         title="Synthetic unfinished work",
         body="Two steps",
         status="IN_PROGRESS",
-        assigned_to_agent="main",
-        created_by_agent="main",
+        assigned_to_agent="lead",
+        created_by_agent="lead",
         tenant_id=tenant,
     )
     assert isinstance(parent, str)
-    sample_agent_config.id = "main"
+    sample_agent_config.id = "worker"
+    sample_agent_config.difficulty_class = "simple"
     sample_agent_config.task_protocol = True
     sample_agent_config.todo_list_enabled = True
     sample_agent_config.auto_task = False
@@ -62,7 +59,7 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
     runner = AgentRunner(replace(engine_config, tenant_id=tenant))
     calls = []
 
-    async def provider(**kwargs):
+    async def worker_response(**kwargs):
         calls.append(True)
         assert len(calls) <= 2
         if len(calls) == 1:
@@ -111,34 +108,108 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
             usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
         )
 
-    monkeypatch.setattr("litellm.acompletion", provider)
-    run = await runner.execute(
-        "main",
-        "Record progress on the two items",
-        agent_config=sample_agent_config,
-        trigger_type=TriggerType.SUB_AGENT,
-        tenant_id=tenant,
-        spawn_context=SpawnContext(
-            parent_run_id=parent_run,
-            parent_agent_id="main",
-            correlation_id=str(uuid4()),
-            nesting_depth=1,
-            parent_task_id=parent,
-            user_id="service:main",
-            user_role="service",
-        ),
+    async def load_worker(agent_id, *args, **kwargs):
+        if agent_id != "worker":
+            raise AssertionError(agent_id)
+        return replace(sample_agent_config), ""
+
+    coordinator = replace(
+        sample_agent_config,
+        id="lead",
+        can_spawn_agents=True,
+        spawn_allowed_agents=["worker"],
+        tools_allowed=["spawn_agent"],
+        todo_list_enabled=False,
     )
-    await get_task_registry().drain(timeout=5)
-    assert run.status == RunStatus.COMPLETED, run.error_message
+    monkeypatch.setattr("robothor.engine.spawn_release.load_child_config", load_worker)
+    monkeypatch.setattr(spawn, "get_runner", lambda: runner)
+    turns = []
+    answers = []
+
+    async def provider(**kwargs):
+        names = {tool["function"]["name"] for tool in kwargs.get("tools", [])}
+        turns.append("worker" if "todo_write" in names else "lead")
+        if "todo_write" in names:
+            return await worker_response(**kwargs)
+        if len(turns) == 1:
+            args = {
+                "agent_id": "worker",
+                "message": "Record progress on the two items",
+                "parent_task_id": parent,
+            }
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "delegate",
+                        "type": "function",
+                        "function": {"name": "spawn_agent", "arguments": json.dumps(args)},
+                    }
+                ],
+            }
+        else:
+            answers.extend(m["content"] for m in kwargs["messages"] if m["role"] == "tool")
+            message = {"role": "assistant", "content": "The worker finished its turn."}
+        return litellm.ModelResponse(
+            choices=[
+                {"message": message, "finish_reason": "tool_calls" if len(turns) == 1 else "stop"}
+            ],
+            usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        )
+
+    async def assigned_run(agent, message):
+        run = await runner.execute(
+            "lead",
+            message,
+            agent_config=agent,
+            trigger_type=TriggerType.HOOK,
+            trigger_detail="crm:task.assigned",
+            tenant_id=tenant,
+            run_task_id=parent,
+            user_id="service:lead",
+            user_role="service",
+        )
+        await get_task_registry().drain(timeout=5)
+        assert run.status == RunStatus.COMPLETED, run.error_message
+        assert run.task_id == parent and not run.parent_run_id
+        return run
+
+    monkeypatch.setattr("litellm.acompletion", provider)
+    lead = await assigned_run(coordinator, "Ask the worker to check both items")
+    assert turns == ["lead", "worker", "worker", "lead"]
     assert len(calls) == 2
+    assert len(answers) == 1
+    assert ("remaining item still needs" in answers[0]) == unfinished
     with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT r.agent_id, s.tool_name, s.error_message, r.parent_run_id::text, r.status
+                 FROM agent_runs r JOIN agent_run_steps s ON s.run_id=r.id
+                WHERE r.task_id=%s AND r.tenant_id=%s AND s.step_type='tool_call'
+                ORDER BY r.agent_id""",
+            (parent, tenant),
+        )
+        assert cur.fetchall() == [
+            ("lead", "spawn_agent", None, None, "completed"),
+            ("worker", "todo_write", None, str(lead.id), "completed"),
+        ]
         cur.execute(
             "SELECT status,next_action FROM crm_tasks WHERE id=%s AND tenant_id=%s",
             (parent, tenant),
         )
         status, next_action = cur.fetchone()
     if unfinished:
-        assert status != "DONE", "Finishing a turn closed a task with a known pending item"
+        assert status == "IN_PROGRESS", (
+            "A completed parent turn closed the worker's unfinished task"
+        )
         assert next_action == "Continue: Check remaining item"
+        # A new turn on the owning agent finishes the remaining check.
+        unfinished = False
+        calls.clear()
+        follow_up = replace(sample_agent_config, id="lead")
+        await assigned_run(follow_up, "Complete both checks")
+        assert len(calls) == 2
+        assert dal.get_task(parent, tenant_id=tenant)["status"] == "DONE"
     else:
         assert status == "DONE"
+        assert next_action is None
