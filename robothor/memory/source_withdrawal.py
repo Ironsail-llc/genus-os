@@ -246,6 +246,10 @@ def withdraw_turns(cur: Any, tenant_id: str, turns: TurnEvidence) -> int:
         (tenant_id, ref, ids),
     )
     _repair_affected(cur, tenant_id, ref, session_id, affected, withheld, known)
+    if affected:
+        from robothor.memory.turn_windows import restore_window_order
+
+        restore_window_order(cur, tenant_id, ref)
     return len(ids)
 
 

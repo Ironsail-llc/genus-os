@@ -559,7 +559,9 @@ Each window carries its exchange (`exchange_ref`, the first turn's message
 id, and `exchange_part`), the turns its text covers (`start_ref`, `end_ref`,
 `started_at`, `ended_at`, `speakers`), where its body lies in the exchange's
 text (`start_char`, `end_char`, `prefix_chars`) and its place in the
-conversation (`conversation_seq`, 0, 1, 2 …).
+conversation (`conversation_seq`). Positions normally start at zero.
+A withdrawal can leave an unused position, even at the start. A gap
+between retained passages keeps search from joining them.
 
 **Who may read a window** is who may read its segment, by construction: a
 window has no scope and no tenant of its own. `segment_id` is the segment
@@ -1032,8 +1034,11 @@ also withdraws the exact messages cited by the extractor from memory
 search. The stored conversation, message IDs and range must agree.
 A reply immediately after the cited user message can repeat it, so the
 index omits that reply too. The change rebuilds affected passages from
-the remaining messages. An unchanged window keeps its vector. Changed
-passages are searchable by keyword immediately. The nightly backfill
+the remaining messages. Surviving exchanges keep their order. A gap
+in the index keeps search from joining the passages on either side
+of a withdrawn exchange, even after another message arrives.
+An unchanged window keeps its vector. Changed passages are searchable
+by keyword immediately. The nightly backfill
 embeds their remaining text and any retained window missing a vector.
 It only updates a row when its ID and text still match. A delayed
 extraction or index refresh cannot add the withheld text back from
