@@ -2173,9 +2173,19 @@ def _cited_values(
     text = fact["fact_text"]
     values = _specifics(text)[0] & numbers
     direct = values & cited_keys
-    if not direct or values.isdisjoint(uncited):
+    if values.isdisjoint(uncited):
         return True
-    if fact["speaker_role"] != "user" or len(cited) != 1 or not isinstance(quote, str):
+    if not direct and fact["speaker_role"] == "assistant" and all(t.role == "user" for t in cited):
+        # Preserve the parser's low-trust result. Without a cited assistant
+        # or an independent statement the writer cannot publish it.
+        fact.pop("unconfirmed_statement", None)
+        return True
+    if (
+        not direct
+        or fact["speaker_role"] != "user"
+        or len(cited) != 1
+        or not isinstance(quote, str)
+    ):
         return False
     quote = quote.strip()
     if not quote or quote not in {m[0].strip() for m in _SENTENCE.finditer(cited[0].text)}:
