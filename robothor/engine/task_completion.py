@@ -74,6 +74,40 @@ def capture_pending_items(
             owner.pending = True
 
 
+def with_delegation(
+    session: AgentSession, scratchpad: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Save only the host's pending assignment. No worker prose or new authority."""
+    run = getattr(session, "run", None)
+    if run is None or not has_pending_delegation(run):
+        return scratchpad
+    return {
+        **(scratchpad or {}),
+        "_pending_delegation": [run.id, run.tenant_id, run.agent_id, run.task_id],
+    }
+
+
+def restore_delegation(run: AgentRun, previous_id: str, scratchpad: dict[str, Any]) -> None:
+    """A checkpoint may hold an assigned task open. It cannot assign a task."""
+    from robothor.engine.models import TaskDelegation
+
+    if "_pending_delegation" not in scratchpad:
+        return
+    saved = scratchpad.pop("_pending_delegation")
+    if not run.task_id or saved != [previous_id, run.tenant_id, run.agent_id, run.task_id]:
+        raise ValueError("pending assignment does not match the resumed run")
+    run.delegation = TaskDelegation(run.id, run.tenant_id, run.task_id, pending=True)
+
+
+def has_pending_delegation(run: AgentRun) -> bool:
+    owner = getattr(run, "delegation", None)
+    return (
+        owner is not None
+        and owner.pending is True
+        and (run.id, run.tenant_id, run.task_id) == (owner.run_id, owner.tenant_id, owner.task_id)
+    )
+
+
 def handed_off(run: AgentRun) -> bool:
     """A task.assigned run whose task is now someone else's: another agent, or a person.
 
@@ -134,12 +168,7 @@ def keep_completed_task_open(run: AgentRun, task: dict[str, Any] | None) -> bool
         _clear_failure_tags(run, task)
     if keep_pending_task_open(run):
         return True
-    owner = run.delegation
-    if (
-        owner is not None
-        and owner.pending
-        and (run.id, run.tenant_id, run.task_id) == (owner.run_id, owner.tenant_id, owner.task_id)
-    ):
+    if has_pending_delegation(run):
         return True
     return task is not None and _follow_up_pending(task.get("followUpAt"))
 

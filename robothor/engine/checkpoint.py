@@ -365,6 +365,8 @@ async def save_iteration(
     """
     if not (checkpoint and checkpoint.should_checkpoint()):
         return
+    from robothor.engine.task_completion import with_delegation
+
     todo_state: dict[str, Any] | None = None
     if session.todo_list:
         try:
@@ -377,7 +379,7 @@ async def save_iteration(
         checkpoint.save,
         step_number=session._step_counter,
         messages=list(session.messages),
-        scratchpad=scratchpad.to_dict() if scratchpad else None,
+        scratchpad=with_delegation(session, scratchpad.to_dict() if scratchpad else None),
         plan=plan_result.raw if plan_result and hasattr(plan_result, "raw") else None,
         todo_list=todo_state,
     )
