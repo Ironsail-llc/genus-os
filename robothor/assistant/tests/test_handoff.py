@@ -21,7 +21,7 @@ from robothor.tenancy.move_workload import UNTOUCHED_TABLES
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[3]
-SECRET = "the words of the chat"
+WORDS = "the words of the chat"
 JOB = "Chase order 1042.\nAsk when it ships."
 
 
@@ -43,9 +43,9 @@ def chat(ours, told) -> dict[str, Any]:
     from robothor.assistant.keys import assistant_session_key
     from robothor.engine import chat_store
 
-    made = store.create_chat(ours.actor("member"), title=SECRET)
+    made = store.create_chat(ours.actor("member"), title=WORDS)
     key = assistant_session_key(made["id"])
-    chat_store.save_message(key, "user", SECRET, channel="webchat", tenant_id=ours.tenant)
+    chat_store.save_message(key, "user", WORDS, channel="webchat", tenant_id=ours.tenant)
     return made
 
 
@@ -87,9 +87,13 @@ def test_the_agent_gets_the_page_and_no_way_to_the_chat(ours, db_conn, told, cha
     assert (title, body, agent, by) == ("Chase order 1042.", JOB, "shipping", alice.user_id)
 
     everything = json.dumps([title, body, told])
-    assert SECRET not in everything and chat["id"] not in everything
+    assert WORDS not in everything and chat["id"] not in everything
     (start,) = [e for e in told if e["type"] == "task.assigned"]
     assert start["payload"]["task_id"] == task_id and start["tenant_id"] == ours.tenant
+    assert start["payload"]["handed_over"] is True
+
+    dal.create_task("Ordinary", "x", assigned_to_agent="shipping", tenant_id=ours.tenant)
+    assert "handed_over" not in told[-1]["payload"], "the engine asks about jobs alone"
 
     assert sent == {
         "kind": "handoff",
@@ -213,7 +217,7 @@ def test_only_a_job_that_was_handed_over_starts_its_agent(ours, firms, db_conn, 
     sent = send(ours.actor("member"), chat)
     job = handoff.job_for(ours.tenant, sent["taskId"], "shipping")
     assert job is not None and JOB in job
-    assert SECRET not in job and chat["id"] not in job
+    assert WORDS not in job and chat["id"] not in job
     assert handoff.job_for(ours.tenant, sent["taskId"], "another") is None
     assert handoff.job_for(firms.theirs.tenant, sent["taskId"], "shipping") is None
     assert handoff.job_for(ours.tenant, ours.tasks["TODO"], "helper") is None

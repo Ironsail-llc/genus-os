@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,7 +13,6 @@ from robothor.engine.hooks import MAX_BUSY_REQUEUES, MAX_RETRIES
 from robothor.engine.tests.test_task_assigned_hook import (
     TASK_ID,
     FakeRedis,
-    _copy,
     _event,
     _fire,
     _hooks,
@@ -23,6 +23,17 @@ from robothor.engine.tests.test_task_assigned_hook import (
 )
 
 JOB = "Chase order 1042."
+
+
+def _job(assignee: str = "shipping", **fields: Any) -> dict:
+    """The assignment of a task a person handed over, as the bridge publishes it."""
+    event = _event(assignee, **fields)
+    event[b"payload"] = json.dumps({**json.loads(event[b"payload"]), "handed_over": True}).encode()
+    return event
+
+
+def _job_copy(assignee: str = "shipping", **fields: Any) -> dict:
+    return _job(_retry_agents=assignee, **fields)
 
 
 @pytest.fixture
@@ -42,9 +53,20 @@ def handed(monkeypatch) -> dict[str, Any]:
     return seen
 
 
+async def _waits_and_is_tried_again(engine_config: Any) -> None:
+    """After a pause: three tries in a row would all meet the same failure."""
+    hooks, redis, later = _hooks(engine_config), FakeRedis(), MagicMock()
+    hooks._delayed_requeue = MagicMock()
+    await _fire(hooks, _job("shipping"), redis, registry=later)
+    assert _started(hooks) == [] and not redis.xadd.called
+    assert later.spawn.call_count == 1
+    _, _, copy, delay = hooks._delayed_requeue.call_args.args
+    assert copy["_retry_agents"] == "shipping" and delay > 0
+
+
 async def test_it_starts_an_agent_that_listens_to_nothing(engine_config, handed) -> None:
     hooks = _hooks(engine_config)
-    await _fire(hooks, _event("shipping", actor="a-person"), FakeRedis())
+    await _fire(hooks, _job("shipping", actor="a-person"), FakeRedis())
     assert _started(hooks) == ["shipping"]
     run = hooks.runner.execute.await_args.kwargs
     assert run["message"].startswith(JOB) and run["run_task_id"] == TASK_ID
@@ -66,7 +88,7 @@ async def test_its_answer_goes_to_the_chat_and_to_no_channel(engine_config, hand
         ):
             hooks.runner.execute.return_value = _make_run("failed")
             await hooks._handle_event(
-                "robothor:events:crm", b"1-0", _event("shipping"), FakeRedis(), "engine"
+                "robothor:events:crm", b"1-0", _job("shipping"), FakeRedis(), "engine"
             )
     assert hooks.runner.execute.await_count == 1
     deliver.assert_not_awaited()
@@ -75,13 +97,60 @@ async def test_its_answer_goes_to_the_chat_and_to_no_channel(engine_config, hand
 async def test_any_other_task_still_waits_for_its_agent(engine_config, handed) -> None:
     hooks = _hooks(engine_config)
     await _fire(hooks, _event("desk"), FakeRedis())
-    assert _started(hooks) == [] and len(handed["asked"]) == 1
+    assert _started(hooks) == [] and handed["asked"] == []
+
+
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+async def test_an_ordinary_task_needs_nothing_more_than_before(
+    engine_config, monkeypatch, ending
+) -> None:
+    """No read of who handed it over: not at the start, not when it is given up."""
+
+    def refused(*_: Any) -> None:
+        raise ConnectionError("no database")
+
+    for name in ("job_for", "files_for", "could_not_finish"):
+        monkeypatch.setattr(f"robothor.assistant.handoff.{name}", MagicMock(side_effect=refused))
+    hooks, redis = _hooks(engine_config, _trigger("desk")), FakeRedis()
+    hooks.runner.execute.return_value = _make_run(ending)
+    await _fire(hooks, _event("desk"), redis)
+    assert _started(hooks) == ["desk"]
+    run = hooks.runner.execute.await_args.kwargs
+    assert run["message"].startswith("Work the task assigned to you.")
+    copies = [c.args[1] for c in redis.xadd.await_args_list]
+    assert [c["_retry_count"] for c in copies] == ([] if ending == "completed" else ["1"])
+    last = _event("desk", _retry_agents="desk", _retry_count=MAX_RETRIES)
+    await _fire(hooks, last, redis, task=_task("desk"))
+    assert not handoff.job_for.called and not handoff.could_not_finish.called  # type: ignore[attr-defined]
+
+
+async def test_others_that_listen_start_as_well(engine_config, handed) -> None:
+    watcher = {"event_type": "task.assigned", "agent_id": "watcher", "message": "Look."}
+    hooks = _hooks(engine_config, watcher, _trigger("shipping"))
+    await _fire(hooks, _job("shipping"), FakeRedis())
+    assert sorted(_started(hooks)) == ["shipping", "watcher"]
+
+
+async def test_another_agents_retry_does_not_start_the_job_again(engine_config, handed) -> None:
+    watcher = {"event_type": "task.assigned", "agent_id": "watcher", "message": "Look."}
+    hooks = _hooks(engine_config, watcher)
+    again = _job("shipping", _retry_agents="watcher", _retry_count=MAX_RETRIES)
+    hooks.runner.execute.return_value = _make_run("failed")
+    await _fire(hooks, again, FakeRedis(), task=_task("shipping"))
+    assert _started(hooks) == ["watcher"]
+    assert handed["failed"] == [], "and its failure is not the job's"
+
+
+async def test_a_job_that_is_gone_starts_nobody_it_was_for(engine_config, handed) -> None:
+    hooks = _hooks(engine_config, _trigger("desk"))
+    await _fire(hooks, _job("desk"), FakeRedis())
+    assert _started(hooks) == []
 
 
 async def test_an_agent_that_listens_is_started_once_with_the_job(engine_config, handed) -> None:
     """Not with its own words for assignments, which know nothing of the person or the files."""
     hooks = _hooks(engine_config, _trigger("shipping"))
-    await _fire(hooks, _event("shipping"), FakeRedis())
+    await _fire(hooks, _job("shipping"), FakeRedis())
     assert _started(hooks) == ["shipping"]
     assert hooks.runner.execute.await_args.kwargs["message"].startswith(JOB)
 
@@ -93,7 +162,7 @@ async def test_it_is_told_where_its_copies_are(engine_config, handed, monkeypatc
     ]
     monkeypatch.setattr("robothor.assistant.handoff.files_for", lambda *_a: iter(copies))
     hooks = _hooks(engine_config)
-    await _fire(hooks, _event("shipping"), FakeRedis())
+    await _fire(hooks, _job("shipping"), FakeRedis())
     message = hooks.runner.execute.await_args.kwargs["message"]
     kept = {p.name: p for p in (engine_config.workspace / "inbox").rglob("*") if p.is_file()}
     assert len(kept) == 2 and message.startswith(JOB)
@@ -112,20 +181,17 @@ async def test_a_copy_that_cannot_be_kept_is_tried_again(
     monkeypatch.setattr(
         "robothor.engine.attachments.save_attachment", MagicMock(side_effect=OSError("full"))
     )
-    hooks, redis = _hooks(engine_config), FakeRedis()
-    await _fire(hooks, _event("shipping"), redis)
-    assert _started(hooks) == []
-    assert redis.xadd.await_args.args[1]["_retry_agents"] == "shipping"
+    await _waits_and_is_tried_again(engine_config)
 
 
 async def test_it_waits_for_a_busy_agent_and_is_tried_again(engine_config, handed) -> None:
     hooks = _hooks(engine_config)
     redis = FakeRedis()
     hooks.runner.execute.return_value = _make_run("failed")
-    await _fire(hooks, _event("shipping"), redis)
+    await _fire(hooks, _job("shipping"), redis)
     assert redis.xadd.await_args.args[1]["_retry_agents"] == "shipping"
     assert handed["failed"] == []
-    await _fire(hooks, _copy("shipping"), redis, task=_task("shipping"))
+    await _fire(hooks, _job_copy("shipping"), redis, task=_task("shipping"))
     assert _started(hooks) == ["shipping", "shipping"]
 
 
@@ -138,8 +204,10 @@ async def test_the_person_is_told_when_it_is_given_up(engine_config, handed, why
         "busy": {"_busy_requeue_count": MAX_BUSY_REQUEUES},
     }[why]
     busy = ("shipping",) if why == "busy" else ()
-    await _fire(hooks, _copy("shipping", **count), FakeRedis(), task=_task("shipping"), busy=busy)
-    assert handed["failed"] == [("test-tenant", TASK_ID)]
+    await _fire(
+        hooks, _job_copy("shipping", **count), FakeRedis(), task=_task("shipping"), busy=busy
+    )
+    assert handed["failed"] == [("test-tenant", TASK_ID, "shipping")]
 
 
 async def test_a_database_that_is_down_fails_the_event_not_the_loop(
@@ -149,10 +217,7 @@ async def test_a_database_that_is_down_fails_the_event_not_the_loop(
         raise ConnectionError("down")
 
     monkeypatch.setattr("robothor.assistant.handoff.job_for", down)
-    hooks = _hooks(engine_config)
-    redis = FakeRedis()
-    await _fire(hooks, _event("shipping"), redis)
-    assert redis.xadd.await_args.args[1]["_retry_agents"] == "shipping"
+    await _waits_and_is_tried_again(engine_config)
 
 
 def test_every_engine_reads_assignments() -> None:
