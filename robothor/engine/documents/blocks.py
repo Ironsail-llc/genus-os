@@ -53,3 +53,37 @@ def one_line(text: str) -> str:
 def table_row(cells: Iterable[str]) -> str:
     """Cells joined by tabs, with empty ones at the end dropped."""
     return "\t".join(one_line(c) for c in cells).rstrip("\t")
+
+
+def struck(text: str) -> str:
+    """Text crossed out on the page: still there to read, no longer meant."""
+    words = text.strip()
+    return text.replace(words, f"~~{words}~~", 1) if words else text
+
+
+#: Columns one merged cell is repeated over; a wider one is a banner, not data.
+_MAX_REPEATS = 100
+
+
+def merged_row(cells: list[str], merges: Iterable[tuple[int, int, str, bool]]) -> list[str]:
+    """A table row whose merged cells say their value in every column they cover.
+
+    Each merge is its first column, the column after its last, its value, and
+    whether it began in an earlier row. A row that is one merged cell from its
+    first column on is a heading: it is said once.
+    """
+    merges = [m for m in merges if m[2]]
+    own = {i for i, c in enumerate(cells) if c}
+    covered = {
+        i for a, b, _, earlier in merges if earlier for i in range(a, min(b, a + _MAX_REPEATS))
+    }
+    if not own - covered:
+        return []
+    out = list(cells)
+    for first, end, text, earlier in merges:
+        if first == 0 and not earlier and all(i < end for i in own):
+            return [text]
+        last = min(end, first + _MAX_REPEATS)
+        out += [""] * (last - len(out))
+        out[first:last] = [text] * (last - first)
+    return out

@@ -4,43 +4,136 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import operator
 import re
 import zipfile
 from functools import lru_cache, partial
-from itertools import repeat
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from robothor.engine.documents.blocks import Block, Section, Source, count, table_row
+from robothor.engine.documents.blocks import (
+    Block,
+    Section,
+    Source,
+    count,
+    merged_row,
+    struck,
+    table_row,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-_FORMULA_TAG = re.compile(rb"<(?:\w+:)?f[ >/]")
+# ── Number formats ───────────────────────────────────────────────────
+
+#: Quoted text, one escaped character, padding, a bracket, any other character.
+_TOKEN = re.compile(
+    r'"([^"]*)"|\\(.)|([_*].)|\[([^\]]*)\]|(General|E[+-]|.)', re.DOTALL | re.IGNORECASE
+)
+_CONDITION = re.compile(r"(<=|>=|<>|<|>|=)(-?\d+(?:\.\d+)?)")
+_COMPARE = {
+    "<=": operator.le, ">=": operator.ge, "<>": operator.ne,
+    "<": operator.lt, ">": operator.gt, "=": operator.eq,
+}  # fmt: skip
 
 
 class _Format(NamedTuple):
-    percent: bool
-    currency: str
-    decimals: int
-    zeros: int
+    """One section of an Excel number format: what it adds to the digits."""
+
+    condition: tuple[str, float] | None = None
+    percent: bool = False
+    currency: str = ""
+    decimals: int = 0
+    zeros: int = 0
+    #: Digit places with text between them, as in 000-00-0000.
+    pattern: str = ""
+    before: str = ""
+    after: str = ""
+    digits: bool = True
 
 
 @lru_cache(maxsize=512)
-def _parse_format(number_format: str) -> _Format:
-    """The parts of an Excel number format that change what a number means."""
-    first = number_format.split(";", 1)[0]
-    bracketed = re.search(r"\[\$([^\]-]+)", first)
-    literal = re.sub(r"\\(.)", r'"\1"', first)  # \$ is another way to write "$"
-    bare = re.sub(r"\[[^\]]*\]", "", literal)
-    quoted = re.findall(r'"([^"]*)"', bare)
-    unquoted = re.sub(r'"[^"]*"', "", bare)
-    currency = bracketed.group(1).strip() if bracketed else ""
+def _parse_format(number_format: str) -> list[_Format]:
+    sections: list[list[tuple[str, str]]] = [[]]
+    conditions: list[tuple[str, float] | None] = [None]
+    for quoted, escaped, padding, bracket, char in _TOKEN.findall(number_format):
+        if char == ";":
+            sections.append([])
+            conditions.append(None)
+        elif char and (char in "0#?.,%/" or len(char) == 2):
+            sections[-1].append(("place", char))
+        elif char.lower() == "general":
+            sections[-1].append(("place", "#"))
+        elif bracket:
+            condition = _CONDITION.fullmatch(bracket)
+            if condition:
+                conditions[-1] = (condition[1], float(condition[2]))
+            elif bracket.startswith("$"):
+                sections[-1].append(("symbol", bracket[1:].split("-")[0].strip()))
+        else:
+            sections[-1].append(("text", " " if padding else quoted or escaped or char))
+    return [_read_section(s, c) for s, c in zip(sections, conditions, strict=True)]
+
+
+def _read_section(parts: list[tuple[str, str]], condition: tuple[str, float] | None) -> _Format:
+    places = "".join(text for kind, text in parts if kind == "place")
+    texts = "".join(text for kind, text in parts if kind == "text")
+    currency = next((text for kind, text in parts if kind == "symbol" and text), "")
     if not currency:
-        symbol = re.search(r"[$€£¥₹]", "".join(quoted) + unquoted)
-        currency = symbol.group(0) if symbol else ""
-    decimals = re.search(r"\.(0+)", unquoted)
-    zeros = len(unquoted) if re.fullmatch(r"0{2,}", unquoted) else 0
-    return _Format("%" in unquoted, currency, len(decimals.group(1)) if decimals else 0, zeros)
+        found = re.search(r"[$€£¥₹]", texts)
+        currency = found.group(0) if found else ""
+    at = [i for i, (kind, _) in enumerate(parts) if kind == "place"]
+    first, last = (at[0], at[-1]) if at else (len(parts), len(parts))
+
+    def words(some: list[tuple[str, str]]) -> str:
+        text = "".join(t for kind, t in some if kind == "text").replace(currency or "\0", "")
+        # Signs, brackets and blanks are layout. A unit or a label is meaning.
+        return text if re.search(r"[^\W\d_]|[%°]", text) else ""
+
+    pattern = "".join(t for _, t in parts) if re.fullmatch("[0#]+", places) else ""
+    between = any(kind == "text" for kind, _ in parts[first:last])
+    if re.fullmatch("#[# ]* ##0", pattern.strip()):
+        between = False  # blanks between thousands
+    decimals = re.search(r"\.(0+)", places)
+    scaled = places.endswith(",")  # shown in thousands or millions; the whole number is given
+    return _Format(
+        condition,
+        "%" in places,
+        currency,
+        len(decimals.group(1)) if decimals else 0,
+        len(places) if re.fullmatch("0{2,}", places) else 0,
+        pattern if between else "",
+        words(parts[:first]),
+        "" if scaled else words(parts[last + 1 :]),
+        bool(at),
+    )
+
+
+def _format_for(value: float, number_format: str) -> _Format:
+    """The section Excel uses: by condition, else positive; negative; zero."""
+    sections = _parse_format(number_format)
+    if any(s.condition for s in sections):
+        for section in sections:
+            if section.condition is None:
+                return section
+            sign, limit = section.condition
+            if _COMPARE[sign](value, limit):
+                return section
+    chosen = sections[0]
+    if value < 0 and len(sections) > 1:
+        chosen = sections[1]
+    elif value == 0 and len(sections) > 2 and not sections[2].digits:
+        chosen = sections[2]
+    # Neither digits nor words, such as "-" or nothing at all: the number is still there.
+    return chosen if chosen.digits or chosen.before else sections[0]
+
+
+def _fill(pattern: str, value: int) -> str:
+    """12345678 in the places of 000-00-0000."""
+    places = re.findall("[0#]", pattern)
+    digits = list(str(value).rjust(len(places)))
+    extra, digits = digits[: len(digits) - len(places)], digits[len(digits) - len(places) :]
+    shown = iter("0" if d == " " and p == "0" else d for d, p in zip(digits, places, strict=True))
+    return "".join(extra) + re.sub("[0#]", lambda _: next(shown).strip(), pattern).strip()
 
 
 def _number(value: float, decimals: int = 0) -> str:
@@ -53,8 +146,36 @@ def _number(value: float, decimals: int = 0) -> str:
     return f"{whole}.{fraction}" if fraction else whole
 
 
+def _show_number(value: float, number_format: str) -> str:
+    spec = _format_for(value, number_format)
+    if not spec.digits and spec.before:
+        return spec.before.strip()  # a format that shows a word, such as "Yes"
+    sign, size = "-" if value < 0 else "", abs(value)
+    if spec.pattern and size == int(size):
+        return sign + _fill(spec.pattern, int(size))
+    if spec.percent:
+        digits = _number(size * 100, spec.decimals) + "%"
+    elif spec.currency:
+        gap = " " if spec.currency[-1].isalpha() else ""
+        digits = f"{spec.currency}{gap}{_number(size, spec.decimals)}"
+    else:
+        digits = _number(size).zfill(spec.zeros)
+    return f"{spec.before}{sign}{digits}{spec.after}".strip()
+
+
 def _clock(value: dt.time | dt.datetime) -> str:
     return value.strftime("%H:%M:%S" if value.second else "%H:%M")
+
+
+def _duration(value: dt.timedelta, number_format: str) -> str:
+    """Hours past 24, as [h]:mm shows them; minutes when the format counts those."""
+    seconds = round(abs(value.total_seconds()))
+    minutes, seconds = divmod(seconds, 60)
+    sign = "-" if value < dt.timedelta() else ""
+    if re.search(r"\[m+\]", number_format, re.IGNORECASE):
+        return f"{sign}{minutes}:{seconds:02d}"
+    shown = f"{sign}{minutes // 60}:{minutes % 60:02d}"
+    return f"{shown}:{seconds:02d}" if seconds else shown
 
 
 def show(value: Any, number_format: str = "General") -> str:
@@ -68,78 +189,154 @@ def show(value: Any, number_format: str = "General") -> str:
         return day if value.time() == dt.time() else f"{day} {_clock(value)}"
     if isinstance(value, dt.time):
         return _clock(value)
+    if isinstance(value, dt.timedelta):
+        return _duration(value, number_format or "")
     if isinstance(value, int | float):
-        spec = _parse_format(number_format or "General")
-        if spec.percent:
-            return _number(value * 100, spec.decimals) + "%"
-        if spec.currency:
-            sign = "-" if value < 0 else ""
-            gap = " " if spec.currency[-1].isalpha() else ""
-            return f"{sign}{spec.currency}{gap}{_number(abs(value), spec.decimals)}"
-        if spec.zeros and isinstance(value, int):
-            return str(value).zfill(spec.zeros)
-        return _number(value)
+        return _show_number(value, number_format or "General")
+    if isinstance(value, list):  # text in several fonts
+        parts = ((str(p), getattr(getattr(p, "font", None), "strike", False)) for p in value)
+        return "".join(struck(text) if off else text for text, off in parts)
     return str(value)
 
 
-def _has_formulas(package: zipfile.ZipFile, path: str) -> bool:
-    """Whether a worksheet holds a formula, looking at it in small pieces."""
+# ── Sheets ───────────────────────────────────────────────────────────
+
+_MERGE = re.compile(rb'<(?:\w+:)?mergeCell\s[^>]*?ref="([A-Z]+\d+):([A-Z]+\d+)"')
+
+
+class _Merge(NamedTuple):
+    top: int
+    left: int
+    bottom: int
+    right: int
+
+
+def _merges(package: zipfile.ZipFile, path: str) -> list[_Merge]:
+    """The merged cells of a sheet. They are listed after its rows, so look ahead."""
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    found: dict[tuple[bytes, bytes], None] = {}
     with package.open(path) as part:
         tail = b""
         while chunk := part.read(1 << 18):
-            if _FORMULA_TAG.search(tail + chunk):
-                return True
-            tail = chunk[-32:]
-    return False
+            found.update(dict.fromkeys(_MERGE.findall(tail + chunk)))
+            tail = chunk[-200:]
+    return sorted(
+        _Merge(*coordinate_to_tuple(a.decode()), *coordinate_to_tuple(b.decode())) for a, b in found
+    )
 
 
-def _formula(cell: Any) -> str:
-    value = getattr(cell, "value", None)
+def _sheet_rows(sheet: Any) -> Iterator[tuple[int, list[Any], dict[str, Any], Any]]:
+    """Each row that is stored: its number, its cells, its properties; and the parser.
+
+    openpyxl's own ``iter_rows`` also returns every missing row in between, of
+    which a damaged file can have a billion, and keeps hidden rows to itself.
+    """
+    from openpyxl.cell.read_only import ReadOnlyCell
+    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+
+    class Parser(WorkSheetParser):
+        def parse_cell(self, element: Any) -> dict[str, Any]:
+            cell: dict[str, Any] = super().parse_cell(element)
+            formula = element.find(FORMULA_TAG)
+            # A shared formula is written once, in a cell that may have its result.
+            if formula is not None and (cell["value"] is None or formula.text):
+                written = self.parse_formula(element)
+                if cell["value"] is None and element.get("t") != "str":
+                    cell["value"] = _formula(written)
+                    cell["data_type"] = "f"
+            return cell
+
+    book = sheet.parent
+    with sheet._get_source() as source:
+        parser = Parser(
+            source,
+            sheet._shared_strings,
+            data_only=True,
+            epoch=book.epoch,
+            date_formats=book._date_formats,
+            timedelta_formats=book._timedelta_formats,
+            rich_text=True,
+        )
+        for n, cells in parser.parse():
+            found = [ReadOnlyCell(sheet, **c) for c in cells]
+            yield n, found, parser.row_dimensions.pop(str(n), {}), parser
+
+
+def _formula(value: Any) -> str | None:
     text = getattr(value, "text", value)  # an array formula keeps its text inside
-    if isinstance(text, str) and text:
+    if isinstance(text, str) and text.strip("="):
         return (text if text.startswith("=") else f"={text}") + " (not calculated)"
-    return ""
+    return None
+
+
+def _cell_text(cell: Any) -> str:
+    if cell.value is None:
+        return ""
+    if cell.data_type == "f":
+        return str(cell.value)
+    text = show(cell.value, cell.number_format)
+    return struck(text) if cell.font.strike and "~~" not in text else text
+
+
+def _hidden_columns(parser: Any) -> str:
+    """``B, D-F``: columns that are in the file and not in the sheet a person sees."""
+    from openpyxl.utils import get_column_letter
+
+    names = []
+    for column in parser.column_dimensions.values():
+        if _on(column.get("hidden")):
+            first, last = (get_column_letter(int(column[k])) for k in ("min", "max"))
+            names.append(first if first == last else f"{first}-{last}")
+    return ", ".join(names)
+
+
+def _on(flag: str | None) -> bool:
+    return flag in {"1", "true"}
 
 
 def open_xlsx(raw: bytes, *, max_rows: int | None = None) -> Source:
     """``max_rows`` cuts each sheet, for callers that cannot ask for the next part."""
     import openpyxl
 
-    values = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    book = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, rich_text=True)
     package = zipfile.ZipFile(io.BytesIO(raw))
-    formulas: list[Any] = []  # opened once, and only for a sheet that needs it
-
-    def formula_rows(index: int, path: str) -> Iterator[Any]:
-        if not _has_formulas(package, path):
-            return repeat(())
-        if not formulas:
-            formulas.append(openpyxl.load_workbook(io.BytesIO(raw), read_only=True))
-        sheet = formulas[0].worksheets[index]
-        sheet.reset_dimensions()
-        return iter(sheet.iter_rows())
 
     def blocks(index: int) -> Iterator[Block]:
-        sheet = values.worksheets[index]
+        sheet = book.worksheets[index]
         hidden = "" if sheet.sheet_state == "visible" else " (hidden)"
         where = f"sheet '{sheet.title}'"
         yield Block(f"## Sheet: {sheet.title}{hidden}", sep="\n\n" if index else "", where=where)
-        # The declared size is often wrong, and openpyxl would stop there.
-        sheet.reset_dimensions()
+        waiting = _merges(package, sheet._worksheet_path)
+        if waiting:
+            yield Block("(merged cells: the value is repeated in each cell)", where=where)
+        waiting.reverse()
+        open_merges: dict[int, tuple[_Merge, str]] = {}
         kept = 0
-        written = formula_rows(index, sheet._worksheet_path)
-        for n, (cells, sources) in enumerate(
-            zip(sheet.iter_rows(), written, strict=False), start=1
-        ):
-            shown = [show(c.value, c.number_format) if c.value is not None else "" for c in cells]
-            for i, source in enumerate(sources[: len(shown)]):
-                if cells[i].value is None:
-                    shown[i] = _formula(source)
-            text = table_row(shown)
+        for at, (n, cells, properties, parser) in enumerate(_sheet_rows(sheet)):
+            if at == 0 and (columns := _hidden_columns(parser)):
+                yield Block(f"(hidden columns: {columns})", where=where)
+            shown = [""] * max((c.column for c in cells), default=0)
+            for cell in cells:
+                shown[cell.column - 1] = _cell_text(cell)
+            while waiting and waiting[-1].top <= n:
+                merge = waiting.pop()
+                text = shown[merge.left - 1] if merge.left <= len(shown) else ""
+                open_merges[merge.left] = merge, text if merge.top == n else ""
+            open_merges = {k: m for k, m in open_merges.items() if m[0].bottom >= n}
+            text = table_row(
+                merged_row(
+                    shown,
+                    [(m.left - 1, m.right, text, m.top < n) for m, text in open_merges.values()],
+                )
+            )
             if not text:
                 continue
             if max_rows is not None and kept >= max_rows:
                 yield Block(f"[... rows after {max_rows} truncated]", where=where)
                 return
+            if _on(properties.get("hidden")):
+                text += "\t(hidden row)"
             yield Block(text, where=f"{where} row {n}")
             kept += 1
 
@@ -151,7 +348,7 @@ def open_xlsx(raw: bytes, *, max_rows: int | None = None) -> Source:
             notes.append(f"{count(found, thing)} not read")
     if any(n.startswith(("xl/comments", "xl/threadedComments")) for n in names):
         notes.append("cell comments not read")
-    sheets = len(values.worksheets)
+    sheets = len(book.worksheets)
     return Source(
         [Section(partial(blocks, i)) for i in range(sheets)], count(sheets, "sheet"), notes
     )
