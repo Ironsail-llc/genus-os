@@ -59,19 +59,21 @@ def instance(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         "ROBOTHOR_VISION_URL",
         "ROBOTHOR_INFERENCE_ENDPOINTS",
         "ROBOTHOR_INFERENCE_PROFILE",
+        "ROBOTHOR_OLLAMA_URL",
+        "OLLAMA_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
 
-def endpoint(monkeypatch: pytest.MonkeyPatch, locality: str) -> None:
-    spec = {
-        "id": "box",
-        "base_url": "https://models.example.com/v1",
-        "locality": locality,
-        "models": ["seer"],
-        "supports_images": True,
-    }
+def endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    locality: str | None,
+    base_url: str = "https://models.example.com/v1",
+) -> None:
+    spec = {"id": "box", "base_url": base_url, "models": ["seer"], "supports_images": True}
+    if locality is not None:
+        spec["locality"] = locality
     monkeypatch.setenv("ROBOTHOR_INFERENCE_ENDPOINTS", json.dumps([spec]))
     monkeypatch.setenv("ROBOTHOR_VISION_MODEL", "endpoint/box/seer")
 
@@ -221,6 +223,52 @@ class TestOwnServersOnly:
             assert (await scans().read_scanned_pages(raw, "a.pdf", pages=[1])).pages[0].text
         else:
             assert "self_hosted_cloud" in await self.refused()
+
+    @pytest.mark.parametrize("locality", [None, "", "somewhere"])
+    async def test_an_outside_endpoint_that_does_not_say_whose_it_is(
+        self, model, instance, locality
+    ) -> None:
+        """The registry guesses "self-hosted" for these; a guess is not enough here."""
+        endpoint(instance, locality)
+        assert "locality" in await self.refused()
+        assert model.images == []
+
+    @pytest.mark.parametrize(
+        ("url", "declared", "used"),
+        [
+            ("http://192.168.1.20:11434", None, True),
+            ("http://ollama:11434", None, True),
+            ("https://ollama.example.com", None, False),
+            ("http://[2001:4860:4860::8888]:11434", None, False),
+            ("https://ollama.example.com", "self_hosted_cloud", True),
+            ("https://ollama.example.com", "commercial", False),
+        ],
+    )
+    async def test_ollama_must_be_the_operators_too(
+        self, model, instance, url, declared, used
+    ) -> None:
+        if declared:
+            endpoint(instance, declared, f"{url}/v1")
+        instance.setenv("ROBOTHOR_VISION_MODEL", "example-vision:8b")
+        instance.setenv("ROBOTHOR_OLLAMA_URL", url)
+        if used:
+            raw = BY_ID["scan_one_page"].build()
+            assert (await scans().read_scanned_pages(raw, "a.pdf", pages=[1])).pages[0].text
+        else:
+            await self.refused()
+            assert model.images == []
+
+    @pytest.mark.parametrize(
+        "name", ["example-vision:235b-cloud", "example-vision:cloud", "endpoint/box/seer:8b-cloud"]
+    )
+    async def test_a_model_that_ollama_runs_elsewhere_is_refused(
+        self, model, instance, name
+    ) -> None:
+        """Ollama on this machine hands a -cloud model's input to its own servers."""
+        endpoint(instance, "local", "http://127.0.0.1:11434/v1")
+        instance.setenv("ROBOTHOR_VISION_MODEL", name)
+        assert "cloud" in await self.refused()
+        assert model.images == []
 
 
 async def test_the_local_call_can_ask_for_a_whole_page(monkeypatch) -> None:
