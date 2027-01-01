@@ -24,8 +24,10 @@ export function HandOffSheet({ chatId, item, onClose }: SheetProps) {
   const [state, setState] = useState<"draft" | "sending" | "sent">(hand.status);
   const [problem, setProblem] = useState<string | null>(null);
 
-  // The one named, or the first: one that is gone is not sent to.
-  const agent = agents.data?.find((a) => a.id === chosen) ?? agents.data?.[0];
+  // Once sent, the one it went to, even if it is gone. Before, the one named or else the first.
+  const agent =
+    agents.data?.find((a) => a.id === chosen) ??
+    (hand.status === "sent" ? { id: hand.agentId, name: hand.title.replace(/^For /, "") } : agents.data?.[0]);
   const locked = state !== "draft";
 
   const send = async () => {
@@ -34,15 +36,18 @@ export function HandOffSheet({ chatId, item, onClose }: SheetProps) {
     setProblem(null);
     try {
       const fileIds = hand.files.map((f) => f.id).filter((id) => !left.includes(id));
-      await sendHandOff(chatId, hand, { agentId: agent.id, text: text.trim(), fileIds });
+      const sent = await sendHandOff(chatId, hand, { agentId: agent.id, text: text.trim(), fileIds });
+      // Sent before with other words, those are what the agent has.
+      setText(sent.text);
+      setChosen(sent.agentId);
       setState("sent");
       void client.invalidateQueries({ queryKey: chatKey(chatId) });
     } catch (error) {
       const { status = 0, said = null } = error instanceof AssistantError ? error : {};
       setState("draft");
       setProblem(
-        status === 0 || status >= 500
-          ? "There was no answer, so the job may have been sent. Look in Work before you send it again."
+        status === 0 || (status >= 500 && !said)
+          ? "There was no answer. Send it again: the agent gets the job once."
           : `The job was not sent.${said ? ` ${said}` : ""}`,
       );
     }
@@ -54,7 +59,7 @@ export function HandOffSheet({ chatId, item, onClose }: SheetProps) {
       <SheetBody className="flex flex-col gap-[18px] pb-5 pt-1.5">
         {agents.isError ? (
           <Notice onRetry={() => void agents.refetch()}>The agents could not be loaded.</Notice>
-        ) : agents.data?.length === 0 ? (
+        ) : agents.data && !agent ? (
           <p>There is no agent you can send a job to.</p>
         ) : (
           <label className="flex flex-col gap-1.5 font-medium">
@@ -66,6 +71,7 @@ export function HandOffSheet({ chatId, item, onClose }: SheetProps) {
               className={`${FIELD} min-h-11`}
             >
               {agents.data?.map((a) => <option key={a.id} value={a.id}>{a.name}</option>) ?? <option value="">Loading</option>}
+              {agents.data && agent && !agents.data.some((a) => a.id === agent.id) && <option value={agent.id}>{agent.name}</option>}
             </select>
           </label>
         )}
@@ -95,7 +101,7 @@ export function HandOffSheet({ chatId, item, onClose }: SheetProps) {
       <SheetFoot>
         {state === "sent" ? (
           <p role="status" className="min-h-11 content-center">
-            Sent{agent ? ` to ${agent.name}` : ""}. Its answer will come back to this chat.
+            Sent{agent ? ` to ${agent.name}` : ""}. Its answer comes back to this chat.
           </p>
         ) : (
           <>

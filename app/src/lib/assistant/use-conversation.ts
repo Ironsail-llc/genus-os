@@ -42,7 +42,9 @@ const adding = (message: Message, insteadOf?: string) => (messages: Message[]) =
 /** How soon to read a chat again for what is going on without an answer being written; false for nothing. */
 function lookAgain(messages: Message[] = []): number | false {
   const items = messages.flatMap((m) => m.items ?? []) as Array<SheetItem & { status?: string }>;
-  return items.some((i) => i.kind === "changes" && i.status === "running") ? 2_000 : false;
+  if (items.some((i) => i.kind === "changes" && i.status === "running")) return 2_000;
+  const sent = items.filter((i) => i.kind === "handoff" && i.status === "sent").length;
+  return sent > messages.filter((m) => m.kind === "handoff_answer").length ? 15_000 : false;
 }
 
 /** Whether a message whose reply was lost arrived all the same. */

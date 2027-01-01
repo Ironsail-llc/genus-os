@@ -32,6 +32,8 @@ export interface Message {
   content: string;
   steps?: Step[];
   items?: SheetItem[];
+  /** What sort of message, where it is not plain talk: how a handed-over job ended. */
+  kind?: "handoff_answer";
   /** Files that came with a person's message. */
   files?: Array<{ id: string; name: string }>;
   /** An answer that did not finish. Known while the chat is open, not stored. */

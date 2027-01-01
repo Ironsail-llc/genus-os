@@ -13,6 +13,8 @@ export interface HandOff extends SheetItem {
   text: string;
   files: Array<{ id: string; name: string }>;
   status: "draft" | "sent";
+  /** The job in Work, once sent. */
+  taskId?: string;
 }
 
 export interface HandOffAgent {
@@ -28,15 +30,12 @@ export function useAgents() {
   );
 }
 
-/** One the person starts themselves; the server has not seen it. */
-const OWN = "own-handoff";
-
 /** A hand-off that starts from what is on the sheet. */
 export function handOffFrom(item: SheetItem): HandOff {
   const lines = (item as { items?: Array<{ title: string; detail?: string }> }).items;
   return {
     kind: "handoff",
-    id: OWN,
+    id: crypto.randomUUID(),
     title: "For an agent",
     agentId: "",
     text: lines ? [item.title, ...lines.map((l) => `- ${l.title}${l.detail ? `: ${l.detail}` : ""}`)].join("\n") : "",
@@ -45,9 +44,12 @@ export function handOffFrom(item: SheetItem): HandOff {
   };
 }
 
-/** `POST /api/assistant/chats/{id}/handoff`. Nothing but what is given here leaves the chat. */
-export const sendHandOff = (chatId: string, from: HandOff, job: { agentId: string; text: string; fileIds: string[] }) =>
+/**
+ * `POST /api/assistant/chats/{id}/handoff`. Nothing but what is given here leaves
+ * the chat. One id is sent once, however often it is asked for.
+ */
+export const sendHandOff = (chatId: string, from: HandOff, { fileIds, ...job }: { agentId: string; text: string; fileIds: string[] }) =>
   call<HandOff>(chatUrl(chatId, "/handoff"), {
     method: "POST",
-    body: { ...(from.id !== OWN && { handoffId: from.id }), ...job },
+    body: { handoffId: from.id, ...job, ...(fileIds.length && { fileIds }) },
   });
