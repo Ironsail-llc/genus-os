@@ -341,6 +341,22 @@ async def test_a_person_can_turn_the_question_off(live):
     assert len(live.app.calls) == 1, "only for themselves"
 
 
+async def test_stopping_an_answer_half_way_through_a_change_says_so_at_once(live):
+    store.set_preferences(live.actor("alice"), confirm_changes=False)
+    live.app.trouble = "hold"
+    live.app.may_answer.clear()
+    live.script["ALPHA"] = [[new("Half")]]
+    chat_id = live.chats["alice"]
+    saying = asyncio.create_task(live.post("alice", f"{chat_id}/messages", content="ALPHA"))
+    while not live.app.calls:
+        await asyncio.sleep(0.01)
+    assert (await live.post("alice", f"{chat_id}/stop")).json() == {"stopped": True}
+    await saying
+    live.app.may_answer.set()
+    (made,) = live.items("alice")
+    assert made["status"] == "done" and "not known" in made["items"][0]["error"]
+
+
 async def test_a_blocked_tool_is_refused_before_anyone_is_asked(live):
     offer = live.app.declaration(blocked_tools=["delete_*"])
     catalog.put(live.world.ours, catalog.Connector.model_validate(offer))

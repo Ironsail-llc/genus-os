@@ -51,7 +51,8 @@ class ToolsApp(FakeApp):
         self.dead_tokens: set[str] = set()
         #: Set: a reading call waits here until as many people are in it.
         self.together: threading.Barrier | None = None
-        #: What to do instead of answering a change: "hang up", "refuse", or an HTTP status.
+        #: What to do instead of answering a change: "hang up", "refuse", "hold"
+        #: (until ``may_answer``), or an HTTP status.
         self.trouble: str | int | None = None
         self.as_events = False
 
@@ -122,6 +123,8 @@ class ToolsApp(FakeApp):
         if changes and self.trouble == "hang up":
             h.connection.close()
             return None
+        if changes and self.trouble == "hold":
+            self.may_answer.wait(20)
         if not changes and self.together is not None:
             self.together.wait(20)
         if name == "list_notes":
