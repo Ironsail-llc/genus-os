@@ -52,10 +52,12 @@ _CLOSED_STATUSES = frozenset({"DONE", "CANCELLED"})
 
 
 def _stopped(run: AgentRun) -> bool:
-    """An engine stop can still produce a completed turn with a final summary."""
+    """A worker can fail outright or reach a limit and return a closing summary."""
     from robothor.engine.models import RunStatus
 
-    return run.status == RunStatus.COMPLETED and bool(run.budget_exhausted or run.error_message)
+    if run.status == RunStatus.COMPLETED:
+        return bool(run.budget_exhausted or run.error_message)
+    return run.status in {RunStatus.FAILED, RunStatus.TIMEOUT, RunStatus.CANCELLED}
 
 
 def capture_pending_items(
@@ -191,7 +193,9 @@ def handed_off(run: AgentRun) -> bool:
 
 def finalization_revision(run: AgentRun) -> tuple[bool, int | None]:
     """Check handoff first, then pin an open resumed delegation."""
-    if handed_off(run):
+    # A worker reports its outcome to the owner. Its background finalizer
+    # must never race the owner by reopening or retagging the shared task.
+    if run.parent_run_id or handed_off(run):
         return False, None
     if run.resume_from_run_id and has_pending_delegation(run):
         revision = delegation_revision(run)
@@ -251,6 +255,9 @@ def keep_completed_task_open(
     if keep_pending_task_open(run):
         return True
     if has_pending_delegation(run):
+        # A worker can fail before it has a checklist to pass back. Never
+        # replace a recorded next step or follow-up with this fallback.
+        _note_interrupted_work(run, task, expected_rev)
         return True
     return task is not None and _follow_up_pending(task.get("followUpAt"))
 
