@@ -133,3 +133,29 @@ async def test_missing_usage_stays_unknown_and_a_transient_error_does_not_invent
     step = steps[0]
     assert step.input_tokens is None and step.output_tokens is None
     assert step.cache_read_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_unparseable_shape_keeps_billed_usage_without_a_retry_verdict():
+    from robothor.engine.llm_attempts import describe_completion
+    from robothor.engine.run_usage import run_token_telemetry
+
+    session = AgentSession("accounting")
+    reply = _reply("", 20)
+    reply.choices = []
+    shape = describe_completion(reply)
+    assert not shape.parsed and not shape.no_answer
+    await _revise(session, [reply, _reply(PLAN, 0)])
+
+    assert (session.run.input_tokens, session.run.output_tokens) == (200, 100)
+    assert session.run.cache_read_tokens == 20
+    attrs, usage = run_token_telemetry(session.run)
+    assert attrs["gen_ai.usage.input_tokens"] == 200
+    assert usage["cache_hit_ratio"] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_recording_failure_does_not_retry_the_provider():
+    session = AgentSession("accounting")
+    with patch.object(session, "record_llm_call", side_effect=ValueError):
+        await _revise(session, [_reply(PLAN)])
