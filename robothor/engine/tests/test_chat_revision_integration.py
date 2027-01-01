@@ -196,7 +196,9 @@ async def test_rehydrated_transcript_cannot_move_to_a_replacement(migrated_chat)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["keep", "withdraw", "replace"])
+@pytest.mark.parametrize(
+    "change", ["keep", "withdraw", "replace", "first", "first_replaced", "unavailable"]
+)
 async def test_persistent_job_records_only_a_current_reply(
     migrated_chat, tmp_path, monkeypatch, change
 ):
@@ -218,13 +220,31 @@ async def test_persistent_job_records_only_a_current_reply(
             (tenant, tenant),
         )
     db.commit()
-    _, source = chat_store.save_exchange(
-        key, "check the value", "Result recorded.\nThe prior value was amber.", channel="cron"
-    )
+    first = change in {"first", "first_replaced"}
+    if not first:
+        _, source = chat_store.save_exchange(
+            key, "check the value", "Result recorded.\nThe prior value was amber.", channel="cron"
+        )
     reply = "Result retrieved.\nThe earlier value was amber."
+    if change == "unavailable":
+
+        def unavailable(*args, **kwargs):
+            raise ConnectionError("history unavailable")
+
+        monkeypatch.setattr(chat_store, "load_model_session", unavailable)
 
     async def run(**kwargs):
-        assert kwargs["conversation_history"][-1]["content"].endswith("amber.")
+        if first or change == "unavailable":
+            assert kwargs["conversation_history"] is None
+        else:
+            assert kwargs["conversation_history"][-1]["content"].endswith("amber.")
+        if change == "first_replaced":
+            # A second caller opens, clears and replaces the key during the first run.
+            chat_store.upsert_session(key, channel="cron", tenant_id=tenant)
+            assert chat_store.clear_session(key, tenant_id=tenant)
+            chat_store.save_exchange(
+                key, "new request", "New answer.", channel="cron", tenant_id=tenant
+            )
         if change == "withdraw":
             with db.cursor() as cur:
                 cur.execute(
@@ -249,12 +269,19 @@ async def test_persistent_job_records_only_a_current_reply(
     await cron._execute_and_deliver(agent, agent, config, "check")
     assert chat_history.history_read(tenant, key) is None
     raw = chat_store.load_session(key, tenant_id=tenant)["history"]
-    if change == "replace":
+    scheduler.deliver.assert_awaited_once()
+    if change == "first_replaced":
+        assert [m["content"] for m in raw] == ["new request", "New answer."]
+    elif change == "unavailable":
+        assert len(raw) == 2
+        assert raw[-1]["content"].endswith("The prior value was amber.")
+        return
+    elif change == "replace":
         assert raw == []
     else:
         assert raw[-1]["content"] == reply
     current = chat_store.load_model_session(key, tenant_id=tenant)["history"]
-    assert any(row["content"] == reply for row in current) is (change == "keep")
+    assert any(row["content"] == reply for row in current) is (change in {"keep", "first"})
 
 
 @pytest.mark.asyncio
