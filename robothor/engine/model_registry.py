@@ -1419,16 +1419,21 @@ def current_prompt_cache_key() -> str:
     return _prompt_cache_key_ctx.get()
 
 
-def apply_run_model_settings(agent_config: AgentConfig) -> None:
+def apply_run_model_settings(agent_config: AgentConfig, trigger_type: Any = None) -> None:
     """Publish an agent's per-run model settings for every call its run makes.
 
     Task-local, so concurrent runs do not race: the reasoning effort sizes the
     thinking budget, and the service tier picks the provider's lane. A run
     inside a run shares its parent's task; :func:`run_scoped` is what hands the
-    parent its own settings back.
+    parent its own settings back. ``trigger_type`` is what started the run; it
+    decides whether anyone is waiting on those calls (``service_class``).
     """
     set_reasoning_effort(agent_config.reasoning_effort)
     set_service_tier(agent_config.service_tier)
+    if trigger_type is not None:
+        from robothor.engine.service_class import enter_run
+
+        enter_run(trigger_type, agent_config)
 
 
 _P = ParamSpec("_P")

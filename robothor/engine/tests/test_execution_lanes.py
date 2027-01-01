@@ -577,9 +577,6 @@ class TestLendingASlot:
         assert self._active(pool) == 0
 
 
-# Each test gives a fresh interpreter up to 120 s to import the engine; pytest
-# must allow at least that, or a busy machine fails the test (test_suite_hygiene).
-@pytest.mark.timeout(150)
 class TestASubAgentWhoseParentLentItsSlot:
     """It is waited on exactly when its parent is, so it runs in its parent's lane.
 
@@ -665,6 +662,9 @@ class TestASubAgentWhoseParentLentItsSlot:
         assert seen == [(Lane.BACKGROUND, {"background": 1})]
 
 
+# Each test gives a fresh interpreter up to 120 s to import the engine; pytest
+# must allow at least that, or a busy machine fails the test (test_suite_hygiene).
+@pytest.mark.timeout(150)
 class TestImportsStayLight:
     def test_lanes_and_workflow_import_without_a_database_driver(self):
         """The CI manifest validator imports the workflow engine with no psycopg2;

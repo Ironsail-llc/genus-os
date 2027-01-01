@@ -443,7 +443,7 @@ litellm.suppress_debug_info = True
 # Register custom pricing so litellm.completion_cost() prices our models.
 # Single-sourced from model_registry._MODEL_REGISTRY (G6) when Rip 17 is on;
 # otherwise the legacy two-model block, preserved inside the function.
-from robothor.engine import agent_mode, service_class  # noqa: E402
+from robothor.engine import agent_mode  # noqa: E402
 from robothor.engine.model_registry import register_pricing_with_litellm, run_scoped  # noqa: E402
 
 register_pricing_with_litellm()
@@ -653,9 +653,8 @@ class AgentRunner(
 
         from robothor.engine.model_registry import apply_run_model_settings, set_prompt_cache_key
 
-        apply_run_model_settings(agent_config)
+        apply_run_model_settings(agent_config, trigger_type)
         set_prompt_cache_key(resolved_tenant, agent_id)
-        service_class.enter_run(trigger_type, agent_config)
 
         session = AgentSession(
             agent_id=agent_id,
