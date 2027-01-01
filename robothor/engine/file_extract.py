@@ -11,6 +11,10 @@ An install without one gets :class:`ExtractorUnavailableError` naming the packag
 to install — never an ImportError at module import, which would take
 ``read_file`` down for plain text too.
 
+The formats themselves are read in :mod:`robothor.engine.documents`, whose
+``read_document`` also returns a long file part by part. This module is the
+one-shot entry: one text, cut at a budget.
+
 **Extraction has a budget.** Callers pass the number of characters they will
 actually show (``max_chars``), and every extractor stops walking the document
 — pages, paragraphs, slides, sheets, rows — once that much text is in hand.
@@ -21,16 +25,16 @@ Text cut by the budget ends with :data:`STOPPED_EARLY`.
 
 from __future__ import annotations
 
-import io
 import mimetypes
 import shutil
 import subprocess
-import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+
+    from robothor.engine.documents.blocks import Block
 
 __all__ = [
     "STOPPED_EARLY",
@@ -78,12 +82,6 @@ _MIME_KIND = {
 }
 
 _PACKAGE = {"docx": "python-docx", "xlsx": "openpyxl", "pptx": "python-pptx"}
-
-#: python-docx refuses any main part but a plain document's. A macro-enabled
-#: document's body is the same WordprocessingML, so the content type is
-#: relabelled in memory before it is opened. The macros are never run.
-_DOCM_MAIN = b"application/vnd.ms-word.document.macroEnabled.main+xml"
-_DOCX_MAIN = b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 
 
 class ExtractionError(Exception):
@@ -165,23 +163,21 @@ def binary_summary(path: Path) -> dict[str, Any]:
 # ── The budget ───────────────────────────────────────────────────────
 
 
-def _collect(chunks: Iterable[str], max_chars: int | None, sep: str = "\n\n") -> str:
-    """Join ``chunks`` with ``sep``, pulling no more of them than the budget needs.
+def _collect(chunks: Iterable[tuple[str, str]], max_chars: int | None) -> str:
+    """Join ``(separator, text)`` chunks, pulling no more of them than the budget needs.
 
     ``chunks`` is consumed lazily, so a generator that parses one page (or
     paragraph, slide, row) per item stops parsing when this stops pulling.
-    Blank chunks are skipped.
     """
     parts: list[str] = []
     used = 0
-    for chunk in chunks:
-        if not chunk.strip():
-            continue
-        used += len(chunk) + (len(sep) if parts else 0)
-        parts.append(chunk)
+    for sep, chunk in chunks:
+        text = sep + chunk if parts else chunk
+        used += len(text)
+        parts.append(text)
         if max_chars is not None and used > max_chars:
-            return _stopped(sep.join(parts), max_chars)
-    return sep.join(parts)
+            return _stopped("".join(parts), max_chars)
+    return "".join(parts)
 
 
 def _stopped(text: str, max_chars: int | None) -> str:
@@ -211,20 +207,29 @@ def _need(kind: str) -> Any:
 def _pdf(raw: bytes, max_chars: int | None) -> str:
     """pypdf, then ``pdftotext`` when pypdf is missing, fails or finds no text."""
     try:
-        import pypdf
+        import pypdf  # noqa: F401 - only whether it is installed
     except ImportError:
         return _pdf_via_pdftotext(raw, max_chars)
 
-    def pages() -> Iterator[str]:
-        reader = pypdf.PdfReader(io.BytesIO(raw))
-        for i, page in enumerate(reader.pages):
-            text = page.extract_text() or ""
-            if text.strip():
-                yield f"[Page {i + 1}]\n{text}"
+    from robothor.engine.documents.package import DocumentError
+    from robothor.engine.documents.pdf import open_pdf
+
+    typed = damaged = False
+
+    def pages() -> Iterator[Block]:
+        nonlocal typed, damaged
+        for section in open_pdf(raw).sections:
+            for block in section.blocks():
+                # A stamp or a fax header over a scan is text too: a third line in its block.
+                typed = typed or block.kind == "text" or block.text.count("\n") > 1
+                damaged = damaged or block.kind == "damaged"
+                yield block
 
     has_poppler = shutil.which("pdftotext") is not None
     try:
-        text = _collect(pages(), max_chars)
+        text = _render(pages(), max_chars)
+    except DocumentError:
+        raise  # encrypted or too large: another tool would only repeat it
     except Exception as exc:  # noqa: BLE001 - malformed PDFs raise anything
         if not has_poppler:
             raise ExtractionError(f"could not read this pdf file: {exc}") from exc
@@ -232,14 +237,14 @@ def _pdf(raw: bytes, max_chars: int | None) -> str:
             return _pdf_via_pdftotext(raw, max_chars)
         except ExtractionError as alt:
             raise ExtractionError(f"pypdf: {exc}; {alt}") from exc
-    if text:
+    if typed:
         return text
     if has_poppler:
         try:
             return _pdf_via_pdftotext(raw, max_chars)
         except ExtractionError:
             pass
-    return _PDF_NO_TEXT
+    return text if damaged else _PDF_NO_TEXT
 
 
 def _pdf_via_pdftotext(raw: bytes, max_chars: int | None) -> str:
@@ -266,112 +271,39 @@ def _pdf_via_pdftotext(raw: bytes, max_chars: int | None) -> str:
     return _stopped(text, max_chars) if text.strip() else _PDF_NO_TEXT
 
 
-def _as_plain_docx(raw: bytes) -> bytes:
-    """A ``.docm`` package relabelled as a ``.docx`` one; anything else as is."""
-    try:
-        src = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile:
-        return raw  # python-docx gives the clearer error
-    with src:
-        try:
-            types = src.read("[Content_Types].xml")
-        except KeyError:
-            return raw
-        if _DOCM_MAIN not in types:
-            return raw
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
-            for item in src.infolist():
-                data = src.read(item.filename)
-                if item.filename == "[Content_Types].xml":
-                    data = data.replace(_DOCM_MAIN, _DOCX_MAIN)
-                dst.writestr(item, data)
-    return out.getvalue()
+def _render(blocks: Iterator[Block], max_chars: int | None) -> str:
+    """The blocks of an opened document as one text, read only as far as the budget."""
+    return _collect(((block.sep, block.text) for block in blocks), max_chars)
 
 
-def _docx(raw: bytes, max_chars: int | None) -> str:
-    docx = _need("docx")
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
+def _office(kind: str) -> Callable[[bytes, int | None], str]:
+    def extract(raw: bytes, max_chars: int | None) -> str:
+        _need(kind)
+        from robothor.engine.documents.excel import open_xlsx
+        from robothor.engine.documents.package import detect_format
+        from robothor.engine.documents.powerpoint import open_pptx
+        from robothor.engine.documents.reader import check_package
+        from robothor.engine.documents.word import open_docx
 
-    doc = docx.Document(io.BytesIO(_as_plain_docx(raw)))
+        if not raw.startswith(b"PK"):
+            detect_format(raw, f"file.{kind}")  # says what it is: encrypted, or an old format
+        check_package(raw)
+        if kind == "docx":
+            source = open_docx(raw)
+        elif kind == "xlsx":
+            source = open_xlsx(raw, max_rows=XLSX_MAX_ROWS_PER_SHEET)
+        else:
+            source = open_pptx(raw)
+        text = _render((b for s in source.sections for b in s.blocks()), max_chars)
+        notes = f"[Note: {'; '.join(source.notes)}]" if source.notes else ""
+        return "\n\n".join(filter(None, (text, notes)))
 
-    def blocks(parent: Any) -> Iterator[str]:
-        # Body order, so a table sits between the paragraphs it sat between.
-        for child in parent.iterchildren():
-            tag = child.tag.rsplit("}", 1)[-1]
-            if tag == "p":
-                yield Paragraph(child, doc).text
-            elif tag == "tbl":
-                yield "\n".join(
-                    "\t".join(cell.text.strip() for cell in row.cells)
-                    for row in Table(child, doc).rows
-                )
-            elif tag == "sdt":
-                # A body-level content control (cover page, TOC block):
-                # its paragraphs and tables live in w:sdtContent.
-                for inner in child.iterchildren():
-                    if inner.tag.rsplit("}", 1)[-1] == "sdtContent":
-                        yield from blocks(inner)
-
-    return _collect(blocks(doc.element.body), max_chars)
-
-
-def _xlsx(raw: bytes, max_chars: int | None) -> str:
-    openpyxl = _need("xlsx")
-    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-
-    def lines() -> Iterator[str]:
-        for n, ws in enumerate(wb.worksheets):
-            yield ("\n" if n else "") + f"## Sheet: {ws.title}"
-            kept = 0
-            for row in ws.iter_rows(values_only=True):
-                if all(v is None for v in row):
-                    continue
-                if kept >= XLSX_MAX_ROWS_PER_SHEET:
-                    yield f"[... rows after {XLSX_MAX_ROWS_PER_SHEET} truncated]"
-                    break
-                yield "\t".join("" if v is None else str(v) for v in row)
-                kept += 1
-
-    try:
-        return _collect(lines(), max_chars, sep="\n")
-    finally:
-        wb.close()
-
-
-def _pptx(raw: bytes, max_chars: int | None) -> str:
-    pptx = _need("pptx")
-    from pptx.enum.shapes import MSO_SHAPE_TYPE
-
-    prs = pptx.Presentation(io.BytesIO(raw))
-
-    def shape_text(shapes: Any) -> Iterator[str]:
-        for shape in shapes:
-            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-                yield from shape_text(shape.shapes)
-            elif getattr(shape, "has_text_frame", False) and shape.text_frame.text.strip():
-                yield shape.text_frame.text
-            elif getattr(shape, "has_table", False):
-                yield from (
-                    "\t".join(cell.text.strip() for cell in row.cells) for row in shape.table.rows
-                )
-
-    def lines() -> Iterator[str]:
-        for i, slide in enumerate(prs.slides, start=1):
-            yield ("\n" if i > 1 else "") + f"[Slide {i}]"
-            yield from shape_text(slide.shapes)
-            if slide.has_notes_slide:
-                notes = slide.notes_slide.notes_text_frame.text.strip()
-                if notes:
-                    yield f"Notes: {notes}"
-
-    return _collect(lines(), max_chars, sep="\n")
+    return extract
 
 
 _EXTRACTORS: dict[str, Callable[[bytes, int | None], str]] = {
     "pdf": _pdf,
-    "docx": _docx,
-    "xlsx": _xlsx,
-    "pptx": _pptx,
+    "docx": _office("docx"),
+    "xlsx": _office("xlsx"),
+    "pptx": _office("pptx"),
 }
