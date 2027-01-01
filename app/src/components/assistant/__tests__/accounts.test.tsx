@@ -158,6 +158,31 @@ describe("when it asks first", () => {
   });
 });
 
+describe("how to work for the person", () => {
+  const box = () => screen.findByRole("textbox", { name: "How to work for you" });
+
+  it("is theirs to write, and says when it is kept", async () => {
+    preferences.instructions = "Call me Al.";
+    open();
+    await waitFor(async () => expect(await box()).toHaveValue("Call me Al."));
+    fireEvent.change(await box(), { target: { value: "Short answers. " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(server.calls.find((c) => c.method === "PATCH")?.body).toEqual({ instructions: "Short answers." });
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  });
+
+  it("keeps the words when they were not saved", async () => {
+    server.on("PATCH /preferences", () => reply({}, 500));
+    open();
+    await waitFor(async () => expect(await box()).toBeEnabled());
+    fireEvent.change(await box(), { target: { value: "Short answers." } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await within(await page()).findByRole("alert")).toHaveTextContent("were not saved");
+    expect(await box()).toHaveValue("Short answers.");
+  });
+});
+
 describe("the way there and back", () => {
   it("is a row in the list, and a chat leads out again", async () => {
     window.history.replaceState(null, "", "/?v=assistant");
