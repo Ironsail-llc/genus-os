@@ -105,7 +105,7 @@ describe("proposed changes", () => {
     const sheet = await openSheet();
     fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
     expect(await sheet.findByText("The order is closed.")).toBeVisible();
-    expect(sheet.getByText("2 tasks done in Tracker. 1 was not.")).toBeVisible();
+    expect(sheet.getByText("2 tasks done in Tracker. Look at the other one.")).toBeVisible();
   });
 
   it("looks again when the answer was lost, rather than asking for a second try", async () => {
@@ -126,6 +126,39 @@ describe("proposed changes", () => {
     fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
     expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. Sign in to Tracker first.");
     expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
+  });
+
+  it("does not say that one is not done when nobody knows", async () => {
+    hold({ ...CHANGES, status: "done", items: [{ ...CHANGES.items[0], result: "failed", error: "It is not known whether this was done." }] });
+    const sheet = await openSheet();
+    expect(sheet.getByText("It is not known whether this was done.")).toBeVisible();
+    expect(sheet.queryByText("Not done")).toBeNull();
+    expect(sheet.getByText("Look at this")).toBeVisible();
+    expect(sheet.getByText("No task is known to be done in Tracker.")).toBeVisible();
+  });
+
+  it("are left alone while they are being made, then shown as they went", async () => {
+    server.on(ROUTE, () => {
+      const running: ChangeSet = { ...CHANGES, status: "running" };
+      hold(running);
+      return reply(running);
+    });
+    const sheet = await openSheet();
+    fireEvent.click(sheet.getByRole("button", { name: "Create 3 tasks" }));
+    expect(await sheet.findByText("Working on it")).toBeVisible();
+    expect(sheet.queryByRole("checkbox")).toBeNull();
+    expect(sheet.queryByRole("button", { name: /Create|Cancel|Ask for a change/ })).toBeNull();
+    hold(done(["i1", "i2", "i3"]));
+    expect(await sheet.findByText("3 tasks done in Tracker.", undefined, { timeout: 4_000 })).toBeVisible();
+  });
+
+  it("say what they are when nothing would be made", async () => {
+    hold({ ...CHANGES, title: "Delete 3 tasks", verb: "Delete" });
+    window.history.replaceState(null, "", `/?v=assistant&chat=${A}`);
+    render(<AssistantPlace visible />);
+    fireEvent.click(await screen.findByRole("button", { name: /Delete 3 tasks/ }));
+    const sheet = within(await screen.findByRole("complementary", { name: "Delete 3 tasks" }));
+    expect(sheet.getByText(/Nothing is done yet\. This will be done in Tracker as you\./)).toBeVisible();
   });
 
   it("can be turned down", async () => {
