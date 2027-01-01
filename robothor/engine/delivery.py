@@ -549,10 +549,13 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
     except Exception as e:
         logger.warning("PRE_DELIVERY hook error: %s", e)
 
-    if not run.output_text:
+    # Finalization may still be persisting this run. A failure notice belongs
+    # to the channel, never to the agent's output or a workflow step's result.
+    raw_text = run.output_text or ""
+    if not raw_text:
         if run.error_message:
             # Always notify the user when a run failed — never silently swallow errors
-            run.output_text = f"\u26a0\ufe0f Task incomplete \u2014 {run.error_message}"
+            raw_text = f"\u26a0\ufe0f Task incomplete \u2014 {run.error_message}"
         else:
             logger.debug("No output to deliver for %s", config.id)
             run.delivery_status = "no_output"
@@ -566,7 +569,6 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
     # the entire digest was replaced with "⚠️ Beat ended incomplete".
     # The raw output_text in agent_runs is left untouched for debugging;
     # only the delivered body is rewritten.
-    raw_text = run.output_text or ""
     if _is_heartbeat_run(run):
         delivered_source = _strip_cot_prefix(raw_text)
     else:
