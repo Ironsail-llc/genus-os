@@ -40,9 +40,9 @@ class People:
         )
         return str(self.cur.fetchone()["id"])
 
-    def telegram(self, person: str | None = None) -> tuple[str, str]:
+    def telegram(self, person: str | None = None, user: str = "") -> tuple[str, str]:
         """``(telegram id, tenant_users.user_id)``."""
-        native, user = str(uuid.uuid4().int)[:12], f"tu-{uuid.uuid4().hex[:8]}"
+        native, user = str(uuid.uuid4().int)[:12], user or str(uuid.uuid4())
         self.cur.execute(
             "INSERT INTO tenant_users (telegram_user_id, user_id, display_name, tenant_id, "
             "role, person_id) VALUES (%s, %s, 'Alice', %s, 'user', %s)",
@@ -85,6 +85,15 @@ def test_a_disabled_account_is_nobody_on_telegram(people):
     people.account("disabled", person)
     native, _ = people.telegram(person)
     assert people.known("telegram", native) is None
+
+
+def test_nor_on_telegram_when_the_row_names_the_account_itself(people):
+    """Approving a Telegram pairing by email writes the account's id, and no person."""
+    native, _ = people.telegram(user=people.account("disabled"))
+    assert people.known("telegram", native) is None
+    in_use = people.account("active")
+    native, _ = people.telegram(user=in_use)
+    assert people.known("telegram", native).user_account_id == in_use
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
