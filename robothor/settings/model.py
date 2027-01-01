@@ -1982,6 +1982,14 @@ class ChannelSettings(SettingsGroup):
         "ROBOTHOR_AI_NAME",
         "Name the assistant introduces itself with in channels and on the dashboard.",
     )
+    assistant_note: str = declare(
+        "",
+        "GENUS_ASSISTANT_NOTE",
+        "One line shown under the message box of private Assistant chats, for what "
+        "people here should keep in mind. Empty, nothing is shown.",
+        restart_units=("robothor-bridge",),
+        since="1.167.0",
+    )
     ai_email: str = declare(
         "",
         "ROBOTHOR_AI_EMAIL",

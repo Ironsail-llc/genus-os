@@ -126,6 +126,8 @@ class Connector(BaseModel):
 
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")
     name: str = Field(min_length=1, max_length=80)
+    #: One line for the people it is offered to, shown as plain text.
+    description: str = Field(default="", max_length=200)
     mcp_url: Address
     client_id: str = Field(min_length=1, max_length=500)
     scopes: list[Scope] = Field(default_factory=list, max_length=100)

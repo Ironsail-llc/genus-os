@@ -294,6 +294,17 @@ def _allowed(connector: Connector, tool: str, arguments: Mapping[str, Any]) -> N
         raise Blocked
 
 
+async def check_sign_in(tenant_id: str, user_id: str, connector_id: str) -> None:
+    """Raise when the person has to sign in again, which at times only the app
+    knows. Any other trouble is no answer to that, and passes."""
+
+    async def nothing(_session: ClientSession, _wire: _Wire) -> None:
+        return
+
+    with suppress(_NoAnswer, TemporarilyUnavailable):
+        await _with_app((tenant_id, user_id, connector_id), nothing)
+
+
 async def list_tools(tenant_id: str, user_id: str, connector_id: str) -> list[AppTool]:
     """The tools this person has in the app, without those an admin blocked."""
     connector = await service.offered_to(tenant_id, user_id, connector_id)

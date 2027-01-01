@@ -47,6 +47,8 @@ MANY_TOOLS = 20
 #: How long a decision waits for the changes to be made. The dashboard gives a
 #: request up after 30 seconds; what takes longer goes on and is read later.
 WAIT_SECONDS = 25.0
+#: The part of it that may go into asking the app whether the sign-in still works.
+CHECK_SECONDS = 8.0
 
 _SHOWN = (
     "Not done yet. The change is shown to the person under your answer, with these exact "
@@ -274,6 +276,14 @@ class SignInFirst(Exception):  # noqa: N818 - says what to do
 async def _can_be_made(actor: Actor, rows: list[dict[str, Any]]) -> None:
     app = _named(await _apps(actor.tenant_id, actor.user_id), rows[0]["connector"])
     problem = _problem(app) if app else _sentence(UnknownConnector(), rows[0]["app"])
+    if app and not problem:
+        try:
+            async with asyncio.timeout(CHECK_SECONDS):
+                await tools.check_sign_in(actor.tenant_id, actor.user_id, app.connector)
+        except (NotConnected, SignInRequired) as exc:
+            problem = _sentence(exc, app.name)
+        except (ConnectionsError, TimeoutError):
+            pass  # each change will say what is wrong
     if problem:
         raise SignInFirst(problem)
 
@@ -286,6 +296,7 @@ async def decide(
     The changes are made by a task of their own: a page that is closed, or a
     request that is given up, does not stop them half way.
     """
+    until = time.monotonic() + WAIT_SECONDS
     rows = await asyncio.to_thread(actions.a_set, actor, chat_id, set_id)
     if chosen is not None and any(row["state"] == "waiting" for row in rows):
         await _can_be_made(actor, rows)
@@ -294,7 +305,6 @@ async def decide(
             task = asyncio.create_task(_make_all(actor, set_id))
         _working[set_id] = task
         task.add_done_callback(lambda _task: _working.pop(set_id, None))
-    until = time.monotonic() + WAIT_SECONDS
     while True:
         rows = await asyncio.to_thread(actions.a_set, actor, chat_id, set_id)
         now = shown.change_set(rows)

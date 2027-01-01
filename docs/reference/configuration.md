@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-561 settings in 18 groups.
+562 settings in 18 groups.
 
 ## autonomy
 
@@ -398,6 +398,7 @@ How the instance reaches people, and who it says it is.
 
 | Variable | Type | Default | Restart | Secret | Since | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `GENUS_ASSISTANT_NOTE` | str | _(empty)_ | `robothor-bridge` | no | 1.167.0 | One line shown under the message box of private Assistant chats, for what people here should keep in mind. Empty, nothing is shown. |
 | `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` | str | _(empty)_ | `robothor-engine` | no | legacy | Workspace CLI credential directory; defaults to ~/.config/gws. |
 | `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` | str | _(empty)_ | `robothor-engine` | no | legacy | Authorized-user credentials used by the Workspace CLI. |
 | `GOOGLE_WORKSPACE_CLI_TOKEN` | str | _(unset)_ | `robothor-engine` | yes | legacy | Workspace access token for native conditional calendar requests. |

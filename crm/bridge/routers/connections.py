@@ -90,6 +90,7 @@ def _json(listed: service.Listed) -> dict[str, Any]:
     return {
         "connector": listed.connector,
         "name": listed.name,
+        "description": listed.description,
         "state": listed.state,
         "accountLabel": listed.label,
         "scopes": listed.scopes,

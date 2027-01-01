@@ -323,11 +323,11 @@ async def test_stop_pressed_twice_still_keeps_what_was_said(
     saving, go_on = asyncio.Event(), asyncio.Event()
     keep = assistant_chat._keep
 
-    async def slowly(auth: Any, key: str, role: str, text: str) -> int | None:
+    async def slowly(auth: Any, key: str, role: str, text: str, *more: Any) -> int | None:
         if role == "assistant":
             saving.set()
             await go_on.wait()
-        return await keep(auth, key, role, text)
+        return await keep(auth, key, role, text, *more)
 
     monkeypatch.setattr(assistant_chat, "_keep", slowly)
     sending = asyncio.create_task(send(as_role(), chat_id))

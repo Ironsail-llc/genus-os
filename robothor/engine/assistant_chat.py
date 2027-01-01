@@ -210,11 +210,14 @@ async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.
     return task
 
 
-async def _keep(auth: Any, key: str, role: str, text: str) -> int | None:
+async def _keep(
+    auth: Any, key: str, role: str, text: str, steps: list[dict[str, str]] | None = None
+) -> int | None:
     """Save one message. None when the chat was deleted meanwhile."""
     found = await _off_loop(
-        auth, chat_store.save_message, key, role, text, channel="webchat", tenant_id=auth.tenant_id
-    )
+        auth, chat_store.save_message, key, role, text, channel="webchat",
+        tenant_id=auth.tenant_id, extras={"steps": steps} if steps else None,
+    )  # fmt: skip
     return None if found is None else int(found)
 
 
@@ -232,9 +235,15 @@ async def _answer(turn: _Turn, auth: Any, chat_id: str, asked: dict[str, Any]) -
     # round, so a step has an id of its own.
     under_way: dict[str, tuple[str, str, str]] = {}
     begun = itertools.count(1)
+    #: Step id -> the step as it is now, in the order they began.
+    steps: dict[str, dict[str, str]] = {}
 
     async def on_event(event: dict[str, Any]) -> None:
         turn.tell(event["event"], event)
+
+    def tell_step(step: dict[str, str]) -> None:
+        steps[step["id"]] = step
+        turn.tell("step", step)
 
     async def on_tool(event: dict[str, Any]) -> None:
         await on_event(event)
@@ -244,11 +253,10 @@ async def _answer(turn: _Turn, auth: Any, chat_id: str, asked: dict[str, Any]) -
             if tool == "use_my_app":
                 wanted = event["args"].get("app")
                 app = await personal_apps.name_of(auth.tenant_id, auth.user_id, wanted)
-            step = under_way[call] = f"step-{next(begun)}", tool, app
-            turn.tell("step", {"id": step[0], "label": assistant_steps.label(tool, app)})
+            under_way[call] = f"step-{next(begun)}", tool, app
+            tell_step(assistant_steps.step(*under_way[call]))
         elif event["event"] == "tool_end" and call in under_way:
-            step_id, tool, app = under_way.pop(call)
-            turn.tell("step", {"id": step_id, "label": assistant_steps.label(tool, app, event)})
+            tell_step(assistant_steps.step(*under_way.pop(call), event))
 
     run_id = None
     try:
@@ -277,7 +285,8 @@ async def _answer(turn: _Turn, auth: Any, chat_id: str, asked: dict[str, Any]) -
         status, text = "failed", NOT_FINISHED
     message_id, items = None, None
     try:
-        message_id = await _keep(auth, key, "assistant", text)
+        ended = [step for step in steps.values() if step["state"] != "running"]
+        message_id = await _keep(auth, key, "assistant", text, ended)
         if message_id is not None:
             items = await _off_loop(
                 auth, actions.show_under, Actor.from_auth(auth), chat_id, message_id

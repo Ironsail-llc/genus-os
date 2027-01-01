@@ -261,7 +261,7 @@ async def test_the_person_sees_what_it_is_doing(live):
     plain = store.list_messages(live.actor("alice"), live.chats["alice"])["messages"][-1]
     assert "steps" not in plain
     store.delete_chat(live.actor("alice"), live.chats["alice"])
-    assert live.world.sql("SELECT 1 FROM chat_messages WHERE message::text LIKE '%%Notes%%'") == []
+    assert live.world.sql("SELECT 1 FROM chat_messages WHERE id = %s", (answer["id"],)) == []
 
 
 # ─── A change waits, and is made once ────────────────────────────────

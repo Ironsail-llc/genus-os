@@ -89,6 +89,9 @@ With "confirm changes" off in the person's preferences, changes run at once. The
 shown and recorded in the same way. One whose answer was lost is refused if the
 Assistant asks for the very same again in that answer.
 
+`GENUS_ASSISTANT_NOTE` puts one line of your own under the message box, for what people
+should keep in mind. Left empty, there is none.
+
 **What was done under their name** is listed for that person alone. It is in
 `assistant_actions` (migration 217), and not in the operators' effect ledger.
 Deleting the chat deletes the arguments and answers, and keeps the line that says
@@ -113,14 +116,18 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `GET /search?q=&limit=` | `{results: [{chat, snippet}]}` over titles and words |
 | `/projects`, `/projects/{id}` | `{name, instructions}`. Deleting one keeps its chats |
 | `/prompts`, `/prompts/{id}` | `{title, body}` |
-| `GET`, `PATCH /preferences` | `{instructions, confirmChanges}` |
+| `GET`, `PATCH /preferences` | `{instructions, confirmChanges, note}`. `note` is the instance's line for under the message box, or empty; `PATCH` does not take it |
 
 An answer is a stream of server-sent events: `turn` first (`chatId` and the kept
-`message`), then `delta` (`text` to add), `step` (`id` and a `label` such as "Looked at
+`message`), then `delta` (`text` to add), `step` (`{id, label, state}`, such as "Looked at
 tasks"; a later one with the same `id` replaces it) and the tool and status events of the
 other chats, and `done` last (`text`, `status`, `messageId`, `runId`). `status` is
 `completed`, `stopped` or `failed`. `text` in `done` is the whole answer and
 replaces what the deltas built up.
+
+A step's `state` is `running`, `done` or `failed`. The steps that ended are kept with
+the answer: its message in `/messages` has them as `steps`, in the order they began, and
+has no `steps` when there were none. They go when the chat is deleted.
 
 An answer that asks to change something has `items`, on `done` and on the message in
 `/messages`. Each is one set, the calls of one tool: `{kind: "changes", id, title, app,
@@ -132,7 +139,8 @@ is a set that was decided and is still being made: an item without a `result` is
 still to come, and nothing is left to decide. A decision waits up to 25 seconds for
 its changes and then answers `running`; read the messages again to see them finish. `result`
 is `done`, `failed` or `skipped`, and `error` is a sentence for the person. Approving
-while the app is not connected is 409 `not_connected`, and the set goes on waiting.
+while the app is not connected, or when its sign-in turns out to have ended, is 409
+`not_connected`: nothing was sent, and the set goes on waiting.
 
 The answer belongs to the chat, not to the page: closing the page does not stop
 it, and `stream` picks it up. A second message while one is being answered is

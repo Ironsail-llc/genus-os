@@ -24,6 +24,8 @@ registered there for Genus.
     ```yaml
     id: notes
     name: Notes
+    # One line for people to read beside it, at most 200 characters. May be left out.
+    description: Your own notes. Nothing is shared without asking you.
     mcp_url: https://notes.example.com/mcp
     client_id: genus
     scopes: [notes.read, notes.write]
@@ -158,11 +160,12 @@ acting in another company, gets 403.
 
 | Route | Answer |
 |---|---|
-| `GET /api/connections` | `{"connections": [{connector, name, state, accountLabel, scopes, connectedAt}]}` |
+| `GET /api/connections` | `{"connections": [{connector, name, description, state, accountLabel, scopes, connectedAt}]}` |
 | `POST /api/connections/{connector}/start` | `{authorizationUrl, expiresAt}`. Send the browser there within 10 minutes. |
 | `GET /api/connections/callback` | `{"connection": {...}}`, one entry of the list |
 | `DELETE /api/connections/{connector}` | `{"ok": true, "revoked": true}`. `revoked` is whether the app confirmed it. |
 
+`description` is the line from the app's file, as plain text, or empty.
 An app the person's role may not use is left out, or `not_offered` if they had
 connected it. `state` is `connected`, `needs_sign_in`, `not_connected` or `not_offered`.
 

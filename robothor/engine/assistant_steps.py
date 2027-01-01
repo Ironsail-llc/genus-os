@@ -1,7 +1,7 @@
 """What the Assistant is doing, in a few words, while its answer is written.
 
-One ``step`` (``{id, label}``) when a tool call begins and one with the same id
-when it ends. A label says where it looks or which app it uses, never what for:
+One ``step`` (``{id, label, state}``) when a tool call begins and one with the same id
+when it ends. Those that ended are kept with the answer. A label says where it looks or which app it uses, never what for:
 none of it is the model's words or a tool's answer.
 """
 
@@ -32,7 +32,13 @@ _PLACES = {
 }
 
 
-def label(tool: str, app: str, end: dict[str, Any] | None = None) -> str:
+def step(step_id: str, tool: str, app: str, end: dict[str, Any] | None = None) -> dict[str, str]:
+    """``state`` is ``running``, ``done`` or ``failed``."""
+    state = "running" if end is None else "failed" if end.get("error") else "done"
+    return {"id": step_id, "label": _label(tool, app, end), "state": state}
+
+
+def _label(tool: str, app: str, end: dict[str, Any] | None) -> str:
     """The step's words. ``app`` is the app's own name, for a call that uses one;
     ``end`` is the engine's ``tool_end`` event, once there is one."""
     uses_app = tool == "use_my_app"

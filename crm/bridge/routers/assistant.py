@@ -32,6 +32,7 @@ from robothor.assistant import actions, store
 from robothor.assistant.errors import AssistantError, AssistantNotFound
 from robothor.rooms.access import Actor
 from robothor.rooms.keys import canonical_uuid
+from robothor.settings import get_settings
 from routers._audit import audited
 from routers._engine_client import engine_passthrough
 
@@ -347,9 +348,14 @@ def delete_prompt(prompt_id: str, request: Request) -> Response:
     return Response(status_code=204)
 
 
+def _with_note(preferences: dict[str, Any]) -> dict[str, Any]:
+    """The instance's own line for under the message box goes with them."""
+    return {**preferences, "note": " ".join(get_settings().channels.assistant_note.split())}
+
+
 @router.get("/preferences")
 def get_preferences(request: Request) -> dict[str, Any]:
-    return store.get_preferences(_person(request))
+    return _with_note(store.get_preferences(_person(request)))
 
 
 @router.patch("/preferences")
@@ -361,4 +367,4 @@ def update_preferences(request: Request, body: PreferenceChanges = Body(...)) ->
         confirm_changes=changes.get("confirmChanges"),
     )
     audited(request, "assistant.preferences.update", action="preferences", fields=sorted(changes))
-    return saved
+    return _with_note(saved)

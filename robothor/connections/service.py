@@ -104,6 +104,8 @@ class Listed:
     label: str = ""
     scopes: list[str] = field(default_factory=list)
     connected_at: datetime | None = None
+    #: What the admin says of the app.
+    description: str = ""
 
     @property
     def account(self) -> Account:
@@ -277,21 +279,23 @@ def listing(tenant_id: str, user_id: str) -> list[Listed]:
     person = _owner(tenant_id, user_id, "").user_id
     mine = {row.connector: row for row in store.for_person(tenant_id, person)}
     role = store.active_role(tenant_id, person)
-    offered = {c.id: c.name for c in catalog.offered(tenant_id) if c.is_for(role)}
+    offered = {c.id: c for c in catalog.offered(tenant_id) if c.is_for(role)}
     found = []
     for connector_id in sorted({*offered, *mine}):
-        row = mine.get(connector_id)
+        row, app = mine.get(connector_id), offered.get(connector_id)
+        name, description = (app.name, app.description) if app else (connector_id, "")
         if row is None:
-            found.append(Listed(connector_id, offered[connector_id], "not_connected"))
+            found.append(Listed(connector_id, name, "not_connected", description=description))
             continue
         found.append(
             Listed(
                 connector_id,
-                offered.get(connector_id, connector_id),
-                row.state if connector_id in offered else "not_offered",
+                name,
+                row.state if app else "not_offered",
                 row.label,
                 row.scopes,
                 row.connected_at,
+                description,
             )
         )
     return found
@@ -413,7 +417,10 @@ async def finish(
     except AccountInactive:
         await oauth.revoke(connector, tokens, secret)
         raise
-    return Listed(connector.id, connector.name, "connected", grant.label, scopes, datetime.now(UTC))
+    return Listed(
+        connector.id, connector.name, "connected", grant.label, scopes, datetime.now(UTC),
+        connector.description,
+    )  # fmt: skip
 
 
 async def disconnect(tenant_id: str, user_id: str, connector_id: str) -> bool:
