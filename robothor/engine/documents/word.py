@@ -257,7 +257,7 @@ class _Reader:
 
     def _paragraph(self, element: Any) -> tuple[str, int, bool]:
         """Text, heading level (0 for none) and whether it is a list item."""
-        text = self.inline(element).strip()
+        text = self.inline(element).rstrip().lstrip("\n ")  # a tab is an empty first column
         properties = child_of(element, "pPr")
         style_id = value_of(child_of(properties, "pStyle")) or self._styles.default
         outline = child_of(properties, "outlineLvl")
@@ -274,6 +274,7 @@ class _Reader:
             return f"{'#' * min(level, 6)} {one_line(shown)}", level, False
         if label is None:
             return text, 0, False
+        text = text.lstrip()
         indent = "  " * depth if label == "-" else ""
         return f"{indent}{label} {text}".rstrip() if label else text, 0, True
 

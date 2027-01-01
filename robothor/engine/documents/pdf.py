@@ -390,7 +390,7 @@ def _page_block(page: Any, number: int) -> Block:
     from pypdf.errors import LimitReachedError
 
     try:
-        text = _page_text(page).strip()
+        text = _page_text(page).rstrip().lstrip("\n ")  # a tab is an empty first cell
     except LimitReachedError as exc:
         raise DocumentError("too_large", f"page {number} is too large once unpacked") from exc
     where = f"page {number}"
@@ -404,7 +404,7 @@ def _page_block(page: Any, number: int) -> Block:
         except Exception as exc:  # noqa: BLE001 - a broken annotation must not cost the page text
             logger.debug("pdf page %d extras not read: %s", number, type(exc).__name__)
             extra = ""
-        text = f"{text}\n{extra}".strip() if extra else text
+        text = "\n".join(filter(None, (text, extra)))
     if scanned:
         return scan_block(number, text)
     if not text:
