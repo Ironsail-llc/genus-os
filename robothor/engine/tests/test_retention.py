@@ -312,6 +312,18 @@ class TestRunRetentionCleanup:
             if table not in ("telemetry", "inbox", "analyze_image", "exec"):
                 assert count == 10, table
 
+    @patch("robothor.engine.retention._cleanup_table", return_value=0)
+    def test_the_jobs_of_private_chats_are_looked_after(self, _cleanup):
+        """Answers nobody brought back, then the copies of jobs that ended."""
+        with (
+            patch("robothor.engine.messaging.purge_old_messages", return_value=0),
+            patch("robothor.assistant.handoff.answer_missed", create=True) as missed,
+            patch("robothor.assistant.handoff.drop_old_copies", return_value=3) as dropped,
+        ):
+            results = run_retention_cleanup()
+        assert missed.call_count == dropped.call_count == 1
+        assert results["inbox"] == 3
+
     @patch("robothor.engine.retention._cleanup_table")
     def test_returns_correct_counts(self, mock_cleanup):
         mock_cleanup.side_effect = lambda table, **kwargs: 500 if table == "agent_run_steps" else 0
