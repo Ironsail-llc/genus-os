@@ -188,7 +188,7 @@ for (const width of [1440, 390]) {
       await page.getByRole("textbox", { name: "What it puts in the message box" }).fill("Chase this");
       await page.getByRole("button", { name: "Save" }).click();
       await page.getByRole("button", { name: "Close" }).click();
-      await page.getByRole("button", { name: "Chase it" }).click();
+      await page.getByRole("button", { name: "Chase it", exact: true }).click();
       await expect(page.getByRole("textbox", { name: "Message" })).toHaveValue("Chase this");
       await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
     });
