@@ -121,7 +121,8 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
               onAskAgain={message.failed && message === last && !live ? askAgain : undefined}
             />
           ))}
-          {live && <LiveRow answer={live} reconnecting={reconnecting} />}
+          {/* Once the answer is stored it stands there itself: never both, not for a frame. */}
+          {live && last?.role !== "assistant" && <LiveRow answer={live} reconnecting={reconnecting} />}
         </div>
       </div>
       <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">
