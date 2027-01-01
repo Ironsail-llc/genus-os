@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from robothor.engine.models import SpawnContext
 from robothor.engine.sanitize import sanitize_log
 from robothor.engine.spawn_cancel import ChildRunWatch, finalize_abandoned_child
+from robothor.engine.task_completion import worker_delegation
 from robothor.engine.tools.constants import OPT_IN_TOOLS
 
 if TYPE_CHECKING:
@@ -413,6 +414,12 @@ async def _handle_spawn_agent(
         "total_cost_usd": run.total_cost_usd,
         "steps": len(run.steps),
     }
+    owner = worker_delegation(run, child_spawn_ctx)
+    if owner is not None and owner.pending:
+        result["task_hold"] = (
+            "A worker left work pending. This turn cannot close the task automatically. "
+            "Verify the remaining work before resolving the task or arrange follow-up."
+        )
     if run.error_message:
         result["error"] = run.error_message
 

@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from robothor.engine.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from robothor.engine.models import AgentRun, SpawnContext
+    from robothor.engine.models import AgentRun, SpawnContext, TaskDelegation
     from robothor.engine.session import AgentSession
 
 logger = logging.getLogger(__name__)
@@ -64,14 +64,22 @@ def capture_pending_items(
     # Publish before returning to the parent. Writing the task's next action
     # happens asynchronously and may race the parent's own finalization.
     if run.pending_task_items and spawn_context is not None:
-        owner = spawn_context.delegation
-        if (
-            owner is not None
-            and run.parent_run_id == spawn_context.parent_run_id == owner.run_id
-            and run.tenant_id == owner.tenant_id
-            and run.task_id == spawn_context.parent_task_id == owner.task_id
-        ):
+        owner = worker_delegation(run, spawn_context)
+        if owner is not None:
             owner.pending = True
+
+
+def worker_delegation(run: AgentRun, context: SpawnContext) -> TaskDelegation | None:
+    """Only a direct worker on this assignment may set or report its hold."""
+    owner = context.delegation
+    if (
+        owner is not None
+        and run.parent_run_id == context.parent_run_id == owner.run_id
+        and run.tenant_id == owner.tenant_id
+        and run.task_id == context.parent_task_id == owner.task_id
+    ):
+        return owner
+    return None
 
 
 def with_delegation(
