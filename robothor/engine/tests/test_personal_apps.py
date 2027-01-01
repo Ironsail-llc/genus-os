@@ -74,6 +74,8 @@ class Live:
         self.script: dict[str, list[list[tuple[str, dict[str, Any]]]]] = {}
         #: The same word -> everything the model was sent.
         self.seen: dict[str, list[dict[str, Any]]] = {}
+        #: What the page was sent in the last turn.
+        self.events: list[tuple[str, dict[str, Any]]] = []
         self.chats = {
             who: str(store.create_chat(self.actor(who))["id"]) for who in ("alice", "bob")
         }
@@ -101,9 +103,13 @@ class Live:
         self.script[word] = [list(s) if isinstance(s, list) else [s] for s in steps]
         answer = await self.post(who, f"{self.chats[who]}/messages", content=f"{word} please")
         assert answer.status_code == 200, answer.text
-        event = answer.text.strip().split("\n\n")[-1]
-        assert event.startswith("event: done")
-        done: dict[str, Any] = json.loads(event.partition("data: ")[2])
+        said = [e for e in answer.text.strip().split("\n\n") if e.startswith("event: ")]
+        self.events = [
+            (e.split("\n")[0].removeprefix("event: "), json.loads(e.partition("data: ")[2]))
+            for e in said
+        ]
+        last, done = self.events[-1]
+        assert last == "done"
         assert done["status"] == "completed", done
         return done
 
@@ -205,6 +211,46 @@ async def test_without_a_working_sign_in_it_says_what_to_do(live, state):
     want = "administrator" if state == "not for them" else "Your accounts"
     assert told.count(want) >= 3, told
     assert live.app.asked == [] and live.items("alice") == []
+
+
+async def test_a_call_an_admin_declared_as_reading_waits_for_nobody(live):
+    rule = {"tool": "run_action", "argument": "action", "values": ["get_*"]}
+    offer = live.app.declaration(read_tools=[rule])
+    catalog.put(live.world.ours, catalog.Connector.model_validate(offer))
+
+    def act(action: str) -> tuple[str, dict[str, Any]]:
+        given = {"app": "notes", "tool": "run_action", "arguments": {"action": action}}
+        return "use_my_app", given
+
+    done = await live.say(
+        "alice", "ALPHA", ("list_my_apps", {"app": "notes"}), [act("get_page"), act("close_page")]
+    )
+    assert live.app.calls == [("alice", "run_action", {"action": "get_page"})]
+    assert [len(made["items"]) for made in done["items"]] == [1]
+    assert "get_*" in live.told("ALPHA"), "and the model is told which"
+    assert [d["text"] for d in actions.activity(live.actor("alice"))] == [
+        "Looked something up in Notes"
+    ]
+
+
+async def test_the_person_sees_what_it_is_doing(live):
+    live.app.notes["alice"] = ["zanzibarite"]
+    await live.say(
+        "alice", "ALPHA", ("search_records", {"query": "zanzibarite"}), LOOK, new("zanzibarite"),
+        new("x", tool="no_such_tool"), ("use_my_app", {"app": "zanzibarite", "tool": "x"}),
+    )  # fmt: skip
+    steps = [data for name, data in live.events if name == "step"]
+    assert all(set(step) == {"id", "label"} for step in steps)
+    assert "zanzibarite" not in str(steps), "where, never what"
+    latest = {step["id"]: step["label"] for step in steps}
+    assert len(steps) == 2 * len(latest), "each says it began and how it ended"
+    assert steps[0]["label"] == "Looking at records" and steps[2]["label"] == "Using Notes"
+    assert list(latest.values())[1:] == [
+        "Used Notes",
+        "Prepared a change in Notes",
+        "Could not use Notes",
+        "Could not use your app",
+    ]
 
 
 # ─── A change waits, and is made once ────────────────────────────────

@@ -176,6 +176,44 @@ def test_one_tool_that_runs_many_actions_can_be_blocked_by_action(world, app):
 
 
 @pytest.mark.parametrize(
+    "action",
+    ["order_sign", " Order_SIGN\n", "x_Transmit_all", "a_transmit", 7, None, ["order_sign"], {}],
+)
+def test_a_family_of_actions_is_blocked_by_pattern(world, app, action):
+    rule = {"tool": "run_*", "argument": "action", "values": ["*_sign", "*_transmit*"]}
+    offer(world, app, blocked_tools=[rule], read_tools=["run_action"])
+    for ask in (look, change):
+        with pytest.raises(Blocked):
+            ask(world, tool="run_action", action=action)
+    with pytest.raises(Blocked):
+        change(world, "run_action", Action="order_sign")
+    assert app.calls == []
+    assert change(world, "run_action", action="order_signature_list").state == "done"
+
+
+def test_an_admin_can_say_which_calls_only_read(world, app):
+    rule = {"tool": "run_action", "argument": "action", "values": ["get_*", "*_list"]}
+    offer(world, app, read_tools=["delete_note", rule])
+    for action in ("get_order", " Orders_List "):
+        tool, answer = look(world, tool="run_action", action=action)
+        assert tool.reads and answer.state == "done", action
+    assert look(world, tool="delete_note", title="x")[1].state == "done"
+    assert len(app.calls) == 3
+    for given in ({"action": "close_order"}, {"action": ["get_order"]}, {"action": None}, {}):
+        tool, answer = look(world, tool="run_action", **given)
+        assert not tool.reads and answer is None, given
+    assert look(world, tool="create_note", title="x")[1] is None
+    assert len(app.calls) == 3, "what was not declared waits"
+
+
+def test_blocked_wins_over_read(world, app):
+    offer(world, app, read_tools=["*"], blocked_tools=["delete_*"])
+    with pytest.raises(Blocked):
+        look(world, tool="delete_note", title="x")
+    assert "delete_note" not in names(world, "alice") and app.calls == []
+
+
+@pytest.mark.parametrize(
     "bad",
     [
         {"roles": ["everyone"]},
@@ -183,6 +221,8 @@ def test_one_tool_that_runs_many_actions_can_be_blocked_by_action(world, app):
         {"blocked_tools": [""]},
         {"blocked_tools": [{"tool": "run_action", "values": ["x"]}]},
         {"blocked_tools": [{"tool": "run_action", "argument": "action", "values": []}]},
+        {"read_tools": [""]},
+        {"read_tools": [{"tool": "run_action", "values": ["x"]}]},
     ],
 )
 def test_a_declaration_that_says_it_wrong_is_refused(app, bad):
