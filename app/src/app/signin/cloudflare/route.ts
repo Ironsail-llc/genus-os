@@ -14,6 +14,7 @@ import type { NextRequest } from "next/server";
 
 import { signIn } from "@/lib/auth";
 import { CF_JWT_HEADER, cfAccessEnabled } from "@/lib/cf-access";
+import { INVITATION_REQUIRED, isInvitationRequired } from "@/lib/sign-in-refusal";
 
 export const dynamic = "force-dynamic";
 
@@ -126,7 +127,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       redirect: false,
     });
     return NextResponse.redirect(onOrigin(target || callbackUrl, origin));
-  } catch {
-    return NextResponse.redirect(new URL("/signin?error=CloudflareAccessFailed", origin));
+  } catch (error) {
+    // The same query Auth.js itself sends an OIDC sign-in back with.
+    const query = isInvitationRequired(error)
+      ? `error=CredentialsSignin&code=${INVITATION_REQUIRED}`
+      : "error=CloudflareAccessFailed";
+    return NextResponse.redirect(new URL(`/signin?${query}`, origin));
   }
 }

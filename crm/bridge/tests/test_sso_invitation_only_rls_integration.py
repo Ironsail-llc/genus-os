@@ -28,6 +28,7 @@ from test_local_login_child_tenant_rls_integration import (  # noqa: E402, F401,
     sso_env,
 )
 from test_tenant_switch_rls_integration import (  # noqa: E402, F401, F811 - pytest fixtures
+    _AppRoleConn,
     _signing_key,
     app_role,
     tenants,  # noqa: F811 - the imported fixture
@@ -320,10 +321,22 @@ async def test_a_child_admins_earlier_invitation_does_not_take_or_block_the_root
 # ─── the refusal is audited, without the address ─────────────────────────
 
 
+@pytest.fixture
+def audit_in_this_test(db_conn):
+    """Audit rows go through this test's own connection: the audit logger's
+    pool outlives a test, so a later test would read a rolled-back one."""
+    from robothor.audit import logger
+
+    logger.set_connection_factory(lambda: _AppRoleConn(db_conn))
+    yield
+    logger.reset_connection_factory()
+
+
 @pytest.mark.asyncio
 async def test_a_refusal_is_audited_for_the_platform_tenant_without_the_address(
     test_client,
     db_conn,
+    audit_in_this_test,
     tenants,  # noqa: F811 - the imported fixture
     invitation_only,
     person,

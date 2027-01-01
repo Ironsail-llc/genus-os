@@ -15,6 +15,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
+from robothor.auth.runtime import sso_invitation_only
 from robothor.constants import DEFAULT_TENANT, PLATFORM_TENANT
 from robothor.db.connection import (
     get_connection,
@@ -59,13 +60,26 @@ def canonical_email(email: str | None) -> str:
 class AccountProvisioningError(RuntimeError):
     """Base class for fail-closed SSO account resolution failures."""
 
+    #: Why, as an id for the audit row. Never part of the sign-in answer.
+    reason = "refused"
+
 
 class AccountInactiveError(AccountProvisioningError):
     """The IdP identity is bound to an account that is not active."""
 
+    reason = "inactive"
+
 
 class AccountBindingRequiredError(AccountProvisioningError):
     """An existing email identity needs an explicit administrator binding."""
+
+    reason = "binding_required"
+
+
+class InvitationRequiredError(AccountProvisioningError):
+    """Nobody invited this person, and this instance admits invited people only."""
+
+    reason = "not_invited"
 
 
 class UnsafeProvisioningRoleError(AccountProvisioningError):
@@ -426,7 +440,10 @@ def jit_provision(
     """Resolve (or create) the account for a verified SSO identity, just-in-time.
 
     Resolution order: (1) an active account already bound to ``(issuer,
-    subject)``; (2) a new, non-privileged account when the email is unused.
+    subject)``; (2) an existing account whose live binding grant this sign-in
+    spends; (3) a new, non-privileged account when the email is unused, unless
+    ``GENUS_SSO_INVITATION_ONLY`` is on, which refuses instead
+    (``InvitationRequiredError``).
 
     Email equality is deliberately *not* an identity-binding mechanism.  An
     existing account (including the owner bootstrap account and invitations)
@@ -477,7 +494,12 @@ def _jit_provision(
         #     grant for any address in its own tenant; honouring that against
         #     routing would be a per-address domain claim without the root
         #     gate that claims have. A child admin's grant keeps the old rule:
-        #     it is spent only when the address routes to that child.
+        #     it is spent only when the address routes to that child. This
+        #     holds under GENUS_SSO_INVITATION_ONLY too, even when that grant
+        #     is the only one and no other account exists: a bind is permanent
+        #     and platform-wide, so the first child to type an address would
+        #     own that person's every later sign-in, and a later invitation
+        #     from the tenant they belong to could no longer reach them.
         #   * the routed tenant has no account for the address at all, so a
         #     grant elsewhere can never capture a sign-in that routing already
         #     names an account for (the platform's bootstrap owner, before its
@@ -592,6 +614,11 @@ def _jit_provision(
             raise AccountBindingRequiredError(
                 "existing account must be explicitly bound to the SSO identity"
             )
+
+        # Asked here, at the only INSERT a sign-in can reach, so that no caller
+        # can forget it.
+        if sso_invitation_only():
+            raise InvitationRequiredError("no live invitation for this SSO identity")
 
         cur.execute(
             """INSERT INTO user_accounts

@@ -253,6 +253,12 @@ environment's vault.secrets.cache.path is authoritative.
   value: {{ .Values.global.authEnforce | quote }}
 - name: GENUS_LOCAL_LOGIN
   value: {{ .Values.global.localLogin | default false | quote }}
+{{- /* Only when on: an environment value beats config.yaml, so rendering
+       "false" would undo an operator who turned it on there. */}}
+{{- if .Values.global.ssoInvitationOnly }}
+- name: GENUS_SSO_INVITATION_ONLY
+  value: {{ .Values.global.ssoInvitationOnly | quote }}
+{{- end }}
 - name: GENUS_TRUSTED_PROXIES
   value: {{ .Values.global.trustedProxies | default "" | quote }}
 {{- /* Defaults TRUE, so `default` is the wrong helper: it would rewrite an

@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from robothor.auth import accounts, local_login, tokens
 from robothor.auth.deps import get_current_user
+from robothor.auth.runtime import sso_invitation_only
+from robothor.constants import PLATFORM_TENANT
 from robothor.db.connection import tenant_scope, unbound_scope
 from robothor.sanitize import sanitize_log
 
@@ -188,6 +190,35 @@ def _issue_for_account(
     return accounts.issue_for_account(account, user_agent=user_agent, ip=ip)
 
 
+def _sso_refusal(
+    request: Request, exc: accounts.AccountProvisioningError, *, routed_tenant: str
+) -> JSONResponse:
+    """The one answer to a verified person who may not sign in.
+
+    It never says why: that would reveal whether an email maps to a
+    privileged, invited or disabled local account. By invitation only it
+    carries a code, the same for every reason, which the sign-in page turns
+    into "ask your administrator to invite you".
+
+    The reason goes to the PLATFORM tenant's audit trail, with no address. In
+    a child's own trail it would let that child's admin tell a known address
+    from an unknown one.
+    """
+    body = {"error": "account not eligible for SSO"}
+    if sso_invitation_only():
+        body["code"] = "invitation_required"
+        audited(
+            request,
+            "auth.sso.refused",
+            action="-",
+            status="denied",
+            audit_tenant_id=PLATFORM_TENANT,
+            reason=exc.reason,
+            routed_tenant=routed_tenant,
+        )
+    return JSONResponse(body, status_code=403)
+
+
 @router.post("/sso", response_model=None)
 def sso_exchange(
     body: SsoExchangeRequest,
@@ -230,10 +261,8 @@ def _sso_exchange(
             display_name=body.display_name,
             tenant_id=tenant_id,
         )
-    except accounts.AccountProvisioningError:
-        # Do not reveal whether an email maps to a privileged, invited, or
-        # disabled local account.
-        return JSONResponse({"error": "account not eligible for SSO"}, status_code=403)
+    except accounts.AccountProvisioningError as exc:
+        return _sso_refusal(request, exc, routed_tenant=tenant_id)
     routed_over = account.pop(accounts.GRANT_OVERRODE_ROUTING, None)
     if routed_over is not None:
         # A binding grant put this person in the tenant holding their account,
@@ -251,8 +280,8 @@ def _sso_exchange(
     ip = request.client.host if request.client else None
     try:
         return _issue_for_account(account, user_agent=request.headers.get("user-agent"), ip=ip)
-    except accounts.AccountInactiveError:
-        return JSONResponse({"error": "account not eligible for SSO"}, status_code=403)
+    except accounts.AccountInactiveError as exc:
+        return _sso_refusal(request, exc, routed_tenant=tenant_id)
 
 
 @router.post("/refresh", response_model=None)
