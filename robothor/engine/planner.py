@@ -169,11 +169,10 @@ async def _plan_completion(model: str, prompt: str, session: AgentSession | None
                 auxiliary=True,
             )
             # The provider wrapper already accounted for goal-level spend.
-            # Mirror the reported charge on this run without billing it again.
+            # Count the charge, but only answer calls predict the next answer cost.
             cost = usage_cost_usd(response)
             if cost is not None:
                 session.run.total_cost_usd += cost
-                session.record_step_cost(cost)
         except Exception as exc:
             # A recording error must never cause another provider call.
             logger.warning("Could not record planning usage (%s)", type(exc).__name__)
