@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import httpx
@@ -56,8 +56,10 @@ class AppTool:
     title: str
     description: str
     input_schema: dict[str, Any]
-    #: The app says it only reads. Anything else is a change.
+    #: The app, or an admin, says it only reads. Anything else is a change.
     reads: bool
+    #: With these values of these arguments it only reads (``Connector.read_tools``).
+    reads_when: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -152,7 +154,8 @@ async def _tools(session: ClientSession, connector: Connector) -> list[AppTool]:
                     title=tool.title or (notes and notes.title) or "",
                     description=tool.description or "",
                     input_schema=tool.inputSchema,
-                    reads=bool(notes and notes.readOnlyHint is True),
+                    reads=bool(notes and notes.readOnlyHint is True) or connector.reads(tool.name),
+                    reads_when=connector.reads_when(tool.name),
                 )
             )
         cursor = page.nextCursor
@@ -204,15 +207,16 @@ async def list_tools(tenant_id: str, user_id: str, connector_id: str) -> list[Ap
 async def use(
     tenant_id: str, user_id: str, connector_id: str, tool: str, arguments: dict[str, Any]
 ) -> tuple[AppTool, Answer | None]:
-    """Call a tool that reads. For one that does not say it reads the answer is
+    """Call a tool that reads. For a call nobody says only reads the answer is
     None and nothing was called: that is a :func:`change`."""
     connector = await service.offered_to(tenant_id, user_id, connector_id)
     _allowed(connector, tool, arguments)
 
     async def look(session: ClientSession, wire: _Wire) -> tuple[AppTool | None, Answer | None]:
         found = next((t for t in await _tools(session, connector) if t.name == tool), None)
-        if found is None or not found.reads:
+        if found is None or not (found.reads or connector.reads(tool, arguments)):
             return found, None
+        found = replace(found, reads=True)
         return found, await _call(session, wire, tool, arguments)
 
     try:

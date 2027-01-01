@@ -87,7 +87,7 @@ def _names(pattern: str, name: str) -> bool:
     return fnmatchcase(name.strip().casefold(), pattern.casefold())
 
 
-class BlockedAction(BaseModel):
+class ActionRule(BaseModel):
     """For a tool that runs the action named in one of its arguments."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -96,12 +96,28 @@ class BlockedAction(BaseModel):
     argument: str = Field(min_length=1, max_length=200)
     values: list[Names] = Field(min_length=1, max_length=500)
 
-    def blocks(self, tool: str, arguments: Mapping[str, Any]) -> bool:
+    def covers(self, tool: str, arguments: Mapping[str, Any], *, unsaid: bool) -> bool:
+        """Whether the rule is about this call. ``unsaid`` is the answer for a call of
+        the tool that does not plainly say which action it runs."""
         if not _names(self.tool, tool):
             return False
         action = arguments.get(self.argument)
-        # A call that does not plainly say which action it runs is not let through.
-        return not isinstance(action, str) or any(_names(v, action) for v in self.values)
+        if not isinstance(action, str):
+            return unsaid
+        return any(_names(value, action) for value in self.values)
+
+
+Rules = list[Names | ActionRule]
+
+
+def _covered(rules: Rules, tool: str, arguments: Mapping[str, Any] | None, *, unsaid: bool) -> bool:
+    """Whether a rule is about this call; without ``arguments``, about every call."""
+    return any(
+        _names(rule, tool)
+        if isinstance(rule, str)
+        else arguments is not None and rule.covers(tool, arguments, unsaid=unsaid)
+        for rule in rules
+    )
 
 
 class Connector(BaseModel):
@@ -120,19 +136,29 @@ class Connector(BaseModel):
     #: Who may use the app. None: everybody.
     roles: list[Role] | None = Field(default=None, min_length=1)
     #: What nobody may do in it through Genus.
-    blocked_tools: list[Names | BlockedAction] = Field(default_factory=list, max_length=200)
+    blocked_tools: Rules = Field(default_factory=list, max_length=200)
+    #: Calls that only read, for an app that does not say so itself.
+    read_tools: Rules = Field(default_factory=list, max_length=200)
 
     def is_for(self, role: str) -> bool:
         return self.roles is None or role in self.roles
 
     def blocks(self, tool: str, arguments: Mapping[str, Any] | None = None) -> bool:
         """Whether this call is blocked; without ``arguments``, the whole tool."""
-        return any(
-            _names(rule, tool)
-            if isinstance(rule, str)
-            else arguments is not None and rule.blocks(tool, arguments)
-            for rule in self.blocked_tools
-        )
+        return _covered(self.blocked_tools, tool, arguments, unsaid=True)
+
+    def reads(self, tool: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether an admin declared that this call only reads; without
+        ``arguments``, every call of the tool."""
+        return _covered(self.read_tools, tool, arguments, unsaid=False)
+
+    def reads_when(self, tool: str) -> dict[str, list[str]]:
+        """The arguments, and their values, with which this tool only reads."""
+        found: dict[str, list[str]] = {}
+        for rule in self.read_tools:
+            if isinstance(rule, ActionRule) and _names(rule.tool, tool):
+                found.setdefault(rule.argument, []).extend(rule.values)
+        return found
 
     def may_call(self, url: str) -> bool:
         wanted = origin(url)

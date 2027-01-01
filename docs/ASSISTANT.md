@@ -62,9 +62,9 @@ connection and opens a session of its own. Without a working connection the pers
 is told what to do; no other account is ever used.
 
 **Looking something up runs at once.** That is a tool the app marks as read-only
-(the MCP `readOnlyHint`). Every other tool is a change, one without the mark
-included. An app that puts reading and writing behind one tool therefore asks for
-each lookup too.
+(the MCP `readOnlyHint`), or a call an admin
+[declared as reading](CONNECTIONS.md#what-runs-without-asking). Everything else is a
+change.
 
 **A change waits for the person.** It is stored with its exact arguments and shown
 under the answer. What is shown is made from those arguments, not from the model's
@@ -110,7 +110,8 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `GET`, `PATCH /preferences` | `{instructions, confirmChanges}` |
 
 An answer is a stream of server-sent events: `turn` first (`chatId` and the kept
-`message`), then `delta` (`text` to add) and the tool and status events of the
+`message`), then `delta` (`text` to add), `step` (`id` and a `label` such as "Looked at
+tasks"; a later one with the same `id` replaces it) and the tool and status events of the
 other chats, and `done` last (`text`, `status`, `messageId`, `runId`). `status` is
 `completed`, `stopped` or `failed`. `text` in `done` is the whole answer and
 replaces what the deltas built up.

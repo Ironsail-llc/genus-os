@@ -93,8 +93,19 @@ def _named(apps: list[Listed], wanted: Any) -> Listed | None:
     return next((a for a in apps if said in (a.connector, a.name.casefold())), None)
 
 
+async def name_of(tenant_id: str, user_id: str, wanted: Any) -> str:
+    """What the person calls the app the model named, for a line on their screen."""
+    try:
+        app = _named(await _apps(tenant_id, user_id), wanted)
+    except ConnectionsError:
+        app = None
+    return app.name if app else "your app"
+
+
 def _described(tool: tools.AppTool, *, whole: bool) -> dict[str, Any]:
-    about = {"tool": tool.name, "waits_for_approval": not tool.reads}
+    about: dict[str, Any] = {"tool": tool.name, "waits_for_approval": not tool.reads}
+    if tool.reads_when and not tool.reads:
+        about["runs_at_once_when"] = tool.reads_when
     if not whole:
         return {**about, "description": tool.description.strip().partition("\n")[0][:200]}
     return {

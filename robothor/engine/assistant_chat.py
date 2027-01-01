@@ -22,6 +22,7 @@ Every refusal is ``{"detail": {"error", "message", "field"}}``, as the bridge's.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,7 +37,7 @@ from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
 from robothor.assistant.keys import ASSISTANT_AGENT, assistant_session_key
 from robothor.assistant.privacy import private_chat
 from robothor.db.connection import tenant_scope
-from robothor.engine import chat, chat_store, personal_apps
+from robothor.engine import assistant_steps, chat, chat_store, personal_apps
 from robothor.engine.chat_history import MAX_HISTORY
 from robothor.engine.chat_sse import outlive_stream, sse_response
 from robothor.engine.models import RunStatus, TriggerType
@@ -227,8 +228,27 @@ async def _answer(turn: _Turn, auth: Any, chat_id: str, asked: dict[str, Any]) -
         if new:
             turn.tell("delta", {"text": new})
 
+    # Call id -> its step's id, tool and app. Models use a call id again in a later
+    # round, so a step has an id of its own.
+    under_way: dict[str, tuple[str, str, str]] = {}
+    begun = itertools.count(1)
+
     async def on_event(event: dict[str, Any]) -> None:
         turn.tell(event["event"], event)
+
+    async def on_tool(event: dict[str, Any]) -> None:
+        await on_event(event)
+        call = str(event.get("call_id"))
+        if event["event"] == "tool_start":
+            tool, app = event["tool"], ""
+            if tool == "use_my_app":
+                wanted = event["args"].get("app")
+                app = await personal_apps.name_of(auth.tenant_id, auth.user_id, wanted)
+            step = under_way[call] = f"step-{next(begun)}", tool, app
+            turn.tell("step", {"id": step[0], "label": assistant_steps.label(tool, app)})
+        elif event["event"] == "tool_end" and call in under_way:
+            step_id, tool, app = under_way.pop(call)
+            turn.tell("step", {"id": step_id, "label": assistant_steps.label(tool, app, event)})
 
     run_id = None
     try:
@@ -237,7 +257,7 @@ async def _answer(turn: _Turn, auth: Any, chat_id: str, asked: dict[str, Any]) -
             trigger_type=TriggerType.WEBCHAT,
             trigger_detail=f"webchat:{key}",
             on_content=on_content,
-            on_tool=on_event,
+            on_tool=on_tool,
             on_status=on_event,
             tenant_id=auth.tenant_id,
             user_id=auth.user_id,

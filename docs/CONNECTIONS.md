@@ -34,6 +34,8 @@ registered there for Genus.
     roles: [owner, admin, member]
     # What nobody may do in it through Genus.
     blocked_tools: [delete_*]
+    # What only reads, when the app does not say so itself.
+    read_tools: [search_orders]
     ```
 
 4. Offer it: `genus connector set notes.yaml --tenant acme`.
@@ -82,7 +84,29 @@ blocked_tools:
 A call to that tool that does not give the argument as text is refused too. List
 every action that must not run: one that is not listed is let through.
 
-Both take effect at the next use, with no restart. Setting a file replaces the whole
+The values are patterns as well, so a whole family is blocked by `*_send` or
+`*payment*`. Prefer that to a list: an action the app adds later is then covered.
+
+### What runs without asking
+
+The Assistant asks the person before every call that may change something. That is
+every tool the app does not mark as read-only. Where an app leaves the mark out, or
+has one tool for reading and writing, say which calls only read. `read_tools` takes
+the same rules as `blocked_tools`:
+
+```yaml
+read_tools:
+  - search_orders
+  - tool: run_action
+    argument: action
+    values: [get_*, list_*]
+```
+
+What is not listed still waits for the person, and so does a call that does not give
+the argument as text. Blocked wins over read. Genus takes your word for it, so list
+only what cannot change anything.
+
+These settings take effect at the next use, with no restart. Setting a file replaces the whole
 description, so keep these lines in it.
 
 ### The client secret
