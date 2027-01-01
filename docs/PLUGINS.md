@@ -520,9 +520,11 @@ PLUGIN = {
   declare the tool read-only if it only reads. Declare `effects` for the tool, even just
   `{"fence": "tool"}`, if an interrupted tick must hold the next one instead.
 - A tool you run as a workflow step for an event is not held by another event's
-  run that was cut short: the arguments come from the event, so another event is
-  other work. The same event again still waits, and so does any call with the same
-  arguments. What the interrupted run left undone is not run again, so keep a
+  run that was cut short, as long as the step's `tool_args` use `event` only:
+  another event is then other work. The same event again still waits, and so does
+  any call with the same arguments. A step that uses an earlier step's output
+  (`steps.…`) still waits for the whole tool, because a model may have worded it;
+  declare a `target` for such a tool. What the interrupted run left undone is not run again, so keep a
   sweep for it. This too holds only while you declare no `effects` for the tool.
 - A tool that knows nothing was written (the provider refused the input) can
   say so in its result: an `error` with `"outcome_unknown": false` and

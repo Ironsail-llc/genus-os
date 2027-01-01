@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -134,6 +135,24 @@ class TestEventReachesTheWorkflow:
             run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
             seen.append(_event_identity(run))
         assert all(seen) and len(set(seen)) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_event_keeps_its_identity_when_it_ran_beside_the_backlog(self, engine_config):
+        """Redis refused the write, the run was cut short, and the event is read again."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b'{"data": {}}'}
+        seen = []
+        refused = patch.object(hooks.backlog, "enqueue", AsyncMock(side_effect=ConnectionError))
+        for way in (refused, contextlib.nullcontext()):
+            with way:
+                _, registry = await _fire(hooks, data)
+            if not seen:  # started directly, through the (stubbed) registry
+                await registry.spawn.call_args.args[0]
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert hooks.workflow_engine.execute.call_count == 2
+        assert seen[0] and seen[0] == seen[1]
 
     @pytest.mark.asyncio
     async def test_non_json_payload_kept_as_text(self, engine_config):

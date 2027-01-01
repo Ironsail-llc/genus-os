@@ -979,12 +979,16 @@ async def test_the_next_sweep_never_repeats_a_send_the_lost_one_may_have_made(
 # ── an event's run that was cut short ────────────────────────────────────
 
 
-async def _event(engine_config, tenant, args, handler, *, tool="synthetic_work", run_id=None, **ev):
-    """One event-triggered workflow run's tool step; ``ev`` is the event it runs for."""
+async def _event(
+    engine_config, tenant, args, handler, *, tool="synthetic_work", run_id=None, said=None, **ev
+):
+    """One event-triggered workflow run's tool step; ``ev`` is the event it runs for,
+    ``said`` what an earlier step of the run answered."""
     engine, run = _scheduled_tool(engine_config, tenant, handler)
     run.trigger_type = ev.pop("trigger", "hook")
     entry = {"_event_entry": ev.pop("entry")} if "entry" in ev else {}
     run.context = {"event": {"id": "", "type": "record.created", "delivery_id": "", **ev}, **entry}
+    run.context["steps"] = {"draft": {"output_text": said}}
     if run_id:
         run.id = run_id
     step = WorkflowStepDef(id="work", type=WorkflowStepType.TOOL, tool_name=tool, tool_args=args)
@@ -1044,6 +1048,35 @@ async def test_the_same_event_again_is_held_however_it_is_worded(
                 engine_config, tenant, args, work, delivery_id="event-1", entry=str(uuid4())
             )
             assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    "template", ["{{ steps.draft.output_text }}", "{{ event.type or steps.draft.output_text }}"]
+)
+async def test_an_earlier_steps_wording_still_holds_the_whole_tool(
+    effect_db, engine_config, monkeypatch, template
+):
+    """A relay names one record again in a new event, and the draft reads differently."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    args = {"record": "{{ event.record }}", "text": template}
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(
+                engine_config, tenant, args, work, said="Hello", delivery_id="event-1", record="one"
+            )
+        for event, record in (("event-2", "one"), ("event-3", "two")):
+            answer = await _event(
+                engine_config, tenant, args, work, said="Hi", delivery_id=event, record=record
+            )
+            assert answer["not_sent"] is True
+        # Nor does a call that does come from its event pass the lost one.
+        plain = await _event(engine_config, tenant, {"record": "3"}, work, delivery_id="event-4")
+        assert plain["not_sent"] is True
         assert len(calls) == 1
     finally:
         _forget(effect_db, tenant)

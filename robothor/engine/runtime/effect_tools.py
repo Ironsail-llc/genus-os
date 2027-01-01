@@ -292,8 +292,9 @@ def fences_whole_tool(tool_name: str) -> bool:
 def event_key(tool_name: str, event: str) -> str | None:
     """The fence key of a workflow step's call made for one event, or None to fence as usual.
 
-    The step's arguments are filled in from the event, never by a model, so a
-    call for another event is other work and not a reworded retry of this one.
+    The engine names the event only when the step's arguments come from the event
+    alone and not from an earlier step, whose output may be a model's wording. A
+    call for another event is then other work, not a reworded retry of this one.
     Only the same event again, however its arguments read, waits for a call
     whose outcome is unknown. An event with no identity keeps the whole-tool
     fence, and so does every tool but a plugin's that declares nothing about

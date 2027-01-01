@@ -126,7 +126,7 @@ STREAM_FIELD = "_backlog_stream"
 TYPE_FIELD = "_backlog_event_type"
 # When an event of a pause arrived: its entry's id only says when it was moved here.
 ARRIVED_FIELD = "_backlog_arrived_at"
-# Which event it is (``Waiting.source``), for one that was put aside.
+# Which event it is (``Waiting.source``): the stream and the entry it was read as.
 SOURCE_FIELD = "_backlog_source"
 
 #: A run's context key for the stream entry its event was taken from. Beside the
@@ -381,7 +381,8 @@ class WorkflowBacklog:
         deferred = self._deferred() if free is not None and ahead >= free else None
         taken = _taken_key(self.tenant_id, wf.id)
         async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.xadd(self.key(wf.id), event.fields)
+            known_as = {SOURCE_FIELD: source} if source else {}
+            pipe.xadd(self.key(wf.id), {**event.fields, **known_as})
             if source:
                 pipe.zadd(taken, {source: event.at + TAKEN_SECONDS})
                 pipe.zremrangebyscore(taken, "-inf", event.at)
@@ -517,7 +518,8 @@ class WorkflowBacklog:
             new = [e for e, until in zip(events, known, strict=True) if until is None]
             pipe.multi()
             for event in new:
-                pipe.xadd(self.key(workflow_id), {**event.fields, ARRIVED_FIELD: str(event.at)})
+                own = {SOURCE_FIELD: event.source, ARRIVED_FIELD: str(event.at)}
+                pipe.xadd(self.key(workflow_id), {**event.fields, **own})
                 pipe.zadd(taken, {event.source: math.inf})
             await pipe.execute()
         if new:
@@ -892,7 +894,10 @@ class WorkflowBacklog:
     async def _run(self, wf: Any, msg_id: str, fields: dict[str, str], stamp: float | None) -> None:
         stream = fields.pop(STREAM_FIELD, "")
         event_type = fields.pop(TYPE_FIELD, fields.get("type", ""))
-        if not await self._execute(wf, stream, event_type, fields, stamp, msg_id=msg_id):
+        source = fields.pop(SOURCE_FIELD, "")
+        if not await self._execute(
+            wf, stream, event_type, fields, stamp, msg_id=msg_id, source=source
+        ):
             # Not this run's to remove: another replica started the event's run and
             # removes the entry, or the drainer reads it again.
             self._inflight.get(wf.id, set()).discard(msg_id)
@@ -969,7 +974,9 @@ class WorkflowBacklog:
                     trigger_detail=f"{stream}:{event_type}",
                     initial_context={
                         "event": workflow_event(stream, fields),
-                        EVENT_ENTRY: msg_id or source,
+                        # Where it was first read: the same whether it ran from
+                        # the backlog or, with Redis away, beside it.
+                        EVENT_ENTRY: source or msg_id or "",
                     },
                     user_id=f"service:workflow:{wf.id}",
                     user_role="service",

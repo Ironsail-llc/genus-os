@@ -2033,7 +2033,9 @@ class WorkflowEngine:
             if scheduled
             else None
         )
-        event_token = scheduled_workflow_event.set(_event_identity(run) if scheduled else "")
+        event_token = scheduled_workflow_event.set(
+            _event_identity(run) if scheduled and _from_event_alone(step) else ""
+        )
         try:
             with run_id_scope(run.id):
                 tool_result = await self.runner.registry.execute(
@@ -3210,6 +3212,26 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
         "fleet:"
     )
+
+
+def _from_event_alone(step: WorkflowStepDef) -> bool:
+    """Whether the step's arguments are filled in from the event and nothing else.
+
+    An earlier step's output may be a model's wording, which differs when the
+    same work is done again: such a call is not known by its event.
+    """
+    try:
+        names = {
+            node.id
+            for value in (step.tool_args or {}).values()
+            if isinstance(value, str)
+            for expr in _TEMPLATE_RE.findall(value)
+            for node in _ast.walk(_ast.parse(expr, mode="eval"))
+            if isinstance(node, _ast.Name)
+        }
+    except SyntaxError:
+        return False
+    return names <= {"event", *_SAFE_FUNCS}
 
 
 def _event_identity(run: WorkflowRun) -> str:
