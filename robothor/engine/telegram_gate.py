@@ -50,11 +50,16 @@ class TelegramGate(BaseMiddleware):
                 display_name=sender.first_name or "",
                 surface=access.DIRECT_SURFACE if direct else access.GROUP_SURFACE,
             )
-        if refused is None:
+        # An account that cannot be read is let through in a private chat: a
+        # stranger gets nothing there, and the operator must not lose the bot to a
+        # database fault. In a group a stranger gets a role.
+        private = getattr(data.get("event_chat"), "type", "") == "private"
+        if refused is None or (refused.unread and private):
             return await handler(event, data)
         button = getattr(event, "callback_query", None)
         if button is not None:  # only the person who pressed it sees this
-            await button.answer(access.ACCESS_ENDED_REPLY, show_alert=True)
+            text = None if refused.unread else access.ACCESS_ENDED_REPLY
+            await button.answer(text, show_alert=text is not None)
         elif message is not None and refused.refusal:
             await message.answer(refused.refusal, parse_mode=None)
         return None

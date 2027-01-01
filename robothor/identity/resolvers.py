@@ -206,24 +206,22 @@ _shut_out: dict[tuple[str, str, str], str] = {}
 
 
 def access_ended(channel: str, identifier: str, tenant_id: str) -> str:
-    """``"disabled"``, ``"revoked"``, or ``""`` for somebody who may use ``channel``.
+    """``"disabled"``, ``"revoked"``, ``"unread"``, or ``""`` for anybody else.
 
     ``resolve_identity`` answers None for them and for a stranger alike, and a
     stranger may be let in: by an ``open`` channel, or by a Telegram group.
 
     Read each time, so that disabling or enabling an account counts from the
-    next message. When it cannot be read the last answer stands, and somebody
-    never read as shut out is let through, as ``auth.session_standing`` does for
-    a dashboard session: refusing would lock everyone out, the operator first,
-    over a fault that has nothing to do with them. A tool that acts as the
-    person makes its own check, which refuses.
+    next message. When it cannot be read, somebody last read as shut out still
+    is, and anybody else is ``"unread"``: the caller decides, knowing what it
+    gives a stranger.
     """
     key = (channel, identifier, tenant_id)
     try:
         ended = _read_access_ended(*key)
     except Exception as error:  # noqa: BLE001 - see above
         logger.warning("Could not check a %s sender's account: %s", channel, type(error).__name__)
-        return _shut_out.get(key, "")
+        return _shut_out.get(key, "unread")
     if ended:
         _shut_out[key] = ended
     else:

@@ -157,6 +157,8 @@ class AccessDecision:
     identity: IdentityContext | None = None
     refusal: str = ""
     pairing_code: str | None = None
+    #: Refused only because the database did not answer.
+    unread: bool = False
 
 
 def access_mode(channel: str) -> str:
@@ -332,6 +334,9 @@ async def ended(
     if not why:
         return None
     logger.info("channel %s refused a sender whose access is %s", channel, why)
+    if why == "unread":
+        # Silent: they may be a stranger, who must not learn that the database is down.
+        return AccessDecision(allowed=False, unread=True)
     if why == "revoked" and access_mode(channel) == "pairing":
         return await _offer_pairing(channel, native_id, tenant_id, display_name, surface)
     if surface == GROUP_SURFACE or not _may_reply(channel, native_id):
@@ -371,22 +376,28 @@ async def evaluate(
     """
     resolved_mode = mode if mode in MODES else access_mode(channel)
 
+    # Before the identity: a disabled account resolves to nobody, and nobody is a
+    # stranger, who runs as `user` where the mode lets them -- more than a viewer.
+    refused = await ended(channel, native_id, tenant_id=tenant_id, surface=surface)
+    if refused is not None and not refused.unread:
+        return refused
+
     # The mode is read BEFORE the identity, and only so a miss can be cached for
     # the right length of time: a sender waiting on a pairing is a miss by
     # definition, and remembering that for a full minute makes an approval look
     # like it did not work. The ORDER OF THE DECISION is unchanged -- a known
     # identity still short-circuits every mode, on the next line.
+    miss_ttl = PENDING_MISS_TTL_SECONDS if resolved_mode == "pairing" else None
     identity = await asyncio.to_thread(
         _resolve_known,
         channel,
         native_id,
         tenant_id,
-        negative_ttl_seconds=(PENDING_MISS_TTL_SECONDS if resolved_mode == "pairing" else None),
+        negative_ttl_seconds=0.0 if refused is not None else miss_ttl,
     )
     if identity is not None:
         return AccessDecision(allowed=True, identity=identity)
 
-    refused = await ended(channel, native_id, tenant_id=tenant_id, surface=surface)
     if refused is not None:
         return refused
 

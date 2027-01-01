@@ -58,8 +58,7 @@ should follow when the inbound pipeline moves behind `Channel.inbound_router`.
 Neither is a per-message flood: the operator notification is rate-limited to once
 per sender per hour, and the pairing reply itself to three per sender per hour.
 
-A **known identity short-circuits every mode**, checked before the mode is even
-read. Turning a channel to `pairing` is a decision about strangers, not a
+A **known identity short-circuits every mode**. Turning a channel to `pairing` is a decision about strangers, not a
 re-decision about the people already bound to it — a gate that made everyone
 re-pair would be one whose safe setting nobody dares turn on.
 
@@ -238,24 +237,31 @@ A **disabled account** is nobody here. Disabling somebody changes
 place, so both lookups read that status too: the account the pairing names, or
 the accounts of the person it belongs to.
 
-Nor are they a stranger the channel's mode decides on. They are refused in every
-mode, `open` and `allowlist` included, by `access.ended`. In a 1:1 chat they are
-told that the account is disabled and who can enable it; in a shared room they
-get silence. Approving a new pairing does not help; enabling the account does.
+Nor are they a stranger the channel's mode decides on, since a stranger may run
+with more than they had: an unknown sender under `open` runs as `user`, which is
+allowed tools a `viewer` is denied. So they are refused in every mode, by
+`access.ended`. In a 1:1 chat they are told that their access is off and who can
+turn it on; in a shared room they get silence. Approving a new pairing does not
+help; enabling the account does.
+
+A **revoked Telegram pairing** is refused the same way. Revoking also
+deactivates the `tenant_users` row the approval wrote, which is the one the bot
+reads. Under `pairing` the person is offered a new code. In the other modes no
+code is ever sent, so pairing them again means turning `pairing` on first.
 
 - **Telegram** asks before any handler runs (`engine/telegram_gate.py`), so it
   covers commands, buttons, files, reactions and messages into a live run as well
-  as plain messages. The account is read each time: disabling or enabling it
-  counts from the next message. The instance owner cannot approve a pending plan
-  whose author was disabled either, because a plan runs as its author.
-- **Slack and plugin channels** ask in `access.evaluate`. The 60 s window above
-  applies to somebody the cache still holds.
+  as plain messages. The instance owner cannot approve a pending plan whose
+  author was disabled either, because a plan runs as its author.
+- **Slack and plugin channels** ask in `access.evaluate`, which decides `/steer`
+  and `/stop` too.
 
-Work accepted before the account was disabled is not stopped: a run that has
+The account is read each time, past the caches above: disabling or enabling it
+counts from the next message. Work accepted before is not stopped: a run that has
 started finishes, and a message already waiting behind it gets its turn.
 
-If the account **cannot be read**, the last answer stands: somebody last seen
-disabled stays out, and everybody else goes on. A dashboard session is treated
-the same way. Refusing would lock the operator out of the bot during a database
-fault, which is when they need it. A tool that acts with a person's own sign-ins
-checks the account for itself and refuses when it cannot read it.
+If the account **cannot be read**, somebody last seen disabled stays out. Anybody
+else is refused, in silence, wherever a stranger could get a role, unless a cache
+still knows who they are. The exception is a private Telegram chat, where a
+stranger gets nothing anyway: it stays open, so that a database fault does not
+take the bot away from the operator.

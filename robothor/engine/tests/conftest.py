@@ -62,6 +62,20 @@ def sessions_stand(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def senders_stand(request, monkeypatch):
+    """No channel sender has a disabled account, in a test without a database.
+
+    The gates read it for every message (``resolvers.access_ended``), and take an
+    unanswered read for a reason to refuse. ``test_telegram_gate.py`` runs the
+    real one.
+    """
+    if request.node.get_closest_marker("integration") is None:
+        from robothor.identity import resolvers
+
+        monkeypatch.setattr(resolvers, "access_ended", lambda *_: "")
+
+
+@pytest.fixture(autouse=True)
 def isolated_model_breaker(monkeypatch: pytest.MonkeyPatch):
     """Swap the global model breaker for a fresh, alert-less one per test.
 
