@@ -513,3 +513,27 @@ async def test_revoking_leaves_a_row_that_was_since_given_to_somebody_else(
     assert identities.revoke(bound["id"], tenant_id=people.tenant, actor=CLI)
     await chatting.send(native, text="hello")
     assert await chatting.settled() == 1
+
+
+# ── Strangers in a private chat ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("text", ["/plan tidy up", "/deep why is it slow"])
+@pytest.mark.parametrize("fault", [False, True])
+async def test_a_plan_is_no_way_in_for_somebody_unknown(
+    chatting,
+    people,  # noqa: F811
+    monkeypatch,
+    text,
+    fault,
+):
+    """Plain messages were refused; these two ran, as ``user``. A disabled person
+    whose records cannot be read is let past the gate here, and is unknown too."""
+    native = somebody(people, "disabled")[0] if fault else "700000001"
+    if fault:
+        down = MagicMock(side_effect=ConnectionError("no database"))
+        monkeypatch.setattr(resolvers, "get_connection", down)
+        monkeypatch.setattr(users, "get_connection", down)
+    await chatting.send(native, text=text)
+    assert await chatting.settled() == 0
+    assert "not open for self-registration" in chatting.said()[0]
