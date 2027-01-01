@@ -19,10 +19,10 @@ from robothor.engine.tools.handlers import spawn
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize("unfinished", [True, False])
+@pytest.mark.parametrize("outcome", ["pending", "completed", "failed"])
 @pytest.mark.parametrize("tenant_kind", ["default", "isolated"])
 async def test_worker_completion_keeps_known_unfinished_task_open(
-    engine_config, sample_agent_config, monkeypatch, tenant_kind, unfinished
+    engine_config, sample_agent_config, monkeypatch, tenant_kind, outcome
 ):
     dsn = os.environ.get("ROBOTHOR_TEST_DB_DSN", "")
     if "host=/tmp/runtime-migrated-" not in dsn:
@@ -57,10 +57,15 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
     sample_agent_config.tools_allowed = ["todo_write"]
     sample_agent_config.model_fallbacks = []
     runner = AgentRunner(replace(engine_config, tenant_id=tenant))
+    unfinished = outcome == "pending"
     calls = []
 
     async def worker_response(**kwargs):
         calls.append(True)
+        if outcome == "failed":
+            raise litellm.BadRequestError(
+                "Worker unavailable", model="fixture", llm_provider="fixture"
+            )
         assert len(calls) <= 2
         if len(calls) == 1:
             message = {
@@ -150,7 +155,12 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
             }
         else:
             answers.extend(m["content"] for m in kwargs["messages"] if m["role"] == "tool")
-            message = {"role": "assistant", "content": "The worker finished its turn."}
+            report = (
+                "The worker could not complete either check."
+                if outcome == "failed"
+                else "The worker finished its turn."
+            )
+            message = {"role": "assistant", "content": report}
         return litellm.ModelResponse(
             choices=[
                 {"message": message, "finish_reason": "tool_calls" if len(turns) == 1 else "stop"}
@@ -177,6 +187,23 @@ async def test_worker_completion_keeps_known_unfinished_task_open(
 
     monkeypatch.setattr("litellm.acompletion", provider)
     lead = await assigned_run(coordinator, "Ask the worker to check both items")
+    if outcome == "failed":
+        assert turns == ["lead", "worker", "lead"]
+        with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                """SELECT agent_id, status, parent_run_id::text FROM agent_runs
+                   WHERE task_id=%s AND tenant_id=%s ORDER BY agent_id""",
+                (parent, tenant),
+            )
+            assert cur.fetchall() == [
+                ("lead", "completed", None),
+                ("worker", "failed", str(lead.id)),
+            ]
+        task = dal.get_task(parent, tenant_id=tenant)
+        assert task["status"] == "IN_PROGRESS"
+        assert task["nextActionAgent"] == "lead" and "verify" in task["nextAction"].lower()
+        assert len(answers) == 1 and "task_hold" in answers[0]
+        return
     assert turns == ["lead", "worker", "worker", "lead"]
     assert len(calls) == 2
     assert len(answers) == 1

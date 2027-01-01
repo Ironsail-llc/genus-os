@@ -612,7 +612,10 @@ def test_stopped_run_never_replaces_a_decision_or_existing_plan(change):
 
 @pytest.mark.parametrize("bound", [True, False])
 @pytest.mark.parametrize("has_session", [True, False])
-def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound, has_session):
+@pytest.mark.parametrize(
+    "status", [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.TIMEOUT, RunStatus.CANCELLED]
+)
+def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound, has_session, status):
     from dataclasses import replace
 
     from robothor.engine.task_completion import has_pending_delegation
@@ -622,9 +625,8 @@ def test_worker_stop_without_a_checklist_reaches_only_its_owner(bound, has_sessi
         tenant_id="team",
         task_id="task",
         parent_run_id="parent",
-        status=RunStatus.COMPLETED,
-        budget_exhausted=True,
-        error_message="stopped",
+        status=status,
+        budget_exhausted=status == RunStatus.COMPLETED,
     )
     ctx = replace(context, parent_task_id="task" if bound else "other")
     capture_pending_items(child, SimpleNamespace(todo_list=None) if has_session else None, ctx)
@@ -645,3 +647,18 @@ def test_interrupted_owner_keeps_its_first_concrete_step_after_verification():
     step = update.call_args.kwargs["next_action"]
     assert step.lower().startswith("verify")
     assert "Check the receipt" in step and len(step) <= 500
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.TIMEOUT, RunStatus.CANCELLED])
+def test_worker_failure_must_not_reopen_or_retag_the_parent_task(status):
+    child = AgentRun(
+        agent_id="worker", tenant_id="team", task_id="task", parent_run_id="parent", status=status
+    )
+    with (
+        patch(
+            "robothor.crm.dal.get_task", return_value={"status": "IN_PROGRESS", "tags": ["keep"]}
+        ),
+        patch("robothor.crm.dal.update_task") as update,
+    ):
+        RunFinalizationMixin._update_task_for_run(child)
+    update.assert_not_called()
