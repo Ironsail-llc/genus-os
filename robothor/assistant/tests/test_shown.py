@@ -123,6 +123,11 @@ def test_how_each_went_is_said():
             row(state="unknown"), row(state="skipped")]  # fmt: skip
     done, failed, unknown, skipped = shown.change_set(went)["items"]
     assert done["result"] == "done" and "error" not in done
+    assert [i["outcome"] for i in (done, failed, unknown, skipped)] == [
+        "done", "failed", "unknown", "skipped",
+    ]  # fmt: skip
+    for state in ("waiting", "approved", "running", "cancelled"):
+        assert "outcome" not in shown.change_set([row(state=state)])["items"][0]
     assert (failed["result"], failed["error"]) == ("failed", "The order is closed.")
     assert unknown["result"] == "failed" and "Look in Tracker" in unknown["error"]
     assert skipped["result"] == "skipped"
