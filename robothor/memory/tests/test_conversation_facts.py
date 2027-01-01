@@ -364,6 +364,26 @@ def test_another_event_in_the_turn_cannot_supply_the_old_deadline(other: str) ->
     assert facts[1]["event_time"] == "2023-05-21"
 
 
+@pytest.mark.parametrize("wording", ["May 3, 2027", "3 May 2027", "3 May 2028"])
+def test_a_written_date_can_independently_support_the_same_day(wording: str) -> None:
+    old = ConversationTurn(11, "user", "My meeting is 2027-05-03.", AT)
+    new = ConversationTurn(12, "user", f"My deadline is {wording}.", AT)
+    day = f"{wording[-4:]}-05-03"
+    current = _fact(
+        f"The user's deadline is {day}.",
+        [2],
+        quote=new.text,
+        event_time=day,
+        date_phrase=wording,
+    )
+    claims = [current]
+    if day != "2027-05-03":
+        claims.append({**current, "fact_text": "The user's deadline is 2027-05-03."})
+    (fact,) = parse_conversation_response(_answer(*claims), [new], context=[old])
+    assert fact["fact_text"] == current["fact_text"]
+    assert fact["event_time"] == day
+
+
 def test_a_relative_date_can_independently_support_the_same_day() -> None:
     old = ConversationTurn(11, "user", "My meeting is 2023-05-21.", AT)
     new = ConversationTurn(12, "user", "My deadline is tomorrow.", AT)
