@@ -2997,8 +2997,10 @@ table cell is repeated in each cell it covers, struck-out text stands between
 `~~` marks, ticked and unticked boxes differ, and hidden sheets, rows and
 columns are marked. A PDF page whose words line up in columns comes back as
 tab-separated rows; the second line of a wrapped cell is a row of its own, under
-its column. Filled-in form fields are listed by their label on the page, with the
-field's own name in brackets, and ticked boxes as `☑`. Text set sideways or right to
+its column. A row whose columns are not certain comes without tabs, so that no amount
+stands under a wrong heading. Filled-in form fields are listed with their own name
+and the stored answer, tick boxes and options as `☑` or `☐`; the words beside a
+field are added when it is clear that they belong to it. Text set sideways or right to
 left is read, and a line says that its columns may be lost. A page that is
 scanned, damaged or without text is named instead of left out. A damaged part
 (a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is

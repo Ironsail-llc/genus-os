@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import unicodedata
 from collections import Counter
@@ -46,6 +47,8 @@ _PROSE_WORDS = 3.5
 #: A bullet or clause number standing in a hanging indent.
 _LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
 _RIGHT_TO_LEFT = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
+_AMOUNT = re.compile(r"\d[.,]\d\d(?!\d)")
+_TWO_NUMBERS = re.compile(r"^\S*\d[.,]\d\d\s+\S?\d")  # of two columns, set close together
 #: Text up to a run of blanks, which some programs draw in place of a column.
 _GAP = re.compile(r"\s?(\S(?:\s?\S)*)\s?")
 #: Space between two pieces of text, in heights of the letters: a new word, a new cell.
@@ -75,6 +78,10 @@ class _Line:
     @property
     def y(self) -> float:
         return self._pieces[0].y
+
+    @property
+    def height(self) -> float:
+        return self._pieces[0].height
 
     def takes(self, piece: _Piece) -> bool:
         """On this line: as high, or less than a line lower and beside what is there."""
@@ -123,15 +130,16 @@ class _Line:
     def cells(self, columns: Spans, *, across: bool = True) -> list[str] | None:
         """The cells, each in the column it overlaps most or is nearest to.
 
-        None when two of them want one column, or, without ``across``, when one
-        runs over several.
+        None when two of them want one column, when a number has no column of its
+        own or, without ``across``, when one runs over several.
         """
         cells = [""] * len(columns)
         at = -1
         for (start, end), text in zip(self.spans, self.texts, strict=True):
-            shared = [min(end, b) - max(start, a) for a, b in columns]
-            best = shared.index(max(shared))
-            if best <= at or (not across and sum(n > 0 for n in shared) > 1):
+            best = _nearest((start, end), text, columns)
+            if best is None or best <= at:
+                return None
+            if not across and sum(min(end, b) > max(start, a) for a, b in columns) > 1:
                 return None
             cells[best], at = text, best
         return cells
@@ -143,11 +151,32 @@ class _Line:
         if len(self.spans) < len(columns) and self.cells(columns, across=False) is None:
             cells: list[list[str]] = [[] for _ in columns]
             for word in self._words:
-                shared = [min(word.end, b) - max(word.start, a) for a, b in columns]
-                cells[shared.index(max(shared))].append(one_line(word.text))
+                best = _nearest((word.start, word.end), word.text, columns)
+                if best is None:
+                    return None
+                cells[best].append(one_line(word.text))
             if all(cells):
                 return [" ".join(c) for c in cells]
         return self.cells(columns)
+
+
+def _is_number(text: str) -> bool:
+    return any(c.isdigit() for c in text) and not any(c.isalpha() for c in text)
+
+
+def _nearest(span: tuple[float, float], text: str, columns: Spans) -> int | None:
+    """The column a cell stands in. A number has to stand in one and only one."""
+    shared = [min(span[1], b) - max(span[0], a) for a, b in columns]
+    best = max(shared)
+    if _AMOUNT.search(text) and sum(n > 0 for n in shared) > 1 and not _is_number(text):
+        return None  # words and an amount run together over two columns
+    if (
+        _TWO_NUMBERS.search(text)
+        or _is_number(text)
+        and (best <= 0 or sum(n > best / 2 for n in shared) > 1)
+    ):
+        return None
+    return shared.index(best)
 
 
 class _Piece(NamedTuple):
@@ -212,20 +241,28 @@ def _columns(lines: list[_Line]) -> Spans | None:
         else:
             gaps.append((start, end))
     widest = max(len(line.spans) for line in lines)
-    if len(gaps) == widest:
-        return gaps
-    # Headings and numbers set to different sides leave no gap through every line,
-    # or too many. The lines with the most cells say where the columns are.
-    full = [line.spans for line in lines if len(line.spans) == widest]
-    if len(full) > 1:
-        return [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(widest)]
-    return gaps if len(gaps) > widest else None
+    if len(gaps) != widest:
+        # Headings and numbers set to different sides leave no gap through every line,
+        # or too many. The lines with the most cells say where the columns are.
+        full = [line.spans for line in lines if len(line.spans) == widest]
+        gaps = [(min(s[k][0] for s in full), max(s[k][1] for s in full)) for k in range(widest)]
+    # Numbers of one column stand over one another: others are two columns in one.
+    numbers: dict[int | None, Spans] = {}
+    for line in lines:
+        for span, text in zip(line.spans, line.texts, strict=True):
+            if _is_number(text):
+                numbers.setdefault(_nearest(span, text, gaps), []).append(span)
+    numbers.pop(None, None)
+    if any(max(a for a, _ in n) >= min(b for _, b in n) for n in numbers.values()):
+        return None
+    return gaps
 
 
 class _Table:
     """Lines of one table, in page order; a wrapped cell makes a line of its own."""
 
-    def __init__(self, line: _Line) -> None:
+    def __init__(self, line: _Line, before: Spans | None = None) -> None:
+        self._before = before  # the columns of the table above; none when uncertain
         self.lines = [line]
         self._full = [line]  # those with two cells or more
         #: Single lines after the last row: nothing says yet that they belong to it.
@@ -233,19 +270,20 @@ class _Table:
 
     def lead(self, line: _Line) -> _Table | None:
         """Lines of a few facts that stand above the table ``line`` is in, parted from it."""
-        apart = [
-            n
-            for n, above in enumerate(self._full[:3])
-            if len(above.spans) < len(line.spans)
-            and above.cells(line.spans, across=False) is None
-            and not all(above.row(line.spans) or [""])
-        ]
-        if not apart or len(self._full) > 3:
+        cut = 0
+        for n, above in enumerate(self._full[:3], 1):
+            if len(above.spans) >= len(line.spans):
+                break  # the headings, or a row like this one
+            if above.cells(line.spans, across=False) is None and not all(
+                above.row(line.spans) or [""]
+            ):
+                cut = n
+        if not cut or len(self._full) > 3:
             return None
-        lead = _Table(self._full[0])
-        lead._full, self._full = self._full[: apart[-1] + 1], self._full[apart[-1] + 1 :]
-        cut = self.lines.index(lead._full[-1]) + 1
-        lead.lines, self.lines = self.lines[:cut], self.lines[cut:]
+        lead = _Table(self._full[0], self._before)
+        lead._full, self._full = self._full[:cut], self._full[cut:]
+        at = self.lines.index(lead._full[-1]) + 1
+        lead.lines, self.lines = self.lines[:at], self.lines[at:]
         return lead
 
     def _after_a_space(self, line: _Line) -> bool:
@@ -255,28 +293,41 @@ class _Table:
         return last.y - line.y > 1.4 * (above.y - last.y)
 
     def _fits(self, line: _Line) -> bool:
-        if not self._full:
-            return False
         near = [self._full[0], *self._full[1:][-20:]]  # enough to know the columns
         return line.cells(_columns(near) or near[0].spans, across=False) is not None
 
-    def add(self, line: _Line) -> bool:
-        """Take the line, or say that it does not belong to this table."""
-        if len(line.spans) < 2:
-            if not self._fits(line):
-                return False
-            self.left_over.append(line)
+    def takes(self, line: _Line) -> bool:
+        """Whether the line belongs to this table."""
+        if len(line.spans) > 1 and not self.left_over and not self._after_a_space(line):
             return True
-        if (self.left_over or self._after_a_space(line)) and not self._fits(line):
-            return False
+        return self._fits(line)
+
+    def add(self, line: _Line) -> None:
+        if len(line.spans) < 2:
+            self.left_over.append(line)
+            return
         self.lines += [*self.left_over, line]
         self._full.append(line)
         self.left_over = []
-        return True
+
+    def columns(self) -> Spans | None:
+        """Where its columns are. Rows that go on after a line of text have no headings:
+        theirs are those of the table above, when that is where their numbers stand.
+        """
+        if self._before is not None and any(map(_is_number, self._full[0].texts)):
+            over = [
+                any(min(end, b) > max(start, a) for a, b in self._before)
+                for line in self._full
+                for (start, end), text in zip(line.spans, line.texts, strict=True)
+                if _is_number(text)
+            ]
+            if any(over) or not self._before:
+                return self._before if over and all(over) else None
+        return _columns(self._full)
 
     def rows(self) -> list[str] | None:
         """Tab-separated rows, or None when the lines are only lines."""
-        columns = _columns(self._full)
+        columns = self.columns()
         if columns is None:
             return None
         rows = [r for r in (line.row(columns) for line in self._full) if r]
@@ -334,6 +385,7 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
     out: list[str] = []
     table: _Table | None = None
     found = False
+    before: Spans | None = None
 
     def close(table: _Table | None) -> None:
         nonlocal found
@@ -345,12 +397,14 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
 
     try:
         for line in lines:
-            if table is not None:
+            if table is not None and table.takes(line):
                 close(table.lead(line))
-                if table.add(line):
-                    continue
-            close(table)
-            table = _Table(line) if len(line.spans) > 1 else None
+                table.add(line)
+                continue
+            if table is not None:
+                before = table.columns() or []
+                close(table)
+            table = _Table(line, before) if len(line.spans) > 1 else None
             if table is None:
                 out.append(one_line(line.text))
         close(table)
@@ -403,48 +457,79 @@ def _annotations(page: Any) -> Iterator[str]:
     seen: set[str] = set()
 
     @cache  # once for all the fields of a page, and only when it has any
-    def lines() -> list[_Line]:
+    def beside() -> dict[Box, str]:
         try:
-            return _lines(_shown(page))
+            return _words_beside(page)
         except Exception:  # noqa: BLE001 - a field without its label is still read
-            return []
+            return {}
 
     for reference in page.get("/Annots") or ():
-        read = _annotation(reference.get_object(), seen, lines)
+        read = _annotation(reference.get_object(), seen, beside)
         yield from or_else(read, "[Not read: a form field or comment]")
 
 
-def _label(field: Any, lines: Callable[[], list[_Line]]) -> str:
-    """What the form calls a field: its own description, or the words beside it."""
-    described = _inherited(field, "/TU")
-    if described:
-        return one_line(str(described))
-    if "/Rect" not in field:
-        return ""
-    left, bottom, right, top = (float(n) for n in field["/Rect"])
-    row = [
-        (span, text)
-        for line in lines()
-        if bottom - 3 <= line.y <= top
-        for span, text in zip(line.spans, line.texts, strict=True)
+Box = tuple[float, ...]  # left, bottom, right, top
+
+
+def _distance(one: Box, other: Box) -> float:
+    """Between two boxes side by side or one above the other; without end otherwise."""
+    across = max(one[0] - other[2], other[0] - one[2])
+    up = max(one[1] - other[3], other[1] - one[3])
+    return math.inf if across > 0 and up > 0 else max(across, up, 0)
+
+
+def _words_beside(page: Any) -> dict[Box, str]:
+    """The words that surely name a field: near it, nearer to no other field, and all
+    others at least twice as far. Options in one row have such words all or none.
+    """
+    words = [
+        ((start, line.y, end, line.y + 0.7 * line.height), text)
+        for line in _lines(_shown(page))
+        for (start, end), text in zip(line.spans, line.texts, strict=True)
     ]
-    before = [(left - b, text) for (_, b), text in row if -2 <= left - b < 250]
-    after = [(a - right, text) for (a, _), text in row if -2 <= a - right < 40]
-    box = _inherited(field, "/FT") == "/Btn"
-    return min((box and after) or before, default=(0, ""))[1].rstrip(" :")
+    widgets = [w for w in (a.get_object() for a in page["/Annots"]) if "/Rect" in w]
+    fields = {tuple(float(n) for n in w["/Rect"]): _inherited(w, "/FT") for w in widgets}
+    found: dict[Box, str] = {}
+    for field, kind in fields.items():
+        far = []
+        for box, text in words:
+            distance = _distance(field, box)
+            if kind != "/Btn" and distance < 250 and box[2] <= field[0]:
+                distance = min(distance, 6)  # before a blank to fill in, however long
+            if distance <= 12:
+                far.append((distance, box, text))
+        far.sort()
+        if not far or (len(far) > 1 and far[1][0] < 2 * far[0][0] + 1):
+            continue
+        box = far[0][1]
+        if kind != "/Btn" and box[2] > field[0]:
+            continue  # above a blank there may be its label or just a heading
+        if min(fields, key=lambda f: _distance(f, box)) == field:
+            found[field] = far[0][2].rstrip(" :")
+    options = [f for f, kind in fields.items() if kind == "/Btn"]
+    bare = [f for f in options if f not in found]
+    return {
+        f: text
+        for f, text in found.items()
+        if f not in options or not any(o[1] < f[3] and f[1] < o[3] for o in bare)
+    }
 
 
-def _annotation(item: Any, seen: set[str], lines: Callable[[], list[_Line]]) -> Iterator[str]:
+def _annotation(item: Any, seen: set[str], beside: Callable[[], dict[Box, str]]) -> Iterator[str]:
     if item.get("/Subtype") == "/Widget":
         # Rows of a form repeat the short names: only the whole one is unique.
         name = ".".join(reversed([one_line(str(f["/T"])) for f in _lineage(item) if "/T" in f]))
         value = _inherited(item, "/V")
-        if "/AS" in item and (label := _label(item, lines)):
-            tick = "☐" if item["/AS"] == "/Off" else "☑"
-            yield f"{tick} {label}" + (f" ({name})" if name else "")
-            return
         if hasattr(value, "get_object"):
             value = value.get_object()
+
+        def label() -> str:
+            described = item.get("/TU") or beside().get(tuple(map(float, item.get("/Rect", ()))))
+            return one_line(str(described or ""))
+
+        if "/AS" in item:
+            yield from _option(item, name, value, seen, label())
+            return
         if not name or value is None or hasattr(value, "get_data") or name in seen:
             return
         seen.add(name)
@@ -454,12 +539,37 @@ def _annotation(item: Any, seen: set[str], lines: Callable[[], list[_Line]]) -> 
                 yield f"{name}: {_signature(value)}"
             return
         values = value if isinstance(value, list) else [value]
-        shown = one_line(", ".join(str(v).removeprefix("/") for v in values))
+        shown = one_line(", ".join(_plain_name(v) for v in values))
         if shown:
-            label = _label(item, lines)
-            yield f"{label} ({name}): {shown}" if label not in {"", name} else f"{name}: {shown}"
+            words = label()
+            yield f"{words} ({name}): {shown}" if words not in {"", name} else f"{name}: {shown}"
     elif item.get("/Subtype") in {"/FreeText", "/Text"} and item.get("/Contents"):
         yield f"[Comment] {one_line(str(item['/Contents']))}"
+
+
+def _plain_name(value: Any) -> str:
+    return one_line(str(value).removeprefix("/"))
+
+
+def _option(item: Any, name: str, value: Any, seen: set[str], label: str) -> Iterator[str]:
+    """A tick box or a round button, always with the answer that is stored for it."""
+    shared = "/T" not in item and item.get("/Parent") is not None
+    if shared and name not in seen:
+        seen.add(name)
+        question = one_line(str(_inherited(item["/Parent"].get_object(), "/TU") or ""))
+        if value is not None:
+            yield (
+                f"{question} ({name}): {_plain_name(value)}"
+                if question
+                else f"{name}: {_plain_name(value)}"
+            )
+    looks = item["/AP"].get_object().get("/N", {}).get_object() if "/AP" in item else {}
+    own = next((state for state in looks if state != "/Off"), None)
+    stored = item["/AS"] if value is None or own is None else value
+    ticked = stored != "/Off" and own in {None, stored}
+    state = _plain_name(own if shared and own else stored)
+    answer = f"{name}: {state}" if name else state
+    yield f"{'☑' if ticked else '☐'} " + (f"{label} ({answer})" if label else answer)
 
 
 def _signature(value: Any) -> str:
