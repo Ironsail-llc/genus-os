@@ -1032,8 +1032,11 @@ also withdraws the exact messages cited by the extractor from memory
 search. The stored conversation, message IDs and range must agree.
 A reply immediately after the cited user message can repeat it, so the
 index omits that reply too. The change rebuilds affected passages from
-the remaining messages. An unchanged window keeps its vector. Changed
-passages are searchable by keyword immediately. The nightly backfill
+the remaining messages. Surviving exchanges keep their order. A gap
+in the index keeps search from joining the passages on either side
+of a withdrawn exchange, even after another message arrives.
+An unchanged window keeps its vector. Changed passages are searchable
+by keyword immediately. The nightly backfill
 embeds their remaining text and any retained window missing a vector.
 It only updates a row when its ID and text still match. A delayed
 extraction or index refresh cannot add the withheld text back from
