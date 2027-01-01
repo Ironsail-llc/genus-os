@@ -273,6 +273,9 @@ def _mount_subsystem_routers(
         from robothor.engine.chat_steer import router as chat_steer_router
 
         app.include_router(chat_steer_router)  # /chat/steer, /chat/interrupt
+        from robothor.engine.assistant_chat import router as assistant_chat_router
+
+        app.include_router(assistant_chat_router)  # a person's private chats
         init_ide(runner, config)
         app.include_router(ide_router)
 

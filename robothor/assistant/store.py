@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 MAX_NAME = 200
 MAX_TEXT = 20_000
+MAX_MESSAGE = 100_000
 MAX_PAGE = 200
 #: How much of a first message becomes the chat's title.
 TITLE_CHARS = 80
@@ -68,6 +69,11 @@ def _text(value: Any, what: str, limit: int, *, required: bool = False) -> str:
     if "\x00" in value:
         raise AssistantInvalid(f"{what} holds a character that cannot be stored")
     return str(value)
+
+
+def message_text(value: Any) -> str:
+    """What a person may send in a chat."""
+    return _text(value, "The message", MAX_MESSAGE, required=True)
 
 
 def _flag(value: Any, what: str) -> bool:
