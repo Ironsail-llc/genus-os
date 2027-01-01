@@ -93,9 +93,6 @@ class _Wire:
 
     @property
     def refused_token(self) -> bool:
-        """It turned us away, and not after it took the call."""
-        if "tools/call" in self.statuses:
-            return self.statuses["tools/call"] == 401
         return 401 in self.statuses.values()
 
     @property
@@ -103,7 +100,8 @@ class _Wire:
         return self.received > MOST_BYTES
 
     def _note(self, request: httpx.Request, status: int | None) -> None:
-        # A reply to something the app asked has no method, and says nothing here.
+        # A reply to something the app asked has no method. It is not noted: a 401 to
+        # one comes after the call was taken, and must not send it again.
         if request.method == "POST" and (method := json.loads(request.content).get("method")):
             self.statuses[method] = status
 

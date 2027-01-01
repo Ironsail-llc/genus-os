@@ -143,7 +143,7 @@ def test_an_app_may_ask_something_before_it_answers(world, app):
 
 def test_a_reply_the_app_refuses_does_not_send_the_change_again(world, app):
     app.asks_first, app.reply_status = PING, 401
-    assert change(world, title="New").state in ("done", "unknown")
+    assert change(world, title="New").state == "unknown"
     assert len(app.calls) == 1 and app.token_requests("refresh_token") == []
 
 

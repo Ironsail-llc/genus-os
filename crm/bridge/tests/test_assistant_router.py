@@ -281,10 +281,12 @@ def test_a_decision_goes_through_as_the_person(as_role, engine, mine) -> None:
 
 def test_what_was_done_under_a_persons_name_is_read_by_them_alone(as_role, firms, mine) -> None:  # noqa: F811
     from robothor.assistant import actions
+    from robothor.connections.service import Account
 
     member = firms.ours.people["member"]
     asked = actions.Asked(firms.ours.tenant, member, mine["chat"], "a-run")
-    looked = actions.begin(asked, "notes", "Notes", "list_notes", "", {}, reads=True)
+    account = Account("alice@example.com", None)
+    looked = actions.begin(asked, "notes", "Notes", account, "list_notes", "", {}, reads=True)
     actions.finish(firms.ours.tenant, looked, "done", "")
     (deed,) = as_role("member").get(f"{API}/activity").json()["activity"]
     assert set(deed) == {"id", "at", "text"} and deed["text"] == "Looked something up in Notes"

@@ -178,6 +178,8 @@ class ToolsApp(FakeApp):
                 h.wfile.write(f"event: message\ndata: {json.dumps(first)}\n\n".encode())
                 h.wfile.flush()
                 self.replied.wait(5)
+                if self.reply_status >= 400:
+                    return  # it did what was asked, and says no more
                 h.wfile.write(raw.encode())
                 return
             h.send_response(200)
