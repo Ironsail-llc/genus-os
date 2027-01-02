@@ -208,6 +208,25 @@ async def test_resumed_each_of_fifty_events_runs_once_in_arrival_order(instance,
     assert b.redis.dlq() == 0
 
 
+async def test_an_event_that_waited_is_known_by_where_it_was_first_read(instance, vt, monkeypatch):
+    b = instance()
+    known, execute = [], b.engine.execute
+
+    async def watched(**kwargs):
+        known.append(kwargs["initial_context"]["_event_entry"])
+        return await execute(**kwargs)
+
+    monkeypatch.setattr(b.engine, "execute", watched)
+    await b.pause()
+    await b.deliver(1, "7-0")
+    await vt.run_until()
+    await b.resume()
+    await vt.run_until()
+    await b.deliver(2, "8-0")
+    await vt.run_until()
+    assert known == [f"{STREAM}:7-0", f"{STREAM}:8-0"]
+
+
 async def test_resumed_events_run_at_the_usual_rate(instance, vt):
     b = instance()
     await b.pause()

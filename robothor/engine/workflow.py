@@ -2012,7 +2012,10 @@ class WorkflowEngine:
 
         from robothor.engine.runtime import ExecutionContext
         from robothor.engine.runtime.current import active_context
-        from robothor.engine.runtime.effect_dispatch import scheduled_workflow_call
+        from robothor.engine.runtime.effect_dispatch import (
+            scheduled_workflow_call,
+            scheduled_workflow_event,
+        )
         from robothor.engine.tool_call_log import run_id_scope
 
         # The handler still receives no AgentRun id. Effect admission alone
@@ -2030,6 +2033,9 @@ class WorkflowEngine:
             if scheduled
             else None
         )
+        event_token = scheduled_workflow_event.set(
+            (step.tool_name, event) if scheduled and (event := _event_call(step, run)) else None
+        )
         try:
             with run_id_scope(run.id):
                 tool_result = await self.runner.registry.execute(
@@ -2045,6 +2051,7 @@ class WorkflowEngine:
                     person_driven=False,
                 )
         finally:
+            scheduled_workflow_event.reset(event_token)
             if workflow_token is not None:
                 scheduled_workflow_call.reset(workflow_token)
             if token is not None:
@@ -3205,6 +3212,69 @@ def _scheduled_for_resume(run: WorkflowRun) -> bool:
     return run.trigger_type in {"hook", "cron"} and not (run.trigger_detail or "").startswith(
         "fleet:"
     )
+
+
+def _event_fields(step: WorkflowStepDef) -> set[str] | None:
+    """The event's fields the step's arguments are filled in from ("" for the whole
+    event), or None when something else goes into them.
+
+    An earlier step's output may be a model's wording, which differs when the
+    same work is done again: such a call is not known by its event.
+    """
+    fields: set[str] = set()
+    for value in (step.tool_args or {}).values():
+        for expr in _TEMPLATE_RE.findall(value) if isinstance(value, str) else ():
+            try:
+                nodes = list(_ast.walk(_ast.parse(expr, mode="eval")))
+            except SyntaxError:
+                return None
+            named = {id(n.value): n.attr for n in nodes if isinstance(n, _ast.Attribute)}
+            for node in nodes:
+                if not isinstance(node, _ast.Name) or node.id in _SAFE_FUNCS:
+                    continue
+                if node.id != "event":
+                    return None
+                fields.add(named.get(id(node), ""))
+    return fields
+
+
+def _event_call(step: WorkflowStepDef, run: WorkflowRun) -> tuple[str, str] | None:
+    """The event the step's call is made for, and what the call says apart from
+    naming that event: another event that says the same of the same record asks
+    for the same work. "" when it names no record. None: not known by its event.
+    """
+    identity, fields = _event_identity(run), _event_fields(step)
+    if not identity or fields is None:
+        return None
+    if fields <= {"id", "delivery_id", "type", "stream"}:
+        return identity, ""
+    unnamed = {"event": {**run.context["event"], "id": "", "delivery_id": ""}}
+    args = {
+        k: _render_template(v, unnamed) if isinstance(v, str) else v
+        for k, v in (step.tool_args or {}).items()
+    }
+    # Compared only with the same step's own: the order its author wrote is enough,
+    # and sorting would refuse a mapping whose keys are not all text.
+    return identity, json.dumps(args, default=str)
+
+
+def _event_identity(run: WorkflowRun) -> str:
+    """What tells this run's event from every other one; "" when nothing does.
+
+    The sender's delivery id survives a redelivery. An event from inside Genus
+    carries none and is known by the stream entry it was taken from. A webhook's
+    event without one has no identity: its sender's retry is a new entry.
+    """
+    from robothor.engine.workflow_backlog import EVENT_ENTRY
+
+    if run.trigger_type != "hook":
+        return ""
+    event = run.context.get("event")
+    delivery = event.get("delivery_id") if isinstance(event, dict) else None
+    for kind, value in (("delivery", delivery), ("entry", run.context.get(EVENT_ENTRY))):
+        if isinstance(value, str) and value.strip():
+            return f"{kind}:{value.strip()}"
+    return ""
 
 
 def _saved_service_role(run: WorkflowRun) -> str:
