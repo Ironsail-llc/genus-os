@@ -311,7 +311,9 @@ def test_asking_again_goes_through_as_the_person(as_role, engine, mine) -> None:
     (sent,) = engine
     assert sent.url.path == f"/chat/assistant/{mine['chat']}/messages/7/retry"
     assert sent.headers["authorization"] == me.headers["authorization"]
-    assert me.post(f"{API}/chats/{mine['chat']}/messages/x/retry").status_code == 422
+    for no_message in ("x", "-1", "0"):
+        refused = me.post(f"{API}/chats/{mine['chat']}/messages/{no_message}/retry")
+        assert refused.status_code == 422, no_message
 
 
 def test_a_decision_goes_through_as_the_person(as_role, engine, mine) -> None:
