@@ -364,7 +364,8 @@ class TestManifestsAreParsedOnce:
 
         handed = harness.hooks_start_kwargs.get("manifests")
         assert handed is not None
-        assert [m["id"] for m in handed] == ["bob", "main"]
+        # The two in the workspace, and the one startup installs before it reads.
+        assert [m["id"] for m in handed] == ["assistant", "bob", "main"]
 
 
 class TestIndependentStepsRunConcurrently:

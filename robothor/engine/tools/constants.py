@@ -350,6 +350,10 @@ OPERATOR_ACCESS_TOOLS = frozenset(
     }
 )
 
+#: A person's own connected apps (``personal_apps``). The Assistant has them in a
+#: private chat; no other agent or run does, whatever its manifest names.
+PERSONAL_APP_TOOLS = frozenset({"list_my_apps", "use_my_app"})
+
 #: What a refusal of one of them advises: neither an allow row for the role nor an
 #: entry in a manifest opens it.
 OPERATOR_ACCESS_UNLOCK = "an owner or admin asks the main agent for it in a chat of their own"
@@ -665,6 +669,7 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # Views: likewise.
         "view_list",
         "view_read",
+        "list_my_apps",
         "room_review_list_items",
         "room_review_get_item",
     }
@@ -841,6 +846,7 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         "mcp_call_tool",
         "federation_trigger",
         "org_tool_write",
+        "use_my_app",
         # A workflow's tool steps belong to no agent and are not shadowed, so
         # starting one from a shadow run would act through it.
         *WORKFLOW_WRITE_TOOLS,

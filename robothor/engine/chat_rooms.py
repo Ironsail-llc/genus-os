@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi.responses import JSONResponse
 
+from robothor.assistant.keys import is_private_key
 from robothor.engine import chat_store
 from robothor.engine.chat_history import MAX_HISTORY, as_history
 from robothor.engine.chat_sse import outlive_stream
@@ -229,6 +230,8 @@ async def resolve(
     """The target of a request whose body or query string is ``source``."""
     room_id = str(source.get("room_id") or "")
     key = str(source.get("session_key") or "")
+    if is_private_key(key):  # the server's own (engine.assistant_chat), whoever asks
+        return _refusal(404, "session_not_found")
     if room_id and (key or source.get("agent_id")):
         return _refusal(400, "name a room or a session, not both")
     try:

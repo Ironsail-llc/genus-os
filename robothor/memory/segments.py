@@ -51,6 +51,7 @@ from psycopg2.extras import RealDictCursor
 
 # Re-exported: the turn-window store and its backfill read through this one
 # name, the connection the segment store's tests point at a scratch database.
+from robothor.assistant.keys import is_private_key
 from robothor.db.connection import get_connection as get_connection
 from robothor.memory.fusion import rrf_fuse
 from robothor.memory.vector_tuning import apply_hnsw_session
@@ -865,6 +866,8 @@ async def index_conversation(
     """
     if not tenant_id:
         raise ValueError("index_conversation needs a tenant_id")
+    if is_private_key(session_key):  # a private chat is no one's memory
+        return 0
     key = (tenant_id, session_key)
     if key in _IN_FLIGHT:
         # A run for this conversation is already loading or embedding; this

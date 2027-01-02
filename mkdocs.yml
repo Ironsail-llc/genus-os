@@ -89,6 +89,7 @@ exclude_docs: |
   !/A2A.md
   !/WORKSPACES.md
   !/VIEWS.md
+  !/ASSISTANT.md
   !/PR_REVIEWER.md
   !/DEVOPS_REPORT.md
   !/AUTONOMOUS_EXECUTION.md
@@ -100,6 +101,7 @@ exclude_docs: |
   !/CACHE_USAGE_TELEMETRY.md
   !/channels/telegram.md
   !/CONNECTORS.md
+  !/CONNECTIONS.md
   !/OBSERVABILITY.md
   !/PERFORMANCE.md
   !/runbooks/SNAPSHOT_RESTORE.md
@@ -162,6 +164,7 @@ nav:
       - A2A Protocol: A2A.md
       - Workspaces: WORKSPACES.md
       - Views: VIEWS.md
+      - Private Assistant chats: ASSISTANT.md
       - PR reviewer: PR_REVIEWER.md
       - Dev team report: DEVOPS_REPORT.md
       - Personal autonomy: AUTONOMOUS_EXECUTION.md
@@ -173,6 +176,7 @@ nav:
       - Cache usage telemetry: CACHE_USAGE_TELEMETRY.md
       - Telegram channel: channels/telegram.md
       - Connectors: CONNECTORS.md
+      - Connections: CONNECTIONS.md
       - Slack channel: channels/slack.md
       - Email channel: channels/email.md
       - Teams channel: channels/teams.md

@@ -187,6 +187,21 @@ JUSTIFIED_WITHOUT_OPERATOR_GATE: dict[str, str] = {
         "tokens. robothor.views decides the rest by role, and approving or sending back "
         "a task needs the tenant owner/admin role there. test_views_router.py pins it."
     ),
+    "/api/assistant": (
+        "One person's own chats, projects, prompts and preferences: bridge:write scope "
+        "+ BridgeMiddleware tenant pinning, and every handler passes _person(request) to "
+        "robothor.assistant.store, which finds rows by tenant AND person and answers 404 "
+        "to everyone else, tenant owners, admins and service tokens included. An operator "
+        "gate would be wrong here: there is nothing an operator may do. "
+        "test_assistant_router.py pins it."
+    ),
+    "/api/connections": (
+        "A person's own sign-ins to other apps, so no operator gate fits: bridge:write "
+        "scope, and every handler opens with _person(request), which refuses service tokens "
+        "and anyone acting outside their own company and takes the tenant and the person "
+        "from the verified token. An admin has no route to anybody else's. "
+        "test_connections_router.py pins it."
+    ),
     "/api/tasks": (
         "Tenant CRM data under bridge:write; the authority-bearing actions "
         "(approve|reject|answer) are separately scope-gated by _authorization_denial() "
@@ -389,6 +404,8 @@ EXPECTED_ROUTER_MODULES = frozenset(
         # Views: on the allowlist above too. It holds the one route that runs a
         # record action.
         "routers.views",
+        # Private chats: on the allowlist above too.
+        "routers.assistant",
     }
 )
 
@@ -410,9 +427,9 @@ def test_the_app_actually_exposes_mutation_routes() -> None:
     # it whenever routes are added, the same way the module ratchets are kept
     # tight. -> 73 with the memory forget preview and the forget itself. -> 74 with
     # the memory edit. -> 79 with the views routes (query, action and the three
-    # saved-view writes).
+    # saved-view writes). -> 91 with the private chat routes.
     routes = _mutation_routes()
-    assert len(routes) >= 79, f"route enumeration collapsed — only found {len(routes)}"
+    assert len(routes) >= 91, f"route enumeration collapsed — only found {len(routes)}"
 
     seen = {route.endpoint.__module__ for route in routes}
     missing = EXPECTED_ROUTER_MODULES - seen

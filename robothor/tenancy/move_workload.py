@@ -37,6 +37,7 @@ import psycopg2.extensions
 from psycopg2 import sql
 from psycopg2.extras import Json, RealDictCursor
 
+from robothor.assistant.keys import not_private_sql
 from robothor.db.connection import get_connection, read_every_tenant_in_transaction
 from robothor.tenancy.root_shell import root_shell_refusal, tenant_ancestry
 
@@ -170,6 +171,7 @@ _PURSUIT = (
     "goal-pursuit state; a pursuit spans runs and CRM tasks, and a pursuit with an "
     "attempt on a workload run refuses the move (pursuit_goal_attempts)"
 )
+_ASSISTANT = "a person's own private chats with the Assistant; they stay with the person"
 _OPERATIONS = "the tenant's durable-operations ledger, keyed by job, not by agent or workflow"
 _SALES = "the tenant's sales pipeline, keyed by prospect and request, not by agent"
 _A2A = (
@@ -186,6 +188,11 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "agent_memory_blocks": _MEMORY,
     "agent_messages": "inter-agent mail between two agents, one of which may stay behind",
     "agent_runtime_request_stops": "a short-lived stop flag for one chat request, not a run",
+    "assistant_actions": "what the Assistant did as a person in their own apps; it stays with the person",
+    "assistant_chats": _ASSISTANT,
+    "assistant_preferences": _ASSISTANT,
+    "assistant_projects": _ASSISTANT,
+    "assistant_prompts": _ASSISTANT,
     "autonomy_enrollments": _AUTONOMY,
     "autonomy_events": _AUTONOMY,
     "autonomy_grants": _AUTONOMY,
@@ -307,6 +314,15 @@ UNTOUCHED_TABLES: dict[str, str] = {
     "timeline_activity": _CRM,
     "user_accounts": _IDENTITY,
     "user_channel_identities": _IDENTITY,
+    "user_connections": (
+        "a person's own sign-ins to other apps; the tokens are sealed to that person in the "
+        "source tenant and never move"
+    ),
+    "connection_sign_ins": "a person's sign-in under way in the source tenant; it lasts minutes",
+    "connector_catalog": (
+        "the apps the source tenant's admin offers its people, with client secrets sealed to "
+        "that tenant"
+    ),
     "user_permissions": _IDENTITY,
     "vault_access_log": "an access record of the source tenant's vault; it stays with the vault",
     "vault_resources": _SECRETS,
@@ -469,10 +485,12 @@ def _select(cur: Any, params: dict[str, Any]) -> None:
              ON r.id = tree.id AND r.tenant_id = %(source)s""",
         params,
     )
+    # Never a person's private chats: assistant_chats stays, so its words do.
     cur.execute(
-        """CREATE TEMP TABLE _mw_sessions ON COMMIT DROP AS
+        f"""CREATE TEMP TABLE _mw_sessions ON COMMIT DROP AS
            SELECT id, session_key FROM chat_sessions
            WHERE tenant_id = %(source)s
+             AND {not_private_sql("session_key")}
              AND split_part(session_key, ':', 1) = 'agent'
              AND split_part(session_key, ':', 2) = ANY(%(agents)s::text[])""",
         params,

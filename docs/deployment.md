@@ -852,7 +852,7 @@ genus agent catalog                      # what the presets contain
 genus agent install --preset standard
 ```
 
-`minimal` is three agents (one of them with a nightly schedule of its own),
+`minimal` is four agents (one of them with a nightly schedule of its own),
 `standard` adds email triage,
 calendar watch and briefings, `full` is the whole catalogue. `genus init
 --preset NAME` does it during an install.

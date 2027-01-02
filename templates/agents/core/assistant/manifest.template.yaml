@@ -1,0 +1,51 @@
+id: assistant
+name: Assistant
+description: Answers one person in their private chats, as that person
+version: "2027-01-01"
+department: core
+
+# Runs only when a person writes to it in a private chat (robothor/assistant/).
+schedule:
+  cron: ""
+  timezone: {{ timezone }}
+  timeout_seconds: 0
+  max_iterations: 20
+  session_target: isolated
+
+delivery:
+  mode: none
+
+# Looking things up in Genus. An empty list would mean every tool. In a private
+# chat the engine adds list_my_apps and use_my_app, for the person's own apps.
+# Ordinary members may run search_*, get_* and list_* tools only
+# (role_permissions), so a tool with another name needs a rule there too.
+tools_allowed:
+  - search_memory
+  - search_records
+  - get_entity
+  - list_people
+  - get_person
+  - get_contact_360
+  - list_companies
+  - get_company
+  - list_affiliations
+  - list_notes
+  - get_note
+  - list_tasks
+  - get_task
+  - list_conversations
+  - get_conversation
+  - list_messages
+  - list_contact_messages
+
+# The engine adds the goal tools to every agent that lists its tools.
+tools_denied:
+  - create_goal
+  - get_goal
+  - update_goal
+
+instruction_file: brain/agents/assistant.md
+
+v2:
+  can_spawn_agents: false
+  error_feedback: true
