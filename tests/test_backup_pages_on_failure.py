@@ -757,6 +757,11 @@ class TestTheVolumeProbeActuallyGatesTheLocalBackup:
             "ROBOTHOR_EXTRA_PATH": str(bin_dir),
             "HOME": str(home),
             "ROBOTHOR_BACKUP_MOUNT": str(mount),
+            # Load-bearing: without this the suite writes its fixture dumps into
+            # the REAL /var/lib/robothor/backup-spool, where a 36-byte stub named
+            # with today's date would (a) make tonight's real run skip the dump and
+            # (b) get pushed to Google Drive as today's backup.
+            "ROBOTHOR_BACKUP_SPOOL": str(tmp_path / "spool"),
             "ROBOTHOR_BACKUP_LOG": str(tmp_path / "backup.log"),
             "ROBOTHOR_VOLUME_CHECK": str(probe),
             "ROBOTHOR_BACKUP_STATE_DIR": str(tmp_path / "state"),
@@ -776,22 +781,69 @@ class TestTheVolumeProbeActuallyGatesTheLocalBackup:
         )
         return result, mount, probe_log
 
-    def test_a_wedged_volume_stops_the_backup_before_it_writes_anything(
+    def test_a_wedged_volume_still_produces_a_dump_on_the_spool(
         self, tmp_path: Path
     ) -> None:
+        """The contract changed on 2026-12-12, deliberately.
+
+        This test used to assert that a wedged volume stops the backup with a
+        non-zero exit and no dump anywhere. That was the right contract when the
+        encrypted volume was the ONLY local copy. It stopped being the right
+        contract the moment the dump gained an NVMe spool, because the old
+        behaviour was itself the bug: nine USB drops in eight days (2026-12-04
+        to 2026-12-12) each meant the nightly dump simply did not happen, and a
+        drop that healed inside the guard's 10-minute poll was invisible.
+
+        The invariant the suite protects is 'a dump exists', not 'the script
+        exited non-zero'. So: volume rejected -> nothing written to the volume,
+        a real dump on the spool, and the run is DEGRADED (exit 0) rather than
+        FAILED, because the copy it was supposed to guarantee does exist.
+        """
         result, mount, _ = self._run(tmp_path, probe_exit=1)
 
-        assert result.returncode != 0, (
-            "the probe said the volume was unusable and the backup ran anyway\n"
-            + result.stdout
-            + result.stderr
-        )
         assert list(mount.iterdir()) == [], (
             "the backup wrote to a volume its own probe had just rejected: "
             f"{[p.name for p in mount.iterdir()]}"
         )
+        dumps = sorted((tmp_path / "spool" / "db").glob("*.sql.gz"))
+        assert dumps, (
+            "the volume was down and the spool produced no dump either \u2014 the "
+            f"day was lost\n{result.stdout}{result.stderr}"
+        )
+        assert result.returncode == 0, (
+            "a dump exists on the spool, so the backup did its job; failing here "
+            f"would page on a recovered day\n{result.stdout}{result.stderr}"
+        )
+        marker = tmp_path / "state" / "last-local-dump"
+        assert marker.exists(), "a dump that landed recorded itself as failed"
+        assert dumps[-1].name in marker.read_text(), marker.read_text()
+        mirror = tmp_path / "state" / "usb-mirror"
+        # Marker FORMAT is "<timestamp> <identifier>", so it is the identifier
+        # half that records the mirror not running.
+        assert "skipped" in mirror.read_text(), mirror.read_text()
+
+    def test_no_local_copy_anywhere_is_a_failure(self, tmp_path: Path) -> None:
+        """The other half of the new contract.
+
+        Degraded is only acceptable because a copy landed. When the spool cannot
+        be written AND the volume is rejected, nothing survives the night and
+        that is a hard failure, exactly as loud as it was before.
+        """
+        spool = tmp_path / "spool"
+        (spool / "db").mkdir(parents=True)
+        (spool / "db").chmod(0o500)
+        try:
+            result, mount, _ = self._run(tmp_path, probe_exit=1)
+        finally:
+            (spool / "db").chmod(0o700)
+
+        assert result.returncode != 0, (
+            "neither the spool nor the volume could hold a dump and the run "
+            f"reported success\n{result.stdout}{result.stderr}"
+        )
+        assert list(mount.iterdir()) == [], mount.iterdir()
         assert not (tmp_path / "state" / "last-local-dump").exists(), (
-            "a backup that never ran recorded itself as successful"
+            "a backup that produced no dump recorded itself as successful"
         )
 
     def test_the_probe_is_asked_for_write_access_to_the_mount(

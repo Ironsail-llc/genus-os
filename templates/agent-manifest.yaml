@@ -16,7 +16,7 @@ department: custom    # email | calendar | operations | security | communication
 # ── Model ────────────────────────────────────────────────────────────────
 
 model:
-  primary: openrouter/moonshotai/kimi-k2.5
+  primary: endpoint/local-llama/qwen4-35b-a3b
   fallbacks:
     - gemini/gemini-2.5-pro
 
