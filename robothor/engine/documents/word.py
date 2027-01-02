@@ -14,6 +14,7 @@ from robothor.engine.documents.blocks import (
     count,
     merged_row,
     one_line,
+    or_else,
     struck,
     table_row,
 )
@@ -60,8 +61,6 @@ class _Numbering:
         self._restart: dict[str, dict[int, int]] = {}
         self._counters: dict[str, dict[int, int]] = defaultdict(dict)
         self._started: set[str] = set()
-        if root is None:
-            return
         for element in root:
             if tag_of(element) == "abstractNum":
                 number = value_of(element, "abstractNumId")
@@ -154,6 +153,14 @@ class _Styles:
             self._heading[style_id] = self._find_heading(style_id)
         return self._heading[style_id]
 
+    def list_depth(self, style_id: str | None) -> int:
+        """Word's styles List Bullet 2 to 5 are deeper levels, each a list of its own."""
+        for style in self.chain(style_id):
+            name = (value_of(child_of(style, "name")) or "").lower()
+            if name.startswith("list ") and name[-1:].isdigit():
+                return int(name[-1]) - 1
+        return 0
+
     def _find_heading(self, style_id: str | None) -> int:
         for style in self.chain(style_id):
             name = (value_of(child_of(style, "name")) or "").lower()
@@ -169,25 +176,33 @@ class _Styles:
 
 class _Reader:
     def __init__(self, document: Any) -> None:
+        self._document = document.part
         self._rels = document.part.rels
         self._styles = _Styles(document.styles.element)
-        self._numbering = _Numbering(self._part_root("numbering"))
-        self._body = document.element.body
+        self._numbering = _Numbering(self._read_part("numbering"))
         self._boxes: list[Any] = []
         self._heading = ""
+        self._in_list = False
 
-    def _part_root(self, kind: str) -> Any:
-        """The XML of a related part: ``footnotes``, ``comments``, ``numbering``."""
+    def _parts(self, kind: str) -> Iterator[Any]:
+        """The document's parts of a kind: ``footnotes``, ``comments``, ``header``."""
+        for rel in self._document.rels.values():
+            if not rel.is_external and rel.reltype.endswith(f"/{kind}"):
+                yield rel.target_part
+
+    def _open(self, part: Any) -> Any:
+        """The XML of a part, whose own links are followed from here on."""
         from lxml import etree
 
-        for rel in self._rels.values():
-            if not rel.is_external and rel.reltype.endswith(f"/{kind}"):
-                element = getattr(rel.target_part, "element", None)
-                if element is not None:
-                    return element
-                parser = etree.XMLParser(resolve_entities=False, no_network=True)
-                return etree.fromstring(rel.target_part.blob, parser)
-        return None
+        self._rels = part.rels
+        element = getattr(part, "element", None)
+        if element is not None:
+            return element
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        return etree.fromstring(part.blob, parser)
+
+    def _read_part(self, kind: str) -> Any:
+        return next((self._open(part) for part in self._parts(kind)), ())
 
     # ── Text inside a paragraph ──────────────────────────────────────
 
@@ -198,7 +213,7 @@ class _Reader:
             if tag in SKIPPED or not tag:
                 continue
             if tag == "t":
-                out.append(child.text or "")
+                out.append(_in_font(element, child.text or ""))
             elif tag in {"tab", "ptab"}:
                 out.append("\t")
             elif tag in {"br", "cr"}:
@@ -236,9 +251,6 @@ class _Reader:
         look = child_of(element, "rPr")
         if look is None or not text:
             return text
-        font = value_of(child_of(look, "rFonts"), "ascii") or ""
-        if is_symbol_font(font) or any("\uf000" <= c <= "\uf0ff" for c in text):
-            text = "".join(c if c.isspace() else glyph(font, ord(c)) for c in text)
         if value_of(child_of(look, "vertAlign")) == "superscript":
             text = raised(text)
         if is_on(child_of(look, "strike")) or is_on(child_of(look, "dstrike")):
@@ -257,7 +269,7 @@ class _Reader:
 
     def _paragraph(self, element: Any) -> tuple[str, int, bool]:
         """Text, heading level (0 for none) and whether it is a list item."""
-        text = self.inline(element).strip()
+        text = self.inline(element).rstrip().lstrip("\n ")  # a tab is an empty first column
         properties = child_of(element, "pPr")
         style_id = value_of(child_of(properties, "pStyle")) or self._styles.default
         outline = child_of(properties, "outlineLvl")
@@ -274,6 +286,7 @@ class _Reader:
             return f"{'#' * min(level, 6)} {one_line(shown)}", level, False
         if label is None:
             return text, 0, False
+        text = text.lstrip()
         indent = "  " * depth if label == "-" else ""
         return f"{indent}{label} {text}".rstrip() if label else text, 0, True
 
@@ -290,7 +303,8 @@ class _Reader:
                 break
         if num_id in {None, "0"}:
             return None, 0
-        return self._numbering.label(num_id or "", int_of(depth)), int_of(depth)
+        label = self._numbering.label(num_id or "", int_of(depth))
+        return label, int_of(depth) or self._styles.list_depth(style_id)
 
     # ── Tables ───────────────────────────────────────────────────────
 
@@ -352,73 +366,73 @@ class _Reader:
         return f"under the heading '{self._heading}'" if self._heading else "the start"
 
     def _flow(self, parent: Any) -> Iterator[Block]:
-        in_list = False
         for child in parent:
-            tag = tag_of(child)
-            if tag == "p":
-                text, level, listed = self._paragraph(child)
+            what = "a table" if tag_of(child) == "tbl" else "a paragraph"
+            yield from or_else(self._piece(child), self._lost(what))
+
+    def _lost(self, what: str) -> Block:
+        return Block(f"[Not read: {what}]", sep="\n\n", where=self._where())
+
+    def _piece(self, child: Any) -> Iterator[Block]:
+        tag = tag_of(child)
+        in_list, self._in_list = self._in_list, False
+        if tag == "p":
+            text, level, self._in_list = self._paragraph(child)
+            if text:
+                if level:
+                    self._heading = text.lstrip("# ")
+                sep = "\n" if self._in_list and in_list else "\n\n"
+                yield Block(text, sep=sep, where=self._where())
+            else:
+                self._in_list = in_list
+            boxes, self._boxes = self._boxes, []
+            for box in boxes:
+                yield from self._flow(box)
+        elif tag == "tbl":
+            sep = "\n\n"
+            for cells in self._rows(child):
+                text = table_row(cells)
                 if text:
-                    if level:
-                        self._heading = text.lstrip("# ")
-                    yield Block(
-                        text, sep="\n" if listed and in_list else "\n\n", where=self._where()
-                    )
-                    in_list = listed
-                boxes, self._boxes = self._boxes, []
-                for box in boxes:
-                    yield from self._flow(box)
-            elif tag == "tbl":
-                sep = "\n\n"
-                for cells in self._rows(child):
-                    text = table_row(cells)
-                    if text:
-                        yield Block(text, sep=sep, where=self._where())
-                        sep = "\n"
-                in_list = False
-            elif tag in {"sdt", "sdtContent", "customXml", "ins", "moveTo"}:
-                yield from self._flow(child)
-                in_list = False
+                    yield Block(text, sep=sep, where=self._where())
+                    sep = "\n"
+        elif tag in {"sdt", "sdtContent", "customXml", "ins", "moveTo"}:
+            yield from self._flow(child)
+        else:
+            self._in_list = in_list
 
     def _edges(self, kind: str) -> Iterator[Block]:
         """Each different page header or footer once."""
         seen: set[str] = set()
-        for rel in self._rels.values():
-            if rel.is_external or not rel.reltype.endswith(f"/{kind}"):
-                continue
-            text = one_line(" ".join(b.text for b in self._flow(rel.target_part.element)))
+        for part in self._parts(kind):
+            read = (b.text for p in (part,) for b in self._flow(self._open(p)))
+            text = one_line(" ".join(or_else(read, "[Not read: this part]")))
             if text and text not in seen:
                 seen.add(text)
                 yield Block(f"[Page {kind}] {text}", sep="\n\n", where=f"the page {kind}")
 
     def _notes(self, kind: str, mark: str) -> Iterator[Block]:
-        root = self._part_root(kind)
-        for note in root if root is not None else ():
-            if value_of(note, "type") in {
-                "separator",
-                "continuationSeparator",
-                "continuationNotice",
-            }:
-                continue
-            text = self._cell_text(note)
-            if text:
-                yield Block(
-                    f"[^{mark}{value_of(note, 'id')}]: {text}", sep="\n\n", where="the notes"
-                )
+        for note in self._read_part(kind):
+            if value_of(note, "type") not in {
+                "separator", "continuationSeparator", "continuationNotice",
+            }:  # fmt: skip
+                yield from self._note(note, f"[^{mark}{value_of(note, 'id')}]:", "the notes")
 
     def _comments(self) -> Iterator[Block]:
-        root = self._part_root("comments")
-        for comment in root if root is not None else ():
-            text = self._cell_text(comment)
-            if text:
-                author = value_of(comment, "author") or "someone"
-                yield Block(f"[Comment by {author}] {text}", sep="\n\n", where="the comments")
+        for comment in self._read_part("comments"):
+            author = value_of(comment, "author") or "someone"
+            yield from self._note(comment, f"[Comment by {author}]", "the comments")
+
+    def _note(self, element: Any, label: str, where: str) -> Iterator[Block]:
+        text = "".join(or_else((self._cell_text(e) for e in [element]), "[Not read: this text]"))
+        if text:
+            yield Block(f"{label} {text}", sep="\n\n", where=where)
 
     def blocks(self) -> Iterator[Block]:
         yield from self._edges("header")
-        yield from self._flow(self._body)
-        yield from self._notes("footnotes", "")
-        yield from self._notes("endnotes", "e")
-        yield from self._comments()
+        yield from self._flow(self._open(self._document).body)
+        yield from or_else(self._notes("footnotes", ""), self._lost("the footnotes"))
+        yield from or_else(self._notes("endnotes", "e"), self._lost("the endnotes"))
+        yield from or_else(self._comments(), self._lost("the comments"))
         yield from self._edges("footer")
 
 
@@ -434,6 +448,14 @@ def _form_field(data: Any) -> str:
         at = int_of(value_of(picked if picked is not None else child_of(choice, "default")))
         return entries[at] if 0 <= at < len(entries) else ""
     return ""
+
+
+def _in_font(run: Any, text: str) -> str:
+    """Letters of a symbol font as the signs they draw."""
+    font = value_of(child_of(child_of(run, "rPr"), "rFonts"), "ascii") or ""
+    if is_symbol_font(font) or any("\uf000" <= c <= "\uf0ff" for c in text):
+        return "".join(c if c.isspace() else glyph(font, ord(c)) for c in text)
+    return text
 
 
 def _int_hex(text: str | None) -> int:

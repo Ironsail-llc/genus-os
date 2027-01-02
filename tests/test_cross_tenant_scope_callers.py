@@ -135,6 +135,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # other row; neither the tenant nor an id comes from a caller, and the answer
     # goes to an owner or admin of this tenant only.
     "robothor/engine/operator_access.py::named": 1,
+    # The account of the person a tool would act as, in the run's OWN tenant: the
+    # call, the run and the person's identity have all been found to name that one.
+    "robothor/engine/personal_run.py::check": 1,
     # The events a paused workflow keeps, in this engine's OWN tenant: every caller
     # (the hook backlog, the pause, the page's list) passes its config's, and no
     # tool takes a tenant for it.

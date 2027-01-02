@@ -8,7 +8,8 @@ worker thread.
 from __future__ import annotations
 
 import codecs
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from robothor.engine.attachments import human_size
@@ -24,6 +25,15 @@ PART_CHARS = 30_000
 _START_CHARS = 20_000
 _PREVIEW_CHARS = 5_000
 _PREVIEW_ROWS = 50
+_PREVIEW_COLUMNS = 50
+
+#: What the reader itself says about a sheet, on lines of their own.
+_SHEET_NOTE = re.compile(
+    r"\((merged cells: the value is repeated in each cell|hidden columns: [A-Z0-9:, -]+)\)"
+)
+
+#: A sum in a spreadsheet no program has opened yet: the reader gives the formula.
+_NOT_WORKED_OUT = re.compile(r"=.* \(not calculated\)", re.DOTALL)
 
 #: A file's own line in a list has room for a few words.
 _FAILED = {
@@ -41,6 +51,12 @@ class Start:
     state: str
     detail: str
     preview: dict[str, Any] | None = None
+
+
+def storable(text: str) -> str:
+    """``text`` without the two things Postgres refuses: a zero byte, and half of
+    a letter that takes two codes, which some PDFs have."""
+    return re.sub("[\ud800-\udfff]", "\ufffd", text.replace("\x00", ""))
 
 
 def _plain_text(data: bytes) -> str | None:
@@ -75,14 +91,15 @@ def read_part(
     """The file's text from ``cursor`` on. Raises :class:`DocumentError`."""
     try:
         # Macros are never run, and the reader's notes say that the file has some.
-        return read_document_isolated(
+        part = read_document_isolated(
             data, name, cursor=cursor, max_chars=max_chars, allow_macros=True
         )
+        return replace(part, text=storable(part.text))
     except DocumentError as exc:
         text = _plain_text(data) if exc.code == "unsupported" else None
         if text is None:
             raise
-    return _text_part(text, cursor, max_chars)
+    return _text_part(storable(text), cursor, max_chars)
 
 
 def read_start(data: bytes, name: str) -> Start:
@@ -97,21 +114,34 @@ def read_start(data: bytes, name: str) -> Start:
 
 
 def _preview(part: DocumentPart) -> dict[str, Any] | None:
-    text = part.text.replace("\x00", "")  # which the database cannot hold
+    text = part.text
     more = part.next_cursor is not None
     if part.format not in {"xlsx", "csv"}:
         if not text.strip():
             return None
         shown = text[:_PREVIEW_CHARS]
-        return {"kind": "text", "text": shown, "more": more or len(shown) < len(text)}
+        return {
+            "kind": "text",
+            # The reader marks headings, lists and tables; a plain file is as it is.
+            "format": "text" if part.format == "text" else "markdown",
+            "text": shown,
+            "more": more or len(shown) < len(text),
+        }
     lines = text.split("\n")
     if part.format == "xlsx":
         # The first sheet, without the reader's own lines about it.
         heads = [n for n, line in enumerate(lines) if line.startswith("## Sheet: ")]
         more = more or len(heads) > 1
         lines = lines[1 : heads[1]] if len(heads) > 1 else lines[1:]
-        lines = [line for line in lines if not line.startswith("(")]
-    return _table([line.split("\t") for line in lines if line], more)
+        lines = [line for line in lines if not _SHEET_NOTE.fullmatch(line)]
+    rows = [line.split("\t") for line in lines if line]
+    if part.format == "xlsx":
+        rows = [[_worked_out(cell) for cell in row] for row in rows]
+    return _table(rows, more)
+
+
+def _worked_out(cell: str) -> str:
+    return "worked out when you open it" if _NOT_WORKED_OUT.fullmatch(cell) else cell
 
 
 def _table(rows: Iterable[list[str]], more: bool) -> dict[str, Any] | None:
@@ -120,10 +150,11 @@ def _table(rows: Iterable[list[str]], more: bool) -> dict[str, Any] | None:
         return None
     shown = found[: _PREVIEW_ROWS + 1]
     wide = max(map(len, shown))
-    columns, *body = ([*row, *[""] * (wide - len(row))] for row in shown)
+    kept = min(wide, _PREVIEW_COLUMNS)
+    columns, *body = ([*row[:kept], *[""] * (kept - len(row))] for row in shown)
     return {
         "kind": "table",
         "columns": columns,
         "rows": body,
-        "more": more or len(shown) < len(found),
+        "more": more or len(shown) < len(found) or kept < wide,
     }

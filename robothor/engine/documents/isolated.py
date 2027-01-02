@@ -26,8 +26,9 @@ from robothor.engine.documents.reader import (
 
 __all__ = ["read_document_isolated"]
 
-#: Address space of the child. Parsing a 50 MB file stays well below it.
-MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+#: Address space of the child. A Word file with 300 MB of text in it takes 420 MB,
+#: a 25 MB spreadsheet 150 MB. The bridge has 2 GB for itself and two of these.
+MAX_MEMORY_BYTES = 640 * 1024 * 1024
 
 
 def child_env() -> dict[str, str]:
@@ -36,6 +37,8 @@ def child_env() -> dict[str, str]:
         "PATH": os.defpath,
         "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
         "PYTHONIOENCODING": "utf-8",
+        # Else numpy, which openpyxl imports, takes address space for each processor.
+        "OPENBLAS_NUM_THREADS": "1",
     }
 
 
@@ -82,16 +85,16 @@ def read_document_isolated(
     return DocumentPart(**answer)
 
 
-def _limit_memory() -> None:
+def _limit_memory(most: int) -> None:
     if sys.platform != "linux":  # macOS accepts the call and ignores it
         return
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_AS, (most, most))
 
 
 def main() -> None:
-    _limit_memory()
+    _limit_memory(MAX_MEMORY_BYTES)
     request: dict[str, Any] = json.loads(sys.stdin.buffer.readline())
     raw = sys.stdin.buffer.read()
     try:

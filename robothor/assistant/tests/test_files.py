@@ -11,10 +11,12 @@ import uuid
 import pytest
 from PIL import Image
 
-from robothor.assistant import files, store
+from robothor.assistant import files, reading, store
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound, AssistantTooLarge
+from robothor.assistant.keys import assistant_session_key
 from robothor.db.connection import tenant_scope
-from robothor.engine.documents import create_document
+from robothor.engine import chat_store
+from robothor.engine.documents import DocumentPart, create_document
 
 pytestmark = pytest.mark.integration
 
@@ -99,6 +101,23 @@ def test_the_person_sees_how_it_starts(alice, name, make, detail, preview) -> No
         assert all(len(row) == 2 for row in kept["preview"]["rows"])
     else:
         assert start in kept["preview"]["text"]
+        plain = name.startswith("notes.")  # the person's own text, whatever it is called
+        assert kept["preview"]["format"] == ("text" if plain else "markdown")
+
+
+def test_a_sum_nobody_has_worked_out_yet_says_when_it_will_be(alice) -> None:
+    sheet = {
+        "name": "Costs",
+        "columns": [{"name": "Order"}, {"name": "Cost"}],
+        "rows": [["A-1", 3], ["Total (not calculated)", {"formula": "=SUM(B2:B2)"}]],
+    }
+    data = create_document({"file_name": "x", "sheets": [sheet]}, "xlsx").data
+    kept = files.add_file(alice, name="costs.xlsx", data=data)
+    assert kept["preview"]["rows"] == [
+        ["A-1", "3"],
+        ["Total (not calculated)", "worked out when you open it"],
+    ]
+    assert "=SUM(B2:B2) (not calculated)" in reading.read_part(data, "costs.xlsx").text
 
 
 def test_a_long_table_says_there_is_more(alice) -> None:
@@ -128,6 +147,15 @@ def test_what_cannot_be_read_is_kept_and_says_so(alice, name, data, detail) -> N
         ("invoice\u202efdp.exe", "invoicefdp.exe"),
         ("", "file"),
         ("x" * 400 + ".docx", "x" * 195 + ".docx"),
+        *[
+            (name, name)
+            for name in (
+                "Letter to Mr. Jones about the contract renewal",
+                "Letter to Mr. Jones about the contract renewal.docx",
+                "v1.2-draft-without-any-known-ending",
+                ".profile",
+            )
+        ],
     ],
 )
 def test_a_name_is_only_a_name(alice, given, kept) -> None:
@@ -137,8 +165,9 @@ def test_a_name_is_only_a_name(alice, given, kept) -> None:
 @pytest.mark.parametrize("who", ["admin", "owner", "user", "viewer", "another company"])
 def test_nobody_else_has_it(alice, ours, firms, who) -> None:
     project = store.create_project(alice, name="Move")["id"]
-    chat = store.create_chat(alice)["id"]
+    chat = store.create_chat(alice, project_id=project)["id"]
     mine = files.add_file(alice, name="a.txt", data=b"words", project_id=project)["id"]
+    assert files.open_file(alice, chat, mine).data == b"words"
     firm = firms.theirs if "company" in who else ours
     other = firm.actor("owner" if "company" in who else who)
     calls = (
@@ -240,3 +269,107 @@ def test_the_limits_say_what_they_are(alice, monkeypatch) -> None:
     monkeypatch.setattr(files, "MAX_STORED_BYTES", 1)
     with pytest.raises(AssistantInvalid, match="Delete"):
         files.add_file(alice, name="4.txt", data=b"x")
+
+
+#: Half of an emoji, as some PDFs have, and a zero byte: Postgres takes neither.
+BROKEN = "one\ud83d two\x00 three"
+
+
+@pytest.mark.parametrize("name", ["odd.pdf", "odd.xlsx"])
+def test_letters_that_the_database_cannot_hold_do_not_lose_the_file(
+    alice, monkeypatch, name
+) -> None:
+    def read(*_a, **_k) -> DocumentPart:
+        text = f"## Sheet: A\n{BROKEN}" if name.endswith("xlsx") else BROKEN
+        return DocumentPart(name.rpartition(".")[2], text)
+
+    monkeypatch.setattr(reading, "read_document_isolated", read)
+    kept = files.add_file(alice, name=name, data=b"x")
+    shown = kept["preview"].get("text") or kept["preview"]["columns"][0]
+    assert shown == "one\ufffd two three"
+    chat = store.create_chat(alice)["id"]
+    files.attach(alice, chat, [kept["id"]])
+    files.keep_scans(alice, kept["id"], {1: BROKEN})
+    assert files.open_file(alice, chat, kept["id"]).scans == {1: "one\ufffd two three"}
+
+
+def test_a_row_in_brackets_is_a_row(alice) -> None:
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    for row in (["Title", None], ["Order", "Cost"], ["(refund)", -3], ["(hidden columns)", 4]):
+        book.active.append(row)
+    book.active.merge_cells("A1:B1")
+    book.active.column_dimensions["D"].hidden = True
+    book.active["D2"] = "secret"
+    out = io.BytesIO()
+    book.save(out)
+    shown = files.add_file(alice, name="a.xlsx", data=out.getvalue())["preview"]
+    firsts = [row[0] for row in (shown["columns"], *shown["rows"])]
+    assert firsts == ["Title", "Order", "(refund)", "(hidden columns)"]
+
+
+def test_a_wide_table_shows_its_first_columns(alice) -> None:
+    line = ",".join(str(n) for n in range(300))
+    shown = files.add_file(alice, name="wide.csv", data=f"{line}\n{line}\n".encode())["preview"]
+    assert [len(row) for row in (shown["columns"], *shown["rows"])] == [50, 50]
+    assert shown["more"] is True
+
+
+def test_what_a_chat_or_a_project_holds_is_not_cleaned_away(alice, stored, db_conn) -> None:
+    project = store.create_project(alice, name="Move")["id"]
+    chat = store.create_chat(alice)["id"]
+    always = files.add_file(alice, name="a.txt", data=b"1", project_id=project)["id"]
+    sent = files.add_file(alice, name="b.txt", data=b"22")["id"]
+    files.attach(alice, chat, [sent])
+    made = files.add_made_file(alice, chat, name="c.txt", mime="", data=b"333")["id"]
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE assistant_files SET created_at = now() - interval '400 days'")
+    files.add_file(alice, name="d.txt", data=b"4")
+    assert stored(always, sent, made) == 6
+
+
+def test_a_projects_file_is_not_sent_and_a_message_has_a_limit(alice, monkeypatch) -> None:
+    project = store.create_project(alice, name="Move")["id"]
+    chat = store.create_chat(alice, project_id=project)["id"]
+    always = files.add_file(alice, name="a.txt", data=b"1", project_id=project)["id"]
+    with pytest.raises(AssistantInvalid, match="no longer there"):
+        files.attach(alice, chat, [always])
+    assert files.get_file(alice, always)["projectId"] == project
+    sent = [files.add_file(alice, name=f"{n}.txt", data=b"x")["id"] for n in range(21)]
+    with pytest.raises(AssistantInvalid, match="20 files"):
+        files.attach(alice, chat, sent)
+    assert len(files.attach(alice, chat, sent[:20])) == 20
+
+
+def test_a_file_finished_after_a_stop_belongs_to_the_question(alice, ours) -> None:
+    chat = store.create_chat(alice)["id"]
+    key = assistant_session_key(chat)
+    question = chat_store.save_message(key, "user", "Make a list", tenant_id=ours.tenant)
+    chat_store.save_message(key, "assistant", "Stopped.", tenant_id=ours.tenant)
+    made = files.add_made_file(alice, chat, name="a.txt", mime="", data=b"1")["id"]
+    assert [f["id"] for f in files.files_made(alice, chat, question)] == [made]
+
+
+@pytest.mark.parametrize("what", ["add_file", "add_made_file", "attach"])
+def test_one_person_is_counted_one_at_a_time(ours, db_conn, what) -> None:
+    """Two uploads at once would each see room for one more."""
+    bob = ours.actor("admin")
+    chat = store.create_chat(bob)["id"]
+
+    def locks() -> int:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+            return int(cur.fetchone()[0])
+
+    before = locks()
+    if what == "attach":
+        files.attach(bob, chat, [])
+    elif what == "add_file":
+        files.add_file(bob, name="a.txt", data=b"1")
+    else:
+        files.add_made_file(bob, chat, name="a.txt", mime="", data=b"1")
+    assert locks() == before + 1

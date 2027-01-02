@@ -1929,6 +1929,18 @@ audit log has the same events as for the page.
 To change what a workflow does, use `edit_workflow`, below. See
 [Agents](enterprise/04-agents.md#pausing-running-and-rescheduling-a-workflow).
 
+### A person's own apps: `list_my_apps`, `use_my_app`
+
+The Assistant's, in a person's [private chat](ASSISTANT.md#the-persons-own-apps), and no
+other agent's whatever its manifest names. They use an app the person
+[connected](CONNECTIONS.md) themselves, as that person.
+
+- `list_my_apps(app, tool)`: the connected apps and whether each can be used now;
+  with `app`, the tools the person has in it, their arguments and whether each
+  waits for approval.
+- `use_my_app(app, tool, arguments)`: calls one of them. One that only reads answers
+  at once. Any other is stored, shown to the person, and made when they approve it.
+
 ### Changing a workflow: `read_workflow`, `edit_workflow`, `restore_workflow`
 
 **Edit**, **History** and **Restore** under **Automations**, for the same people
@@ -2800,6 +2812,7 @@ agent's own allow-set is the authoritative answer. The families:
 | A child company's own tools | [`org_tools`, `org_tool_read`, `org_tool_write`](#a-child-companys-own-tools-org_tools-org_tool_read-org_tool_write) |
 | Sub-agents | `spawn_agent`, `spawn_agents` (only with `can_spawn_agents`) |
 | Workflows | [`list_workflows`, `run_workflow`, `workflow_runs`](#workflows-list_workflows-run_workflow-workflow_runs), and the main agent's [`pause_workflow`, `resume_workflow`, `reschedule_workflow`](#pausing-and-rescheduling-a-workflow-pause_workflow-resume_workflow-reschedule_workflow) and [`read_workflow`, `edit_workflow`, `restore_workflow`](#changing-a-workflow-read_workflow-edit_workflow-restore_workflow) |
+| A person's own apps | [`list_my_apps`, `use_my_app`](#a-persons-own-apps-list_my_apps-use_my_app) (the Assistant's, in a private chat) |
 | Workspaces | [`room_create`, `room_update`, `room_list`, `room_read`, …](#workspaces-room_) (the main agent's) |
 | Views | [`view_show`, `view_update`, `view_save`, `view_list`, `view_read`](#views-view_) (the main agent's) |
 | Vision | `view_image`, `analyze_image` (image files — see above); `look`, `who_is_here` (a real camera) |
@@ -3002,16 +3015,22 @@ Word `.docx` and macro-enabled `.docm` (headings, clause and list numbers,
 tables, notes, comments, page headers and footers, as they stand with tracked
 changes accepted; macros are never run), Excel `.xlsx` / `.xlsm` (every sheet,
 rows tab-separated, capped per sheet; percentages, currencies and dates as the
-sheet shows them, a formula with no stored result as the formula) and
+sheet shows them, a formula with no stored result as the formula, comments under
+their sheet) and
 PowerPoint `.pptx` / `.pptm` (titles, bullets, tables and chart numbers per
 slide, including grouped shapes, with speaker notes). The value of a merged
 table cell is repeated in each cell it covers, struck-out text stands between
 `~~` marks, ticked and unticked boxes differ, and hidden sheets, rows and
 columns are marked. A PDF page whose words line up in columns comes back as
 tab-separated rows; the second line of a wrapped cell is a row of its own, under
-its column. Filled-in form fields are listed by their full name. A page that is
-scanned, damaged or without text is named instead of left out. What was not read
-(pictures, cell comments) is said in a `[Note: ...]` at the end. A
+its column. A row whose columns are not certain comes without tabs, so that no amount
+stands under a wrong heading. Filled-in form fields are listed with their own name
+and the stored answer, tick boxes and options as `☑` or `☐`; the words beside a
+field are added when it is clear that they belong to it. Text set sideways or right to
+left is read, and a line says that its columns may be lost. A page that is
+scanned, damaged or without text is named instead of left out. A damaged part
+(a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is
+still read. What was not read (pictures, slide comments) is said in a `[Note: ...]` at the end. A
 password-protected file, or one that unpacks to an unreasonable size, is an
 error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an

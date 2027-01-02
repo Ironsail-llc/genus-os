@@ -141,6 +141,9 @@ api = [
     # pyjwt/bcrypt already resolve transitively; declare them as first-class.
     "pyjwt>=2.13.0",
     "argon2-cffi>=23.1",
+    # People's sign-ins to other apps (robothor/connections/oauth.py) use the
+    # SDK's OAuth discovery models and rules. Same range as the mcp extra below.
+    "mcp>=1.30,<2",
 ]
 vision = [
     "ultralytics>=8.0",
@@ -155,9 +158,10 @@ federation = [
     "nats-py>=2.0",
 ]
 mcp = [
-    # Official MCP Python SDK, used by robothor/api/mcp.py (session negotiation
-    # only — our own client/bridge in robothor/engine + robothor/connectors
-    # implement JSON-RPC directly and don't depend on this package). Floor is
+    # Official MCP Python SDK, used by robothor/api/mcp.py (session negotiation)
+    # and robothor/connections/oauth.py (OAuth discovery). Our own client/bridge
+    # in robothor/engine + robothor/connectors implement JSON-RPC directly and
+    # don't depend on this package. Floor is
     # the version installed ad-hoc today; ceiling excludes the next major so a
     # breaking SDK release (e.g. for 2026-07-28 support) is a deliberate bump,
     # not a surprise upgrade.

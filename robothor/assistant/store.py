@@ -212,6 +212,8 @@ def update_chat(actor: Actor, chat_id: Any, changes: Mapping[str, Any]) -> dict[
 def delete_chat(actor: Actor, chat_id: Any) -> None:
     """Delete the chat and every word of it. The chat row goes first: it is what
     a late answer's save has to hold (:func:`note_message`)."""
+    from robothor.assistant.actions import forget_chat
+
     tenant, user = _person(actor)
     with _cursor() as cur:
         row = _one(
@@ -224,12 +226,17 @@ def delete_chat(actor: Actor, chat_id: Any) -> None:
             "DELETE FROM chat_sessions WHERE tenant_id = %s AND session_key = %s",
             (tenant, assistant_session_key(row["id"])),
         )
+        forget_chat(cur, tenant, user, row["id"])
 
 
 def list_messages(
     actor: Actor, chat_id: Any, *, limit: int = 50, before: int | None = None
 ) -> dict[str, Any]:
-    """One page of a chat, oldest first. ``before`` is a message id."""
+    """One page of a chat, oldest first. ``before`` is a message id.
+
+    An answer that asked to change something carries those changes in ``items``,
+    after the files it made."""
+    from robothor.assistant.actions import shown_under
     from robothor.engine.chat_store import load_history_page
 
     chat = get_chat(actor, chat_id)
@@ -239,7 +246,13 @@ def list_messages(
         before=before,
         tenant_id=actor.tenant_id,
     )
-    return page or {"messages": [], "hasMore": False}
+    if not page:
+        return {"messages": [], "hasMore": False}
+    items = shown_under(actor, chat["id"], [m["id"] for m in page["messages"]])
+    for message in page["messages"]:
+        if message["id"] in items:
+            message["items"] = [*message.get("items", []), *items[message["id"]]]
+    return page
 
 
 def note_message(cur: Any, tenant_id: str, chat_id: str, said: str | None) -> bool:

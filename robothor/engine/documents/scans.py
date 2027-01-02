@@ -4,18 +4,26 @@ The vision model is the one ``view_image`` asks first: ``ROBOTHOR_VISION_MODEL``
 on this instance's Ollama or on an endpoint the operator runs. The model set in
 ``ROBOTHOR_VISION_REMOTE_MODEL`` belongs to a provider and is never used here,
 because a scanned document is often the most private thing an agent reads.
+
+The pictures are taken out of the file in a child process, like the text
+(:mod:`.isolated`): a small file can hold one that takes a gigabyte to open.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import json
 import re
+import subprocess
+import sys
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from robothor.engine.documents.isolated import _limit_memory, child_env
 from robothor.engine.documents.package import DocumentError, detect_format
 from robothor.engine.documents.pictures import MAX_PIXELS, open_picture
 
@@ -23,8 +31,14 @@ __all__ = ["ScanReading", "ScannedPage", "read_scanned_pages"]
 
 #: Pages read in one call, side by side, as ``analyze_pdf`` does.
 MAX_PAGES_PER_CALL = 3
-#: Inside the default 120 s tool timeout.
+#: Together inside the default 120 s tool timeout.
 DEFAULT_MAX_SECONDS = 90.0
+PICTURE_SECONDS = 25.0
+#: Address space of the process that opens them, which only the engine starts.
+MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+#: The longest side of a picture that is sent, as the vision tools have it
+#: (``images.MAX_DIMENSION``, too much to import in the child).
+MAX_SIDE = 1568
 #: Room for a dense page of text.
 PAGE_TOKENS = 4_096
 #: Pictures of one page that are read: a page may be stored as strips.
@@ -85,7 +99,7 @@ def _is_own(url: str) -> bool:
         return Locality.COMMERCIAL not in declared
     return bool(host) and (
         is_local_network_url(url)
-        or not set(host) & set(".:")
+        or bool(re.fullmatch(r"[a-z][a-z0-9_-]*", host))  # a number would be an address
         or host.endswith((".svc", ".cluster.local", ".internal"))
     )
 
@@ -104,7 +118,7 @@ def own_vision_model() -> str:
             "scanned pages need a vision model on your own server; set ROBOTHOR_VISION_MODEL",
         )
     url, asked = endpoint[:2] if endpoint else (get_settings().ollama.base_url, model)
-    if re.search(r":(.*-)?cloud$", asked):
+    if re.search(r":(.*-)?cloud$", asked, re.IGNORECASE):
         raise DocumentError(
             "no_vision",
             f"Ollama runs {asked} on its own cloud servers, so the scanned pages were not "
@@ -123,19 +137,39 @@ def own_vision_model() -> str:
 # ── Pictures out of the file ─────────────────────────────────────────
 
 
+def _smaller(image: Any) -> Any:
+    """``image`` in RGB near the size it is sent at, never whole in a second copy."""
+    from PIL import Image
+
+    factor = max(1, max(image.size) // (2 * MAX_SIDE))
+    small = Image.new("RGB", (-(-image.width // factor), -(-image.height // factor)))
+    band = 128 * factor
+    for top in range(0, image.height, band):
+        piece = image.crop((0, top, image.width, min(top + band, image.height)))
+        small.paste(piece.convert("RGB").reduce(factor), (0, top // factor))
+    return small
+
+
 def _jpeg(image: Any, rotation: int = 0) -> bytes:
     """Upright, at the size the vision tools send, in a format every model reads."""
-    from PIL import ImageOps
+    from PIL import ExifTags, ImageOps
 
-    from robothor.engine.tools.handlers.images import MAX_DIMENSION
-
-    upright = ImageOps.exif_transpose(image).convert("RGB")
+    lies = image.getexif().get(ExifTags.Base.Orientation, 1)
+    small = _smaller(image)
+    small.thumbnail((MAX_SIDE, MAX_SIDE))
+    small.getexif()[ExifTags.Base.Orientation] = lies
+    upright = ImageOps.exif_transpose(small)
     if rotation % 360:
         upright = upright.rotate(-rotation, expand=True)
-    upright.thumbnail((MAX_DIMENSION, MAX_DIMENSION))
     out = io.BytesIO()
     upright.save(out, format="JPEG", quality=90)
     return out.getvalue()
+
+
+def _sized_jpeg(picture: Any, rotation: int) -> tuple[int, bytes] | None:
+    """A picture of a PDF and its pixels; the open one is let go on return."""
+    image = picture.decode_as_image()
+    return None if image is None else (image.width * image.height, _jpeg(image, rotation))
 
 
 def _pdf_page(page: Any) -> list[bytes]:
@@ -145,19 +179,19 @@ def _pdf_page(page: Any) -> list[bytes]:
     resources = page.get("/Resources")
     if picture_pixels(resources) > MAX_PIXELS:
         raise ValueError("the pictures on this page are too large to open")
-    opened = (p.decode_as_image() for p in page_pictures(resources))
-    found = [image for image in opened if image is not None]
+    opened = (_sized_jpeg(p, page.rotation) for p in page_pictures(resources))
+    found = [one for one in opened if one is not None]
     if not found:
         raise ValueError("no picture on this page")
-    largest = max(i.width * i.height for i in found)
-    strips = [i for i in found if i.width * i.height * 4 >= largest]
+    largest = max(size for size, _ in found)
+    strips = [jpeg for size, jpeg in found if size * 4 >= largest]
     if len(strips) > MAX_STRIPS:
         raise ValueError(f"the page is stored in more than {MAX_STRIPS} pieces")
-    return [_jpeg(i, page.rotation) for i in strips]
+    return strips
 
 
 def _page_pictures(raw: bytes, name: str, pages: list[int]) -> dict[int, list[bytes] | Exception]:
-    """The pictures of each page, or why there are none. Blocking: run in a thread."""
+    """The pictures of each page, or why there are none. Runs in the child."""
     kind = detect_format(raw, name)
     found: dict[int, list[bytes] | Exception] = {}
     if kind == "pdf":
@@ -193,6 +227,56 @@ def _frame(raw: bytes, index: int) -> bytes:
             if image.width * image.height > MAX_PIXELS:
                 raise ValueError("the picture has too many pixels to open")
             return _jpeg(image)
+
+
+def _pictures_isolated(
+    raw: bytes, name: str, pages: list[int]
+) -> dict[int, list[bytes] | Exception]:
+    """:func:`_page_pictures` in a child process. Blocking: run in a thread."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, the file on stdin
+            [sys.executable, "-m", "robothor.engine.documents.scans"],
+            input=json.dumps({"name": name, "pages": pages}).encode() + b"\n" + raw,
+            capture_output=True,
+            timeout=PICTURE_SECONDS,
+            env=child_env(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DocumentError("timeout", "opening the scanned pages took too long") from exc
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError as exc:
+        raise DocumentError(
+            "corrupt", "the scanned pages could not be opened; the file may be damaged"
+        ) from exc
+    if "code" in answer:
+        raise DocumentError(answer["code"], answer["message"])
+    return {
+        int(page): ValueError(found)
+        if isinstance(found, str)
+        else [base64.b64decode(jpeg) for jpeg in found]
+        for page, found in answer["pages"].items()
+    }
+
+
+def main() -> None:
+    _limit_memory(MAX_MEMORY_BYTES)
+    request: dict[str, Any] = json.loads(sys.stdin.buffer.readline())
+    answer: dict[str, Any]
+    try:
+        found = _page_pictures(sys.stdin.buffer.read(), request["name"], request["pages"])
+        answer = {
+            "pages": {
+                page: (str(got) or type(got).__name__)
+                if isinstance(got, Exception)
+                else [base64.b64encode(jpeg).decode() for jpeg in got]
+                for page, got in found.items()
+            }
+        }
+    except DocumentError as exc:
+        answer = {"code": exc.code, "message": str(exc)}
+    sys.stdout.write(json.dumps(answer))
 
 
 # ── Reading them ─────────────────────────────────────────────────────
@@ -243,6 +327,10 @@ async def read_scanned_pages(
     wanted = sorted(set(pages))
     model = await asyncio.to_thread(own_vision_model)
     now, later = wanted[:MAX_PAGES_PER_CALL], wanted[MAX_PAGES_PER_CALL:]
-    pictures = await asyncio.to_thread(_page_pictures, raw, name, now)
+    pictures = await asyncio.to_thread(_pictures_isolated, raw, name, now)
     read = await asyncio.gather(*(_read_page(n, pictures[n], max_seconds) for n in now))
     return ScanReading(list(read), model, later)
+
+
+if __name__ == "__main__":
+    main()

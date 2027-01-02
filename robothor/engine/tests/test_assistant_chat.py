@@ -16,7 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from robothor.assistant import files, store
+from robothor.assistant import actions, files, store
 from robothor.assistant.keys import assistant_session_key
 from robothor.assistant.privacy import in_private_chat
 from robothor.auth import tokens
@@ -195,7 +195,10 @@ async def test_a_messages_files_go_with_it(as_role, model, ours, chat_id) -> Non
 
 async def test_files_that_are_not_there_stop_the_message(as_role, model, ours, chat_id) -> None:  # noqa: F811
     theirs = files.add_file(ours.actor("admin"), name="a.txt", data=b"1")["id"]
-    for ids in ([theirs], [str(uuid.uuid4())], "abc", [str(uuid.uuid4())] * 1 + ["x"]):
+    alice = ours.actor("member")
+    project = store.create_project(alice, name="Move")["id"]
+    projects = files.add_file(alice, name="b.txt", data=b"1", project_id=project)["id"]
+    for ids in ([theirs], [projects], [str(uuid.uuid4())], "abc", [str(uuid.uuid4())] * 1 + ["x"]):
         refused = await as_role().post(
             f"/chat/assistant/{chat_id}/messages", json={"content": "hi", "fileIds": ids}
         )
@@ -234,6 +237,38 @@ async def test_a_file_made_for_an_answer_is_shown_with_it(
     _, done = events(await send(as_role(), chat_id, "Thanks"))[-1]
     assert "items" not in done
     assert "items" not in store.list_messages(alice, chat_id)["messages"][-1]
+
+
+async def test_a_file_and_a_change_of_one_answer_are_both_shown(
+    as_role,
+    model,
+    ours,  # noqa: F811
+    chat_id,
+    monkeypatch,
+) -> None:
+    alice = ours.actor("member")
+    real = model.execute
+
+    async def makes_both(**asked: Any) -> AgentRun:
+        files.add_made_file(alice, chat_id, name="Late.txt", mime="text/plain", data=b"1")
+        actions.begin(
+            actions.Asked(ours.tenant, alice.user_id, chat_id, "run-1"),
+            "notes",
+            "Notes",
+            SimpleNamespace(label="alice@example.com", connected_at="2026-01-01T00:00:00Z"),  # type: ignore[arg-type]
+            "add_note",
+            "Add a note",
+            {"title": "Late"},
+            reads=False,
+            state="waiting",
+        )
+        return await real(**asked)
+
+    monkeypatch.setattr(model, "execute", makes_both)
+    _, done = events(await send(as_role(), chat_id, "List them and note it"))[-1]
+    assert [item["kind"] for item in done["items"]] == ["file", "changes"]
+    assert done["items"][1]["status"] == "waiting"
+    assert store.list_messages(alice, chat_id)["messages"][-1]["items"] == done["items"]
 
 
 async def test_two_chats_never_mix(as_role, model, ours, chat_id) -> None:  # noqa: F811
@@ -386,11 +421,11 @@ async def test_stop_pressed_twice_still_keeps_what_was_said(
     saving, go_on = asyncio.Event(), asyncio.Event()
     keep = assistant_chat._keep
 
-    async def slowly(auth: Any, key: str, role: str, *said: Any) -> int | None:
+    async def slowly(auth: Any, key: str, role: str, text: str, *more: Any) -> int | None:
         if role == "assistant":
             saving.set()
             await go_on.wait()
-        return await keep(auth, key, role, *said)
+        return await keep(auth, key, role, text, *more)
 
     monkeypatch.setattr(assistant_chat, "_keep", slowly)
     sending = asyncio.create_task(send(as_role(), chat_id))
@@ -493,6 +528,25 @@ async def test_the_store_is_read_as_the_callers_own_tenant() -> None:
     with tenant_scope("another-tenant"):
         assert await assistant_chat._off_loop(auth, current_tenant_scope) == "test-tenant"
         assert current_tenant_scope() == "another-tenant"
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_the_steer_route_refuses_a_private_run(engine_config, monkeypatch, private) -> None:
+    from unittest.mock import MagicMock
+
+    from robothor.engine import interrupt_api, session_registry
+    from robothor.engine.health import create_health_app
+
+    key = assistant_session_key(str(uuid.uuid4())) if private else "agent:main:primary"
+    run = SimpleNamespace(id="r", agent_id="a", tenant_id="t", trigger_type=None)
+    session = MagicMock(run=run)
+    run.trigger_detail = f"webchat:{key}"
+    monkeypatch.setattr(session_registry, "lookup", lambda _run_id: session)
+    monkeypatch.setattr(interrupt_api, "_record_intervention", MagicMock())
+    app = create_health_app(engine_config, MagicMock(), restore_sessions=False)
+    (route,) = [r for r in app.routes if getattr(r, "path", "") == "/api/runs/{run_id}/steer"]
+    answer = await route.endpoint("r", {"text": "say something else"})
+    assert answer["found"] is not private and session.steer.called is not private
 
 
 def test_the_engine_serves_it(engine_config) -> None:

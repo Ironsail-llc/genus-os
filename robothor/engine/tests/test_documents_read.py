@@ -378,20 +378,6 @@ class TestWhatItIs:
         part = docs().read_document(raw, name)
         assert any("1 picture" in n for n in part.notes)
 
-    def test_comments_on_cells_are_said_to_be_missing(self) -> None:
-        import openpyxl
-        from openpyxl.comments import Comment
-
-        wb = openpyxl.Workbook()
-        wb.active.append(["Rent", 900])
-        plain = io.BytesIO()
-        wb.save(plain)
-        wb.active["B1"].comment = Comment("until May", "Alice")
-        out = io.BytesIO()
-        wb.save(out)
-        assert "cell comments not read" in docs().read_document(out.getvalue(), "a.xlsx").notes
-        assert docs().read_document(plain.getvalue(), "a.xlsx").notes == []
-
     def test_a_guessed_encoding_is_said(self) -> None:
         raw = "Name,Town\nJürgen,Köln\n"
         guessed = docs().read_document(raw.encode("cp1252"), "a.csv")
@@ -481,6 +467,182 @@ class TestIsolated:
 
         monkeypatch.setenv("EXAMPLE_API_KEY", "secret")
         assert "EXAMPLE_API_KEY" not in isolated.child_env()
+
+
+def test_a_page_in_arabic_letters_says_that_columns_may_be_lost() -> None:
+    from robothor.engine.documents import pdf
+
+    class Page:
+        text = "\u062a\u0627\u0631\u064a\u062e 14\nDate 14"
+
+        def extract_text(self) -> str:
+            return self.text
+
+    assert "right to left; columns may be lost" in pdf._page_text(Page())
+    Page.text = "Date\n14"
+    assert pdf._page_text(Page()) == Page.text
+
+
+def test_an_answer_that_no_option_shows_is_still_said() -> None:
+    from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+
+    from robothor.engine.documents import pdf
+
+    def name(text: str) -> Any:
+        return NameObject(f"/{text}")
+
+    group = {name("T"): TextStringObject("status"), name("TU"): TextStringObject("Marital status")}
+    parent = DictionaryObject({**group, name("V"): name("Married")})
+    option = DictionaryObject(
+        {name("Subtype"): name("Widget"), name("AS"): name("Off"), name("Parent"): parent}
+    )
+    lines = list(pdf._annotation(option, set(), dict))
+    assert lines == ["Marital status (status): Married", "☐ status: Off"]
+
+
+def test_a_number_between_two_columns_is_in_neither() -> None:
+    from robothor.engine.documents.pdf import _nearest
+
+    columns = [(0.0, 50.0), (100.0, 150.0)]
+    assert _nearest((60, 90), "12.50", columns) is None
+    assert _nearest((110, 140), "12.50", columns) == 1
+    assert _nearest((60, 90), "see below", columns) is not None
+
+
+@pytest.mark.parametrize("kind", ["statements", "forms"])
+def test_nothing_is_wrong_in_generated_files(generated, kind) -> None:
+    """No amount under another heading, no tick given to another option, no answer lost."""
+    counts, wrong = generated[kind]
+    assert wrong == []
+    # Giving up on tabs or labels altogether would be no answer either.
+    enough = {"statements": ("right", "plain", 3), "forms": ("with label", "no label", 1)}[kind]
+    good, bare, times = enough
+    assert counts[good] > times * counts[bare]
+
+
+@pytest.fixture(scope="module")
+def generated() -> Any:
+    from bench.documents.generated import run
+
+    return run(
+        [*range(40), 508, 1788, 2796, 3728, 100492, 400085]
+    )  # six that were hard to get right
+
+
+class TestOneBadPart:
+    """Whatever a part raises, the rest of the file is read and the part is named."""
+
+    @staticmethod
+    def spoil(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, word: str) -> None:
+        """Make ``owner.name`` raise when what it is given holds ``word``."""
+        real = getattr(owner, name)
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            element = getattr(args[-1], "_element", args[-1])
+            if word in "".join(element.itertext()):
+                raise KeyError("rId9")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, broken)
+
+    def test_a_form_field_keeps_its_value_when_the_page_has_no_layout(self, monkeypatch) -> None:
+        from robothor.engine.documents import pdf
+
+        monkeypatch.setattr(pdf, "_lines", lambda shown: 1 / 0)
+        text = docs().read_document(BY_ID["pdf_form_fields_by_their_labels"].build()).text
+        assert "Text1: Alice Example" in text
+
+    @pytest.mark.parametrize(
+        ("name", "word"),
+        [
+            ("_paragraph", "Body two"),
+            ("_rows", "In a table"),
+            ("_cell_text", "A note"),
+            ("_cell_text", "A remark"),
+            ("_paragraph", "On top"),
+        ],
+    )
+    def test_word(self, monkeypatch, name, word) -> None:
+        import docx
+
+        from robothor.engine.documents.word import _Reader
+
+        d = docx.Document()
+        d.sections[0].header.paragraphs[0].text = "On top"
+        for text in ("Body one", "Body two", "Body three"):
+            body = d.add_paragraph(text)
+        d.add_table(1, 1).cell(0, 0).text = "In a table"
+        d.add_comment(body.runs, text="A remark", author="Bob")
+        d.add_comment(body.runs, text="A note", author="Alice")
+        out = io.BytesIO()
+        d.save(out)
+        whole = docs().read_document(out.getvalue(), "a.docx").text
+        words = ["On top", "Body one", "Body two", "Body three", "In a table", "A remark", "A note"]
+        assert all(w in whole for w in words)
+        self.spoil(monkeypatch, _Reader, name, word)
+        text = docs().read_document(out.getvalue(), "a.docx").text
+        assert [w for w in words if w not in text] == [word]
+        assert text.count("[Not read: ") == 1
+
+    @pytest.mark.parametrize("word", ["The title", "A point", "Say hello"])
+    def test_slides(self, monkeypatch, word) -> None:
+        import pptx
+
+        from robothor.engine.documents import powerpoint
+
+        deck = pptx.Presentation()
+        for _ in range(2):
+            slide = deck.slides.add_slide(deck.slide_layouts[1])
+            slide.shapes.title.text = "Another"
+        slide = deck.slides[0]
+        slide.shapes.title.text = "The title"
+        slide.placeholders[1].text = "A point"
+        slide.notes_slide.notes_text_frame.text = "Say hello"
+        out = io.BytesIO()
+        deck.save(out)
+        self.spoil(monkeypatch, powerpoint, "_line", word)
+        text = docs().read_document(out.getvalue(), "a.pptx").text
+        words = ["The title", "A point", "Say hello", "[Slide 2]", "Another"]
+        assert [w for w in words if w not in text] == [word]
+        assert text.count("[Not read: ") == 1
+
+    def test_a_sheet(self, monkeypatch) -> None:
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        wb.active.append(["First"])
+        wb.active.append(["Lost"])
+        wb.create_sheet("Two").append(["Second"])
+        out, cut = io.BytesIO(), io.BytesIO()
+        wb.save(out)
+        with zipfile.ZipFile(out) as src, zipfile.ZipFile(cut, "w") as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name.endswith("sheet1.xml"):
+                    data = data[: data.index(b'<row r="2"')] + b"<row <"
+                dst.writestr(name, data)
+        text = docs().read_document(cut.getvalue(), "a.xlsx").text
+        assert "First" in text
+        assert "[Not read: the rest of the sheet]" in text
+        assert "Second" in text
+
+    def test_a_remark_on_a_pdf_page(self) -> None:
+        import pypdf
+        from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+        def remark(text: str, **more: Any) -> DictionaryObject:
+            fields = {"Subtype": NameObject("/FreeText"), "Contents": TextStringObject(text)}
+            return DictionaryObject({NameObject(f"/{k}"): v for k, v in (fields | more).items()})
+
+        bad = remark("x", Subtype=NameObject("/Widget"), T=TextStringObject("t"))
+        bad[NameObject("/Parent")] = TextStringObject("not a field")
+        writer = pypdf.PdfWriter(clone_from=io.BytesIO(built("pdf_two_pages")[0]))
+        writer.pages[0][NameObject("/Annots")] = ArrayObject([remark("One"), bad, remark("Three")])
+        out = io.BytesIO()
+        writer.write(out)
+        text = docs().read_document(out.getvalue(), "a.pdf").text
+        assert all(w in text for w in ("Annual report", "[Comment] One", "[Comment] Three"))
+        assert text.count("[Not read: ") == 1
 
 
 # ── read_file and the channels get the same text ─────────────────────

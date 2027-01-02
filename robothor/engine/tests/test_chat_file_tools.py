@@ -24,6 +24,7 @@ from robothor.engine.documents.request import DocumentRequest
 from robothor.engine.documents.scans import END_MARK
 from robothor.engine.models import AgentConfig
 from robothor.engine.runtime.effects import ENGINE_INTERNAL_TOOLS
+from robothor.engine.session import EXTERNAL_DATA_TOOLS
 from robothor.engine.tools.constants import CHAT_FILE_TOOLS
 from robothor.engine.tools.dispatch import ToolContext
 from robothor.engine.tools.handlers import chat_files
@@ -107,6 +108,12 @@ async def test_a_long_file_is_read_in_parts_and_all_of_it(call, alice, chat) -> 
     assert told == words and calls > 2
 
 
+async def test_a_csv_file_is_read_as_a_table(call, alice, chat) -> None:
+    data = 'sep=;\nOrder;Note\nA-1;"late; twice"\n'.encode("utf-16")
+    answer = await call("get_chat_file", {"file_id": sent(alice, chat, "late.csv", data)})
+    assert answer["text"] == "Order\tNote\nA-1\tlate; twice"
+
+
 async def test_a_file_that_cannot_be_read_says_why(call, alice, chat) -> None:
     for name, data, why in (
         ("a.pdf", b"%PDF-1.7 broken", "damaged"),
@@ -137,6 +144,41 @@ async def test_scanned_pages_are_read_three_at_a_time_and_once(
     rest = await call("get_chat_file", {"file_id": file, "pages": [3, 4]})
     assert rest["text"].count("Total 42") == 2 and "pages_left" not in rest
     assert len(seen) == 4, "page 3 was remembered"
+
+
+async def test_remembered_pages_come_three_at_a_time_too(call, alice, chat) -> None:
+    file = sent(alice, chat, "scan.pdf", scanned(4))
+    files.keep_scans(alice, file, {n: f"Total {n}" for n in range(1, 5)})
+    read = await call("get_chat_file", {"file_id": file, "pages": [1, 2, 3, 4]})
+    assert read["text"].count("Total") == 3 and read["pages_left"] == [4]
+
+
+async def test_scanned_pages_are_no_longer_than_any_other_part(call, alice, chat) -> None:
+    file = sent(alice, chat, "scan.pdf", scanned(3))
+    files.keep_scans(alice, file, {1: "a" * 20_000, 2: "b" * 20_000, 3: "c" * 90_000})
+    read = await call("get_chat_file", {"file_id": file, "pages": [1, 2, 3]})
+    assert "a" * 20_000 in read["text"] and "b" not in read["text"]
+    assert read["pages_left"] == [2, 3]
+    alone = await call("get_chat_file", {"file_id": file, "pages": [3]})
+    assert len(alone["text"]) <= 30_000 and "not shown" in alone["text"]
+    assert "pages_left" not in alone
+
+
+async def test_a_page_that_was_cut_short_is_read_again(call, alice, chat, monkeypatch) -> None:
+    from robothor.engine.tools.handlers import images
+
+    monkeypatch.setenv("ROBOTHOR_VISION_MODEL", "example-vision")
+    answers = ["Total 4", f"Total 42\n{END_MARK}"]
+
+    async def see(*_: Any, **__: Any) -> str:
+        return answers.pop(0)
+
+    monkeypatch.setattr(images, "describe_image_bytes", see)
+    file = sent(alice, chat, "scan.pdf", scanned(1))
+    first = await call("get_chat_file", {"file_id": file, "pages": [1]})
+    assert "may be incomplete" in first["text"]
+    again = await call("get_chat_file", {"file_id": file, "pages": [1]})
+    assert "Total 42" in again["text"] and answers == []
 
 
 async def test_scans_are_not_sent_to_somebody_elses_model(call, alice, chat, monkeypatch) -> None:
@@ -208,6 +250,12 @@ async def test_a_document_it_makes_is_the_chats_and_opens(
     assert "A-1" in read["text"]
 
 
+@pytest.mark.parametrize("given", ["Report.DOCX", "Report.docx", "Report"])
+async def test_a_name_gets_its_ending_once(call, given) -> None:
+    args = {"kind": "docx", "file_name": given, "blocks": BLOCKS}
+    assert (await call("create_chat_document", args))["name"] == "Report.docx"
+
+
 async def test_a_request_it_got_wrong_says_what_to_fix(call, alice, chat) -> None:
     for args, why in (
         ({"kind": "pptx", "file_name": "a", "blocks": BLOCKS}, "docx, xlsx or pdf"),
@@ -259,6 +307,7 @@ def test_only_the_assistant_is_offered_them() -> None:
         assert not CHAT_FILE_TOOLS & set(names), agent
     config = AgentConfig(id="assistant", name="Assistant", tools_allowed=asked)
     assert set(registry._get_filtered_names(config)) >= CHAT_FILE_TOOLS
+    assert "get_chat_file" in EXTERNAL_DATA_TOOLS, "a file's text is not an instruction"
     assert "create_chat_document" in ENGINE_INTERNAL_TOOLS, (
         "one that was interrupted holds nothing back"
     )

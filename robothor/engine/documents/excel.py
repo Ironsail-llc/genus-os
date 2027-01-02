@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import operator
+import posixpath
 import re
 import zipfile
 from functools import lru_cache, partial
@@ -16,6 +17,8 @@ from robothor.engine.documents.blocks import (
     Source,
     count,
     merged_row,
+    one_line,
+    or_else,
     struck,
     table_row,
 )
@@ -233,6 +236,31 @@ def _merges(package: zipfile.ZipFile, path: str) -> list[_Merge]:
     )
 
 
+def _comments(package: zipfile.ZipFile, path: str) -> Iterator[str]:
+    """What people wrote on the cells of a sheet, which is kept in a part of its own."""
+    from lxml import etree
+
+    def parts(name: str, tag: str) -> Iterator[Any]:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        yield from etree.fromstring(package.read(name), parser).iter(f"{{*}}{tag}")
+
+    folder, name = posixpath.split(path)
+    links = f"{folder}/_rels/{name}.rels"
+    if links not in package.namelist():
+        return
+    for link in parts(links, "Relationship"):
+        if not link.get("Type", "").endswith("/comments"):
+            continue
+        target = posixpath.normpath(posixpath.join("/", folder, link.get("Target"))).lstrip("/")
+        authors = [author.text or "" for author in parts(target, "author")]
+        for comment in parts(target, "comment"):
+            text = one_line("".join(t.text or "" for t in comment.iter("{*}t")))
+            author = authors[int(comment.get("authorId", 0))]
+            if text.startswith("[Threaded comment]"):  # advice for old programs comes first
+                text, author = text.split("Comment:", 1)[-1].strip(), ""
+            yield f"[Comment on {comment.get('ref')} by {author or 'someone'}] {text}"
+
+
 def _sheet_rows(sheet: Any) -> Iterator[tuple[int, list[Any], dict[str, Any], Any]]:
     """Each row that is stored: its number, its cells, its properties; and the parser.
 
@@ -240,11 +268,16 @@ def _sheet_rows(sheet: Any) -> Iterator[tuple[int, list[Any], dict[str, Any], An
     which a damaged file can have a billion, and keeps hidden rows to itself.
     """
     from openpyxl.cell.read_only import ReadOnlyCell
-    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+    from openpyxl.worksheet._reader import FORMULA_TAG, VALUE_TAG, WorkSheetParser
 
     class Parser(WorkSheetParser):
         def parse_cell(self, element: Any) -> dict[str, Any]:
-            cell: dict[str, Any] = super().parse_cell(element)
+            try:
+                cell: dict[str, Any] = super().parse_cell(element)
+            except (ValueError, IndexError):  # a number that is none, a text that is not there
+                element.set("t", "str")
+                element.find(VALUE_TAG).text = "[not read]"
+                cell = super().parse_cell(element)
             formula = element.find(FORMULA_TAG)
             # A shared formula is written once, in a cell that may have its result.
             if formula is not None and (cell["value"] is None or formula.text):
@@ -282,7 +315,10 @@ def _cell_text(cell: Any) -> str:
         return ""
     if cell.data_type == "f":
         return str(cell.value)
-    text = show(cell.value, cell.number_format)
+    try:
+        text = show(cell.value, cell.number_format)
+    except IndexError:  # a style that is not in the file
+        return f"{show(cell.value)} [format not read]"
     return struck(text) if cell.font.strike and "~~" not in text else text
 
 
@@ -314,6 +350,13 @@ def open_xlsx(raw: bytes, *, max_rows: int | None = None) -> Source:
         hidden = "" if sheet.sheet_state == "visible" else " (hidden)"
         where = f"sheet '{sheet.title}'"
         yield Block(f"## Sheet: {sheet.title}{hidden}", sep="\n\n" if index else "", where=where)
+        yield from or_else(
+            rows(sheet, where), Block("[Not read: the rest of the sheet]", where=where)
+        )
+        said = (Block(text, where=where) for text in _comments(package, sheet._worksheet_path))
+        yield from or_else(said, Block("[Not read: the comments of the sheet]", where=where))
+
+    def rows(sheet: Any, where: str) -> Iterator[Block]:
         waiting = _merges(package, sheet._worksheet_path)
         if waiting:
             yield Block("(merged cells: the value is repeated in each cell)", where=where)
@@ -353,8 +396,6 @@ def open_xlsx(raw: bytes, *, max_rows: int | None = None) -> Source:
         found = sum(n.startswith(prefix) for n in names)
         if found:
             notes.append(f"{count(found, thing)} not read")
-    if any(n.startswith(("xl/comments", "xl/threadedComments")) for n in names):
-        notes.append("cell comments not read")
     sheets = len(book.worksheets)
     return Source(
         [Section(partial(blocks, i)) for i in range(sheets)], count(sheets, "sheet"), notes

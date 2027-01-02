@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
 
     from robothor.autonomy.procedures import ProcedureQuery
 
+
+logger = logging.getLogger(__name__)
 
 #: Keys the BROKER writes into ``execution_plan`` beside the agent's plan.
 #: They are observations, not part of ``ExecutionPlan``, and must be stripped
@@ -208,9 +211,14 @@ class AutonomyStore:
         return self.resource_keyring()[1]
 
     def rotate_resource_keyring(self) -> int:
-        """Administrative rotation; old keys remain for in-flight writes and recovery."""
+        """Administrative rotation; old keys remain for in-flight writes and recovery.
+
+        Also seals people's connections again (``robothor.connections``), which
+        use this keyring. Returns how many resources and connections it sealed.
+        """
         import secrets
 
+        from robothor.connections.seal import reseal_connections
         from robothor.vault.crypto import encrypt, get_master_key
 
         master = get_master_key()
@@ -233,12 +241,15 @@ class AutonomyStore:
                     (seal_resource(value, keys, key_id, scope, row["id"]), row["id"]),
                 )
                 self._event(cur, scope, row["id"], "resource_rotated")
+            connections, unopened = reseal_connections(cur, keys, key_id)
+            if unopened:
+                logger.warning("key rotation left %d connections that do not open", unopened)
             cur.execute("UPDATE autonomy_key_versions SET active=false WHERE active")
             cur.execute(
                 "INSERT INTO autonomy_key_versions(id,encrypted_key,active) VALUES (%s,%s,true)",
                 (key_id, encrypted_key),
             )
-            return len(rows)
+            return len(rows) + connections
 
     @contextmanager
     def transaction(self, scope: Scope | None = None) -> Iterator[Any]:

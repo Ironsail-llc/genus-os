@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING, Any
 from robothor.assistant import files
 from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
 from robothor.assistant.keys import ASSISTANT_AGENT, parse_assistant_key
-from robothor.assistant.reading import read_part
+from robothor.assistant.reading import PART_CHARS, read_part
 from robothor.assistant.store import owner_of_session_key
 from robothor.engine.documents import DocumentError, create_document, read_scanned_pages
+from robothor.engine.documents.scans import MAX_PAGES_PER_CALL
 from robothor.engine.session_registry import lookup
 from robothor.rooms.access import Actor
 
@@ -103,16 +104,23 @@ async def _read(actor: Actor, chat_id: str, args: dict[str, Any]) -> dict[str, A
 async def _read_scans(actor: Actor, file: files.OpenFile, pages: Any) -> dict[str, Any]:
     if not isinstance(pages, list) or not all(type(p) is int for p in pages):
         raise AssistantInvalid("pages is a list of page numbers, such as [1, 2, 3].")
-    wanted = sorted(set(pages))
+    asked = sorted(set(pages))
+    wanted, left = asked[:MAX_PAGES_PER_CALL], asked[MAX_PAGES_PER_CALL:]
     told = {page: f"[Page {page}]\n{file.scans[page]}" for page in wanted if page in file.scans}
-    left: list[int] = []
     if new := [page for page in wanted if page not in told]:
         reading = await read_scanned_pages(file.data, file.name, pages=new)
-        left = reading.remaining
         told |= {page.page: type(reading)([page], "").text for page in reading.pages}
         if whole := {p.page: p.text for p in reading.pages if p.text and p.complete}:
             await asyncio.to_thread(files.keep_scans, actor, file.id, whole)
-    text = "\n\n".join(told[page] for page in sorted(told))
+    text = told[wanted[0]]
+    if len(text) > PART_CHARS:
+        cut = "\n(the rest of this page is not shown)"
+        text = text[: PART_CHARS - len(cut)] + cut
+    for n, page in enumerate(wanted[1:], 1):
+        if len(text) + len(told[page]) + 2 > PART_CHARS:  # like any other part
+            left = wanted[n:] + left
+            break
+        text += f"\n\n{told[page]}"
     return {"text": text, **({"pages_left": left} if left else {})}
 
 
@@ -122,7 +130,9 @@ async def _create(actor: Actor, chat_id: str, args: dict[str, Any]) -> dict[str,
     request = {k: args[k] for k in ("file_name", "title", "blocks", "sheets") if args.get(k)}
     made = await asyncio.to_thread(create_document, request, kind)
     # The person's own spelling: the writer's name for the file is plain ASCII.
-    name = files.clean_name(str(request["file_name"])).removesuffix(f".{kind}")
+    name = files.clean_name(str(request["file_name"]))
+    if name.lower().endswith(f".{kind}"):
+        name = name[: -len(kind) - 1]
     kept = await asyncio.to_thread(
         files.add_made_file,
         actor,

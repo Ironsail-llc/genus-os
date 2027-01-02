@@ -1982,6 +1982,14 @@ class ChannelSettings(SettingsGroup):
         "ROBOTHOR_AI_NAME",
         "Name the assistant introduces itself with in channels and on the dashboard.",
     )
+    assistant_note: str = declare(
+        "",
+        "GENUS_ASSISTANT_NOTE",
+        "One line shown under the message box of private Assistant chats, for what "
+        "people here should keep in mind. Empty, nothing is shown.",
+        restart_units=("robothor-bridge",),
+        since="1.167.0",
+    )
     ai_email: str = declare(
         "",
         "ROBOTHOR_AI_EMAIL",
@@ -2102,6 +2110,14 @@ class AuthSettings(SettingsGroup):
         "becomes the entire authentication for the instance and its stored "
         "credentials, and the operator is never prompted.",
         since="1.69.0",
+    )
+    connections_redirect_url: str = declare(
+        "",
+        "GENUS_CONNECTIONS_REDIRECT_URL",
+        "The dashboard address other apps send a person back to after they sign in "
+        "there, such as https://genus.example.com/connections/callback. Register "
+        "exactly this address with each app. Unset, nobody can connect an app.",
+        since="1.167.0",
     )
     setup_token_ttl_seconds: int = declare(
         1800,

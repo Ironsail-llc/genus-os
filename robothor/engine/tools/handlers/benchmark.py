@@ -44,6 +44,7 @@ from robothor.engine.tools.constants import (
     GWS_TOOLS,
     N8N_TOOLS,
     OPERATOR_ACCESS_TOOLS,
+    PERSONAL_APP_TOOLS,
     READONLY_TOOLS,
     ROOM_TOOLS,
 )
@@ -260,6 +261,8 @@ _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
     | ROOM_TOOLS
     # How the instance's REAL agents behave, the writes included.
     | OPERATOR_ACCESS_TOOLS
+    # A person's own accounts.
+    | PERSONAL_APP_TOOLS
     # Live GitHub repository code search and file reads: a graded agent must
     # not read live repositories with the operator's token during a benchmark.
     | {"github_search_code", "github_read_file"}
