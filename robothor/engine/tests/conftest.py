@@ -377,23 +377,28 @@ def _mock_run_persistence():
 
 @contextmanager
 def recorded_run() -> Iterator[None]:
-    """Give a single runner call an in-memory tracking row, including final readback."""
-    # Cron confirms the final write before returning. Read back only the
-    # scoped row that the runner and its background writer actually saved.
-    row: dict[str, Any] = {}
+    """Read back only what each run's writer saved, even for overlapping calls."""
+    from threading import Lock
+
+    rows: dict[str, dict[str, Any]] = {}
+    lock = Lock()
 
     def create(run: AgentRun) -> str:
-        row.update(id=run.id, tenant_id=run.tenant_id, agent_id=run.agent_id)
+        with lock:
+            assert run.id not in rows
+            rows[run.id] = {"id": run.id, "tenant_id": run.tenant_id, "agent_id": run.agent_id}
         return run.id
 
     def finish(run_id: str, **fields: Any) -> bool:
-        assert row["id"] == run_id
-        row.update(fields)
+        with lock:
+            rows[run_id].update(fields)
         return True
 
     def read(run_id: str, *, tenant_id: str) -> dict[str, Any] | None:
-        if (run_id, tenant_id) == (row["id"], row["tenant_id"]):
-            return row.copy()
+        with lock:
+            row = rows.get(run_id)
+            if row is not None and row["tenant_id"] == tenant_id:
+                return row.copy()
         return None
 
     with (
