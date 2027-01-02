@@ -28,7 +28,7 @@ RUN_ID = "run-model-waiting"
 ONE = ["openrouter/test/only"]
 
 
-class Refused(Exception):
+class RefusedError(Exception):
     def __init__(self, status_code: int, text: str = "no", **headers: str) -> None:
         super().__init__(text)
         self.status_code = status_code
@@ -43,8 +43,8 @@ def _unreachable() -> Exception:
         try:
             raise ConnectionRefusedError("Connection refused")
         except ConnectionRefusedError as cause:
-            raise Refused(500, "Connection error.") from cause
-    except Refused as error:
+            raise RefusedError(500, "Connection error.") from cause
+    except RefusedError as error:
         return error
 
 
@@ -128,7 +128,7 @@ async def ask(
 
 
 BUSY = [
-    *(pytest.param(Refused(status), id=str(status)) for status in (429, 502, 503, 504, 529)),
+    *(pytest.param(RefusedError(status), id=str(status)) for status in (429, 502, 503, 504, 529)),
     pytest.param(_unreachable(), id="connection refused"),
 ]
 
@@ -143,7 +143,7 @@ async def test_a_private_chat_waits_for_the_model(clock, breaker, told, error) -
 
 
 async def test_it_waits_longer_each_time_and_about_half_a_minute(clock, breaker, told) -> None:
-    model = AsyncMock(side_effect=Refused(503))
+    model = AsyncMock(side_effect=RefusedError(503))
     assert await ask(model) is None
     assert clock.pauses == sorted(set(clock.pauses)) and 20 <= sum(clock.pauses) <= 30
     assert told[-1] == {"event": "model_unavailable"}
@@ -153,7 +153,7 @@ async def test_it_waits_longer_each_time_and_about_half_a_minute(clock, breaker,
 async def test_slow_refusals_do_not_make_it_longer(clock, breaker, told) -> None:
     async def slow(**_: Any) -> Any:
         clock.now += 20
-        raise Refused(503)
+        raise RefusedError(503)
 
     model = AsyncMock(side_effect=slow)
     assert await ask(model) is None
@@ -161,19 +161,19 @@ async def test_slow_refusals_do_not_make_it_longer(clock, breaker, told) -> None
 
 
 async def test_it_waits_as_long_as_the_provider_asks_within_that(clock, breaker, told) -> None:
-    model = AsyncMock(side_effect=[Refused(429, retry_after="12"), _answer("Here")])
+    model = AsyncMock(side_effect=[RefusedError(429, retry_after="12"), _answer("Here")])
     assert await ask(model) is not None
     assert clock.pauses == [12]
     clock.pauses.clear()
-    assert await ask(AsyncMock(side_effect=Refused(429, retry_after="600"))) is None
+    assert await ask(AsyncMock(side_effect=RefusedError(429, retry_after="600"))) is None
     assert sum(clock.pauses) <= 30
 
 
 @pytest.mark.parametrize(
     "error",
     [
-        *(Refused(status) for status in (400, 401, 402, 403, 404, 500)),
-        Refused(429, "insufficient_quota"),
+        *(RefusedError(status) for status in (400, 401, 402, 403, 404, 500)),
+        RefusedError(429, "insufficient_quota"),
     ],
     ids=lambda e: f"{e.status_code} {e}",
 )
@@ -193,14 +193,14 @@ async def test_a_model_that_says_nothing_is_not_asked_again(clock, breaker, told
 async def test_an_answer_that_broke_off_is_not_begun_again(clock, breaker, told) -> None:
     """Its first words are on the page already."""
     said: list[str] = []
-    model = AsyncMock(side_effect=[_answer("Half", then=Refused(503)), _answer("Whole")])
+    model = AsyncMock(side_effect=[_answer("Half", then=RefusedError(503)), _answer("Whole")])
     assert await ask(model, said=said) is None
     assert said == ["Half"] and told == [{"event": "model_unavailable"}]
 
 
 async def test_another_model_is_asked_before_waiting(clock, breaker, told) -> None:
     both = ["openrouter/test/first", "openrouter/test/second"]
-    model = AsyncMock(side_effect=[Refused(503), Refused(503), _answer("Here")])
+    model = AsyncMock(side_effect=[RefusedError(503), RefusedError(503), _answer("Here")])
     assert await ask(model, both) is not None
     assert [c.kwargs["model"] for c in model.call_args_list] == [both[0], both[1], both[1]]
 
@@ -219,13 +219,13 @@ async def test_a_model_others_gave_up_on_is_still_asked_when_it_is_the_only_one(
 
 
 async def test_any_other_run_moves_on_at_once_as_before(clock, breaker, told) -> None:
-    model = AsyncMock(side_effect=Refused(503))
+    model = AsyncMock(side_effect=RefusedError(503))
     assert await ask(model, private=False) is None
     assert model.await_count == 1 and clock.pauses == [] and told == []
 
 
 async def test_stopping_ends_the_wait_at_once(breaker, told) -> None:
-    model = AsyncMock(side_effect=Refused(503))
+    model = AsyncMock(side_effect=RefusedError(503))
     asked = asyncio.create_task(ask(model))
     async with asyncio.timeout(5):
         while not told:
