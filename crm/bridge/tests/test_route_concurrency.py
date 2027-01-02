@@ -227,6 +227,7 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # answer, and a delete stops it first. Their store calls go through
         # run_in_threadpool.
         ("POST", "/api/assistant/chats/{chat_id}/messages"),
+        ("POST", "/api/assistant/chats/{chat_id}/messages/{message_id}/retry"),
         ("GET", "/api/assistant/chats/{chat_id}/stream"),
         ("POST", "/api/assistant/chats/{chat_id}/stop"),
         ("POST", "/api/assistant/chats/{chat_id}/changes/{set_id}"),
