@@ -95,7 +95,9 @@ dependencies = [
     # and a missing one degrades to a message naming the package.
     # Floor at 7.2.0, the first release carrying the fix for CVE-2026-150312
     # (a crafted PDF exhausts memory); PDFs come from whoever sends one.
-    "pypdf>=7.2.0",
+    # Below 7.4.2, which removed the internal font lookup that finds the columns
+    # of a table; the reader would fall back to plain text without an error.
+    "pypdf>=7.2.0,<7.4.2",
     "python-docx>=1.1",
     "openpyxl>=3.1",
     "python-pptx>=1.0",
