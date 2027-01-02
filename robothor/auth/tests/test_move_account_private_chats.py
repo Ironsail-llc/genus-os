@@ -71,6 +71,7 @@ def test_a_job_handed_over_stays_and_is_counted(world, alice, monkeypatch) -> No
         assert moved.left_behind["assistant_handoffs"] == 1
     finally:
         cur.execute("DELETE FROM assistant_handoffs WHERE id = %s", (sent["id"],))
+        cur.execute("DELETE FROM crm_task_history WHERE task_id = %s", (sent["taskId"],))
         cur.execute("DELETE FROM crm_tasks WHERE id = %s", (sent["taskId"],))
 
 

@@ -1063,6 +1063,7 @@ LEFT_BEHIND_TABLES = (
     "assistant_prompts",
     "assistant_preferences",
     "assistant_files",
+    "assistant_handoffs",
     "assistant_actions",
 )
 
