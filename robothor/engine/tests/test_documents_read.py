@@ -722,16 +722,19 @@ class TestSharedExtractor:
     def test_a_very_long_line_does_not_hold_up_the_reader(self, words: str) -> None:
         from reportlab.pdfgen.canvas import Canvas
 
-        out = io.BytesIO()
-        canvas = Canvas(out)
-        for y, left, right in (700, "Order", "Cost"), (680, words * (60_000 // len(words)), ""):
-            canvas.drawString(50, y, left)
-            canvas.drawString(300, y, right)
-        canvas.drawString(50, 660, "1")
-        canvas.drawString(300, 660, "2.00")
-        canvas.save()
+        def page(long: str) -> bytes:
+            out = io.BytesIO()
+            canvas = Canvas(out)
+            for y, left, right in (700, "Order", "Cost"), (680, long, ""), (660, "1", "2.00"):
+                canvas.drawString(50, y, left)
+                canvas.drawString(300, y, right)
+            canvas.save()
+            return out.getvalue()
+
+        raw = page(words * (60_000 // len(words)))
+        file_extract.extract_bytes(page(words), "pdf")  # loading the libraries is not timed
         started = time.monotonic()
-        file_extract.extract_bytes(out.getvalue(), "pdf", max_chars=1000)
+        file_extract.extract_bytes(raw, "pdf", max_chars=1000)
         assert time.monotonic() - started < 5
 
     def test_a_password_is_asked_for_not_called_damage(self) -> None:
