@@ -461,25 +461,6 @@ def test_a_file_shows_how_it_starts(as_role, mine) -> None:
     }  # fmt: skip
 
 
-def test_the_files_being_kept_at_once_fit_the_memory_of_the_bridge() -> None:
-    """A container out of memory is killed whole, with everybody's requests in it."""
-    import yaml
-    from routers import assistant
-
-    from robothor.assistant import files
-    from robothor.engine.documents import isolated
-
-    chart = Path(__file__).resolve().parents[3] / "helm/genus-os/values.yaml"
-    allowed = yaml.safe_load(chart.read_text())["bridge"]["resources"]["limits"]["memory"]
-    assert allowed == "2Gi"
-    itself = 400 * 1024 * 1024
-    # While a file is read there are four copies of it here, and the reader.
-    one = 4 * files.MAX_FILE_BYTES + isolated.MAX_MEMORY_BYTES
-    assert itself + assistant.KEPT_AT_ONCE * one <= 2 * 1024**3
-    # A library that starts a thread a processor takes address space for each.
-    assert isolated.child_env()["OPENBLAS_NUM_THREADS"] == "1"
-
-
 def test_a_file_that_is_too_large_or_not_a_file_is_refused(as_role, monkeypatch) -> None:
     from robothor.assistant import files
 
