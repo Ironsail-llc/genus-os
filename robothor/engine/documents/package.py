@@ -27,7 +27,7 @@ MAX_SHEET_BYTES = 400 * 1024 * 1024
 MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-_IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"II*\x00", b"MM\x00*", b"GIF8", b"BM")
+_IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"II*\x00", b"MM\x00*", b"GIF8")
 
 _MAIN_TYPES = (
     (
@@ -102,10 +102,10 @@ def detect_format(raw: bytes, name: str = "") -> str:
             "this is the old binary Office format (.doc, .xls, .ppt); "
             "save it as .docx, .xlsx or .pptx",
         )
-    if raw.startswith(b"PK"):
+    if raw.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         with open_package(raw) as package:
             return _office_kind(package)
-    if raw.startswith(_IMAGE_MAGIC) or (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+    if raw.startswith(_IMAGE_MAGIC) or _is_bitmap_or_webp(raw):
         return "image"
     suffix = name.lower().rsplit(".", 1)[-1]
     if suffix in {"csv", "tsv"}:
@@ -116,6 +116,14 @@ def detect_format(raw: bytes, name: str = "") -> str:
         "unsupported",
         "no reader for this format; Word, Excel, PowerPoint, CSV, PDF and pictures can be read",
     )
+
+
+def _is_bitmap_or_webp(raw: bytes) -> bool:
+    """Formats whose first letters may begin a text as well."""
+    if raw.startswith(b"RIFF"):
+        return raw[8:12] == b"WEBP"
+    # The size of a bitmap's header is a small number in four bytes.
+    return raw.startswith(b"BM") and raw[15:18] == bytes(3)
 
 
 def _office_kind(package: zipfile.ZipFile) -> str:

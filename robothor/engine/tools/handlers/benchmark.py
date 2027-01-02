@@ -352,6 +352,8 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         # one upload a file would be the 2026-09-12 fixture leak with an
         # attachment on it.
         "send_file",
+        # Keeps a file in a person's own private chat, and works nowhere else.
+        "create_chat_document",
         # Durable memory + block writes.
         "append_to_block",
         "get_accretion_ledger",
