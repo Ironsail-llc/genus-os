@@ -466,7 +466,11 @@ def _substitute_note_body(
     substitution is decided in :mod:`robothor.engine.thin_announce`; recording
     the outcome is the caller's job, once the receipt is in.
     """
-    if config.delivery_mode != DeliveryMode.ANNOUNCE or beat_reframed:
+    if (
+        config.delivery_mode != DeliveryMode.ANNOUNCE
+        or beat_reframed
+        or run.scheduled_result_unconfirmed
+    ):
         return None
     substitution = note_substitution(run, text)
     if substitution:
@@ -549,10 +553,13 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
     except Exception as e:
         logger.warning("PRE_DELIVERY hook error: %s", e)
 
-    if not run.output_text:
+    # Finalization may still be persisting this run. A failure notice belongs
+    # to the channel, never to the agent's output or a workflow step's result.
+    raw_text = run.output_text or ""
+    if not raw_text:
         if run.error_message:
             # Always notify the user when a run failed — never silently swallow errors
-            run.output_text = f"\u26a0\ufe0f Task incomplete \u2014 {run.error_message}"
+            raw_text = f"\u26a0\ufe0f Task incomplete \u2014 {run.error_message}"
         else:
             logger.debug("No output to deliver for %s", config.id)
             run.delivery_status = "no_output"
@@ -566,18 +573,15 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
     # the entire digest was replaced with "⚠️ Beat ended incomplete".
     # The raw output_text in agent_runs is left untouched for debugging;
     # only the delivered body is rewritten.
-    raw_text = run.output_text or ""
-    if _is_heartbeat_run(run):
-        delivered_source = _strip_cot_prefix(raw_text)
-    else:
-        delivered_source = raw_text
+    digest = _is_heartbeat_run(run) and not run.scheduled_result_unconfirmed
+    delivered_source = _strip_cot_prefix(raw_text) if digest else raw_text
 
     # Re-frame heartbeat output when the beat ended incomplete — otherwise
     # the operator gets a fragment of mid-chain-of-thought ("Now let me
     # send it using the GWS tools:") and has no idea what actually
     # happened. The raw output_text stays in agent_runs; only the
     # delivered body is swapped.
-    beat_reframed = _is_heartbeat_run(run) and _beat_incomplete_text(run, delivered_source)
+    beat_reframed = digest and _beat_incomplete_text(run, delivered_source)
     if beat_reframed:
         reframed = _reframe_beat_output(run)
         logger.info(
@@ -596,7 +600,7 @@ async def deliver(config: AgentConfig, run: AgentRun) -> bool:
         text = delivered_source.strip()
 
     # Suppress trivial heartbeat output — short filler like "All quiet" or "Nothing new"
-    if _is_heartbeat_run(run) and is_trivial_output(text):
+    if digest and is_trivial_output(text):
         logger.debug("Suppressed trivial heartbeat output for %s: %s", config.id, text[:80])
         run.delivery_status = "suppressed_trivial"
         await _persist_delivery_status(run)

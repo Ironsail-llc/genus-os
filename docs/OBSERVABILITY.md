@@ -286,6 +286,34 @@ audited `POST /api/automations/{id}/reset-breaker`, operator-only and
 tenant-scoped — zeroes `consecutive_errors` so it fires again on its next
 scheduled run. Before this the only way back was an `UPDATE` typed into psql.
 
+### When a scheduled result cannot be confirmed
+
+Before it publishes a successful result, a scheduled agent waits for its own
+run to finish saving. The engine checks that the stored run, tenant, agent,
+status and answer match. If that check fails, the scheduler withholds the
+answer and attachments, skips the history entry and leaves dependent agents
+idle. A heartbeat diagnostic or saved note cannot replace the warning.
+An unconfirmed save leaves the recalled facts’ confidence and success and
+failure counts unchanged.
+A failed run save also prevents automatic closure of the assigned task.
+Interactive replies keep their usual delivery timing.
+
+A persistent schedule reads and saves its history under the tenant that runs
+the job. Two tenants may use the same schedule name. A different active tenant
+scope stops the job before it reads history or builds the request. Isolated
+jobs still start without history. If a history write fails, the run record
+remains available in **Runs**. The next run may lack that exchange.
+
+If you see **Could not confirm the saved result**, open **Runs** and check
+the run ID, the action receipts and the current state of the destination.
+The database might have committed a change even if the lookup failed.
+If the action already succeeded, continue from that state. Check any
+uncertain action before retrying it.
+
+A failed run with no output can still send a warning. The warning stays
+in the delivery channel. Look for the reason in the error field of the run
+or workflow step.
+
 ## Workflow runs, step by step
 
 A workflow run records what each tool step was given and what it returned: the

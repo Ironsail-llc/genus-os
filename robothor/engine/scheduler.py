@@ -18,6 +18,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from croniter import croniter  # type: ignore[import-untyped,unused-ignore]
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.db.connection import current_tenant_scope
 from robothor.engine import workflow_schedule
 from robothor.engine.admission import admit, complete, register
 from robothor.engine.ambient import KIND_AMBIENT
@@ -718,21 +719,21 @@ class CronScheduler:
         downstream_agents: list[str] | None = None,
     ) -> AgentRun:
         """Run agent, deliver output, update schedule state."""
+        tenant_id = self.config.tenant_id or DEFAULT_TENANT
+        if current_tenant_scope() not in (None, tenant_id):
+            raise PermissionError("Scheduled job belongs to a different tenant")
         payload = self._build_payload(agent_config)
+        session_key = f"cron:{dedup_key}"
 
-        # Load prior session for persistent agents (like Telegram does)
         conversation_history = None
         if agent_config.session_target == "persistent":
             try:
                 from robothor.engine.chat_store import load_session
 
-                session_key = f"cron:{dedup_key}"
-                hist_limit = (
-                    agent_config.persistent_history_limit
-                    if agent_config.persistent_history_limit > 0
-                    else 20
+                limit = agent_config.persistent_history_limit
+                session_data = await asyncio.to_thread(
+                    load_session, session_key, limit=limit if limit > 0 else 20, tenant_id=tenant_id
                 )
-                session_data = await asyncio.to_thread(load_session, session_key, limit=hist_limit)
                 if session_data and session_data.get("history"):
                     raw_history = session_data["history"]
                     # Drop any mid-thought assistant turns before they reach the
@@ -749,6 +750,7 @@ class CronScheduler:
 
         run = await self.runner.execute(
             agent_id=agent_id,
+            tenant_id=tenant_id,
             message=payload,
             trigger_type=TriggerType.CRON,
             trigger_detail=trigger_detail,
@@ -768,13 +770,13 @@ class CronScheduler:
                 try:
                     from robothor.engine.chat_store import save_exchange
 
-                    session_key = f"cron:{dedup_key}"
                     await asyncio.to_thread(
                         save_exchange,
                         session_key,
                         payload,
                         run.output_text,
                         channel="cron",
+                        tenant_id=tenant_id,
                     )
                     logger.debug("Saved persistent session for %s", session_key)
                 except Exception as e:  # noqa: BLE001 - the run already happened; saving is best-effort
@@ -809,7 +811,7 @@ class CronScheduler:
             consecutive_errors = self._next_error_count(dedup_key) if failed else 0
             update_schedule_state(
                 agent_id=dedup_key,
-                tenant_id=self.config.tenant_id,
+                tenant_id=tenant_id,
                 last_run_at=run.started_at,
                 last_run_id=run.id,
                 last_status=run.status.value,

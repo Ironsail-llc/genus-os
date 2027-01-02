@@ -22,7 +22,11 @@ from robothor.engine.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+    from typing import Any
+
+    from robothor.engine.models import AgentRun
 
 # test_prefix is inherited from the root conftest.py
 
@@ -367,6 +371,42 @@ def _mock_run_persistence():
         patch("robothor.engine.runtime.classified_deadline._persist"),
         patch("robothor.engine.tracking.create_steps_batch", return_value=0),
         patch("robothor.engine.runner.AgentRunner._persist_run"),
+    ):
+        yield
+
+
+@contextmanager
+def recorded_run() -> Iterator[None]:
+    """Read back only what each run's writer saved, even for overlapping calls."""
+    from threading import Lock
+
+    rows: dict[str, dict[str, Any]] = {}
+    lock = Lock()
+
+    def create(run: AgentRun) -> str:
+        with lock:
+            assert run.id not in rows
+            rows[run.id] = {"id": run.id, "tenant_id": run.tenant_id, "agent_id": run.agent_id}
+        return run.id
+
+    def finish(run_id: str, **fields: Any) -> bool:
+        with lock:
+            rows[run_id].update(fields)
+        return True
+
+    def read(run_id: str, *, tenant_id: str) -> dict[str, Any] | None:
+        with lock:
+            row = rows.get(run_id)
+            if row is not None and row["tenant_id"] == tenant_id:
+                return row.copy()
+        return None
+
+    with (
+        patch("robothor.engine.runner.create_run", create),
+        patch("robothor.engine.runner.update_run"),
+        patch("robothor.engine.run_finalizer.update_run", finish),
+        patch("robothor.engine.tracking.get_run", read),
+        patch("robothor.engine.run_finalizer.create_step"),
     ):
         yield
 

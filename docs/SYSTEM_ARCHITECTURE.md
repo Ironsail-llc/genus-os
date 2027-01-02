@@ -1485,6 +1485,10 @@ same run replaces it rather than appending a second, contradicting one. The note
 is what explains why the delivered text differs from `agent_runs.output_text`,
 which keeps the stub as evidence.
 
+If a failed run has an error message and no agent output, delivery builds a
+warning for the channel. The run and any enclosing workflow step keep their
+empty output and separate error, regardless of when the background save finishes.
+
 Consumers must treat *only* `delivered` as reach: `analytics.py` counts it for
 the delivery success rate, and `scheduler._maybe_emit_heartbeat_status_ping`
 fires a fallback ping for everything else, so a `partial:` or `failed:` beat

@@ -54,6 +54,7 @@ from robothor.engine.models import (
     AgentRun,
     DeliveryMode,
     RunStatus,
+    TriggerType,
 )
 from robothor.engine.reasoning_replay import same_model
 from robothor.engine.run_log import log_run_end
@@ -346,8 +347,8 @@ class RunFinalizationMixin:
     ) -> AgentRun:
         """Finalize run and spawn background DB persistence.
 
-        Returns the AgentRun immediately — DB writes happen asynchronously
-        so callers (especially interactive Telegram sessions) are not blocked.
+        Interactive callers return immediately. The native scheduled entry
+        point waits for its own save before releasing the result.
 
         agent_config is optional — when passed, post-run guardrails
         (e.g. requires_human_task_closure) will run against the finished run.
@@ -683,14 +684,7 @@ class RunFinalizationMixin:
 
     @staticmethod
     def _assess_outcome(run: AgentRun) -> None:
-        """Assess run outcome using simple heuristics.
-
-        All trigger types are assessed (cron, hook, workflow, interactive).
-        Sub-agent runs are skipped (parent handles assessment).
-        """
-        from robothor.engine.models import RunStatus
-
-        # Skip sub-agent runs
+        """Summarize observed execution for every trigger. Parents assess their children."""
         if run.parent_run_id:
             return
 
@@ -754,7 +748,6 @@ class RunFinalizationMixin:
             # Keep auxiliary/uncertain attempts visible in the stored run too.
             run.total_cost_usd = max(run.total_cost_usd, budget.charged_units / 1e6)
             sync_final_run_cost(run)
-        # Assess outcome for interactive runs before persisting
         self._assess_outcome(run)
         from robothor.engine.run_usage import successful_call_coverage
 
@@ -765,8 +758,9 @@ class RunFinalizationMixin:
             0 if cache_calls and cache_observed == cache_calls else None
         )
 
+        saved = False
         try:
-            update_run(
+            saved = update_run(
                 run.id,
                 status=run.status.value,
                 completed_at=run.completed_at,
@@ -816,6 +810,9 @@ class RunFinalizationMixin:
         except Exception as e:
             logger.warning("Failed to update run in database: %s", _sanitize(e))
 
+        # A missing scheduled completion cannot be evidence to close its task.
+        if not saved and run.trigger_type == TriggerType.CRON and run.status == RunStatus.COMPLETED:
+            return
         self._update_task_for_run(run)
 
     @staticmethod
@@ -854,7 +851,6 @@ class RunFinalizationMixin:
         try:
             from robothor.crm.dal import update_task as dal_update_task
             from robothor.engine.feature_flags import run_verification_mode
-            from robothor.engine.models import RunStatus
             from robothor.engine.task_completion import (
                 close_run_task,
                 handed_off,
