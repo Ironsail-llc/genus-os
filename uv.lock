@@ -1451,7 +1451,7 @@ requires-dist = [
     { name = "pydantic", specifier = "~=2.0" },
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "pyjwt", marker = "extra == 'api'", specifier = ">=2.13.0" },
-    { name = "pypdf", specifier = ">=7.2.0" },
+    { name = "pypdf", specifier = ">=7.2.0,<7.4.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
