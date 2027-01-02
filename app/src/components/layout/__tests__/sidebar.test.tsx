@@ -26,14 +26,14 @@ describe("Sidebar", () => {
     expect(screen.getByTestId("sidebar-bolt")).toHaveTextContent(/Genus\s*OS/);
   });
 
-  it("lists the five places, then Admin", () => {
+  it("lists the Assistant, the five places, then Admin", () => {
     renderSidebar();
-    expect(entries()).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
+    expect(entries()).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
   });
 
   it("offers a member Records and no Admin", () => {
     renderSidebar({ role: "member" });
-    expect(entries()).toEqual(["Chat", "Inbox", "Work", "Records", "Agents"]);
+    expect(entries()).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents"]);
   });
 
   it("marks the open place with aria-current and the accent", () => {
@@ -67,5 +67,22 @@ describe("Sidebar", () => {
     expect(toggle.className).toContain("bg-primary/10");
     fireEvent.click(toggle);
     expect(onChatToggle).toHaveBeenCalledOnce();
+  });
+
+  it("sets the Assistant apart from the agents' side with a divider", () => {
+    renderSidebar();
+    const divider = screen.getByTestId("sidebar-divider");
+    expect(divider).toHaveAttribute("role", "separator");
+    expect(screen.getByTestId("nav-assistant").compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(divider.compareDocumentPosition(screen.getByTestId("nav-chat"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("slims to an icon strip that keeps every name, badge and the current mark", () => {
+    renderSidebar({ slim: true, activePlace: "assistant", badges: { inbox: 2 } });
+    expect(screen.getByTestId("sidebar").className).toContain("w-20");
+    expect(screen.getByRole("button", { name: "Agent chat" })).toBeVisible();
+    expect(screen.getByTestId("nav-assistant")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByTestId("badge-inbox")).toHaveTextContent("2");
+    expect(screen.getByRole("img", { name: "Genus OS" })).toBeInTheDocument();
   });
 });

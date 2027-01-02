@@ -22,6 +22,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkle,
   Store,
   Target,
   UserCog,
@@ -31,13 +32,14 @@ import {
 } from "lucide-react";
 
 /**
- * One description of the Helm's navigation: five places (Chat, Inbox, Work,
+ * One description of the Helm's navigation: the Assistant, which is the
+ * person's own, then the agents' side: five places (Agent chat, Inbox, Work,
  * Records, Agents) and Admin, each with its tabs. The sidebar, the phone tab
  * bar, every place's tab strip, the ⌘K palette and the `?v=` router all read
  * this, so they cannot drift.
  */
 
-export type PlaceId = "chat" | "inbox" | "work" | "records" | "agents" | "admin";
+export type PlaceId = "assistant" | "chat" | "inbox" | "work" | "records" | "agents" | "admin";
 
 export type TabId =
   | "workspaces"
@@ -214,8 +216,16 @@ export const settingsPages: SettingsPage[] = [
 
 export const places: Place[] = [
   {
+    id: "assistant",
+    label: "Assistant",
+    description: "Your own chats, which only you can open",
+    icon: Sparkle,
+    tabs: [],
+  },
+  {
+    // The id stays `chat`: every stored link says `?v=chat`.
     id: "chat",
-    label: "Chat",
+    label: "Agent chat",
     description: "Ask, and see the answer beside it",
     icon: MessageSquare,
     tabs: [],
@@ -308,7 +318,9 @@ export function hasDecisions(role: string | null | undefined): boolean {
 export function visiblePlaces(role: string | null | undefined, context: NavContext = {}): Place[] {
   return places
     .map((place) => ({ ...place, tabs: place.tabs.filter((tab) => isTabVisible(tab, role, context)) }))
-    .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0);
+    .filter((place, i) => places[i].tabs.length === 0 || place.tabs.length > 0)
+    // The bridge lets these roles write nothing, and a chat they cannot write in is no use to them.
+    .filter((place) => place.id !== "assistant" || (role !== "viewer" && role !== "auditor"));
 }
 
 /** Whether a holder of `role` is offered this tab: a link to one that refuses them helps nobody. */

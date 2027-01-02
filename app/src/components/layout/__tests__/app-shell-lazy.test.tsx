@@ -115,6 +115,7 @@ function viewModule(exportName: string, name: string) {
  * stay cached across tests and record its import only in the first.
  */
 const VIEW_MODULES: Array<[path: string, exportName: string, name: string]> = [
+  ["@/components/assistant/assistant-place", "AssistantPlace", "assistant"],
   ["@/components/views/sales-view", "SalesView", "sales"],
   ["@/components/views/inbox-view", "InboxView", "inbox"],
   ["@/components/views/goals-view", "GoalsView", "goals"],
@@ -169,8 +170,21 @@ describe("AppShell — views load on first visit", TEST_TIMEOUT, () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(screen.getByTestId("header-title").textContent).toBe("Chat");
+    expect(screen.getByTestId("header-title").textContent).toBe("Agent chat");
     expect(lazy.loaded).toEqual([]);
+  });
+
+  it("gives the Assistant the screen: a slim menu, no page header, no agent chat beside it", async () => {
+    await renderShellAt("?v=assistant");
+    expect(await screen.findByTestId("stub-assistant", {}, CHUNK_WAIT)).toBeVisible();
+    expect(screen.getByTestId("sidebar").className).toContain("w-20");
+    expect(screen.queryByTestId("header-bar")).toBeNull();
+    expect(screen.queryByTestId("chat-panel-toggle")).toBeNull();
+    expect(screen.queryByTestId("chat-dock-open")).toBeNull();
+    expect(screen.getByTestId("chat-container")).toHaveStyle({ width: "0px" });
+    fireEvent.click(screen.getByTestId("nav-chat"));
+    expect(screen.getByTestId("header-title").textContent).toBe("Agent chat");
+    expect(screen.getByTestId("sidebar").className).not.toContain("w-20");
   });
 
   it("imports only the active view's module on a deep link", async () => {

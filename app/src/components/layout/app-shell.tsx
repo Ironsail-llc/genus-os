@@ -157,6 +157,8 @@ function AppShellBody() {
   const route = useViewRoute();
   const { place, navigate, openRoom, openLogs } = route;
   const isChat = place === "chat";
+  // The Assistant is the person's own screen: it brings its own list and title.
+  const isAssistant = place === "assistant";
 
   // A place mounts the first time it is shown and then stays mounted, hidden
   // by its own `visible` prop, so its state survives switching away. Adjusted
@@ -280,7 +282,7 @@ function AppShellBody() {
   // Side by side the chat is a column; otherwise an open canvas has the screen.
   const canvasCovers = canvasShown && screenSize !== "desktop";
   // An open workspace has its own conversation: two side by side only confuse.
-  const docked = !isChat && !route.room;
+  const docked = !isChat && !isAssistant && !route.room;
 
   const shell: ShellValue = {
     route,
@@ -327,6 +329,7 @@ function AppShellBody() {
       {!isMobile && (
         <Sidebar
           {...nav}
+          slim={isAssistant}
           chatOpen={chatOpen}
           onChatToggle={docked ? () => setChatDockOpen(!chatOpen) : undefined}
         />
@@ -336,6 +339,7 @@ function AppShellBody() {
       {!(isMobile && isChat) && (
         <div className={`flex-1 min-w-0 min-h-0 flex flex-col relative ${isMobile ? "pb-14" : ""}`}>
           {/* The one page header: it names the place, whichever tab is open. */}
+          {!isAssistant && (
           <header
             className="h-12 shrink-0 flex items-center gap-3 px-4 border-b border-border bg-background/80 backdrop-blur-sm"
             data-testid="header-bar"
@@ -395,6 +399,7 @@ function AppShellBody() {
               <ThemeToggle />
             </div>
           </header>
+          )}
 
           <div className="flex-1 min-h-0 flex">
             <div
@@ -439,7 +444,7 @@ function AppShellBody() {
                 <div
                   ref={dockRef}
                   tabIndex={-1}
-                  hidden={Boolean(route.room) || canvasCovers}
+                  hidden={Boolean(route.room) || isAssistant || canvasCovers}
                   inert={canvasCovers || (!isChat && !(docked && chatOpen))}
                   className={`h-full focus:outline-none ${
                     !isChat ? "w-[400px]" : canvasShown ? "w-full" : "mx-auto w-full max-w-5xl"

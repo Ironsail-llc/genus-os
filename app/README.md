@@ -96,7 +96,7 @@ downloaded and mounted the first time it is shown, then kept mounted and shown
 or hidden by a `visible` prop, so its state survives switching away. A view
 never opened costs nothing. Settings loads only the active sub-page's chunk.
 
-- **Five places and Admin.** Chat, Inbox, Work, Records and Agents, plus Admin
+- **Six places and Admin.** Assistant, then Agent chat, Inbox, Work, Records and Agents, plus Admin
   for system screens and settings (**Status**, with Runs, Fleet and Health, for
   people without an admin role). `components/layout/nav-config.ts` is the only
   description of them and of their tabs: the sidebar, the phone bar and the ⌘K
@@ -117,8 +117,14 @@ never opened costs nothing. Settings loads only the active sub-page's chunk.
   Settings), so a reload or a pasted link lands on the same screen and
   back/forward work. Addresses from before the places are rewritten to the
   place and tab that hold the screen now (`LEGACY_VIEWS`); an unknown value
-  falls back to Chat.
-- **Chat is home, with the canvas beside it.** `layout/canvas-panel.tsx` shows
+  falls back to Agent chat.
+- **The Assistant has its own frame.** `components/assistant/` draws the signed-in
+  person's private chats and projects (`?v=assistant&chat=`, `&project=`). There
+  the sidebar slims to icons and the header gives way to the chat list.
+  `lib/assistant/api.ts` is the only file that names its routes, and
+  `lib/assistant/use-conversation.ts` the only one that follows an answer: each
+  chat is held under its own id, so nothing crosses from one to another.
+- **Agent chat is home, with the canvas beside it.** `layout/canvas-panel.tsx` shows
   Today (`layout/today-panel.tsx`), built from listings the shell already reads,
   until the conversation draws something. The generated canvas calls a model when
   it mounts empty, so it mounts only when there is something to show or somebody

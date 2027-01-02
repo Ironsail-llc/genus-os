@@ -162,12 +162,13 @@ describe("Mobile UX — AppShell", () => {
     expect(screen.queryByTestId("header-bar")).not.toBeInTheDocument();
   });
 
-  it("shows the places as tabs, chat first, and reaches the rest through a place's own tabs", async () => {
+  it("shows the places as tabs, the Assistant first, and reaches the rest through a place's own tabs", async () => {
     const { AppShell } = await import("../layout/app-shell");
     const { fireEvent } = await import("@testing-library/react");
     render(<AppShell />);
     const tabs = screen.getByTestId("mobile-tab-bar").querySelectorAll("button");
-    expect(tabs[0]).toHaveAttribute("data-testid", "mobile-tab-chat");
+    expect(tabs[0]).toHaveAttribute("data-testid", "mobile-tab-assistant");
+    expect(tabs[1]).toHaveAttribute("data-testid", "mobile-tab-chat");
     fireEvent.click(screen.getByTestId("mobile-tab-work"));
     fireEvent.click(await screen.findByTestId("tab-tasks"));
     expect(screen.getByTestId("header-title").textContent).toBe("Work");

@@ -51,6 +51,36 @@ describe("ChatMarkdown", () => {
     expect(link.getAttribute("rel")).toContain("noopener");
   });
 
+  // An answer can be made to name an address that carries what was said to an outside site.
+  it.each([
+    ["inline", "![A chart](https://pictures.example.net/c.png?q=words)"],
+    ["by reference", "![A chart][1]\n\n[1]: https://pictures.example.net/c.png?q=words"],
+  ])("loads no picture by itself, and links to it instead (%s)", (_, content) => {
+    const { container } = render(<ChatMarkdown content={content} />);
+    expect(container.querySelector("img")).toBeNull();
+    const link = container.querySelector("a") as HTMLAnchorElement;
+    expect(link).toHaveTextContent(/^A chart$/);
+    expect(link.getAttribute("href")).toBe("https://pictures.example.net/c.png?q=words");
+    expect(link.getAttribute("target")).toBe("_blank");
+  });
+
+  it("names a picture that has no words, and keeps one inside a link as its words", () => {
+    const { container } = render(
+      <ChatMarkdown content={"![](https://pictures.example.net/a.png)\n\n[![Logo](https://pictures.example.net/b.png)](https://example.com)"} />,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect([...container.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      ["Picture", "https://pictures.example.net/a.png"],
+      ["Logo", "https://example.com"],
+    ]);
+  });
+
+  it("does not link a picture to an address that could run something", () => {
+    const { container } = render(<ChatMarkdown content={"![Press](javascript:alert(1))"} />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("a")?.getAttribute("href") || "").toBe("");
+  });
+
   it("keeps same-page footnote anchors in the same tab, with their targets", () => {
     const { container } = render(
       <ChatMarkdown content={"A claim.[^1]\n\n[^1]: The source."} />,

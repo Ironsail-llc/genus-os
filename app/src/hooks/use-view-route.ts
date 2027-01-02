@@ -37,6 +37,12 @@ export interface ViewRoute {
   room?: string;
   /** The run whose details are open: `?v=admin&tab=runs&run={id}`. */
   run?: string;
+  /** The Assistant chat that is open: `?v=assistant&chat={id}`. */
+  chat?: string;
+  /** The Assistant project that is open: `?v=assistant&project={id}`. */
+  project?: string;
+  /** The Assistant's page of the person's own accounts, which has an address of its own. */
+  accounts?: true;
   /** A saved view for the canvas: `?v=chat&view={id}`. The shell opens it and takes it out of the address. */
   view?: string;
   /** A search handed to Logs: `?v=admin&tab=logs&q={query}`. */
@@ -48,11 +54,18 @@ export interface ViewRoute {
   since?: string;
 }
 
+export const ACCOUNTS_PATH = "/account/connections";
+/** Where an app sends the browser back to after a sign-in. Your accounts opens, and puts its own address here. */
+export const SIGN_IN_RETURN_PATH = "/connections/callback";
+const inAccountsNow = () => [ACCOUNTS_PATH, SIGN_IN_RETURN_PATH].includes(window.location.pathname);
+
 const VIEW_PARAM = "v";
 const TAB_PARAM = "tab";
 const SETTINGS_PARAM = "s";
 const ROOM_PARAM = "room";
 const RUN_PARAM = "run";
+const CHAT_PARAM = "chat";
+const PROJECT_PARAM = "project";
 const CANVAS_VIEW_PARAM = "view";
 const QUERY_PARAM = "q";
 const SINCE_PARAM = "since";
@@ -106,6 +119,13 @@ export function parseViewRoute(search: string): ViewRoute {
   const run = place === "admin" && (!tab || tab === "runs") && RUN_ID.test(rawRun) ? rawRun : undefined;
   if (run) tab = "runs";
 
+  const idOf = (name: string) => {
+    const value = place === "assistant" ? params.get(name) : null;
+    return isRoomId(value) ? value : undefined;
+  };
+  const chat = idOf(CHAT_PARAM);
+  const project = chat ? undefined : idOf(PROJECT_PARAM);
+
   const view = (place === "chat" && params.get(CANVAS_VIEW_PARAM)) || undefined;
 
   const rawSettings = params.get(SETTINGS_PARAM);
@@ -125,6 +145,8 @@ export function parseViewRoute(search: string): ViewRoute {
     settingsPage,
     ...(room && { room }),
     ...(run && { run }),
+    ...(chat && { chat }),
+    ...(project && { project }),
     ...(view && { view }),
     ...(query && { query }),
     ...(since && { since }),
@@ -146,6 +168,8 @@ export function formatViewRoute(route: ViewRoute, currentSearch = ""): string {
   write(SETTINGS_PARAM, route.tab === "settings" ? route.settingsPage : undefined);
   write(ROOM_PARAM, route.room);
   write(RUN_PARAM, route.run);
+  write(CHAT_PARAM, route.chat);
+  write(PROJECT_PARAM, route.project);
   write(QUERY_PARAM, route.query);
   write(SINCE_PARAM, route.query ? route.since : undefined);
   for (const [name, owners] of Object.entries(RECORD_PARAMS)) {
@@ -160,7 +184,7 @@ export function logsLink(query: string, since?: string): string {
 }
 
 /** What a navigation opens besides the place and the tab. */
-export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "query" | "since">>;
+export type RouteExtra = Partial<Pick<ViewRoute, "settingsPage" | "room" | "run" | "chat" | "project" | "accounts" | "query" | "since">>;
 
 export interface ViewRouteApi extends ViewRoute {
   navigate: (place: PlaceId, tab?: TabId, extra?: RouteExtra) => void;
@@ -170,36 +194,47 @@ export interface ViewRouteApi extends ViewRoute {
   openLogs: (query: string, since?: string) => void;
 }
 
+const ACCOUNTS_ROUTE: ViewRoute = { place: "assistant", settingsPage: DEFAULT_SETTINGS_PAGE, accounts: true };
+
 function subscribe(onChange: () => void): () => void {
   window.addEventListener("popstate", onChange);
   return () => window.removeEventListener("popstate", onChange);
 }
 
-const readSearch = () => window.location.search;
+/** The query, or the path where that says it all. */
+const readAddress = () => (inAccountsNow() ? ACCOUNTS_PATH : window.location.search);
 // The server cannot see the query string and renders the default; the real
 // address is adopted right after hydration, so the two renders agree.
-const readServerSearch = () => "";
+const readServerAddress = () => "";
 
 function go(next: ViewRoute) {
-  const params = toParams(window.location.search);
+  const { pathname } = window.location;
+  const inAccounts = inAccountsNow();
+  if (next.accounts) {
+    if (inAccounts) return;
+    window.history.pushState(null, "", ACCOUNTS_PATH);
+    return announce();
+  }
+  const params = toParams(inAccounts ? "" : window.location.search);
   // Somebody going somewhere leaves the record they had open.
   for (const name of Object.keys(RECORD_PARAMS)) params.delete(name);
   const search = formatViewRoute(next, params.toString());
   // Re-selecting where you already are must not stack a history entry —
   // otherwise Back does nothing visible for several presses.
-  if (search === window.location.search) return;
-  window.history.pushState(null, "", `${window.location.pathname}${search}`);
+  if (!inAccounts && search === window.location.search) return;
+  window.history.pushState(null, "", `${inAccounts ? "/" : pathname}${search}`);
   announce();
 }
 
 export function useViewRoute(): ViewRouteApi {
-  const search = useSyncExternalStore(subscribe, readSearch, readServerSearch);
-  const route = useMemo(() => parseViewRoute(search), [search]);
+  const address = useSyncExternalStore(subscribe, readAddress, readServerAddress);
+  const route = useMemo(() => (address === ACCOUNTS_PATH ? ACCOUNTS_ROUTE : parseViewRoute(address)), [address]);
 
   // A link carrying an unknown or old view is rewritten to where it actually
   // landed, so the old address does not survive a copy or a reload. A bare URL
   // is left alone — nothing to correct there.
   useEffect(() => {
+    if (inAccountsNow()) return;
     const current = window.location.search;
     const params = toParams(current);
     if (!params.has(VIEW_PARAM) && !params.has(ROOM_PARAM)) return;
@@ -209,7 +244,7 @@ export function useViewRoute(): ViewRouteApi {
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${canonical}`);
       announce();
     }
-  }, [search]);
+  }, [address]);
 
   const navigate = useCallback((place: PlaceId, tab?: TabId, extra: RouteExtra = {}) => {
     go({ settingsPage: DEFAULT_SETTINGS_PAGE, ...extra, place, ...(tab && { tab }) });

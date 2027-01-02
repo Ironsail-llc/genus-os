@@ -19,8 +19,8 @@ const tabs = (place: PlaceId, role?: string, context?: NavContext) =>
     ?.tabs.map((t) => t.id) ?? [];
 
 describe("places", () => {
-  it("is five places, then Admin", () => {
-    expect(places.map((p) => p.label)).toEqual(["Chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
+  it("is the Assistant, five places, then Admin", () => {
+    expect(places.map((p) => p.label)).toEqual(["Assistant", "Agent chat", "Inbox", "Work", "Records", "Agents", "Admin"]);
   });
 
   it("gives every tab in the app a unique id, a label and an icon", () => {
@@ -35,7 +35,7 @@ describe("places", () => {
   it("shows an owner and an admin everything", () => {
     const home = { rootAtHome: true };
     for (const role of ["owner", "admin"]) {
-      expect(ids(role)).toEqual(["chat", "inbox", "work", "records", "agents", "admin"]);
+      expect(ids(role)).toEqual(["assistant", "chat", "inbox", "work", "records", "agents", "admin"]);
       expect(tabs("work", role)).toEqual(["workspaces", "tasks", "goals", "sales", "views"]);
       expect(tabs("records", role)).toEqual(["people", "companies", "knowledge"]);
       expect(tabs("agents", role, home)).toEqual(["team", "automations", "marketplace"]);
@@ -50,10 +50,18 @@ describe("places", () => {
     expect(tabs("agents", "member", { rootAtHome: true })).toEqual(["team"]);
   });
 
+  it("offers the Assistant to everyone who may write in it", () => {
+    for (const role of ["owner", "admin", "member", "user", undefined]) expect(ids(role)).toContain("assistant");
+    for (const role of ["viewer", "auditor"]) {
+      expect(ids(role)).not.toContain("assistant");
+      expect(navCommands(role).map((c) => c.id)).not.toContain("assistant");
+    }
+  });
+
   it("gives a member, a viewer and an unknown role the shared screens and no operator one", () => {
     for (const role of ["member", "viewer", undefined]) {
       // The bridge refuses them every system screen, so the place is not there at all.
-      expect(ids(role, { rootAtHome: true })).toEqual(["chat", "inbox", "work", "records", "agents"]);
+      expect(ids(role, { rootAtHome: true }).filter((id) => id !== "assistant")).toEqual(["chat", "inbox", "work", "records", "agents"]);
       expect(tabs("work", role)).toEqual(["workspaces", "tasks", "views"]);
       expect(tabs("records", role)).toEqual(["people", "companies"]);
       expect(tabs("agents", role)).toEqual(["team"]);
@@ -99,7 +107,7 @@ describe("defaultTab", () => {
 describe("navCommands", () => {
   it("names a tab by its place, and expands Settings into its pages", () => {
     const labels = navCommands("owner").map((c) => c.label);
-    expect(labels).toContain("Go to Chat");
+    expect(labels).toEqual(expect.arrayContaining(["Go to Assistant", "Go to Agent chat"]));
     expect(labels).toContain("Go to Work \u203a Tasks");
     expect(labels).toContain("Go to Settings \u203a Flags");
     expect(labels).not.toContain("Go to Admin \u203a Settings");
@@ -150,7 +158,7 @@ describe("settingsPages", () => {
 
 describe("the views a page-speed report may name", () => {
   it("covers places, their tabs, and links from before the places", () => {
-    for (const view of ["chat", "work", "work-tasks", "admin-logs", "tasks", "dashboard"]) {
+    for (const view of ["assistant", "chat", "work", "work-tasks", "admin-logs", "tasks", "dashboard"]) {
       expect(VITAL_VIEW_IDS.has(view)).toBe(true);
     }
     expect(VITAL_VIEW_IDS.has("made-up")).toBe(false);
