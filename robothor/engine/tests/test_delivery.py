@@ -140,6 +140,53 @@ class TestFailedRunDelivery:
         assert run.budget_exhausted == (case == "budget")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["missing", "mismatch", "unreadable", "confirmed", "failed"])
+    async def test_scheduled_attribution_requires_an_actual_outcome(
+        self, case, _register_mock_sender
+    ):
+        from robothor.engine.delivery import deliver
+        from robothor.engine.models import TriggerType
+        from robothor.engine.scheduled_completion import confirm_scheduled_run
+        from robothor.memory import outcomes
+
+        run = _make_run(trigger_type=TriggerType.CRON, tenant_id="tenant-a")
+        if case == "failed":
+            run.status = RunStatus.FAILED
+            run.error_message = "Task failed."
+            run.output_text = None
+        row = {
+            "id": run.id,
+            "tenant_id": run.tenant_id,
+            "agent_id": run.agent_id,
+            "status": RunStatus.COMPLETED.value,
+            "output_text": "Different answer" if case == "mismatch" else run.output_text,
+        }
+        with (
+            patch("robothor.engine.tracking.get_run") as read,
+            patch.object(outcomes, "bump_failure_for_run") as blame,
+            patch.object(outcomes, "credit_success_for_run") as credit,
+        ):
+            read.return_value = None if case == "missing" else row
+            if case == "unreadable":
+                read.side_effect = TimeoutError
+            result = await confirm_scheduled_run(run, run.tenant_id, run.agent_id)
+            assert await deliver(_make_config(), result)
+        _register_mock_sender.assert_awaited_once()
+        if case == "confirmed":
+            credit.assert_called_once_with(
+                run.id, run.tenant_id, output_text=run.output_text, task_text=run.task_text
+            )
+            blame.assert_not_called()
+        elif case == "failed":
+            blame.assert_called_once_with(run.id, run.tenant_id)
+            credit.assert_not_called()
+        else:
+            assert result.scheduled_result_unconfirmed
+            assert "Reconcile prior actions" in _register_mock_sender.await_args.args[1]
+            credit.assert_not_called()
+            blame.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("persist_first", [True, False])
     async def test_failed_run_records_raw_output_in_either_order(
         self, _register_mock_sender, persist_first
