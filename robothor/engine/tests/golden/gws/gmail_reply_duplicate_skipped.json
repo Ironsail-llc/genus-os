@@ -34,6 +34,7 @@
     }
   ],
   "result": {
+    "hint": "We already have the last word here. If a second message is genuinely owed — they asked something new, or the operator asked for a follow-up — re-send with force=true. Do NOT open a new thread titled 'Re: ...' to get round this; that is refused too.",
     "reason": "Already replied to this thread — last message is from robothor",
     "status": "skipped"
   },
