@@ -287,10 +287,57 @@ review worker, intake poll and sales queue driver keep their own records
 of pending work. Each tick checks the queue again instead of relying on
 the previous tick's tool reply.
 
-An approval continues with the saved service role. An older wait without
-that record can finish a simple sequence of local transforms or no-ops.
-If the next step needs a tool, an agent or a routing decision, check the
-run and any earlier actions before starting a replacement.
+**Who acts after approval.** When a workflow starts under its own
+service account, Genus keeps that account and its recorded service role
+across the wait. Genus checks current grants when it calls a tool.
+Revoking a grant while the workflow waits takes effect even if the
+operator approves. The person who approves grants no additional permissions.
+
+A direct caller may lack a recorded service role. Older manual, agent and
+fleet runs can also lack an account record. A simple sequence of local
+transforms or no-ops can still finish. If the next step needs a tool, an
+agent or a routing decision, check the run and any earlier actions before
+starting a replacement.
+
+**When a source changes while you decide.** Before using saved results
+after approval, Genus checks the memory rows, team articles, standing
+instructions and skills used in completed steps against their current
+versions. This includes results read by an agent in a manual, API or
+fleet run. Genus does not repeat the completed search or agent step.
+
+A changed fact, a withdrawn article or a missing skill can stop the run.
+If a saved fact now conflicts with another current fact the workflow can
+read, the workflow stops even if the original text has stayed the same.
+Resolve the dispute and check earlier actions before restarting.
+An edit followed by a restore can also change the recorded version.
+A change in a fact's confidence alone does not count as a correction.
+Some saved results lack enough evidence to check. An empty search,
+a child agent's answer, a read from an external provider or an older
+step without a source version can all stop a continuation.
+
+**Rejection and expiry.** A rejection or expiry that ends the workflow
+can finish even if the evidence changed. A branch that sends a message
+or reads a previous step still needs valid evidence. An expiry configured
+to approve follows the same rules as an explicit approval.
+
+**Removed checkpoint values.** For any trigger, a step that could use a
+secret removed from the checkpoint cannot safely continue. This applies
+even when the missing value looks unrelated to the action. A sequence
+of fixed acknowledgements or no-ops can finish after rejection. It
+can also finish on manual, API and fleet runs when it needs no saved
+values. Local hook and cron approvals keep the stricter check even for
+a fixed reply.
+
+Check **Runs** for the failure and review the latest sources. Confirm
+which actions already reached their destinations before starting a
+replacement.
+
+**Upgrade and rollback.** Run `robothor engine workflow pending` and
+review pending decisions first. Stop older workers from picking up
+approvals before allowing new workers to continue them. An older
+worker can still act on a withdrawn fact even when a newer worker
+saved the checkpoint. If you roll back, reconcile open decisions before
+turning approval processing back on.
 
 ## Changing a workflow
 

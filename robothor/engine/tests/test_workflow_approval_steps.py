@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -134,6 +134,89 @@ class TestSuspend:
 
 
 class TestResume:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("trigger", "detail", "role"),
+        [
+            ("manual", "user:operator", "service"),
+            ("manual", "api", "service"),
+            ("agent", "agent:reader", "service"),
+            ("cron", "fleet:test", "profile-reader"),
+        ],
+    )
+    async def test_approved_read_keeps_the_workflow_account(self, no_alerts, trigger, detail, role):
+        """Account-specific read grants still belong to the workflow after a restart."""
+        data = _wf()
+        data["steps"][2] = {"id": "check", "type": "tool", "tool_name": "list_tasks"}
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type=trigger,
+            trigger_detail=detail,
+            user_id=principal,
+            user_role=role,
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            assert decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            later = _engine(data)
+            call = later.runner.registry.execute = AsyncMock(return_value={"tasks": []})
+            resumed = await later.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.COMPLETED
+            call.assert_awaited_once()
+            assert call.await_args.kwargs["user_id"] == principal
+            assert call.await_args.kwargs["user_role"] == role
+            assert await _engine(data).resume_run(run.id) is None
+        finally:
+            _cleanup(run.id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("origin", ["older", "human", "unrelated"])
+    async def test_unverified_account_stops_before_dispatch(self, no_alerts, origin):
+        from psycopg2.extras import Json
+
+        from robothor.db.connection import get_connection
+
+        data = _wf()
+        data["steps"][2] = {"id": "check", "type": "tool", "tool_name": "list_tasks"}
+        principal = f"service:workflow:{data['id']}"
+        run = await _engine(data).execute(
+            data["id"],
+            trigger_type="manual",
+            user_id=principal if origin != "unrelated" else "operator",
+            user_role="owner" if origin == "human" else "service",
+        )
+        try:
+            assert run.status == RunStatus.AWAITING_APPROVAL
+            if origin == "older":
+                # Older manual checkpoints had no host record of the original account.
+                with get_connection() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE workflow_run_steps SET tool_output=NULL "
+                        "WHERE run_id=%s AND step_id='gate' AND status='waiting'",
+                        (run.id,),
+                    )
+                    assert cur.rowcount == 1
+                    cur.execute(
+                        "UPDATE workflow_runs SET context=jsonb_set(context, '{_resume}', %s::jsonb) "
+                        "WHERE id=%s",
+                        (Json({"service_role": "service"}), run.id),
+                    )
+            assert decide_approval(
+                run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+            )
+            later = _engine(data)
+            call = later.runner.registry.execute = AsyncMock(return_value={"tasks": []})
+            resumed = await later.resume_run(run.id)
+            assert resumed is not None and resumed.status == RunStatus.FAILED
+            assert "role" in resumed.error_message.lower()
+            assert "check" not in resumed.context["steps"]
+            call.assert_not_called()
+        finally:
+            _cleanup(run.id)
+
     @pytest.mark.parametrize("trigger", ["hook", "cron"])
     @pytest.mark.asyncio
     async def test_schedule_keeps_the_same_principal_and_role_after_approval(
@@ -656,3 +739,474 @@ def _force_expiry(run_id: str, step_id: str) -> None:
 def _unused_status_import_guard() -> None:  # pragma: no cover
     """Keeps WorkflowStepStatus imported for readers of this module."""
     assert WorkflowStepStatus.WAITING == "waiting"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "change", ["same", "corrected", "forgotten", "lost source", "partial", "rejected"]
+)
+@pytest.mark.parametrize(
+    ("trigger", "detail"), [("cron", ""), ("manual", ""), ("api", ""), ("cron", "fleet:test")]
+)
+async def test_approval_rechecks_completed_memory_before_a_new_step(
+    no_alerts, change, wrapped, trigger, detail
+):
+    """The operator approved the old plan, not using its evidence after withdrawal."""
+    from psycopg2.extras import RealDictCursor
+
+    from robothor.db.connection import get_connection
+    from robothor.engine.tools.handlers.memory import _format_results
+
+    data = _wf()
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": "search_memory",
+        "tool_args": {"query": "preferred delivery shelf"},
+    }
+    if wrapped:
+        data["steps"][0].update(
+            tool_name="tool_call",
+            tool_args={
+                "name": "search_memory",
+                "arguments": '{"query":"preferred delivery shelf"}',
+            },
+        )
+    scheduled = trigger == "cron" and not detail
+    if not scheduled:
+        data["steps"][-1]["expression"] = "{{ steps.prepare.tool_output.results[0].fact }}"
+    engine = _engine(data)
+    with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "INSERT INTO memory_facts (tenant_id, fact_text, category, source_type) "
+            "VALUES (%s, 'Use the cedar shelf.', 'preference', 'manual') "
+            "RETURNING id, fact_text, category, confidence, origin, metadata",
+            (TENANT,),
+        )
+        fact = dict(cur.fetchone())
+    output = _format_results([fact], "default")
+    if change == "lost source":
+        del output["results"][0]["id"]
+    if change == "partial":
+        output = {"preview": str(output), "truncated": True}
+    engine.runner.registry.execute = AsyncMock(return_value=output)
+    run = None
+    try:
+        run = await engine.execute(data["id"], trigger_type=trigger, trigger_detail=detail)
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        engine.runner.registry.execute.assert_awaited_once()
+        with get_connection() as conn, conn.cursor() as cur:
+            if change in ("corrected", "rejected"):
+                cur.execute(
+                    "UPDATE memory_facts SET fact_text='Use the oak shelf.' WHERE id=%s",
+                    (fact["id"],),
+                )
+            if change == "forgotten":
+                cur.execute("UPDATE memory_facts SET is_active=false WHERE id=%s", (fact["id"],))
+        decide_approval(
+            run.id,
+            "gate",
+            ApprovalDecision.REJECTED if change == "rejected" else ApprovalDecision.APPROVED,
+            decided_by="operator",
+            tenant_id=TENANT,
+        )
+        later = _engine(data)
+        with patch.object(later, "_notify_run_failure") as notify:
+            resumed = await later.resume_run(run.id)
+        assert resumed is not None
+        if change == "rejected":
+            assert resumed.status == RunStatus.CANCELLED
+            assert "send" not in resumed.context["steps"]
+            notify.assert_not_called()
+        elif change == "same":
+            assert resumed.status == RunStatus.COMPLETED
+            expected = "sent" if scheduled else fact["fact_text"]
+            assert resumed.context["steps"]["send"]["output_text"] == expected
+        else:
+            assert resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            assert "evidence" in resumed.error_message.lower()
+            assert "shelf" not in resumed.error_message
+        later.runner.registry.execute.assert_not_called()
+        assert await _engine(data).resume_run(run.id) is None
+    finally:
+        if run:
+            _cleanup(run.id)
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM memory_facts WHERE id=%s AND tenant_id=%s", (fact["id"], TENANT)
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("reader", ["skill_view", "invoke_skill"])
+@pytest.mark.parametrize("case", ["current", "prerequisite", "edited", "unrelated"])
+async def test_approval_uses_only_the_skill_version_the_workflow_read(
+    tmp_path, no_alerts, monkeypatch, reader, case, wrapped
+):
+    from robothor.engine.tools.dispatch import ToolContext
+    from robothor.engine.tools.handlers.skills import _invoke_skill, _skill_view
+
+    monkeypatch.setenv("ROBOTHOR_WORKSPACE", str(tmp_path))
+
+    def teach(name, line):
+        path = tmp_path / "brain" / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        needs = "depends_on: [labels]\n" if name == "packing" else ""
+        path.write_text(f"---\nname: {name}\ndescription: Packing test\n{needs}---\n{line}\n")
+
+    async def read(name, args, **kwargs):
+        from robothor.engine.wrapped_call import inner_call
+
+        name, args = inner_call(name, args)
+        assert name == reader
+        ctx = ToolContext(
+            agent_id=kwargs["agent_id"], tenant_id=kwargs["tenant_id"], workspace=str(tmp_path)
+        )
+        handler = _invoke_skill if name == "invoke_skill" else _skill_view
+        return await handler(args, ctx)
+
+    teach("packing", "Use the cedar shelf.")
+    teach("labels", "Use round labels.")
+    data = _wf()
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": reader,
+        "tool_args": {"name": "packing"},
+    }
+    if wrapped:
+        data["steps"][0].update(
+            tool_name="tool_call", tool_args={"name": reader, "arguments": {"name": "packing"}}
+        )
+    engine = _engine(data)
+    engine.runner.registry.execute = AsyncMock(side_effect=read)
+    run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert "cedar" in run.context["steps"]["prepare"]["tool_output"]["content"]
+        assert "cedar" not in str(run.context["_resume"])
+        engine.runner.registry.execute.assert_awaited_once()
+        if case == "edited":
+            teach("packing", "Use the oak shelf.")
+        elif case == "prerequisite":
+            teach("labels", "Use square labels.")
+        elif case == "unrelated":
+            teach("ordering", "Use the back room.")
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        later = _engine(data)
+        resumed = await later.resume_run(run.id)
+        assert resumed is not None
+        if case == "edited" or (case == "prerequisite" and reader == "invoke_skill"):
+            assert resumed.status == RunStatus.FAILED
+            assert "send" not in resumed.context["steps"]
+            assert "cedar" not in resumed.error_message
+        else:
+            assert resumed.status == RunStatus.COMPLETED
+            assert "send" in resumed.context["steps"]
+        later.runner.registry.execute.assert_not_called()
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_use_missing_checkpoint_values_after_approval(no_alerts):
+    import json
+
+    from robothor.db.connection import get_connection
+
+    data = _wf()
+    marker = "fictional phrase for storage"
+    engine = _engine(data)
+    run = await engine.execute(
+        data["id"], trigger_type="cron", initial_context={"event": {"password": marker}}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert run.context["event"]["password"] == marker
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context FROM workflow_runs WHERE id=%s", (run.id,))
+            saved = cur.fetchone()[0]
+        assert marker not in json.dumps(saved)
+        assert saved["_checkpoint_redacted"]
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed is not None and resumed.status == RunStatus.FAILED
+        assert "redact" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        assert await _engine(data).resume_run(run.id) is None
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_another_engine_cannot_claim_the_wait_for_source_checks(no_alerts):
+    data = _wf()
+    run = await _run(_engine(data), data["id"])
+    try:
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        other = _engine(data)
+        other.config.tenant_id = "separate-workspace"
+        with patch.object(other, "_claim_decided_run", return_value="race") as claim:
+            assert await other.resume_run(run.id) is None
+            claim.assert_not_called()
+        assert (await _engine(data).resume_run(run.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_a_gate_added_while_queued_records_the_service_that_starts_it(no_alerts):
+    data = _wf()
+    before = {**data, "steps": data["steps"][:1]}
+    engine = _engine(before)
+    with patch.object(engine, "_as_it_starts", return_value=parse_workflow(data)):
+        run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        assert run.context["_resume"] == {"service_role": run.user_role}
+        assert run.user_role
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        assert (await _engine(data).resume_run(run.id)).status == RunStatus.COMPLETED
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "reject",
+        "reject_cleanup",
+        "reject_using_secret",
+        "expired",
+        "expired_reject",
+        "expired_approve",
+    ],
+)
+async def test_a_settled_decision_survives_missing_context(no_alerts, decision):
+    from robothor.db.connection import get_connection
+    from robothor.engine.approvals import expire_overdue_approvals
+
+    data = _wf(
+        on_timeout={"expired_reject": "reject", "expired_approve": "approve"}.get(decision, "abort")
+    )
+    if decision in ("reject_cleanup", "reject_using_secret"):
+        data["steps"][1]["on_reject"] = "cleanup"
+        data["steps"].append(
+            {
+                "id": "cleanup",
+                "type": "transform",
+                "expression": "{{event.password}}"
+                if decision == "reject_using_secret"
+                else "cancelled",
+            }
+        )
+    marker = "fictional phrase for storage"
+    run = await _engine(data).execute(
+        data["id"], trigger_type="cron", initial_context={"event": {"password": marker}}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        if decision.startswith("expired"):
+            _force_expiry(run.id, "gate")
+            expire_overdue_approvals(tenant_id=TENANT)
+        else:
+            decide_approval(
+                run.id, "gate", ApprovalDecision.REJECTED, decided_by="operator", tenant_id=TENANT
+            )
+        fresh = _engine(data)
+        with patch.object(fresh, "_notify_run_failure") as notify:
+            resumed = await fresh.resume_run(run.id)
+        assert "send" not in resumed.context["steps"]
+        if decision in ("reject", "expired_reject"):
+            assert resumed.status == RunStatus.CANCELLED
+            notify.assert_not_called()
+        elif decision == "reject_cleanup":
+            assert resumed.status == RunStatus.COMPLETED
+            assert resumed.context["steps"]["cleanup"]["output_text"] == "cancelled"
+            notify.assert_not_called()
+        elif decision == "expired":
+            assert resumed.status == RunStatus.FAILED
+            assert "expired unanswered" in resumed.error_message
+        else:
+            assert resumed.status == RunStatus.FAILED
+            assert "redact" in resumed.error_message.lower()
+            assert "cleanup" not in resumed.context["steps"]
+        assert await fresh.resume_run(run.id) is None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context::text FROM workflow_runs WHERE id=%s", (run.id,))
+            assert marker not in cur.fetchone()[0]
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "detail"), [("manual", ""), ("api", ""), ("cron", "fleet:test")]
+)
+@pytest.mark.parametrize("dependent", [False, True])
+async def test_unrelated_redaction_does_not_stop_a_literal_acknowledgement(
+    no_alerts, trigger, detail, dependent
+):
+    from robothor.db.connection import get_connection
+
+    data = _wf()
+    if dependent:
+        data["steps"][-1]["expression"] = "{{event.password}}"
+    marker = "sensitive example"
+    run = await _engine(data).execute(
+        data["id"],
+        trigger_type=trigger,
+        trigger_detail=detail,
+        initial_context={"event": {"password": marker}},
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed is not None
+        if dependent:
+            assert resumed.status == RunStatus.FAILED
+            assert "redact" in resumed.error_message.lower()
+            assert "send" not in resumed.context["steps"]
+        else:
+            assert resumed.status == RunStatus.COMPLETED
+            assert resumed.context["steps"]["send"]["output_text"] == "sent"
+        assert await _engine(data).resume_run(run.id) is None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT context::text FROM workflow_runs WHERE id=%s", (run.id,))
+            assert marker not in cur.fetchone()[0]
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "hook", "cron"])
+async def test_ordinary_page_and_issue_fields_survive_a_gate(no_alerts, trigger):
+    data = _wf()
+    data["steps"][-1]["expression"] = "{{event.issue_key}} in {{event.project_key}}"
+    event = {
+        "next_page_token": None,
+        "previous_token": "",
+        "issue_key": "DOC-29",
+        "project_key": "DOC",
+    }
+    run = await _engine(data).execute(
+        data["id"], trigger_type=trigger, initial_context={"event": event}
+    )
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        resumed = await _engine(data).resume_run(run.id)
+        assert resumed.status == RunStatus.COMPLETED
+        assert resumed.context["event"] == event
+        assert resumed.context["steps"]["send"]["output_text"] == "DOC-29 in DOC"
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_a_removed_read_declaration_does_not_make_a_saved_reply_current(no_alerts, wrapped):
+    from unittest.mock import AsyncMock
+
+    data = _wf()
+    name = "example_weather_read"
+    data["steps"][0] = {
+        "id": "prepare",
+        "type": "tool",
+        "tool_name": "tool_call" if wrapped else name,
+        "tool_args": {"name": name, "arguments": "{}"} if wrapped else {},
+    }
+    before = _engine(data)
+    before.runner.registry.execute = AsyncMock(return_value={"result": "clear"})
+    with patch("robothor.engine.tools.read_only.declared_read_only_tools", return_value={name}):
+        run = await _run(before, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        before.runner.registry.execute.assert_awaited_once()
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        after = _engine(data)
+        with patch(
+            "robothor.engine.tools.read_only.declared_read_only_tools", return_value=frozenset()
+        ):
+            resumed = await after.resume_run(run.id)
+        assert resumed.status == RunStatus.FAILED
+        assert "evidence" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        assert resumed.context["_resume"]["read_tools"]["prepare"] == name
+        after.runner.registry.execute.assert_not_called()
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_the_original_gate_is_available_when_validating_a_saved_query(no_alerts):
+    from dataclasses import replace
+
+    import yaml
+
+    data = _wf()
+    original = yaml.safe_dump(data)
+    engine = _engine(data)
+    definition = replace(engine._workflows[data["id"]], source=original)
+    with patch.object(engine, "_as_it_starts", return_value=definition):
+        run = await _run(engine, data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        observed = []
+
+        def current(saved, wf, config):
+            observed.append(
+                (saved.context.get("_resume_step"), saved.context.get("_definition"), wf.source)
+            )
+            return True
+
+        with patch("robothor.engine.workflow_resume.saved_memory_current", side_effect=current):
+            resumed = await _engine(data).resume_run(run.id)
+        assert resumed.status == RunStatus.COMPLETED
+        assert observed == [("gate", original, original)]
+        assert "_resume_step" not in resumed.context and "_definition" not in resumed.context
+    finally:
+        _cleanup(run.id)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_gate_replaced_by_an_action_cannot_run(no_alerts):
+    data = _wf()
+    run = await _run(_engine(data), data["id"])
+    try:
+        assert run.status == RunStatus.AWAITING_APPROVAL
+        decide_approval(
+            run.id, "gate", ApprovalDecision.APPROVED, decided_by="operator", tenant_id=TENANT
+        )
+        data["steps"][1] = {"id": "gate", "type": "tool", "tool_name": "example_write"}
+        after = _engine(data)
+        after.runner.registry.execute = AsyncMock(return_value={"ok": True})
+        resumed = await after.resume_run(run.id)
+        assert resumed.status == RunStatus.FAILED
+        assert "approval gate" in resumed.error_message.lower()
+        assert "send" not in resumed.context["steps"]
+        after.runner.registry.execute.assert_not_awaited()
+    finally:
+        _cleanup(run.id)

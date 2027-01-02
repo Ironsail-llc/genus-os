@@ -198,8 +198,19 @@ async def test_a_run_that_waits_for_an_approval_finishes_on_its_own_text(
         else:
             b.data = says("new")
         await b.restart()
+        # This double stands in for loading the suspended hook, including
+        # the service role the engine persisted with its approval.
+        assert suspended.trigger_type == "hook"
+        assert suspended.user_id == f"service:workflow:{WF}"
+        assert stored["_resume"]["service_role"] == suspended.user_role == "service"
         loaded = WorkflowRun(
-            id=suspended.id, workflow_id=WF, status=suspended.status, context=stored
+            id=suspended.id,
+            workflow_id=WF,
+            status=suspended.status,
+            context=stored,
+            trigger_type=suspended.trigger_type,
+            user_id=suspended.user_id,
+            user_role=stored["_resume"]["service_role"],
         )
         found = (loaded, stored["_resume_step"])
         with (

@@ -136,7 +136,7 @@ def _capped_json(value: Any, limit: int = STEP_IO_MAX_BYTES) -> str | None:
         preview = preview[: max(0, len(preview) - excess)]
 
 
-def _stored_tool_input(result: WorkflowStepResult) -> str | None:
+def _stored_tool_input(result: WorkflowStepResult, *, context: Any = None) -> str | None:
     """A step's tool input as it is persisted: redacted, then capped.
 
     The same rule as ``agent_run_steps.tool_input``
@@ -149,7 +149,8 @@ def _stored_tool_input(result: WorkflowStepResult) -> str | None:
 
     if result.tool_input is None:
         return None
-    return _capped_json(redact_tool_arguments(result.tool_name or "", result.tool_input))
+    args = _safe_workflow_data(result.tool_input, related=context)
+    return _capped_json(redact_tool_arguments(result.tool_name or "", args))
 
 
 # Safe expression evaluator for workflow templates/conditions. Replaces raw
@@ -892,6 +893,7 @@ class WorkflowEngine:
                 async with run_slot(Lane.HOOKS if _overlaps(wf) else Lane.BACKGROUND):
                     if await self._may_start(run, on_start):
                         wf = run.definition = self._as_it_starts(wf)
+                        _begin_approval_evidence(run, wf)
                         self._mark_run_running(run)
                         with workflow_budget.workflow_deadline(workflow_id, wf.timeout_seconds):
                             async with asyncio.timeout(wf.timeout_seconds):
@@ -1130,6 +1132,8 @@ class WorkflowEngine:
             run.id = run_id
         if rate_slot is not None:
             self._rate_slots[run.id] = rate_slot
+        # Source receipts and service roles can only be issued by the host.
+        run.context.pop("_resume", None)
         recorded = self._persist_run_start(run, wf)
         if require_receipt and recorded is False:
             # The queued event has not been claimed. Leave it for a later
@@ -1526,14 +1530,6 @@ class WorkflowEngine:
 
             if approval is not None:
                 run.context["_resume_step"] = step.id
-                if _scheduled_for_resume(run):
-                    # Only the host can supply the scheduled service's role.
-                    # A caller's event is not an approval receipt.
-                    run.context.pop("_resume", None)
-                    if run.user_id == f"service:workflow:{run.workflow_id}":
-                        run.context["_resume"] = {"service_role": run.user_role}
-                    else:
-                        run.context["_resume"] = {"resumable": False}
                 if wf.source:
                     run.context[STARTED_WITH_KEY] = wf.source
                 await self._commit_approval_wait(run, result, approval)
@@ -1585,6 +1581,15 @@ class WorkflowEngine:
             else:
                 # Sequential
                 current_idx += 1
+
+            # A terminal rejection or expired question has already returned.
+            # Before following a branch, recheck the exact evidence it could use.
+            if start_step_id == step.id and step.type == WorkflowStepType.APPROVAL:
+                start_step_id = ""
+                if current_idx < len(wf.steps):
+                    await self._check_approval_continuation(run, wf, result, current_idx)
+                run.context.pop("_resume_step", None)
+                run.context.pop(STARTED_WITH_KEY, None)
 
             # Everything else gets its turn between two steps. Steps that go back to
             # an earlier one and never wait would otherwise keep the engine from
@@ -1736,7 +1741,12 @@ class WorkflowEngine:
             # Inside this scope the step's LLM chain walk is clamped to what is
             # left of the WORKFLOW's budget, so one slow model can no longer
             # spend the whole run (workflow_budget.bound_call_timeout).
-            with workflow_budget.step_scope(step.id):
+            from robothor.engine.workflow_guidance import capture_skill
+
+            with (
+                workflow_budget.step_scope(step.id),
+                capture_skill(step, _evidence_marker(run)),
+            ):
                 if step.type == WorkflowStepType.AGENT:
                     await self._run_agent_step(step, run, result)
                 elif step.type == WorkflowStepType.TOOL:
@@ -1838,6 +1848,13 @@ class WorkflowEngine:
             # Render message template — warmup handled centrally by runner.execute()
             message = _render_template(step.message, run.context)
 
+            marker = _evidence_marker(run)
+            if marker:
+                from robothor.engine.workflow_guidance import standing_version
+
+                marker.setdefault("standing", {})[step.id] = await asyncio.to_thread(
+                    standing_version, run.tenant_id, agent_config, self.config.workspace
+                )
             agent_run = await self.runner.execute(
                 agent_id=step.agent_id,
                 message=message,
@@ -1849,6 +1866,11 @@ class WorkflowEngine:
                 user_id=run.user_id,
                 user_role=run.user_role,
             )
+
+            if marker:
+                from robothor.engine.workflow_resume import observed_agent_memory
+
+                marker.setdefault("agent_memory", {})[step.id] = observed_agent_memory(agent_run)
 
             # Deliver agent output (delivery.py now handles its own DB persistence)
             await deliver(agent_config, agent_run)
@@ -2037,6 +2059,11 @@ class WorkflowEngine:
             (step.tool_name, event) if scheduled and (event := _event_call(step, run)) else None
         )
         try:
+            marker = _evidence_marker(run)
+            if marker is not None:
+                from robothor.engine.workflow_resume import note_external_read
+
+                note_external_read(marker, step, rendered_args)
             with run_id_scope(run.id):
                 tool_result = await self.runner.registry.execute(
                     step.tool_name,
@@ -2190,6 +2217,39 @@ class WorkflowEngine:
         except Exception as e:
             logger.warning("Approval release unverified for %s: %s", run.id, type(e).__name__)
 
+    async def _check_approval_continuation(
+        self, run: WorkflowRun, wf: WorkflowDef, gate: WorkflowStepResult, next_index: int
+    ) -> None:
+        """Only a continuation can consume an old result or need a service role."""
+        scheduled = _scheduled_for_resume(run)
+        if not run.user_role and not _local_only_resume(run, wf, gate.step_id):
+            raise ValueError(
+                "Workflow service role could not be verified. Check completed actions "
+                "before starting a replacement."
+            )
+        rejected = (gate.tool_output or {}).get("approved") is False
+        if (rejected or not scheduled) and all(
+            step.type in (WorkflowStepType.TRANSFORM, WorkflowStepType.NOOP)
+            and not step.next
+            and "{{" not in step.transform_expr
+            for step in wf.steps[next_index:]
+        ):
+            # These steps only emit constants. Keep scheduled approvals
+            # subject to the saved-source contract even for a literal reply.
+            return
+        if run.context.get("_checkpoint_redacted"):
+            raise ValueError(
+                "Sensitive data was redacted from the checkpoint. "
+                "Review completed actions before starting a replacement."
+            )
+        from robothor.engine.workflow_resume import saved_memory_current
+
+        if not await asyncio.to_thread(saved_memory_current, run, wf, self.config):
+            raise ValueError(
+                "Saved workflow evidence changed or could not be verified. "
+                "Check completed actions and current guidance before restarting."
+            )
+
     async def _continue_approval(
         self, run: WorkflowRun, resume_step_id: str, wf: WorkflowDef
     ) -> WorkflowRun:
@@ -2201,23 +2261,24 @@ class WorkflowEngine:
             run_id,
         )
         run.status = RunStatus.RUNNING
-        run.context.pop("_resume_step", None)
-        started_with = run.context.pop(STARTED_WITH_KEY, "")
+        started_with = run.context.get(STARTED_WITH_KEY, "")
 
         uncertain_wait = None
         try:
             if started_with:
                 data = await asyncio.to_thread(yaml.safe_load, started_with)
                 wf = replace(parse_workflow(data), source=started_with)
-            if (
-                _scheduled_for_resume(run)
-                and not run.user_role
-                and not _legacy_local_resume(run, wf, resume_step_id)
-            ):
-                raise ValueError(
-                    "Scheduled service role could not be verified. Check completed actions "
-                    "before starting a replacement."
+            # A persisted approval names the gate. The ledger claim requires
+            # that exact marker. A bare continuation cursor names the next step.
+            recorded = run.context.get("_resume_step")
+            if wf.id != run.workflow_id or (
+                recorded
+                and not any(
+                    step.id == recorded == resume_step_id and step.type == WorkflowStepType.APPROVAL
+                    for step in wf.steps
                 )
+            ):
+                raise ValueError("The saved approval gate could not be verified.")
             run.definition = wf
             # A resumed run gets a fresh budget (the approval wait is not work),
             # and the same deadline its steps' LLM chains must respect.
@@ -2244,6 +2305,8 @@ class WorkflowEngine:
         if run.status == RunStatus.AWAITING_APPROVAL:
             return run
 
+        run.context.pop("_resume_step", None)
+        run.context.pop(STARTED_WITH_KEY, None)
         run.completed_at = datetime.now(UTC)
         if run.started_at:
             # Wall-clock from the ORIGINAL start, which for an approved run
@@ -2282,8 +2345,8 @@ class WorkflowEngine:
                 """SELECT workflow_id, tenant_id, trigger_type, trigger_detail,
                           correlation_id, status, context, started_at,
                           steps_completed, steps_failed, steps_skipped
-                     FROM workflow_runs WHERE id = %s""",
-                (run_id,),
+                     FROM workflow_runs WHERE id = %s AND tenant_id = %s""",
+                (run_id, self.config.tenant_id),
             )
             row = cur.fetchone()
             if row is None:
@@ -2301,9 +2364,11 @@ class WorkflowEngine:
                 return None
 
             cur.execute(
-                """SELECT step_id, step_type, status, started_at
+                """SELECT step_id, step_type, status, started_at,
+                          CASE WHEN step_id = %s AND step_type = 'approval' AND status = 'waiting'
+                               THEN tool_output END
                      FROM workflow_run_steps WHERE run_id = %s ORDER BY started_at""",
-                (run_id,),
+                (resume_step_id, run_id),
             )
             prior = cur.fetchall()
 
@@ -2314,20 +2379,19 @@ class WorkflowEngine:
             trigger_type=row[2],
             trigger_detail=row[3] or "",
             correlation_id=row[4],
-            # Resume is engine-driven; the original caller is long gone. A
-            # narrow service identity is the honest attribution.
-            user_id=f"service:workflow-resume:{row[0]}",
-            user_role="service",
+            user_id=f"service:workflow:{row[0]}",
             status=RunStatus.AWAITING_APPROVAL,
             started_at=row[7],
             context=context,
         )
-        if _scheduled_for_resume(run):
-            # The approval gate pauses this scheduled request, not its
-            # service's identity. Keep the effect fence shared with the
-            # original run and later intervals of this workflow.
-            run.user_id = f"service:workflow:{run.workflow_id}"
-            run.user_role = _saved_service_role(run)
+        # Only local schedules had a host-owned context marker before the
+        # upgrade. For other triggers, trust only the waiting gate's own row.
+        marker = (
+            context.get("_resume")
+            if _scheduled_for_resume(run)
+            else next((step[4] for step in prior if step[4] is not None), None)
+        )
+        run.user_role = _saved_service_role(marker)
         # Keep the attempt ledger for inspection, including the waiting
         # row used for reconciliation. Count its logical outcomes just once.
         if all(value is not None for value in row[8:11]):
@@ -2411,6 +2475,11 @@ class WorkflowEngine:
         req = await asyncio.to_thread(get_approval, run.id, step.id, tenant_id=run.tenant_id)
         if req is None or req.is_pending:
             result.status = WorkflowStepStatus.WAITING
+            if (
+                not _scheduled_for_resume(run)
+                and run.user_id == f"service:workflow:{run.workflow_id}"
+            ):
+                result.tool_output = {"service_role": run.user_role}
             result.output_text = f"Awaiting approval: {prompt}"
             return
 
@@ -2695,7 +2764,7 @@ class WorkflowEngine:
                         run.tenant_id,
                         run.workflow_id,
                         run.trigger_type,
-                        run.trigger_detail,
+                        _safe_workflow_data(run.trigger_detail, related=run.context),
                         run.correlation_id,
                         run.status.value,
                         len(wf.steps),
@@ -2781,7 +2850,7 @@ class WorkflowEngine:
             from robothor.db.connection import get_connection
 
             completed, failed, skipped = run.step_counts()
-            desired_context = json.dumps(run.context, default=str)
+            desired_context = _run_context_json(run)
             saved_context = json.loads(desired_context) if uncertain_wait is not None else None
             if uncertain_wait is not None:
                 assert saved_context is not None
@@ -2808,7 +2877,7 @@ class WorkflowEngine:
                 completed,
                 failed,
                 skipped,
-                run.error_message,
+                _safe_workflow_data(run.error_message, related=run.context),
                 json.dumps(saved_context) if saved_context is not None else desired_context,
                 run.id,
             ]
@@ -2940,7 +3009,7 @@ class WorkflowEngine:
                         WorkflowStepStatus.RUNNING.value,
                         result.started_at,
                         result.tool_name,
-                        _stored_tool_input(result),
+                        _stored_tool_input(result, context=run.context),
                     ),
                 )
                 conn.commit()
@@ -2972,7 +3041,7 @@ class WorkflowEngine:
             params: list[Any] = [
                 status.value,
                 datetime.now(UTC),
-                error_message,
+                _safe_workflow_data(error_message, related=run.context),
                 run.id,
                 WorkflowStepStatus.RUNNING.value,
             ]
@@ -3011,18 +3080,20 @@ class WorkflowEngine:
         commit_attempted = False
         try:
             from robothor.db.connection import get_connection
-            from robothor.engine.guardrails import redact_secrets
 
-            # Redacted as the agent path redacts a tool result before recording
-            # it: the run-detail routes serve both columns.
-            output = (
-                _capped_json(redact_secrets(result.tool_output)) if result.tool_output else None
+            saved = _safe_step_data(
+                {
+                    "tool_output": result.tool_output,
+                    "output_text": result.output_text,
+                    "error_message": result.error_message,
+                },
+                related=(
+                    run.context,
+                    {"tool_name": result.tool_name, "tool_input": result.tool_input},
+                ),
             )
-            text = (
-                redact_secrets(result.output_text)[:2000].replace("\x00", "")
-                if result.output_text
-                else None
-            )
+            output = _capped_json(saved["tool_output"]) if result.tool_output else None
+            text = saved["output_text"][:2000] if result.output_text else None
 
             with get_connection() as conn:
                 cur = conn.cursor()
@@ -3038,7 +3109,7 @@ class WorkflowEngine:
                         output,
                         result.condition_branch,
                         text,
-                        result.error_message,
+                        saved["error_message"],
                         result.duration_ms,
                         result.completed_at,
                         run.id,
@@ -3064,11 +3135,11 @@ class WorkflowEngine:
                             None,
                             result.agent_run_id,
                             result.tool_name,
-                            _stored_tool_input(result),
+                            _stored_tool_input(result, context=run.context),
                             output,
                             result.condition_branch,
                             text,
-                            result.error_message,
+                            saved["error_message"],
                             result.duration_ms,
                             result.started_at,
                             result.completed_at,
@@ -3096,7 +3167,7 @@ class WorkflowEngine:
                            WHERE id = %s AND status IN ('running', 'awaiting_approval')""",
                         (
                             RunStatus.AWAITING_APPROVAL.value,
-                            json.dumps(run.context, default=str),
+                            _run_context_json(run),
                             *run.step_counts(),
                             run.id,
                         ),
@@ -3168,7 +3239,7 @@ class WorkflowEngine:
                 row = cur.fetchone()
             if row is None:
                 return False
-            expected_context = json.loads(json.dumps(run.context, default=str))
+            expected_context = json.loads(_run_context_json(run))
             expected_counts = run.step_counts()
             return (
                 row[0] == RunStatus.AWAITING_APPROVAL.value
@@ -3205,6 +3276,76 @@ def _log_step_failure(run: WorkflowRun, result: WorkflowStepResult) -> None:
                 **scope_fields(run.tenant_id),
             ),
         )
+
+
+def _safe_workflow_data(value: Any, *, related: Any = None) -> Any:
+    """Use both credential names and value patterns on stored and displayed data."""
+    from robothor.engine.guardrails import redact_secrets
+    from robothor.secrets.redaction import redact_checkpoint_data
+
+    data = _jsonb_safe(value)
+    return redact_checkpoint_data(redact_secrets(data), related=(related, data))
+
+
+def _safe_step_data(step: dict[str, Any], *, related: Any = None) -> dict[str, Any]:
+    """Keep the text rendering from duplicating a credential in a result."""
+    return _finish_step_data(step, _safe_workflow_data(step, related=related))
+
+
+def _finish_step_data(step: dict[str, Any], clean: dict[str, Any]) -> dict[str, Any]:
+    from robothor.secrets.redaction import redact_tool_arguments
+
+    if clean.get("tool_input") is not None:
+        clean["tool_input"] = redact_tool_arguments(
+            step.get("tool_name") or "", clean["tool_input"]
+        )
+    if clean.get("tool_output") != step.get("tool_output") and step.get("output_text"):
+        clean["output_text"] = str(clean["tool_output"])
+    return clean
+
+
+def _safe_checkpoint(context: dict[str, Any], *, related: Any = None) -> dict[str, Any]:
+    """Scrub event and step echoes together, keeping restart bookkeeping independent."""
+    data = _jsonb_safe(context)
+    # A short word in a password field can also occur by chance in an opaque
+    # owner token, definition hash, step id or enum. Redact the control fields
+    # separately so the next engine can still claim and close the held run.
+    controls = {
+        key: data.pop(key)
+        for key in (
+            "_resume",
+            "_resume_cursor",
+            "_resume_results",
+            "_resume_parallel",
+            IN_FLIGHT_STEP_KEY,
+            DISPATCHED_STEPS_KEY,
+            "_resume_step",
+        )
+        if key in data
+    }
+    clean: dict[str, Any] = _safe_workflow_data(data, related=related)
+    if isinstance(data.get("steps"), dict) and isinstance(clean.get("steps"), dict):
+        for key, original in data["steps"].items():
+            saved = clean["steps"].get(key)
+            if isinstance(original, dict) and isinstance(saved, dict):
+                _finish_step_data(original, saved)
+    safe_controls = _safe_workflow_data(controls)
+    if clean != data or safe_controls != controls:
+        clean["_checkpoint_redacted"] = True
+    clean.update(safe_controls)
+    return clean
+
+
+def _run_context_json(run: WorkflowRun) -> str:
+    """Never truncate persisted state that a resumed workflow depends on."""
+    inputs = [
+        {"tool_name": step.tool_name, "tool_input": step.tool_input}
+        for step in run.step_results
+        if step.tool_input
+    ]
+    return json.dumps(
+        _safe_checkpoint(run.context, related=inputs), default=_jsonb_default, allow_nan=False
+    )
 
 
 def _scheduled_for_resume(run: WorkflowRun) -> bool:
@@ -3277,11 +3418,25 @@ def _event_identity(run: WorkflowRun) -> str:
     return ""
 
 
-def _saved_service_role(run: WorkflowRun) -> str:
+def _begin_approval_evidence(run: WorkflowRun, wf: WorkflowDef) -> None:
+    """Use the definition selected on admission, which can change in the queue."""
+    if any(s.type == WorkflowStepType.APPROVAL for s in wf.steps):
+        run.context["_resume"] = (
+            {"service_role": run.user_role}
+            if _scheduled_for_resume(run) and run.user_id == f"service:workflow:{run.workflow_id}"
+            else {"resumable": False}
+        )
+
+
+def _evidence_marker(run: WorkflowRun) -> dict[str, Any] | None:
+    """Every approval workflow records the sources it used."""
+    return run.context.get("_resume")
+
+
+def _saved_service_role(marker: Any) -> str:
     """Current permissions still apply when the tool runs."""
     from robothor.auth.tokens import HUMAN_ROLES
 
-    marker = run.context.get("_resume")
     if not isinstance(marker, dict) or marker.get("resumable") is False:
         return ""
     role = marker.get("service_role")
@@ -3294,9 +3449,9 @@ def _saved_service_role(run: WorkflowRun) -> str:
     return role
 
 
-def _legacy_local_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
-    """An unmarked old wait may finish only sequential local work, without a role."""
-    if "_resume" in run.context:
+def _local_only_resume(run: WorkflowRun, wf: WorkflowDef, step_id: str) -> bool:
+    """Without a service role only sequential, in-process work may finish."""
+    if _scheduled_for_resume(run) and "_resume" in run.context:
         return False
     for index, step in enumerate(wf.steps):
         if step.id != step_id:

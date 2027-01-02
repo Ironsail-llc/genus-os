@@ -278,6 +278,17 @@ async def build_episodes_from_facts(
     return stats
 
 
+def episode_for_recall(row: dict[str, Any]) -> dict[str, Any]:
+    """Format one current episode like a result from a new search."""
+    return {
+        **row,
+        "source": "episode",
+        "fact_text": f"{row['title']}: {row['summary']}",
+        "category": "episode",
+        "confidence": 0.8,
+    }
+
+
 async def search_episodes(
     query: str,
     limit: int = 3,
@@ -313,10 +324,4 @@ async def search_episodes(
         )
         rows = [dict(r) for r in cur.fetchall()]
 
-    for r in rows:
-        r["source"] = "episode"
-        # Normalize to look like a fact for downstream consumers.
-        r["fact_text"] = f"{r['title']}: {r['summary']}"
-        r["category"] = "episode"
-        r["confidence"] = 0.8
-    return rows
+    return [episode_for_recall(row) for row in rows]

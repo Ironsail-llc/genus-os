@@ -29,6 +29,7 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 def _resolve_content(
     skill_name: str,
     skill_args: dict[str, Any],
+    ctx: ToolContext,
 ) -> dict[str, Any] | str:
     """Load, validate params, substitute placeholders, resolve dependencies.
 
@@ -87,6 +88,15 @@ def _resolve_content(
             "your results. Do not wrap it in markdown code fences."
         )
 
+    from robothor.engine.workflow_guidance import note_skill
+
+    note_skill(
+        getattr(ctx, "tenant_id", ""),
+        getattr(ctx, "agent_id", ""),
+        skill_name,
+        every_skill,
+        view=False,
+    )
     return "\n".join(parts)
 
 
@@ -131,7 +141,7 @@ async def _invoke_skill(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
     skill_args: dict[str, Any] = args.get("args") or {}
 
-    result = _resolve_content(name, skill_args)
+    result = _resolve_content(name, skill_args, ctx)
     if isinstance(result, dict):
         return result  # error dict
 
@@ -206,7 +216,6 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """
     from robothor.engine.skills import (
         INSTANCE_ORIGIN,
-        get_skill_content,
         increment_usage,
         read_skill_view,
         runtime_visible_skills,
@@ -219,12 +228,16 @@ async def _skill_view(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if not name:
         return {"error": "name is required"}
 
+    from robothor.engine.workflow_guidance import note_skill
+
     skills = runtime_visible_skills()
-    content = get_skill_content(name) if name in skills else None
-    if content is None:
+    defn = skills.get(name)
+    if defn is None:
         return {"error": f"Skill '{name}' not found"}
 
-    defn = skills[name]
+    # Read and record the very same definition, even if the file changes now.
+    note_skill(getattr(ctx, "tenant_id", ""), getattr(ctx, "agent_id", ""), name, skills, view=True)
+    content = defn.content
     view = read_skill_view(name) or {}
     origin = skill_origin(view)
 

@@ -50,6 +50,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # evidence row belongs to the calling run. Dispatch records that run's
     # source tenant before entering the target scope.
     "robothor/engine/tools/verification.py::_record": 1,
+    # The stored approval run belongs to this engine. _load_suspended_run
+    # restricts the run to config.tenant_id before claiming it or rechecking facts.
+    "robothor/engine/workflow_resume.py::saved_memory_current": 1,
     # The rollup reads each tenant it is GIVEN in that tenant's scope; its
     # engine caller (handlers/org.py) passes cross_tenant.reachable_tenants.
     "robothor/tenancy/rollup.py::tenant_rollup": 1,
