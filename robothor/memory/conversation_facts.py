@@ -99,6 +99,7 @@ import asyncio
 import functools
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
@@ -924,6 +925,13 @@ def _stem(word: str) -> str:
 _CESSATION = re.compile(
     r"\b(gave|give|gives|giving|given)\s+up\b|\b(stopped|stop|stops|stopping|quit|quits)\b"
 )
+_GROUPED_DIGITS = re.compile(r"(?<![\w,])\d{1,3}(?:,\d{3})+\b(?!,\d)")
+
+
+def _ungroup(text: str) -> str:
+    if "," not in text:
+        return text
+    return _GROUPED_DIGITS.sub(lambda m: m[0].replace(",", ""), text)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -932,7 +940,7 @@ def _content(text: str) -> frozenset[str]:
     folded and stemmed, Han and kana as character pairs, the words in
     :data:`_NO_CONTENT` and single letters left out."""
     out: set[str] = set()
-    folded = _CESSATION.sub(" ", text.casefold().replace("’", "'"))
+    folded = _CESSATION.sub(" ", _ungroup(text).casefold().replace("’", "'"))
     for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
         if _CJK.search(word):
             chars = "".join(c for c in word if _CJK.match(c))
@@ -1377,7 +1385,7 @@ def _keys(text: str) -> frozenset[str]:
     ("three", "3rd", "500mg"), any other word by the first five letters of its
     stem ("diabetes" and "diabetic" meet). Function words are left out."""
     out: set[str] = set()
-    folded = text.casefold().replace("’", "'")
+    folded = _ungroup(text).casefold().replace("’", "'")
     for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
         if _CJK.search(word):
             chars = "".join(c for c in word if _CJK.match(c))
@@ -1615,9 +1623,15 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
     )
 
 
+_AMPM = re.compile(r"(?<![\w:])(0?[1-9]|1[0-2])(?::([0-5]\d))?[ \t]*([ap])m\b", re.IGNORECASE)
 _MODEL_DATES = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?\b|\b\d{1,2}:\d{2}\b"
 )
+
+
+def _clock(match: re.Match[str]) -> str:
+    hour = int(match[1]) % 12 + (12 if match[3].lower() == "p" else 0)
+    return f"{hour:02d}:{match[2] or '00'}"
 
 
 def _has_statement(fact_text: str, cited: list[int], read: _Turns) -> bool:
@@ -1659,6 +1673,16 @@ def _trust(
     else's (a cited guest turn, a quote inside a relayed span)."""
     # The model writes dates as ISO days and times as hh:mm, as the prompt
     # asks: those digits are its normalisation, not the owner's words.
+    if _AMPM.search(fact_text):
+        # Treat "PM" as part of a clock only when the owner supplied that
+        # time. Keep the original quote for the independent citation check.
+        supplied = {value for text in read.own_text for value in _numbers(text)}
+
+        def supplied_clock(match: re.Match[str]) -> str:
+            clock = _clock(match)
+            return clock if clock in supplied else match[0]
+
+        fact_text = _AMPM.sub(supplied_clock, fact_text)
     fact = _content(_MODEL_DATES.sub(" ", fact_text))
     cited_set = set(cited)
     own_turns = [i for i in cited if read.own_words[i]]
@@ -1855,12 +1879,14 @@ _DAY_WORD = re.compile(
 )
 
 
+_SHORT_WEEKDAY = r"mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun"
+
 #: Another time in the same sentence, or a correction: a weekday, a month, a
 #: day word, a count, a "last/next/this" span, an anchor ("from", "since",
 #: "until"), "or", or "- no," / "no,".
 _OTHER_TIME = re.compile(
-    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur"
-    r"|thurs|fri|sat|sun|january|february|march|april|june|july|august|september|october"
+    rf"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|{_SHORT_WEEKDAY}"
+    r"|january|february|march|april|june|july|august|september|october"
     r"|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|yesterday|today"
     r"|tomorrow|tonight|ago|from|since|until|till|or)\b"
     r"|\b(last|next|this)\s+(week|month|year|weekend|night|morning|afternoon|evening|time)\b"
@@ -2162,6 +2188,194 @@ def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
     return needed is not None and not any(needed in t.text.lower() for t in cited)
 
 
+def _source_keys(text: str) -> frozenset[str]:
+    """Compare whole dates and clocks. The same digits can name two different days."""
+    text = _AMPM.sub(_clock, text)
+    stamps = _MODEL_DATES.findall(text)
+    if not stamps:
+        return _keys(text)
+    return _keys(_MODEL_DATES.sub(" ", text)) | {
+        "0" + part if part[1:2] == ":" else part
+        for stamp in stamps
+        for part in stamp.replace("T", " ").split()
+    }
+
+
+def _numbers(text: str) -> set[str]:
+    return {k for k in _source_keys(text) if k[:1].isdigit()}
+
+
+def _calendar_statement(sentence: re.Match[str]) -> str:
+    """Keep the date in "Fri., May 7" without importing the next sentence."""
+    text = sentence[0]
+    if not re.search(rf"\b(?:{_SHORT_WEEKDAY})\.$", text, re.IGNORECASE):
+        return text
+    tail = sentence.string[sentence.end() :].lstrip(" ,\t")
+    written = _WRITTEN_DATE.match(tail)
+    if not written:
+        return text
+    year = re.match(r",?[ \t]+\d{4}\b", tail[written.end() :])
+    return f"{text} {written[0]}" + (year[0] if year else "")
+
+
+def _value_evidence(
+    turn: ConversationTurn,
+    quote: Any,
+    claim: frozenset[str],
+    dates: set[str],
+    earlier: set[str],
+) -> set[str]:
+    """A short quote anchors one statement. A later echo cannot shorten it."""
+    text = turn.text
+    calendar_text = text
+    if isinstance(quote, str) and quote.strip():
+        matches = [m for m in _SENTENCE.finditer(text) if quote.strip() in m[0]]
+        if len(matches) == 1:
+            text = matches[0][0]
+            calendar_text = _calendar_statement(matches[0]) if dates else text
+    values = _numbers(text)
+    if dates:
+        calendar_numbers = values if calendar_text == text else _numbers(calendar_text)
+        values.update(day.isoformat() for day in relative_days(text, turn.at))
+        # An amount such as $2500 in the same sentence is not a stated year.
+        years = {
+            m[0]
+            for m in re.finditer(r"\b\d{4}\b", calendar_text)
+            if m[0] in calendar_numbers
+            and not (m.start() and unicodedata.category(calendar_text[m.start() - 1]) == "Sc")
+        }
+        for stamp in dates - values:
+            # A later reply may spell out an omitted year. An earlier
+            # event cannot supply one, or override the stated year.
+            if stamp[:4] not in years and (years or stamp in earlier):
+                continue
+            try:
+                day = date.fromisoformat(stamp)
+            except ValueError:
+                continue
+            # A later echo can expand a named weekday. It cannot
+            # override a day written out in the cited statement.
+            if states_day(calendar_text, day) or (
+                stamp not in earlier
+                and not _WRITTEN_DATE.search(calendar_text)
+                and day.strftime("%a").casefold()
+                in {m[0][:3].casefold() for m in _OTHER_TIME.finditer(text)}
+            ):
+                values.add(stamp)
+    if text != turn.text:
+        # A seat can be given in a second sentence. If a number also
+        # occurred earlier, require a detail of the claim beside it.
+        details = {k for k in claim - _source_keys(text) if not k[0].isdigit()}
+        for sentence in _SENTENCE.findall(turn.text):
+            if sentence != text:
+                keys = _source_keys(sentence)
+                related = keys <= claim and not details.isdisjoint(keys)
+                values.update(k for k in keys if k[0].isdigit() and (related or k not in earlier))
+    return values
+
+
+def _list_items(text: str) -> list[str]:
+    """Nested bullets describe the parent recommendation."""
+    lines = [
+        (len(item[1]), item[2])
+        for line in text.expandtabs().splitlines()
+        if (item := re.fullmatch(r"( *)(?:[-*•]|\d+[.)])\s+(.+)", line.rstrip()))
+    ]
+    outer = min((indent for indent, _ in lines), default=0)
+    items: list[list[str]] = []
+    for indent, detail in lines:
+        if indent == outer:
+            items.append([detail])
+        elif items:
+            items[-1].append(detail)
+    return [" ".join(item) for item in items]
+
+
+def _cited_values(
+    fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: dict[int, set[str]]
+) -> bool:
+    """A new number can arrive in a sentence that also repeats an older one.
+
+    The earlier turn can be withdrawn independently of the cited statement.
+    Keep only a complete, independently supported statement in that case.
+    A quote can narrow an already trusted claim, never raise its authority.
+    """
+    other = {k for ref, keys in numbers.items() if ref not in fact["turn_refs"] for k in keys}
+    if not other:
+        return True
+    dates = {key for key in other if "-" in key}
+    anchor = quote if len(cited) == 1 else None
+    earlier = {k for ref, keys in numbers.items() if ref < cited[0].ref for k in keys}
+    text = fact["fact_text"]
+    claim = _source_keys(text)
+    cited_keys = {k for t in cited for k in _value_evidence(t, anchor, claim, dates, earlier)}
+    uncited = other - cited_keys
+    if not uncited:
+        return True
+    # An obsolete value may appear only in the event date or graph.
+    when = fact["event_time"]
+    if when and (when[:10] in uncited or when[11:16] in uncited):
+        fact["event_time"] = None
+    fact["mentions"] = [
+        m for m in fact["mentions"] if uncited.isdisjoint(_source_keys(m["surface_form"]))
+    ]
+    fact["entities"] = [m["surface_form"] for m in fact["mentions"]]
+    fact["relations"] = [
+        r for r in fact["relations"] if uncited.isdisjoint(_source_keys(" ".join(r.values())))
+    ]
+    if claim.isdisjoint(uncited):
+        return True
+    if fact["kind"] == "recommendation" and len(cited) == 1 and cited[0].role == "assistant":
+        # The prompt asks for a count even when the reply only lists the items.
+        items = _list_items(cited[0].text)
+        if claim & uncited == {str(len(items))} and items and all(_keys(i) & claim for i in items):
+            return True
+    direct = claim & cited_keys
+    if not direct and fact["speaker_role"] == "assistant" and all(t.role == "user" for t in cited):
+        # Preserve the parser's low-trust result. Without a cited assistant
+        # or an independent statement the writer cannot publish it.
+        fact.pop("unconfirmed_statement", None)
+        return True
+    if (
+        not direct
+        or fact["speaker_role"] != "user"
+        or len(cited) != 1
+        or not isinstance(quote, str)
+    ):
+        return False
+    quote = quote.strip()
+    if not quote or quote not in {m[0].strip() for m in _SENTENCE.finditer(cited[0].text)}:
+        return False
+    # Never introduce another detail or select a number without its subject.
+    words = _source_keys(quote)
+    if not direct < words <= claim or len(quote) > len(text):
+        return False
+    clauses = _clauses(quote)
+    if len(clauses) != 1 or clauses[0].question or clauses[0].reported or clauses[0].irrealis:
+        return False
+    # Preserve an owner's possessive so the normal conflict check can
+    # compare e.g. "My age is ..." with the previous value. Reported
+    # speech is deliberately ineligible for that check.
+    current = f'The user said, "{quote}"'
+    if fact["about_user"] and quote[:3].lower() == "my ":
+        current = f"The user's {quote[3:]}"
+    # A speaker can give the day and time separately, in either order.
+    if when and when not in quote:
+        clock = when[11:]
+        if when[:10] not in words or (
+            clock not in words and not (clock[5:] == ":00" and clock[:5] in words)
+        ):
+            when = None
+    fact.update(
+        fact_text=current,
+        entities=[],
+        mentions=[],
+        relations=[],
+        event_time=when,
+    )
+    return True
+
+
 def parse_conversation_response(
     raw: str,
     window: list[ConversationTurn],
@@ -2181,7 +2395,9 @@ def parse_conversation_response(
     that no named entity is required.
     """
     offset = len(context)
-    read = _read_turns([*context, *window])
+    turns = [*context, *window]
+    read = _read_turns(turns)
+    numbers = {turn.ref: _numbers(turn.text) for turn in turns}
     out: list[dict[str, Any]] = []
     for item in _parse(raw) or []:
         text = item.get("fact_text")
@@ -2262,6 +2478,8 @@ def parse_conversation_response(
             and _has_statement(text, positions, read)
         ):
             fact["unconfirmed_statement"] = True
+        if not _cited_values(fact, item.get("quote"), cited, numbers):
+            continue
         if passes_quality_filter(fact, require_entities=False):
             out.append(fact)
     return out
