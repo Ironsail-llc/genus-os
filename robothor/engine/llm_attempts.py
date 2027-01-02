@@ -157,8 +157,12 @@ def describe_completion(result: Any) -> CompletionShape:
     try:
         choice = result.choices[0]
         message = choice.message
+        parsed = True
     except (AttributeError, IndexError, TypeError):
-        return CompletionShape()
+        # A provider can report usage even when it returns no usable choice.
+        # Keep the usage without classifying an unfamiliar shape as empty.
+        choice = message = None
+        parsed = False
 
     content = getattr(message, "content", None)
     content_present = bool(content.strip()) if isinstance(content, str) else content is not None
@@ -166,7 +170,7 @@ def describe_completion(result: Any) -> CompletionShape:
     details = getattr(usage, "completion_tokens_details", None)
     missing_provider_usage = getattr(result, "usage_missing", False) is True
     return CompletionShape(
-        parsed=True,
+        parsed=parsed,
         finish_reason=getattr(choice, "finish_reason", None),
         content_present=content_present,
         tool_calls_present=bool(getattr(message, "tool_calls", None)),
