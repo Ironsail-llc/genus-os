@@ -22,10 +22,10 @@ export async function refusal(res: Response, otherwise: string): Promise<Respons
   return Response.json({ detail: { error, message, field: null } }, { status: res.status });
 }
 
-export async function relayChatStream(req: Request, id: string, rest: "stream" | "messages"): Promise<Response> {
+export async function relayChatStream(req: Request, id: string, rest: "stream" | "messages" | `messages/${string}/retry`): Promise<Response> {
   // A chat's id is a UUID, as a room's is.
   if (!isRoomId(id)) return refuse(404, "Not found");
-  const sending = req.method === "POST";
+  const body = req.method === "POST" ? await req.text() : "";
 
   let res: Response;
   try {
@@ -33,10 +33,10 @@ export async function relayChatStream(req: Request, id: string, rest: "stream" |
       method: req.method,
       headers: {
         Accept: "text/event-stream",
-        ...(sending && { "Content-Type": "application/json" }),
+        ...(body && { "Content-Type": "application/json" }),
         ...(await bridgeAuthHeaders()),
       },
-      ...(sending && { body: await req.text() }),
+      ...(body && { body }),
       signal: req.signal,
       cache: "no-store",
     });
