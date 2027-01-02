@@ -976,3 +976,318 @@ async def test_the_next_sweep_never_repeats_a_send_the_lost_one_may_have_made(
         assert answers[2] == {"id": "bo"}
     finally:
         _forget(effect_db, tenant)
+
+
+# ── an event's run that was cut short ────────────────────────────────────
+
+
+async def _event(
+    engine_config, tenant, args, handler, *, tool="synthetic_work", run_id=None, said=None, **ev
+):
+    """One event-triggered workflow run's tool step; ``ev`` is the event it runs for,
+    ``said`` what an earlier step of the run answered."""
+    engine, run = _scheduled_tool(engine_config, tenant, handler)
+    run.trigger_type = ev.pop("trigger", "hook")
+    entry = {"_event_entry": ev.pop("entry")} if "entry" in ev else {}
+    run.context = {"event": {"id": "", "type": "record.created", "delivery_id": "", **ev}, **entry}
+    run.context["steps"] = {"draft": {"output_text": said}}
+    if run_id:
+        run.id = run_id
+    step = WorkflowStepDef(id="work", type=WorkflowStepType.TOOL, tool_name=tool, tool_args=args)
+    result = WorkflowStepResult(step_id="work", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    return result.tool_output
+
+
+def _cut_short(calls):
+    """A handler the engine stops inside its first call; every later one answers."""
+
+    async def work(name, args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+        return {"handled": 1}
+
+    return work
+
+
+@pytest.mark.parametrize("key", ["delivery_id", "entry"])
+async def test_an_event_cut_short_does_not_hold_another_event(
+    effect_db, engine_config, monkeypatch, key
+):
+    """The arguments come from the event, not from a model: another event is other work."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, **{key: "event-1"})
+        answer = await _event(engine_config, tenant, {"record": "two"}, work, **{key: "event-2"})
+        assert answer == {"handled": 1}
+        with effect_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT state FROM agent_runtime_effects WHERE tenant_id=%s ORDER BY created_at",
+                (tenant,),
+            )
+            # Nobody learned how the first one ended: it stays on record.
+            assert cur.fetchall() == [("uncertain",), ("finished",)]
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_the_same_event_again_is_held_however_it_is_worded(
+    effect_db, engine_config, monkeypatch
+):
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, delivery_id="event-1")
+        for args in ({"record": "one"}, {"record": "one", "attempt": 2}):
+            # A redelivery is a new stream entry with the same delivery id.
+            answer = await _event(
+                engine_config, tenant, args, work, delivery_id="event-1", entry=str(uuid4())
+            )
+            assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    "template", ["{{ steps.draft.output_text }}", "{{ event.type or steps.draft.output_text }}"]
+)
+async def test_an_earlier_steps_wording_still_holds_the_whole_tool(
+    effect_db, engine_config, monkeypatch, template
+):
+    """A relay names one record again in a new event, and the draft reads differently."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    args = {"record": "{{ event.record }}", "text": template}
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(
+                engine_config, tenant, args, work, said="Hello", delivery_id="event-1", record="one"
+            )
+        for event, record in (("event-2", "one"), ("event-3", "two")):
+            answer = await _event(
+                engine_config, tenant, args, work, said="Hi", delivery_id=event, record=record
+            )
+            assert answer["not_sent"] is True
+        # Nor does a call that does come from its event pass the lost one.
+        plain = await _event(engine_config, tenant, {"record": "3"}, work, delivery_id="event-4")
+        assert plain["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    ("args", "same_record", "other_record"),
+    [
+        (
+            {"record": "{{ event.payload.record }}", "delivery_id": "{{ event.delivery_id }}"},
+            "held",
+            "sent",
+        ),
+        ({"event": "{{ event }}"}, "held", "sent"),
+        # Nothing but the event itself is named: each is other work.
+        ({"kind": "{{ event.type }}", "delivery_id": "{{ event.delivery_id }}"}, "sent", "sent"),
+    ],
+    ids=["record and delivery", "whole event", "delivery only"],
+)
+async def test_a_call_that_names_its_event_is_compared_without_it(
+    effect_db, engine_config, monkeypatch, args, same_record, other_record
+):
+    """A relay names one record again under a new delivery id."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    one, two = ({"record": r} for r in ("one", "two"))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, args, work, delivery_id="event-1", payload=one)
+        for event, payload, expected in (
+            ("event-2", one, same_record),
+            ("event-3", two, other_record),
+        ):
+            answer = await _event(
+                engine_config, tenant, args, work, delivery_id=event, payload=payload
+            )
+            assert ("held" if answer.get("not_sent") else "sent") == expected
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_arguments_with_keys_that_are_not_text_still_reach_the_tool(engine_config):
+    """YAML reads an unquoted ``on:`` or ``1:`` as something other than text."""
+    args = {"rules": {1: "a", "b": "c"}, "record": "{{ event.payload.record }}"}
+    engine, run = _scheduled_tool(engine_config, str(uuid4()), None)
+    run.trigger_type, seen = "hook", []
+    run.context["event"] = {"delivery_id": "event-1", "payload": {"record": "one"}}
+
+    async def read(name, got, **kwargs):
+        seen.append(got)
+        return {"rows": []}
+
+    engine.runner.registry.execute = read
+    step = WorkflowStepDef(
+        id="look", type=WorkflowStepType.TOOL, tool_name="synthetic_read", tool_args=args
+    )
+    result = WorkflowStepResult(step_id="look", step_type=WorkflowStepType.TOOL)
+    await engine._run_tool_step(step, run, result)
+    assert result.tool_output == {"rows": []}
+    assert seen[0]["record"] == "one"
+
+
+async def test_another_event_with_the_very_same_call_is_held(effect_db, engine_config, monkeypatch):
+    """A relay that names one record again in a new event repeats the call."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, entry="event-1")
+        answer = await _event(engine_config, tenant, {"record": "one"}, work, entry="event-2")
+        assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    ("tool", "spec", "first", "second"),
+    [
+        # An event that cannot be told from the next one.
+        ("synthetic_work", None, {}, {}),
+        ("synthetic_work", None, {}, {"delivery_id": "event-2"}),
+        # The plugin asked for the whole tool.
+        (
+            "synthetic_work",
+            effect_tools.EffectSpec(fence="tool"),
+            {"delivery_id": "event-1"},
+            {"delivery_id": "event-2"},
+        ),
+        # A tool no plugin provides: an adapter's or a built-in one.
+        ("adapter_send", None, {"delivery_id": "event-1"}, {"delivery_id": "event-2"}),
+        # Not an event's run.
+        (
+            "synthetic_work",
+            None,
+            {"delivery_id": "event-1", "trigger": "cron"},
+            {"delivery_id": "event-2", "trigger": "cron"},
+        ),
+    ],
+)
+async def test_every_other_lost_call_still_holds_the_whole_tool(
+    effect_db, engine_config, monkeypatch, tool, spec, first, second
+):
+    _plugin_tool(monkeypatch, "synthetic_work", spec)
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, tool=tool, **first)
+        answer = await _event(engine_config, tenant, {"record": "two"}, work, tool=tool, **second)
+        assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_a_declared_target_still_decides_across_events(effect_db, engine_config, monkeypatch):
+    _plugin_tool(monkeypatch, "synthetic_work", effect_tools.EffectSpec(target=("record",)))
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, delivery_id="event-1")
+        again = {"record": "one", "note": "again"}
+        held = await _event(engine_config, tenant, again, work, delivery_id="event-2")
+        assert held["not_sent"] is True
+        other = await _event(engine_config, tenant, {"record": "two"}, work, delivery_id="event-3")
+        assert other == {"handled": 1}
+    finally:
+        _forget(effect_db, tenant)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(None, ("record",)), (("record",), None)],
+    ids=["starts to declare", "stops declaring"],
+)
+async def test_a_changed_declaration_does_not_free_a_lost_call(
+    effect_db, engine_config, monkeypatch, before, after
+):
+    """The restart that installs the new plugin version is what cut the call off."""
+    tenant, calls = str(uuid4()), []
+    work = _cut_short(calls)
+
+    def declare(target):
+        spec = effect_tools.EffectSpec(target=target) if target else None
+        _plugin_tool(monkeypatch, "synthetic_work", spec)
+
+    try:
+        declare(before)
+        with pytest.raises(asyncio.CancelledError):
+            await _event(engine_config, tenant, {"record": "one"}, work, delivery_id="event-1")
+        declare(after)
+        again = {"record": "one", "note": "again"}
+        held = await _event(engine_config, tenant, again, work, delivery_id="event-2")
+        assert held["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_what_the_tool_calls_in_turn_still_holds_the_whole_tool(
+    effect_db, engine_config, monkeypatch
+):
+    """The event fills in the step's own call, not the ones its handler words."""
+    _plugin_tool(monkeypatch, "synthetic_work")
+    outer = effect_tools.undeclared_plugin_tools()
+    monkeypatch.setattr(
+        effect_tools, "undeclared_plugin_tools", lambda: frozenset({*outer, "synthetic_send"})
+    )
+    tenant, sent, answers = str(uuid4()), [], []
+
+    async def work(name, args):
+        text = {"text": f"wording {len(answers)}"}
+        workflow = effect_dispatch.scheduled_workflow_call.get()
+        ctx = ToolContext(tenant_id=tenant, user_id=workflow[1], agent_id=workflow[3])
+
+        async def send():
+            sent.append(text)
+            return {"error": "lost reply", "outcome_unknown": True}
+
+        answers.append(await effect_dispatch.invoke("synthetic_send", text, ctx, send))
+        return {"handled": 1}
+
+    try:
+        for event in ("event-1", "event-2"):
+            await _event(engine_config, tenant, {"record": event}, work, delivery_id=event)
+        assert len(sent) == 1
+        assert answers[-1]["not_sent"] is True
+    finally:
+        _forget(effect_db, tenant)
+
+
+async def test_a_retry_inside_the_events_own_run_still_waits(effect_db, engine_config, monkeypatch):
+    _plugin_tool(monkeypatch, "synthetic_work")
+    tenant, run_id, calls = str(uuid4()), str(uuid4()), []
+
+    async def work(name, args):
+        calls.append(name)
+        return {"error": "lost reply", "outcome_unknown": True}
+
+    try:
+        for _ in range(2):
+            answer = await _event(
+                engine_config, tenant, {"record": "one"}, work, run_id=run_id, delivery_id="event-1"
+            )
+        assert answer["not_sent"] is True
+        assert len(calls) == 1
+    finally:
+        _forget(effect_db, tenant)

@@ -1137,7 +1137,7 @@ class AgentRunner(
                 plan_result = None
                 if self._should_plan(agent_config, route):
                     plan_result = await self._run_planner(
-                        agent_config, message, planner_tool_names(_prepared), models
+                        agent_config, message, planner_tool_names(_prepared), models, session
                     )
                     if plan_result and plan_result.success:
                         self._attach_plan_context(session, plan_result)

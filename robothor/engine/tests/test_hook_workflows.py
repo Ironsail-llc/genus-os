@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,9 +15,9 @@ from robothor.engine.hooks import (
     STREAM_PREFIX,
     EventHooks,
 )
-from robothor.engine.models import RunStatus, WorkflowTriggerDef
+from robothor.engine.models import RunStatus, WorkflowRun, WorkflowTriggerDef
 from robothor.engine.tests.test_workflow_burst_drain import FakeRedis, VirtualTime
-from robothor.engine.workflow import _render_template, parse_workflow
+from robothor.engine.workflow import _event_identity, _render_template, parse_workflow
 from robothor.engine.workflow_edits import WorkflowEdits
 
 STREAM = f"{STREAM_PREFIX}platform"
@@ -77,7 +78,7 @@ async def _settle(hooks) -> None:
     await hooks.backlog.stop()
 
 
-async def _fire(hooks, data, redis=None, *, busy=False):
+async def _fire(hooks, data, redis=None, *, busy=False, entry=b"1-0"):
     """Handle one event and let the workflow backlog run it."""
     redis = redis or FakeRedis(VirtualTime())
     registry = MagicMock()
@@ -90,7 +91,7 @@ async def _fire(hooks, data, redis=None, *, busy=False):
         patch("robothor.engine.hooks.get_task_registry", return_value=registry),
         patch("robothor.engine.workflow_backlog.LOCK_WAIT_SECONDS", 0),
     ):
-        await hooks._handle_event(STREAM, b"1-0", data, redis, "engine")
+        await hooks._handle_event(STREAM, entry, data, redis, "engine")
         await _settle(hooks)
     return redis, registry
 
@@ -107,7 +108,11 @@ class TestEventReachesTheWorkflow:
         }
         await _fire(hooks, data)
         kwargs = hooks.workflow_engine.execute.call_args.kwargs
-        assert kwargs["initial_context"] == {
+        context = dict(kwargs["initial_context"])
+        # Which event it is travels beside the event: a step that hands the
+        # whole event to its tool hands over what the sender sent.
+        assert context.pop("_event_entry")
+        assert context == {
             "event": {
                 "id": "evt-1",
                 "type": EVENT,
@@ -117,6 +122,58 @@ class TestEventReachesTheWorkflow:
             }
         }
         assert kwargs["trigger_type"] == "hook"
+
+    @pytest.mark.asyncio
+    async def test_two_events_that_read_the_same_are_told_apart(self, engine_config):
+        """An event from inside Genus has no delivery id of its own."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b'{"data": {}}'}
+        redis, seen = None, []
+        for entry in (b"1-1", b"1-2"):
+            redis, _ = await _fire(hooks, data, redis, entry=entry)
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert all(seen) and len(set(seen)) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_entry_an_older_engine_queued_is_known_by_its_own_id(self, engine_config):
+        hooks = _hooks(engine_config, _wf())
+        old = {"payload": "{}", "type": EVENT}
+        await hooks.backlog._execute(_wf(), "platform", EVENT, old, None, msg_id="5-0")
+        kwargs = hooks.workflow_engine.execute.call_args.kwargs
+        assert kwargs["initial_context"]["_event_entry"] == "5-0"
+
+    @pytest.mark.asyncio
+    async def test_a_webhook_event_is_known_by_its_delivery_id_only(self, engine_config):
+        """A sender that gives none may send one event twice, as two entries."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b"{}", b"source": b"webhook", b"id": b"u1"}
+        seen = []
+        for entry, more in ((b"1-1", {}), (b"1-2", {b"delivery_id": b"d1"})):
+            await _fire(hooks, {**data, **more}, entry=entry)
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert seen == ["", "delivery:d1"]
+
+    @pytest.mark.asyncio
+    async def test_an_event_keeps_its_identity_when_it_ran_beside_the_backlog(self, engine_config):
+        """Redis refused the write, the run was cut short, and the event is read again."""
+        hooks = _hooks(engine_config, _wf())
+        data = {b"type": EVENT.encode(), b"payload": b'{"data": {}}'}
+        seen = []
+        refused = patch.object(hooks.backlog, "enqueue", AsyncMock(side_effect=ConnectionError))
+        for way in (refused, contextlib.nullcontext()):
+            with way:
+                _, registry = await _fire(hooks, data)
+            if not seen:  # started directly, through the (stubbed) registry
+                await registry.spawn.call_args.args[0]
+            kwargs = hooks.workflow_engine.execute.call_args.kwargs
+            run = WorkflowRun(trigger_type="hook", context=kwargs["initial_context"])
+            seen.append(_event_identity(run))
+        assert hooks.workflow_engine.execute.call_count == 2
+        assert seen[0] and seen[0] == seen[1]
 
     @pytest.mark.asyncio
     async def test_non_json_payload_kept_as_text(self, engine_config):

@@ -1,3 +1,15 @@
+## [1.166.4](https://github.com/Ironsail-llc/genus-os/compare/v1.166.3...v1.166.4) (2027-01-01)
+
+### Bug Fixes
+
+* **engine:** an interrupted event holds only itself, not every later event (GEN-1573) ([#1145](https://github.com/Ironsail-llc/genus-os/issues/1145)) ([dbaaedb](https://github.com/Ironsail-llc/genus-os/commit/dbaaedb3e8642387cfdb705562bd13b281b701b7)), closes [#1132](https://github.com/Ironsail-llc/genus-os/issues/1132)
+
+## [1.166.3](https://github.com/Ironsail-llc/genus-os/compare/v1.166.2...v1.166.3) (2027-01-01)
+
+### Bug Fixes
+
+* **engine:** count planning and replanning usage (GEN-1471) ([f4ecb01](https://github.com/Ironsail-llc/genus-os/commit/f4ecb0196411f313ba7c9c373386d3fb90ff7889))
+
 ## [1.166.2](https://github.com/Ironsail-llc/genus-os/compare/v1.166.1...v1.166.2) (2027-01-01)
 
 ### Bug Fixes
