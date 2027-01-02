@@ -154,7 +154,10 @@ async def test_native_requests_compete_with_background_goals(
         patch("robothor.goals.events.capture"),
         recorded_run(),
         patch("robothor.engine.tracking.create_step"),
-        patch("robothor.engine.tracking.create_steps_batch"),
+        # Both the session and the final writer flush steps. Only the goal
+        # store has a database here. Match both imports of the tracking sink.
+        patch("robothor.engine.tracking.create_steps_batch", side_effect=len),
+        patch("robothor.engine.run_finalizer.create_steps_batch", side_effect=len),
     ):
         async with asyncio.TaskGroup() as group:
             for _ in range(tenants):
