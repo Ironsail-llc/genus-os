@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 from deps import get_tenant_id
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
@@ -268,7 +268,7 @@ async def send_message(chat_id: str, request: Request, body: MessageBody = Body(
 
 
 @router.post("/chats/{chat_id}/messages/{message_id}/retry", response_class=Response)
-async def ask_again(chat_id: str, message_id: int, request: Request) -> Response:
+async def ask_again(chat_id: str, request: Request, message_id: int = Path(ge=1)) -> Response:
     """Answer the last question again, in place of the answer that failed."""
     own = await _own_chat(request, chat_id)
     return await _engine(request, "POST", own, f"messages/{message_id}/retry")
