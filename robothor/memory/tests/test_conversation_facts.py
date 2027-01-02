@@ -357,6 +357,141 @@ def test_a_recommendation_can_count_the_list_in_a_cited_reply(items: str) -> Non
     assert not parse_conversation_response(_answer(claim), [request, shorter])
 
 
+@pytest.mark.parametrize(
+    ("said", "echoed", "clock"),
+    [
+        ("9:30am", "9:30 AM", "09:30"),
+        ("3pm", "3:00 PM", "15:00"),
+        ("3 PM", "15:00", "15:00"),
+        ("9:30", "09:30", "09:30"),
+        ("12am", "00:00", "00:00"),
+        ("12 pm", "12:00", "12:00"),
+    ],
+)
+def test_a_clock_echo_preserves_the_cited_statement_and_event(
+    said: str, echoed: str, clock: str
+) -> None:
+    user = ConversationTurn(11, "user", f"My standup is at {said} on 2027-03-05.", AT)
+    echo = ConversationTurn(12, "assistant", f"Your standup is at {echoed} on 2027-03-05.", AT)
+    claim = _fact(
+        f"The user's standup is at {echoed} on 2027-03-05.",
+        [1],
+        quote=user.text,
+        event_time=f"2027-03-05T{clock}",
+    )
+    expected = parse_conversation_response(_answer(claim), [user])
+    assert len(expected) == 1 and expected[0]["event_time"] == claim["event_time"]
+    assert parse_conversation_response(_answer(claim), [user, echo]) == expected
+
+
+@pytest.mark.parametrize(
+    ("old", "current", "reported_old", "reported_current"),
+    [
+        ("2:35pm", "4:15pm", "2:35 PM", "4:15 PM"),
+        ("2:35 PM", "4:15 PM", "14:35", "16:15"),
+        ("9:30 AM", "9:30 PM", "09:30", "21:30"),
+        ("12am", "12pm", "00:00", "12:00"),
+    ],
+)
+def test_a_reformatted_clock_cannot_keep_the_uncited_time(
+    old: str, current: str, reported_old: str, reported_current: str
+) -> None:
+    prior = ConversationTurn(11, "user", f"My deadline is {old}.", AT)
+    user = ConversationTurn(12, "user", f"My deadline is now {current}.", AT)
+    claim = _fact(
+        f"The user moved their deadline from {reported_old} to {reported_current}.",
+        [2],
+        quote=user.text,
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [user], context=[prior])
+    assert fact["turn_refs"] == [12] and fact["speaker_role"] == "user"
+    assert current in fact["fact_text"] and reported_old not in fact["fact_text"]
+
+
+def test_an_old_clock_does_not_survive_in_a_mention_or_event() -> None:
+    prior = ConversationTurn(11, "user", "My deadline is 2:35pm.", AT)
+    user = ConversationTurn(12, "user", "My deadline is now 4:15pm on 2027-03-05.", AT)
+    claim = _fact(
+        "The user's deadline is now 16:15 on 2027-03-05.",
+        [2],
+        quote=user.text,
+        mentions=[{"surface_form": "Deadline at 2:35 PM", "entity_type": "event"}],
+        event_time="2027-03-05T14:35",
+    )
+    (fact,) = parse_conversation_response(_answer(claim), [user], context=[prior])
+    assert fact["fact_text"] == claim["fact_text"]
+    assert fact["event_time"] is None
+    assert fact["mentions"] == fact["entities"] == []
+
+
+@pytest.mark.parametrize(("said", "echoed"), [("2500", "$2,500"), ("$2,500", "2500")])
+def test_grouping_digits_in_an_echo_does_not_cost_a_statement(said: str, echoed: str) -> None:
+    user = ConversationTurn(11, "user", f"My rent is {said}.", AT)
+    echo = ConversationTurn(12, "assistant", f"Your rent is {echoed}.", AT)
+    claim = _fact(f"The user's rent is {echoed}.", [1], quote=user.text)
+    expected = parse_conversation_response(_answer(claim), [user])
+    assert len(expected) == 1
+    assert expected[0]["speaker_role"] == "user" or expected[0].get("unconfirmed_statement")
+    assert parse_conversation_response(_answer(claim), [user, echo]) == expected
+
+
+def test_nested_list_details_belong_to_the_recommendation_above_them() -> None:
+    answer = (
+        "Try these:\n1. Alpha\n   - Quiet courtyard\n2. Beta\n   - Good wifi\n3. Gamma\n"
+        "   - Late hours"
+    )
+    for count, accepted in [(3, True), (6, False), (2, False)]:
+        request = ConversationTurn(31, "user", f"Give me {count} quiet cafes.", AT)
+        response = ConversationTurn(32, "assistant", answer, AT)
+        claim = _fact(
+            f"The assistant recommended {count} cafes: Alpha, Beta and one with late hours.",
+            [2],
+            speaker="assistant",
+            kind="recommendation",
+            about_user=False,
+            quote="Try these:",
+        )
+        facts = parse_conversation_response(_answer(claim), [request, response])
+        assert bool(facts) is accepted
+        if accepted:
+            assert facts[0]["speaker_role"] == "assistant"
+            assert facts[0]["turn_refs"] == [32]
+            missing = ConversationTurn(32, "assistant", answer.rsplit("\n", 1)[0], AT)
+            assert not parse_conversation_response(_answer(claim), [request, missing])
+
+
+def test_an_uncited_amount_cannot_return_without_its_grouping_separator() -> None:
+    prior = ConversationTurn(11, "user", "My rent was $2,500.", AT)
+    user = ConversationTurn(12, "user", "My rent is now $3100.", AT)
+    claim = _fact("The user moved their rent from $2500 to $3100.", [2], quote=user.text)
+    (fact,) = parse_conversation_response(_answer(claim), [user], context=[prior])
+    assert "3100" in fact["fact_text"] and "2500" not in fact["fact_text"]
+
+
+@pytest.mark.parametrize("statement", ["Is my deadline 3pm?", "They said my deadline is 3pm."])
+def test_clock_formatting_cannot_authorize_a_report_or_question(statement: str) -> None:
+    user = ConversationTurn(11, "user", statement, AT)
+    claim = _fact("The user's deadline is 3:00 PM.", [1], quote=statement)
+    facts = parse_conversation_response(_answer(claim), [user])
+    assert all(fact["speaker_role"] != "user" for fact in facts)
+
+
+def test_a_numbered_list_cannot_confirm_a_different_count_from_its_nested_items() -> None:
+    request = ConversationTurn(31, "user", "Give me 4 places.", AT)
+    response = ConversationTurn(
+        32, "assistant", "Options:\n1. Alpha\n   - Courtyard\n2. Beta\n   - Terrace", AT
+    )
+    claim = _fact(
+        "The assistant recommended 4 places: Alpha, Courtyard, Beta, Terrace.",
+        [2],
+        speaker="assistant",
+        kind="recommendation",
+        about_user=False,
+        quote="Options:",
+    )
+    assert not parse_conversation_response(_answer(claim), [request, response])
+
+
 def test_a_short_confirmation_cannot_own_an_uncited_time() -> None:
     question = ConversationTurn(21, "assistant", "Is your appointment at 14:30?", AT)
     consent = ConversationTurn(22, "user", "Yes.", AT)
