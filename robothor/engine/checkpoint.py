@@ -311,8 +311,13 @@ class CheckpointManager:
                     return None
                 result = dict(row)
                 if tenant_id is not None:
+                    # A legacy run can still identify its delegates by correlation.
+                    # Explicit runtime metadata takes precedence over that fallback.
                     cur.execute(
-                        "SELECT tenant_id,runtime_context FROM agent_runs WHERE id=%s", (run_id,)
+                        """SELECT tenant_id, jsonb_build_object('request_id', correlation_id)
+                                      || runtime_context AS runtime_context
+                           FROM agent_runs WHERE id=%s""",
+                        (run_id,),
                     )
                     owner = cur.fetchone()
                     if not owner or owner["tenant_id"] != tenant_id:
