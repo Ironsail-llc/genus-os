@@ -47,6 +47,10 @@ MAX_RETRIES = 3
 BUSY_REQUEUE_DELAY_SECONDS = 5
 MAX_BUSY_REQUEUE_DELAY_SECONDS = 60
 MAX_BUSY_REQUEUES = 80
+# A job a person handed over that cannot start for any other reason (it cannot be
+# read, or its agent is held back after failures): the seconds before each new
+# try. The person is waiting, so it is given up, and they are told, in minutes.
+TROUBLE_DELAYS = (5, 10, 20, 40, 60, 60)
 
 # Retry copies name the agents they are for, so the agents that already
 # handled the event (and the workflows already dispatched) do not run again.

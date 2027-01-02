@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from robothor.assistant import handoff
-from robothor.engine.hooks import MAX_BUSY_REQUEUES, MAX_RETRIES
+from robothor.engine.hooks import MAX_BUSY_REQUEUES, MAX_RETRIES, TROUBLE_DELAYS
 from robothor.engine.tests.test_task_assigned_hook import (
     TASK_ID,
     FakeRedis,
@@ -23,6 +23,7 @@ from robothor.engine.tests.test_task_assigned_hook import (
 )
 
 JOB = "Chase order 1042."
+BREAKER = "robothor.engine.fleet_breakers.check_hook_breaker"
 
 
 def _job(assignee: str = "shipping", **fields: Any) -> dict:
@@ -61,7 +62,8 @@ async def _waits_and_is_tried_again(engine_config: Any) -> None:
     assert _started(hooks) == [] and not redis.xadd.called
     assert later.spawn.call_count == 1
     _, _, copy, delay = hooks._delayed_requeue.call_args.args
-    assert copy["_retry_agents"] == "shipping" and delay > 0
+    assert copy["_retry_agents"] == "shipping" and delay == TROUBLE_DELAYS[0]
+    assert copy["_trouble_count"] == "1" and "_busy_requeue_count" not in copy
 
 
 async def test_it_starts_an_agent_that_listens_to_nothing(engine_config, handed) -> None:
@@ -196,14 +198,40 @@ async def test_it_waits_for_a_busy_agent_and_is_tried_again(engine_config, hande
     assert _started(hooks) == ["shipping", "shipping"]
 
 
-@pytest.mark.parametrize("why", ["failed", "busy"])
-async def test_the_person_is_told_when_it_is_given_up(engine_config, handed, why) -> None:
+async def test_an_agent_held_back_after_failures_is_not_called_busy(
+    engine_config, handed, monkeypatch
+) -> None:
+    """A job is given up soon then. Any other assignment waits as it always did."""
+    monkeypatch.setattr(BREAKER, lambda *_a, **_k: True)
+    await _waits_and_is_tried_again(engine_config)
+    hooks, later = _hooks(engine_config, _trigger("desk")), MagicMock()
+    hooks._delayed_requeue = MagicMock()
+    await _fire(hooks, _event("desk"), FakeRedis(), registry=later)
+    assert hooks._delayed_requeue.call_args.args[2]["_busy_requeue_count"] == "1"
+
+
+async def test_a_busy_agent_keeps_the_long_wait(engine_config, handed) -> None:
+    hooks = _hooks(engine_config)
+    hooks._delayed_requeue = MagicMock()
+    event = _job_copy("shipping", _trouble_count=len(TROUBLE_DELAYS))
+    await _fire(hooks, event, FakeRedis(), task=_task("shipping"), busy=("shipping",))
+    assert hooks._delayed_requeue.call_args.args[2]["_busy_requeue_count"] == "1"
+    assert handed["failed"] == []
+
+
+@pytest.mark.parametrize("why", ["failed", "busy", "breaker"])
+async def test_the_person_is_told_when_it_is_given_up(
+    engine_config, handed, monkeypatch, why
+) -> None:
     hooks = _hooks(engine_config)
     hooks.runner.execute.return_value = _make_run("failed")
     count = {
         "failed": {"_retry_count": MAX_RETRIES},
         "busy": {"_busy_requeue_count": MAX_BUSY_REQUEUES},
+        "breaker": {"_trouble_count": len(TROUBLE_DELAYS)},
     }[why]
+    if why == "breaker":
+        monkeypatch.setattr(BREAKER, lambda *_a, **_k: True)
     busy = ("shipping",) if why == "busy" else ()
     await _fire(
         hooks, _job_copy("shipping", **count), FakeRedis(), task=_task("shipping"), busy=busy

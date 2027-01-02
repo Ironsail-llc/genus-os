@@ -6,9 +6,10 @@ The engine's own trigger on a real Postgres: nothing in its way stands in.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -16,6 +17,7 @@ from robothor.assistant import handoff
 from robothor.assistant.tests.test_handoff import (  # noqa: F401 - pytest fixtures
     JOB,
     chat,
+    finish,
     papers,
     said,
     send,
@@ -100,10 +102,19 @@ async def test_the_files_are_read_one_by_one_and_leave_nothing_open(
 
 
 async def _last_try(engine, job) -> None:
-    event = _job_copy("shipping", _busy_requeue_count=hooks.MAX_BUSY_REQUEUES)
+    await _fire(
+        engine,
+        _event_of(engine, job, _trouble_count=len(hooks.TROUBLE_DELAYS)),
+        FakeRedis(),
+        task={"id": job["taskId"]},
+    )
+
+
+def _event_of(engine, job, **fields: Any) -> dict[bytes, bytes]:
+    event: dict[bytes, bytes] = _job_copy("shipping", **fields)
     event[b"payload"] = event[b"payload"].replace(TASK_ID.encode(), job["taskId"].encode())
     event[b"tenant_id"] = engine.config.tenant_id.encode()
-    await _fire(engine, event, FakeRedis(), task={"id": job["taskId"]})
+    return event
 
 
 async def test_a_job_whose_files_cannot_be_kept_is_given_up_and_the_person_told(
@@ -118,9 +129,67 @@ async def test_a_job_whose_files_cannot_be_kept_is_given_up_and_the_person_told(
     assert len(said(ours, chat)) == 3
 
 
-def test_the_person_is_told_within_the_hour() -> None:
+def test_the_person_is_told_within_minutes_and_of_a_busy_agent_within_the_hour() -> None:
+    assert 2 * 60 <= sum(hooks.TROUBLE_DELAYS) <= 5 * 60
     waits = [hooks.busy_requeue_delay(n) for n in range(hooks.MAX_BUSY_REQUEUES)]
     assert 45 * 60 < sum(waits) < 60 * 60
+
+
+@pytest.mark.parametrize("left", ["nothing", "a run that was cut off", "an answer", "a copy"])
+async def test_a_job_an_engine_finds_too_old_after_a_restart_is_said(
+    ours, chat, engine, job, run, last, left  # noqa: F811
+) -> None:  # fmt: skip
+    """Its event was read and never finished; it is not run again."""
+    if left == "a run that was cut off":
+        run()  # still "running" in the database, and nobody runs it
+    elif left == "an answer":
+        end(run(), "It ships on Friday.")
+    event = _event_of(engine, job)
+    stream = f"{hooks.STREAM_PREFIX}crm"
+    if left == "a copy":
+        stream = hooks.retry_stream_key(stream, "engine")
+        engine._prefixed_to_bare[stream] = "crm"
+    else:
+        del event[b"_retry_agents"]
+    redis = FakeRedis()
+    old = f"{int((time.time() - hooks.REPLAY_MAX_AGE_SECONDS - 60) * 1000)}-0".encode()
+    redis.xclaim = AsyncMock(return_value=[(old, event)])
+    for _ in range(2):  # it may die once more before it is done with it
+        await engine._replay_one(
+            redis, stream, "engine", "engine-x", old, {"times_delivered": 1}, time.time() * 1000
+        )
+    assert _started(engine) == [] and redis.xack.await_count == 2
+    assert len(said(ours, chat)) == 3
+    expected = {
+        "nothing": "could not start",
+        "a copy": "could not start",
+        "a run that was cut off": "could not finish",
+        "an answer": "has finished",
+    }[left]
+    assert expected in last()
+
+
+async def test_another_agents_old_copy_says_nothing_of_the_job(ours, chat, engine, job) -> None:  # noqa: F811
+    event = {**_event_of(engine, job), b"_retry_agents": b"watcher"}
+    redis = FakeRedis()
+    redis.xclaim = AsyncMock(return_value=[(b"1-0", event)])
+    await engine._replay_one(
+        redis,
+        f"{hooks.STREAM_PREFIX}crm",
+        "engine",
+        "engine-x",
+        b"1-0",
+        {"times_delivered": 1},
+        time.time() * 1000,
+    )
+    assert len(said(ours, chat)) == 2
+
+
+def test_a_job_that_is_done_is_not_called_open(ours, chat, job, run) -> None:  # noqa: F811
+    run()
+    finish(ours, job["taskId"], "Closed.")  # and the engine stopped before its run was stored
+    handoff.could_not_finish(ours.tenant, job["taskId"], "shipping", stopped=True)
+    assert len(said(ours, chat)) == 2
 
 
 @pytest.mark.parametrize("why", ["never started", "its last run failed"])
