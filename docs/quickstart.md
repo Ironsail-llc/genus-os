@@ -336,7 +336,7 @@ Six steps, in the order in which things become possible:
 | Operator | Full name, email, password (twice) | This is the account you sign in with from then on. Minimum 12 characters, hashed with argon2id |
 | Provider | Provider, API key, default model | The key is tested with a real completion before the step will let you past. A failed test is shown, not swallowed — "configured but not working" is the state this wizard exists to prevent |
 | Channel | A Telegram bot token | **Optional.** Verified with `getMe` if you give one. Skip it; nothing later needs it |
-| Agents | A preset — minimal, standard or full | Minimal is three agents and nothing scheduled; standard adds email triage, calendar watch and briefings; full is the whole catalogue |
+| Agents | A preset — minimal, standard or full | Minimal is four agents and nothing scheduled; standard adds email triage, calendar watch and briefings; full is the whole catalogue |
 | Two-factor | Enrol an authenticator | Required for the owner while local email+password is on: a password is otherwise the whole of what protects the instance and every credential in it |
 
 From the Provider step onwards the page carries a strip of the doctor's

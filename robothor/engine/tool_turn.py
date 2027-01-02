@@ -44,6 +44,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from robothor.assistant.privacy import in_private_chat
 from robothor.engine.parallel_tools import parallel_limit, plan_batches
 from robothor.engine.post_execution import apply_post_execution_guardrails, drain_engine_notes
 from robothor.engine.sanitize import sanitize_log as _sanitize
@@ -443,7 +444,7 @@ class ToolTurnMixin:
     async def _dispatch_post_tool_hook(
         self, call: _Call, req: ToolTurnRequest, result: Any
     ) -> None:
-        if not req.hook_registry:
+        if not req.hook_registry or in_private_chat():
             return
         from robothor.engine.hook_registry import HookContext, HookEvent
 

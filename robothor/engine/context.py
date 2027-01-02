@@ -12,6 +12,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from robothor.assistant.privacy import in_private_chat
 from robothor.engine.reasoning_replay import REASONING_FIELDS
 
 if TYPE_CHECKING:
@@ -483,8 +484,11 @@ def _default_pre_compress_hook(messages: list[dict[str, Any]]) -> None:
     """Extract [REMEMBER] tagged content from messages before compression.
 
     Writes extracted content to the agent's working_context memory block
-    so important information survives compression.
+    so important information survives compression. Not from a private chat: the
+    whole company's agents read that block.
     """
+    if in_private_chat():
+        return
     remember_items: list[str] = []
     for msg in messages:
         content = msg.get("content", "")

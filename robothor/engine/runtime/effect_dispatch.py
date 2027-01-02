@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from robothor.engine.runtime import effects
 from robothor.engine.runtime.current import active_context
-from robothor.engine.tools.constants import READONLY_TOOLS
+from robothor.engine.tools.constants import PERSONAL_APP_TOOLS, READONLY_TOOLS
 from robothor.engine.wrapped_call import is_read_only_call
 from robothor.goals.runtime import RECOVERY_BOOKKEEPING_ACTIONS
 
@@ -48,11 +48,14 @@ def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
     # tool_call is bypassed whatever it wraps — its inner dispatch comes back
     # through here under the inner tool's own name. Spawning is the engine's
     # own orchestration (effects.ENGINE_INTERNAL_TOOLS).
+    # A person's own apps keep their own record (assistant/actions.py), which
+    # only that person reads; this ledger is the operators'.
     return (
         ctx.is_benchmark
         or is_read_only_call(name, args, READONLY_TOOLS)
         or name == "tool_call"
         or name in effects.ENGINE_INTERNAL_TOOLS
+        or name in PERSONAL_APP_TOOLS
         or name == "update_pursuit_goal"
         and args.get("action") in RECOVERY_BOOKKEEPING_ACTIONS
     )

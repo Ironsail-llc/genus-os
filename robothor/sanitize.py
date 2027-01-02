@@ -34,8 +34,13 @@ def sanitize_log(val: object) -> str:
     """Sanitize a value for safe inclusion in log messages.
 
     Escapes record separators and every C0/C1 control character so
-    user-controlled data cannot split or visually manipulate log entries.
+    user-controlled data cannot split or visually manipulate log entries. An
+    error from a private chat is named by its kind alone.
     """
+    if isinstance(val, BaseException):
+        from robothor.assistant.privacy import error_text
+
+        val = error_text(val)
     return str(val).translate(_LOG_SANITIZE_TABLE)
 
 

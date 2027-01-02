@@ -44,6 +44,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg2.extras import RealDictCursor
 
+from robothor.assistant.keys import is_private_key
 from robothor.constants import DEFAULT_TENANT, platform_timezone
 from robothor.db.connection import get_connection
 from robothor.engine.chat_store import CHAT_TURN_TTL_DAYS
@@ -653,6 +654,8 @@ async def ingest_conversation_session(
     """
     from robothor.rooms.keys import parse_room_key
 
+    if is_private_key(session_key):  # a private chat is no one's memory
+        return None
     if parse_room_key(session_key) is not None:
         # A workspace's segments are read only by its members, but a fact has
         # no room scope: written shared, it would reach every reader in the

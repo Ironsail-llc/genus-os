@@ -44,6 +44,7 @@ from robothor.engine.tools.constants import (
     GWS_TOOLS,
     N8N_TOOLS,
     OPERATOR_ACCESS_TOOLS,
+    PERSONAL_APP_TOOLS,
     READONLY_TOOLS,
     ROOM_TOOLS,
 )
@@ -260,6 +261,8 @@ _BENCHMARK_WITHHELD_READS: frozenset[str] = frozenset(
     | ROOM_TOOLS
     # How the instance's REAL agents behave, the writes included.
     | OPERATOR_ACCESS_TOOLS
+    # A person's own accounts.
+    | PERSONAL_APP_TOOLS
     # Live GitHub repository code search and file reads: a graded agent must
     # not read live repositories with the operator's token during a benchmark.
     | {"github_search_code", "github_read_file"}
@@ -349,6 +352,8 @@ _BENCHMARK_EXCLUDED_TOOLS: frozenset[str] = _BENCHMARK_WITHHELD_READS | frozense
         # one upload a file would be the 2026-09-12 fixture leak with an
         # attachment on it.
         "send_file",
+        # Keeps a file in a person's own private chat, and works nowhere else.
+        "create_chat_document",
         # Durable memory + block writes.
         "append_to_block",
         "get_accretion_ledger",

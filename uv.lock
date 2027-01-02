@@ -1329,6 +1329,7 @@ dependencies = [
     { name = "python-pptx" },
     { name = "pyyaml" },
     { name = "redis" },
+    { name = "reportlab" },
     { name = "requests" },
     { name = "structlog" },
 ]
@@ -1365,6 +1366,7 @@ all = [
 api = [
     { name = "argon2-cffi" },
     { name = "fastapi" },
+    { name = "mcp" },
     { name = "pyjwt" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -1433,6 +1435,7 @@ requires-dist = [
     { name = "insightface", marker = "extra == 'vision'", specifier = ">=0.7" },
     { name = "litellm", specifier = ">=1.100.4,!=1.101.0,!=1.101.1,!=1.101.2,!=1.102.0,!=1.102.1,!=1.103.0,<1.105.3" },
     { name = "markdown-it-py", specifier = ">=3.0" },
+    { name = "mcp", marker = "extra == 'api'", specifier = ">=1.30,<2" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.30,<2" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
     { name = "nats-py", marker = "extra == 'federation'", specifier = ">=2.0" },
@@ -1461,6 +1464,7 @@ requires-dist = [
     { name = "python-pptx", specifier = ">=1.0" },
     { name = "pyyaml", specifier = "~=6.0" },
     { name = "redis", specifier = "~=5.0" },
+    { name = "reportlab", specifier = ">=5.0,<6" },
     { name = "requests", specifier = "~=2.31" },
     { name = "rlms", marker = "extra == 'rlm'", specifier = ">=0.1.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.15.2" },
@@ -4283,6 +4287,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a6/b2/124564af46bc0b592785610b3985315610af0a07f4cf21fa36e06c2398dd/regex-2026.7.10-cp314-cp314t-win32.whl", hash = "sha256:dd7715817a187edd7e2a2390908757f7ba42148e59cad755fb8ee1160c628eca", size = 274558, upload-time = "2026-07-10T19:49:39.926Z" },
     { url = "https://files.pythonhosted.org/packages/4e/9c/cd813ce9f3404c0443915175c1e339c5afd8fcda04310102eaf233015eef/regex-2026.7.10-cp314-cp314t-win_amd64.whl", hash = "sha256:78712d4954234df5ca24fdadb65a2ab034213f0cdfde376c272f9fc5e09866bb", size = 283687, upload-time = "2026-07-10T19:49:41.872Z" },
     { url = "https://files.pythonhosted.org/packages/1b/d3/3dae6a6ce46144940e64425e32b8573a393a009aeaf75fa6752a35399056/regex-2026.7.10-cp314-cp314t-win_arm64.whl", hash = "sha256:749b92640e1970e881fdf22a411d74bf9d049b154f4ef7232eeb9a90dd8be7f3", size = 283377, upload-time = "2026-07-10T19:49:43.985Z" },
+]
+
+[[package]]
+name = "reportlab"
+version = "5.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "charset-normalizer" },
+    { name = "pillow" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9c/61/0144d3b836aeb225809b3ba98197f5f6c5e8a0241ea31fd8fc5c593ff0a3/reportlab-5.2.0.tar.gz", hash = "sha256:4bb927fdabbff6ec52d4cdf53a2668388c5a9261e509797782772c9cd25a1da2", size = 3791267, upload-time = "2026-12-22T12:24:48.456Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/41/aa/4816e6962bf88ec5c73185a5bd2b5185cfe76c1768c26ab2977e46950064/reportlab-5.2.0-py3-none-any.whl", hash = "sha256:f4a845887546f3df3fe67b5efc48742daa3bf5540a756921e1e3253f0cd70629", size = 2018195, upload-time = "2026-12-22T12:24:46.576Z" },
 ]
 
 [[package]]

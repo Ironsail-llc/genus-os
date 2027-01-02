@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 import litellm
 
+from robothor.assistant.privacy import error_text
 from robothor.engine.channel_streaming import in_channel_stream_scope
 from robothor.engine.codex_provider import CodexProviderError, is_codex_model
 from robothor.engine.codex_provider import acompletion as codex_acompletion
@@ -1225,6 +1226,17 @@ def _streamed_without_an_answer(model: str, shape: CompletionShape) -> EmptyComp
     return error
 
 
+async def _report_exhausted(models: list[str], last_error: BaseException | None) -> str:
+    """Page that no model answered, and return the last error as a log line may have it.
+
+    repr(), not str(): str(TimeoutError()) is "" and produced the infamous
+    blank "last error: " exhaustion log.
+    """
+    last = error_text(last_error, repr(last_error))
+    await asyncio.to_thread(notify_chain_exhausted, list(models), last)
+    return _sanitize(last)
+
+
 def _blame_model(breaker: Any, e: Exception, model: str, attempt_timeout: float) -> None:
     """Record the failure against the model, once per chain advancement.
 
@@ -1242,7 +1254,7 @@ def _blame_model(breaker: Any, e: Exception, model: str, attempt_timeout: float)
         # Local backpressure must not open the breaker: it would blind the
         # fleet's only offline tier for the cooldown, during the outage it
         # exists to cover.
-        breaker.record_failure(model, reason=str(e)[:120])
+        breaker.record_failure(model, reason=error_text(e)[:120])
 
 
 def _spent_credit_leaves_someone_reachable(
@@ -2641,13 +2653,13 @@ class LLMClient:
             if is_timeout:
                 reason = "timeout"
             elif is_provider_down:
-                reason = f"provider unavailable: {e}"
+                reason = f"provider unavailable: {error_text(e)}"
             else:
                 # The provider's own words: "failed (403)" alone hid a pairing
                 # rejection for two weeks. Redacted, then cut short.
                 from robothor.secrets.redaction import redact
 
-                reason = f"{status}: {redact(str(e))[:300]}"
+                reason = f"{status}: {redact(error_text(e))[:300]}"
             if is_primary:
                 logger.error(
                     "PRIMARY model %s failed (%s), falling back — primary_model_fallback=True",
@@ -3032,15 +3044,13 @@ class LLMClient:
                         self._active_watchdog.touch(f"model_fallback:{model}")
                     break  # advance to the next model in the chain
 
-        # repr(), not str(): str(TimeoutError()) is "" and produced the
-        # infamous blank "last error: " exhaustion log.
+        last = await _report_exhausted(models, last_error)
         logger.error(
             "All models failed. Models: %s, broken: %s, last error: %s",
             _sanitize(models),
             _sanitize(broken_models or set()),
-            _sanitize(repr(last_error)),
+            last,
         )
-        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
         return None
 
     # ─── Streaming call ──────────────────────────────────────────────
@@ -3268,7 +3278,6 @@ class LLMClient:
                         self._active_watchdog.touch(f"stream_error_fallback:{model}")
                     break
 
-        # repr(): str(TimeoutError()) is "" — see _call_llm's exhaustion log.
-        logger.error("All models failed (streaming). Last error: %s", _sanitize(repr(last_error)))
-        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
+        last = await _report_exhausted(models, last_error)
+        logger.error("All models failed (streaming). Last error: %s", last)
         return None

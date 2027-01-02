@@ -171,6 +171,7 @@ async def describe_image_bytes(
     prompt: str = "",
     *,
     timeout: float = VISION_TIMEOUT_SECONDS,
+    max_tokens: int = 1024,
 ) -> str:
     """The local vision model's description of *data*, or raise.
 
@@ -212,7 +213,7 @@ async def describe_image_bytes(
                 },
             ],
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": max_tokens,
         }
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -249,7 +250,7 @@ async def describe_image_bytes(
             },
         ],
         "stream": False,
-        "options": {"temperature": 0.1, "num_predict": 1024, "num_gpu": 999},
+        "options": {"temperature": 0.1, "num_predict": max_tokens, "num_gpu": 999},
     }
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(f"{settings.ollama.base_url}/api/chat", json=payload)

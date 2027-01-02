@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from robothor.assistant.privacy import is_private_run
 from robothor.engine import session_registry
 from robothor.engine.sanitize import sanitize_log
 
@@ -43,6 +44,8 @@ def steer_session(run_id: str, text: str, *, by_sender: bool = False) -> bool:
     session = session_registry.lookup(run_id)
     if session is None:
         logger.debug("steer_session: no active session for run_id=%s", sanitize_log(run_id))
+        return False
+    if is_private_run(session.run):  # only its person writes there
         return False
     from robothor.engine.chat_backstop import protect_if_human_chat
 

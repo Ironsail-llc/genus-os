@@ -62,6 +62,11 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         ("POST", "/api/autonomy/operations/{operation_id}/verification"),
         # The owner's route out of an operation no check can ever resolve.
         ("POST", "/api/autonomy/operations/{operation_id}/abandon"),
+        # Signing in to another app awaits that app over HTTP; every database
+        # call goes through asyncio.to_thread. The listing stays synchronous.
+        ("POST", "/api/connections/{connector}/start"),
+        ("GET", "/api/connections/callback"),
+        ("DELETE", "/api/connections/{connector}"),
         ("GET", "/health"),
         ("GET", "/ready"),
         ("GET", "/api/memory/entity/{name}"),
@@ -218,6 +223,16 @@ def test_only_genuinely_async_routes_run_on_the_event_loop():
         # asyncio.to_thread; every other rooms route is `def`.
         ("POST", "/api/rooms/{room_id}/run"),
         ("POST", "/api/rooms/{room_id}/periods"),
+        # Private chats: these stream from, stop, or decide changes in the engine's
+        # answer, and a delete stops it first. Their store calls go through
+        # run_in_threadpool.
+        ("POST", "/api/assistant/chats/{chat_id}/messages"),
+        ("GET", "/api/assistant/chats/{chat_id}/stream"),
+        ("POST", "/api/assistant/chats/{chat_id}/stop"),
+        ("POST", "/api/assistant/chats/{chat_id}/changes/{set_id}"),
+        ("DELETE", "/api/assistant/chats/{chat_id}"),
+        # Reads the upload as it arrives; keeping it is run_in_threadpool.
+        ("POST", "/api/assistant/files"),
         ("GET", "/api/installed-agents/{agent_id}/export/plan"),
         # Answering a waiting question. One of its three kinds — a permission
         # escalation — is an asyncio.Event inside the ENGINE process, so the
@@ -276,6 +291,11 @@ async def test_slow_crm_route_does_not_block_the_event_loop(test_client):
         entered.set()
         release.wait(timeout=1.0)
         return []
+
+    # The first request also builds every route, and a garbage collection may fall
+    # into that. It is not what is timed here.
+    with patch("routers.conversations.list_conversations", return_value=[]):
+        assert (await test_client.get("/api/conversations")).status_code == 200
 
     # A timer makes the test self-releasing even if a regression runs the DAL
     # call on the event loop. In that case the sleep below resumes only after

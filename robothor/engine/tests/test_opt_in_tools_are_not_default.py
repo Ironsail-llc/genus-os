@@ -68,6 +68,7 @@ def test_the_opt_in_list_cannot_drift_from_the_sales_package():
     """A hand-maintained name list drifted once already (2026-08-22)."""
     from robothor.engine.tools.constants import (
         A2A_OPT_IN_TOOLS,
+        CHAT_FILE_TOOLS,
         CLAUDE_CODE_TOOLS,
         DATADOG_TOOLS,
         GITHUB_REVIEW_WRITE_TOOLS,
@@ -90,6 +91,7 @@ def test_the_opt_in_list_cannot_drift_from_the_sales_package():
         | PR_REVIEW_TOOLS
         | ROOM_TOOLS
         | VIEW_TOOLS
+        | CHAT_FILE_TOOLS
         | WORKFLOW_WRITE_TOOLS
     )
 
