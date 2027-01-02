@@ -41,7 +41,7 @@ async def trigger_for(
         return None
     files = await _put_in_inbox(tenant_id, task_id, workspace)
     message = attachments.format_attachment_note(job, files)
-    return {"agent_id": agent_id, "message": message, "deliver": False}
+    return {"agent_id": agent_id, "message": message, "deliver": False, "handed_over": True}
 
 
 async def _put_in_inbox(
@@ -73,12 +73,12 @@ async def _put_in_inbox(
     return noted
 
 
-async def given_up(tenant_id: str, task_id: str, agent_id: str) -> None:
+async def given_up(tenant_id: str, task_id: str, agent_id: str, *, stopped: bool = False) -> None:
     """No more attempts: the person is told."""
     from robothor.assistant.handoff import could_not_finish
 
     try:
-        await asyncio.to_thread(could_not_finish, tenant_id, task_id, agent_id)
+        await asyncio.to_thread(could_not_finish, tenant_id, task_id, agent_id, stopped=stopped)
     except Exception as exc:  # noqa: BLE001 - the event is dead-lettered all the same
         logger.warning("Could not tell a person their job failed: %s", type(exc).__name__)
 

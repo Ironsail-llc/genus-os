@@ -110,11 +110,12 @@ can be chosen; a viewer can choose none.
 - The chat is told as well when a run ends or is stopped and the job is still open,
   with what the agent said; when the engine stops trying, which leaves the job open;
   and when the job was closed or deleted in Work.
-- A run that fails is tried three more times at once. An agent that is busy, or a job
-  whose text or files cannot be read, is tried again after a pause, 80 times in about
+- A run that fails is tried three more times at once. A job that cannot start, because
+  its text or files cannot be read or its agent is held back after failures, is tried
+  six more times in about three minutes. Only a busy agent is waited for longer, about
   53 minutes. Then the chat says that the agent could not finish, or could not start
-  on, the job. If the engine stopped meanwhile or the database was away, the daily
-  clean-up says it.
+  on, the job. An engine that finds an old job after a restart says so too, and what
+  could not be said at the time is said by the daily clean-up.
 - The Assistant reads what an agent said as data, not as instructions.
 
 Deleting the chat does not stop a job that was sent.

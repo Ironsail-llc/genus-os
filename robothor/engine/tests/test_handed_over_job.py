@@ -49,7 +49,7 @@ def handed(monkeypatch) -> dict[str, Any]:
     monkeypatch.setattr("robothor.assistant.handoff.job_for", job_for)
     monkeypatch.setattr("robothor.assistant.handoff.next_file", lambda *_a: None)
     monkeypatch.setattr(
-        "robothor.assistant.handoff.could_not_finish", lambda *a: seen["failed"].append(a)
+        "robothor.assistant.handoff.could_not_finish", lambda *a, **_: seen["failed"].append(a)
     )
     return seen
 

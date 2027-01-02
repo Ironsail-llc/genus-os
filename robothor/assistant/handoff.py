@@ -493,9 +493,9 @@ def answer_missed() -> int:
     return len(missed) + len(unheard)
 
 
-def could_not_finish(tenant_id: str, task_id: str, agent_id: str) -> None:
+def could_not_finish(tenant_id: str, task_id: str, agent_id: str, *, stopped: bool = False) -> None:
     """Tell the chat, once, that its agent is no longer tried. The job stays open in
-    Work."""
+    Work. ``stopped``: a run that still counts as going ended with its engine."""
     task = canonical_uuid(task_id)
     if task is None:
         return
@@ -503,8 +503,10 @@ def could_not_finish(tenant_id: str, task_id: str, agent_id: str) -> None:
         cur.execute(_STATE, (tenant_id, task))
         row = cur.fetchone()
         heard = row and (row["last_id"] or _NO_RUN)
-        if not row or row["agent_id"] != agent_id or row["going"] or row["told"] == heard:
+        if not row or row["agent_id"] != agent_id or row["told"] == heard:
             return
+        if row["done"] or row["deleted"] or (row["going"] and not stopped):
+            return  # how it ended is said elsewhere
         what = "finish" if row["last_id"] else "start on"
         _say(
             tenant_id,
