@@ -1849,12 +1849,19 @@ private copies. The daily retention sweep leaves this feature's rows in
 
 **What the model is shown and asked.** Each turn starts at the margin as
 `[n] <day date time zone> User|Assistant: text`; its further lines are
-indented with `|`, so text inside a turn cannot pass for a turn of its own. It
-keeps what the user says about themselves (preferences, what they own or
-bought, plans, their situation and changes to it, events with their dates),
-what the assistant recommended or listed with the items kept, and facts about
-named things. A first-person statement becomes a fact about "the user"
-(`about_user`), with no named entity needed. Per fact it returns the speaker,
+indented with `|`, so text inside a turn cannot pass for a turn of its own.
+The reader asks for explicit statements with a quote and a turn number.
+A greeting, a question without a statement or a hypothetical alone should
+return `{"facts": []}`. This is a valid result and advances the watermark.
+The prompt gives no sample personal facts for the model to copy.
+
+The reader asks the model to keep preferences, purchases, plans, changes and
+dated events in the speaker's own account. It requests recommendations with
+their list items together under the assistant's name. A first-person statement
+by the owner can be about "the user" (`about_user`) without a named entity.
+A speaker shown in parentheses has a separate identity. The model can still
+misread a turn. The checks below determine how much to trust the result.
+Existing records are unchanged. Per fact the reader requests the speaker,
 the turn numbers it comes from, a `kind` (preference, possession, plan, state,
 event, recommendation, other), an `event_time`, the `date_phrase` it was
 taken from, and the `quote` of the turn the fact is drawn from.
