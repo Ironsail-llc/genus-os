@@ -53,7 +53,9 @@ def run_succeeded(run: AgentRun) -> bool:
 async def attribute_run_outcome(config: Any, run: AgentRun) -> None:
     """Credit or blame the facts a finished run recalled. Never raises."""
     try:
-        if not run.id:
+        # The scheduler reports a save it could not confirm as a delivery
+        # failure. That says nothing about the facts used by the agent.
+        if not run.id or run.scheduled_result_unconfirmed:
             return
         from robothor.memory import outcomes
 

@@ -94,3 +94,67 @@ def test_warmup_peers_read_this_tenants_rows() -> None:
     with patch("robothor.engine.tracking.get_schedule", return_value=None) as read:
         _build_peer_section(["bob-agent"], tenant_id=TENANT)
     read.assert_called_once_with("bob-agent", tenant_id=TENANT)
+
+
+@pytest.mark.asyncio
+async def test_a_persistent_job_reads_runs_and_saves_under_the_same_tenant() -> None:
+    scheduler = _scheduler()
+    agent = AgentConfig(
+        id="worker", name="Worker", session_target="persistent", persistent_history_limit=6
+    )
+    run = AgentRun(
+        agent_id=agent.id,
+        tenant_id=TENANT,
+        status=RunStatus.COMPLETED,
+        output_text="Daily checks\nThe required records were updated.",
+    )
+    previous = [{"role": "assistant", "content": "Daily checks\nOne record needed updating."}]
+    execute = AsyncMock(return_value=run)
+    scheduler.runner = MagicMock(execute=execute)
+    with (
+        patch(
+            "robothor.engine.chat_store.load_session", return_value={"history": previous}
+        ) as load,
+        patch("robothor.engine.chat_store.save_exchange") as save,
+        patch(
+            "robothor.engine.scheduler.CronScheduler._build_payload", return_value="Check records"
+        ),
+        patch("robothor.engine.scheduler.deliver", new_callable=AsyncMock),
+        patch("robothor.engine.scheduler.update_schedule_state"),
+        patch("robothor.engine.scheduler.record_scheduled_run"),
+    ):
+        await scheduler._execute_and_deliver(agent.id, "worker:daily", agent, "cron")
+    load.assert_called_once_with("cron:worker:daily", limit=6, tenant_id=TENANT)
+    assert execute.await_args.kwargs["tenant_id"] == TENANT
+    assert execute.await_args.kwargs["conversation_history"] == previous
+    save.assert_called_once_with(
+        "cron:worker:daily", "Check records", run.output_text, channel="cron", tenant_id=TENANT
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_schedule_cannot_run_in_another_tenants_scope() -> None:
+    from robothor.db.connection import tenant_scope
+
+    scheduler = _scheduler()
+    scheduler.runner = MagicMock(
+        execute=AsyncMock(
+            return_value=AgentRun(agent_id="worker", tenant_id=TENANT, status=RunStatus.COMPLETED)
+        )
+    )
+    agent = AgentConfig(id="worker", name="Worker", session_target="persistent")
+    with (
+        tenant_scope("other-tenant"),
+        patch(
+            "robothor.engine.scheduler.CronScheduler._build_payload", return_value="Check"
+        ) as build,
+        patch("robothor.engine.chat_store.load_session", return_value={}) as load,
+        patch("robothor.engine.scheduler.deliver", new_callable=AsyncMock),
+        patch("robothor.engine.scheduler.update_schedule_state"),
+        patch("robothor.engine.scheduler.record_scheduled_run"),
+        pytest.raises(PermissionError, match="tenant"),
+    ):
+        await scheduler._execute_and_deliver(agent.id, agent.id, agent, "cron")
+    build.assert_not_called()
+    load.assert_not_called()
+    scheduler.runner.execute.assert_not_awaited()

@@ -783,6 +783,10 @@ class AgentRun:
     # already-committed rows (which would hit PK collisions).
     persisted_step_count: int = 0
 
+    # Only the returned failure copy carries this marker. Its trace is still
+    # available for reconciliation, but cannot supply a replacement message.
+    scheduled_result_unconfirmed: bool = field(default=False, kw_only=True)
+
 
 @dataclass
 class SpawnContext:

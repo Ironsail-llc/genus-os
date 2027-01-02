@@ -103,6 +103,8 @@ def task_tag_args_error(args: dict[str, Any]) -> dict[str, Any] | None:
 def task_update_result(tid: str, ok: Any) -> dict[str, Any]:
     """The tool result for ``update_task``: ``success`` and ``id``, plus the
     task's tags and ``kept_engine_tags`` when the call edited tags."""
+    if isinstance(ok, dict) and "error" in ok:
+        return {**ok, "success": False, "id": tid}
     if isinstance(ok, dict) and ok.get("success") is True:
         return {**ok, "id": tid}
     return {"success": ok, "id": tid}

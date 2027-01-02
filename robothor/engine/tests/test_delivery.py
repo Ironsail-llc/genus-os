@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -88,17 +88,165 @@ class TestFailedRunDelivery:
     """Tests that failed runs with no output still notify the user."""
 
     @pytest.mark.asyncio
-    async def test_error_message_generates_fallback_output(self):
+    async def test_error_message_generates_fallback_output(self, _register_mock_sender):
         """A run with error_message but no output_text generates fallback."""
         from robothor.engine.delivery import deliver
 
         config = _make_config(delivery_mode=DeliveryMode.ANNOUNCE, delivery_to="12345")
         run = _make_run(output_text=None, error_message="Safety limit reached (200 iterations).")
-        await deliver(config, run)
-        # output_text should have been set to the fallback
-        assert run.output_text is not None
-        assert "Task incomplete" in run.output_text
-        assert "Safety limit" in run.output_text
+        assert await deliver(config, run)
+        _register_mock_sender.assert_awaited_once()
+        message = _register_mock_sender.await_args.args[1]
+        assert "Task incomplete" in message
+        assert "Safety limit" in message
+        assert run.output_text is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["diagnostic", "budget", "note"])
+    async def test_unconfirmed_schedule_delivers_only_the_reconciliation_notice(
+        self, _register_mock_sender, case
+    ):
+        from robothor.engine.delivery import deliver
+        from robothor.engine.models import RunStep, StepType, TriggerType
+        from robothor.engine.scheduled_completion import confirm_scheduled_run
+
+        run = _make_run(
+            trigger_type=TriggerType.CRON,
+            trigger_detail="scheduled" if case == "note" else "heartbeat:0 * * * *",
+            output_text="Unconfirmed result",
+            budget_exhausted=case == "budget",
+        )
+        step = RunStep(
+            run_id=run.id,
+            step_type=StepType.TOOL_CALL,
+            tool_name="create_note",
+            tool_input={"body": "Private saved note. " * 20},
+        )
+        run.steps.append(step)
+        if case == "diagnostic":
+            run.steps.append(
+                RunStep(run_id=run.id, step_type=StepType.ERROR, error_message="Private diagnostic")
+            )
+
+        with patch("robothor.engine.tracking.get_run", return_value=None):
+            result = await confirm_scheduled_run(run, run.tenant_id, run.agent_id)
+        assert result.status == RunStatus.FAILED and result.output_text is None
+        assert await deliver(_make_config(), result)
+        _register_mock_sender.assert_awaited_once()
+        text = _register_mock_sender.await_args.args[1]
+        assert "Private" not in text and "Unconfirmed result" not in text
+        assert "Reconcile prior actions before retrying." in text
+        assert run.steps[0] is step and run.output_text == "Unconfirmed result"
+        assert run.budget_exhausted == (case == "budget")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["missing", "mismatch", "unreadable", "confirmed", "failed"])
+    async def test_scheduled_attribution_requires_an_actual_outcome(
+        self, case, _register_mock_sender
+    ):
+        from robothor.engine.delivery import deliver
+        from robothor.engine.models import TriggerType
+        from robothor.engine.scheduled_completion import confirm_scheduled_run
+        from robothor.memory import outcomes
+
+        run = _make_run(trigger_type=TriggerType.CRON, tenant_id="tenant-a")
+        if case == "failed":
+            run.status = RunStatus.FAILED
+            run.error_message = "Task failed."
+            run.output_text = None
+        row = {
+            "id": run.id,
+            "tenant_id": run.tenant_id,
+            "agent_id": run.agent_id,
+            "status": RunStatus.COMPLETED.value,
+            "output_text": "Different answer" if case == "mismatch" else run.output_text,
+        }
+        with (
+            patch("robothor.engine.tracking.get_run") as read,
+            patch.object(outcomes, "bump_failure_for_run") as blame,
+            patch.object(outcomes, "credit_success_for_run") as credit,
+        ):
+            read.return_value = None if case == "missing" else row
+            if case == "unreadable":
+                read.side_effect = TimeoutError
+            result = await confirm_scheduled_run(run, run.tenant_id, run.agent_id)
+            assert await deliver(_make_config(), result)
+        _register_mock_sender.assert_awaited_once()
+        if case == "confirmed":
+            credit.assert_called_once_with(
+                run.id, run.tenant_id, output_text=run.output_text, task_text=run.task_text
+            )
+            blame.assert_not_called()
+        elif case == "failed":
+            blame.assert_called_once_with(run.id, run.tenant_id)
+            credit.assert_not_called()
+        else:
+            assert result.scheduled_result_unconfirmed
+            assert "Reconcile prior actions" in _register_mock_sender.await_args.args[1]
+            credit.assert_not_called()
+            blame.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("persist_first", [True, False])
+    async def test_failed_run_records_raw_output_in_either_order(
+        self, _register_mock_sender, persist_first
+    ):
+        from robothor.engine.delivery import deliver
+        from robothor.engine.run_finalizer import RunFinalizationMixin
+
+        config = _make_config()
+        run = _make_run(status=RunStatus.FAILED, output_text=None, error_message="Task stopped.")
+        finalizer = RunFinalizationMixin()
+        with patch("robothor.engine.run_finalizer.update_run") as persist:
+            if persist_first:
+                finalizer._persist_run_sync(run)
+            assert await deliver(config, run)
+            if not persist_first:
+                finalizer._persist_run_sync(run)
+        _register_mock_sender.assert_awaited_once()
+        message = _register_mock_sender.await_args.args[1]
+        assert "Task incomplete" in message and "Task stopped." in message
+        persist.assert_called_once()
+        written = persist.call_args.kwargs
+        assert written["status"] == "failed"
+        assert written["error_message"] == "Task stopped."
+        assert written["output_text"] is None
+        assert run.output_text is None
+
+    @pytest.mark.asyncio
+    async def test_failed_workflow_step_keeps_the_error_separate_from_output(
+        self, engine_config, _register_mock_sender
+    ):
+        from robothor.engine.models import (
+            WorkflowRun,
+            WorkflowStepDef,
+            WorkflowStepResult,
+            WorkflowStepStatus,
+        )
+        from robothor.engine.workflow import WorkflowEngine
+
+        failed = _make_run(status=RunStatus.FAILED, output_text=None, error_message="Step stopped.")
+        runner = AsyncMock()
+        runner.execute.return_value = failed
+        engine = WorkflowEngine(engine_config, runner)
+        step = WorkflowStepDef(id="check", agent_id="test", message="Check the record")
+        result = WorkflowStepResult(step_id=step.id)
+        with (
+            patch(
+                "robothor.engine.config.load_agent_config_or_reason",
+                return_value=(_make_config(), None),
+            ),
+            patch.object(engine, "_acquire_agent_instance", return_value="held"),
+            patch("robothor.engine.dedup.release", new_callable=AsyncMock) as release,
+        ):
+            await engine._run_agent_step(step, WorkflowRun(workflow_id="review"), result)
+
+        release.assert_awaited_once_with("held")
+        _register_mock_sender.assert_awaited_once()
+        assert "Step stopped." in _register_mock_sender.await_args.args[1]
+        assert result.status == WorkflowStepStatus.FAILED
+        assert result.error_message == "Step stopped."
+        assert result.output_text is None and result.tool_output is None
 
     @pytest.mark.asyncio
     async def test_no_error_no_output_still_skips(self):
