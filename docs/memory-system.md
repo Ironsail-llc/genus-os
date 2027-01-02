@@ -1061,6 +1061,49 @@ forget requests. It does not rewrite past withdrawals. Apply migration
 and pause chat indexing until you restore a reader and writer that
 respect the withdrawal marks.
 
+**What a later turn can see.** The transcript a person reads can
+include messages withheld from the model. Before reusing a cached
+conversation, the engine checks its stored revision. A withdrawal
+advances the revision. The engine rebuilds the relevant history from
+eligible messages, including after a restart. If a previous reply is
+still being saved, the reader waits for that save before reloading a
+changed conversation. A missing session yields no history. Reusing a
+session key after a clear cannot revive the old transcript. Even a
+conversation with no withdrawals needs a database read before the
+engine can reuse its cache. An edit cannot recall an already delivered
+prompt.
+
+When an interactive turn starts a new conversation, it reserves a
+session id before calling the model. This can leave an empty session
+if no reply is delivered. No message text is saved by the reservation.
+Clearing that session invalidates the turn even when a different worker
+finishes the reply. If two workers try to open the same conversation
+at once, the second writer must retry. Reading an empty context does
+not load a transcript.
+
+A failed history read stops an interactive turn. A persistent scheduled
+job can still run and deliver its result. If the read fails or another
+worker opens the conversation first, the job cannot save that reply
+to history.
+
+On its first turn, a persistent scheduled job reserves an empty session
+just as an interactive turn does. The engine checks the session id and
+revision again before saving. If someone clears the conversation or
+withdraws a message during the run, the reply stays out of future
+history, even if another worker has reopened the same conversation.
+
+A failed attempt with no saved reply can give a retry its context.
+Rejection feedback and plan revisions can also inform a follow-up.
+These unsaved messages stay in the current process. After a withdrawal,
+the reader can append that local context only if it still ends the
+conversation and belongs to the same session and revision. Clearing the
+conversation or restarting the process discards this local context.
+
+Apply migration 213 before starting these readers. It marks conversations
+that already contain withdrawals. Keep the revision and trigger on
+rollback. An older reader may use withdrawn text from a cache or the
+transcript. Pause affected conversations until the readers are current.
+
 An operator-confirmed match (`metadata.operator_confirmed`, set by an edit in
 the Helm) is never superseded: the new fact is stored superseded by it and the
 result's `action` is `kept_confirmed`. Prune, consolidation, dechurn and resolution capture skip

@@ -40,6 +40,18 @@ def kept_answer(run: Any) -> str:
     return "" if reply_held(run) else (run.output_text or "")
 
 
+async def retain_failed_turn(
+    history: Any, key: str, tenant: str, sent: list[Any], run: Any = None
+) -> None:
+    """Only a delivered failure can supply local retry context."""
+    from robothor.engine.agent_mode import reply_held
+    from robothor.engine.chat_history import retain_local
+
+    if not sent or (run and (not run.error_message or kept_answer(run) or reply_held(run))):
+        return
+    await retain_local(history, 2, key, tenant)
+
+
 class TelegramDeliveryMixin:
     """Records, on the run, whether its interactive reply was delivered."""
 

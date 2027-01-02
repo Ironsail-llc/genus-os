@@ -41,6 +41,7 @@ from robothor.engine.chat import (
     get_main_session_key,
     get_shared_session,
 )
+from robothor.engine.chat_history import compress_idle_history as _compress_idle_history
 from robothor.engine.chat_store import (
     build_user_extras,
     save_exchange_async,
@@ -50,8 +51,11 @@ from robothor.engine.conversation_memory import remember_exchange
 from robothor.engine.delivery import set_telegram_sender
 from robothor.engine.early_done import EarlyRelease
 from robothor.engine.models import TriggerType
-from robothor.engine.task_registry import get_task_registry
-from robothor.engine.telegram_delivery import kept_answer, persist_and_map
+from robothor.engine.telegram_delivery import (
+    kept_answer,
+    persist_and_map,
+    retain_failed_turn,
+)
 from robothor.engine.telegram_format import (
     SentMessages,
     TelegramChunk,
@@ -407,28 +411,7 @@ class TelegramBot(
         # ── Idle timeout: compress stale sessions ──
         now = time.monotonic()
         last = self._last_message_at.get(chat_id, 0.0)
-        if last > 0 and (now - last) > self._idle_timeout:
-            try:
-                from robothor.engine.context import maybe_compress
-
-                async with self._get_session_lock(chat_id):
-                    if len(session.history) > 5:
-                        history_snapshot = list(session.history)
-                        original_count = len(session.history)
-                        compressed = await maybe_compress(history_snapshot, threshold=20_000)
-                        if (
-                            len(compressed) < original_count
-                            and len(session.history) == original_count
-                        ):
-                            session.history[:] = compressed
-                            logger.info(
-                                "Idle timeout compression for chat %s (%d→%d messages)",
-                                chat_id,
-                                original_count,
-                                len(compressed),
-                            )
-            except Exception as e:
-                logger.debug("Idle compression failed: %s", e)
+        compress_idle = last > 0 and (now - last) > self._idle_timeout
         self._last_message_at[chat_id] = now
 
         # ── Typing indicator ──
@@ -504,13 +487,33 @@ class TelegramBot(
             # Held outside the try so the error path can still account for
             # the delivery of its own reply when the run itself exists.
             run_for_delivery: Any = None
+            _tenant = ""
             try:
-                async with _lock:
-                    history = list(session.history)
-
-                # trigger_detail with sender identity for warmup; THIS message's
-                # sender over the shared cache (see telegram_turn.run_sender).
+                # Resolve the current sender before reading this conversation.
                 _user, _detail, _tenant = run_sender(self, chat_id, sender_info)
+                from robothor.engine.chat_history import telegram_history
+
+                async with _lock:
+                    if compress_idle:
+                        history, cache_safe = await _compress_idle_history(
+                            session_key, session.history, tenant_id=_tenant, limit=self._max_history
+                        )
+                        if cache_safe:
+                            old_count = len(session.history)
+                            session.history[:] = history
+                            logger.info(
+                                "Idle timeout compression for chat %s (%d→%d messages)",
+                                chat_id,
+                                old_count,
+                                len(history),
+                            )
+                    else:
+                        history = await telegram_history(
+                            session_key,
+                            session.history,
+                            tenant_id=_tenant,
+                            limit=self._max_history,
+                        )
 
                 # Unified identity context (robothor.identity) — built from the
                 # same cached lookup_user()/fallback dict as _user/user_id
@@ -589,6 +592,7 @@ class TelegramBot(
                 )
 
                 sent_messages: list[Any] = await early.result_or(run)
+                await retain_failed_turn(session.history, session_key, _tenant, sent_messages, run)
 
                 assistant_platform_ids = [
                     str(m.message_id)
@@ -602,7 +606,7 @@ class TelegramBot(
                 # task keeps the response path snappy but the writes ordered.
                 saving = None
                 if answer:
-                    saving = get_task_registry().spawn(
+                    saving = session.history.spawn_save(
                         persist_and_map(
                             save_exchange_async,
                             session_key=session_key,
@@ -653,6 +657,8 @@ class TelegramBot(
                 sent_error = await self.send_message(
                     chat_id, f"Internal error: {html.escape(str(e))}"
                 )
+                if _tenant and run_for_delivery is None:
+                    await retain_failed_turn(session.history, session_key, _tenant, sent_error)
                 # Only when nothing was recorded yet — a failure in the
                 # post-reply bookkeeping must not overwrite the real
                 # reply's already-verified outcome.

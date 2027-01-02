@@ -61,6 +61,7 @@ def test_only_probe_routes_are_public(secure_engine) -> None:
     assert client.get("/runs").status_code == 401
 
 
+@pytest.mark.usefixtures("current_chat_cache")
 def test_bridge_user_identity_is_accepted_and_threaded_to_runner(secure_engine) -> None:
     client, runner, config = secure_engine
     token = _user_token(config.tenant_id)

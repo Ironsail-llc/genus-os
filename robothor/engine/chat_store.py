@@ -23,6 +23,7 @@ from psycopg2.extras import RealDictCursor
 
 from robothor.constants import DEFAULT_TENANT
 from robothor.db.connection import get_connection
+from robothor.engine.chat_history import StoredHistory
 from robothor.engine.sanitize import sanitize_log
 from robothor.memory.vector_tuning import apply_hnsw_session
 
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from robothor.auth.deps import AuthContext
+    from robothor.engine.chat_history import HistoryRead
     from robothor.engine.models import PlanState
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,24 @@ def upsert_session(
         row = cur.fetchone()
         conn.commit()
         return int(row["id"])
+
+
+def open_chat_session(session_key: str, *, channel: str, tenant_id: str) -> int | None:
+    """Reserve an empty session before starting a turn. A competing opener wins."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO chat_sessions (tenant_id, session_key, channel)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (tenant_id, session_key) DO NOTHING
+                RETURNING id
+                """,
+                (tenant_id, session_key, channel),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return int(row[0]) if row else None
 
 
 #: The fields on an attachment row the OPERATOR authors. They are the same
@@ -241,6 +261,8 @@ def save_exchange(
     user_extras: dict[str, Any] | None = None,
     assistant_extras: dict[str, Any] | None = None,
     user_at: datetime | None = None,
+    *,
+    source_read: HistoryRead | None = None,
 ) -> list[int]:
     """Upsert session + insert user and assistant messages in one transaction.
 
@@ -265,6 +287,7 @@ def save_exchange(
     # missed telegram.py, telegram_plan_mode.py, ide.py and
     # channels/webchat.py, which is what a per-caller fix buys you: a list, and
     # the entry that gets forgotten is the one that matters.
+    from robothor.engine.chat_history import history_read
     from robothor.secrets.redaction import redact
 
     user_content = redact(user_content)
@@ -291,11 +314,21 @@ def save_exchange(
                 last_active_at = NOW(),
                 message_count = chat_sessions.message_count + 2,
                 model_override = COALESCE(%s, chat_sessions.model_override)
-            RETURNING id
+            RETURNING id, memory_revision
             """,
             (tenant_id, session_key, channel, model_override, model_override),
         )
-        session_id = cur.fetchone()["id"]
+        session = cur.fetchone()
+        session_id = session["id"]
+        read = source_read or history_read(tenant_id, session_key)
+        if read is not None and (read.tenant_id, read.session_key, read.session_id) != (
+            tenant_id,
+            session_key,
+            session_id,
+        ):
+            conn.rollback()
+            return []
+        stale = read is not None and read.revision != session["memory_revision"]
 
         # Insert both messages
         inserted_ids: list[int] = []
@@ -308,11 +341,12 @@ def save_exchange(
                 payload.update(extras)
             cur.execute(
                 """
-                INSERT INTO chat_messages (session_id, message, created_at)
-                VALUES (%s, %s::jsonb, COALESCE(%s::timestamptz, NOW()))
+                INSERT INTO chat_messages (session_id, message, created_at, memory_withdrawn_at)
+                VALUES (%s, %s::jsonb, COALESCE(%s::timestamptz, NOW()),
+                        CASE WHEN %s THEN NOW() END)
                 RETURNING id
                 """,
-                (session_id, json.dumps(payload), at),
+                (session_id, json.dumps(payload), at, stale and role == "assistant"),
             )
             inserted_ids.append(int(cur.fetchone()["id"]))
 
@@ -495,7 +529,7 @@ def load_session(
         messages = [row["message"] for row in reversed(rows)]
 
         return {
-            "history": messages,
+            "history": StoredHistory(session_row["id"], messages),
             "model_override": session_row["model_override"],
         }
 
@@ -607,7 +641,7 @@ def load_all_sessions(
             messages = [row["message"] for row in reversed(rows)]
 
             data: dict[str, Any] = {
-                "history": messages,
+                "history": StoredHistory(sess["id"], messages),
                 "model_override": sess["model_override"],
             }
             if sess.get("plan_state"):
@@ -615,6 +649,73 @@ def load_all_sessions(
             result[sess["session_key"]] = data
 
         return result
+
+
+def load_model_history_if_withdrawn(
+    session_key: str,
+    *,
+    limit: int,
+    tenant_id: str = DEFAULT_TENANT,
+    refresh: bool = False,
+) -> tuple[HistoryRead, list[dict[str, Any]] | None] | None:
+    """Return a version stamp and only current rows after a withdrawal."""
+    from robothor.engine.chat_history import HistoryRead
+
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Read the stamp and its messages in one PostgreSQL snapshot. A
+        # concurrent clear or withdrawal between statements could otherwise
+        # pair the new rows with an old stamp authorizing a local retry.
+        cur.execute(
+            """
+            SELECT s.id AS session_id, s.memory_revision, recent.*
+            FROM chat_sessions s
+            LEFT JOIN LATERAL (
+                SELECT m.id, m.message
+                FROM chat_messages m
+                WHERE m.session_id = s.id AND m.memory_withdrawn_at IS NULL
+                  AND (s.memory_revision <> 0 OR %s)
+                ORDER BY m.id DESC LIMIT %s
+            ) recent ON TRUE
+            WHERE s.tenant_id = %s AND s.session_key = %s
+            ORDER BY recent.id DESC
+            """,
+            (refresh, limit, tenant_id, session_key),
+        )
+        snapshot = cur.fetchall()
+        if not snapshot:
+            return None
+        # The outer join preserves the generation even for a zero-row read.
+        session = snapshot[0]
+        read = HistoryRead(
+            tenant_id, session_key, session["session_id"], session["memory_revision"]
+        )
+        if not read.revision and not refresh:
+            return read, None
+        return read, [row["message"] for row in reversed(snapshot) if row["id"] is not None]
+
+
+def load_model_session(
+    session_key: str,
+    limit: int = 20,
+    tenant_id: str = DEFAULT_TENANT,
+    *,
+    reserve_channel: str | None = None,
+) -> dict[str, Any]:
+    """Read visible history. A persistent writer also needs an id on its first turn."""
+    safe = load_model_history_if_withdrawn(
+        session_key, limit=limit, tenant_id=tenant_id, refresh=True
+    )
+    if safe is None:
+        if reserve_channel is not None:
+            from robothor.engine.chat_history import HistoryRead
+
+            sid = open_chat_session(session_key, channel=reserve_channel, tenant_id=tenant_id)
+            if sid is not None:
+                return {"history": [], "read": HistoryRead(tenant_id, session_key, sid, 0)}
+        return {"history": []}
+    read, rows = safe
+    return {"history": rows or [], "read": read}
 
 
 def clear_session(
@@ -888,6 +989,26 @@ async def _embed_turns(message_ids: list[int], texts: list[str]) -> None:
     """
     if not message_ids:
         return
+    loop = asyncio.get_running_loop()
+
+    def _eligible() -> set[int]:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "SELECT id FROM chat_messages WHERE id = ANY(%s) AND memory_withdrawn_at IS NULL",
+                (message_ids,),
+            )
+            return {int(row["id"]) for row in cur.fetchall()}
+
+    try:
+        eligible = await loop.run_in_executor(None, _eligible)
+    except Exception as exc:
+        logger.warning("chat turn embedding eligibility failed: %s", type(exc).__name__)
+        return
+    pairs = [(mid, text) for mid, text in zip(message_ids, texts, strict=True) if mid in eligible]
+    if not pairs:
+        return
+    message_ids, texts = [mid for mid, _ in pairs], [text for _, text in pairs]
     try:
         from robothor.llm import ollama as llm_client
 
@@ -897,7 +1018,6 @@ async def _embed_turns(message_ids: list[int], texts: list[str]) -> None:
         return
 
     try:
-        loop = asyncio.get_running_loop()
 
         def _update() -> None:
             with get_connection() as conn:
@@ -909,7 +1029,7 @@ async def _embed_turns(message_ids: list[int], texts: list[str]) -> None:
                         """
                         UPDATE chat_messages
                         SET embedding = %s, embedded_at = NOW()
-                        WHERE id = %s
+                        WHERE id = %s AND memory_withdrawn_at IS NULL
                         """,
                         (emb, mid),
                     )
@@ -943,7 +1063,7 @@ async def backfill_chat_embeddings(limit: int = 100) -> int:
                 """
                 SELECT id, message
                 FROM chat_messages
-                WHERE embedded_at IS NULL
+                WHERE embedded_at IS NULL AND memory_withdrawn_at IS NULL
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
@@ -988,7 +1108,7 @@ async def backfill_chat_embeddings(limit: int = 100) -> int:
                     """
                     UPDATE chat_messages
                     SET embedding = %s, embedded_at = NOW()
-                    WHERE id = %s
+                    WHERE id = %s AND memory_withdrawn_at IS NULL
                     """,
                     (emb, mid),
                 )
@@ -1034,6 +1154,7 @@ def search_chat_turns(
             JOIN chat_sessions s ON s.id = m.session_id
             WHERE s.tenant_id = %s
               AND m.embedding IS NOT NULL
+              AND m.memory_withdrawn_at IS NULL
               AND (split_part(s.session_key, ':', 3) <> 'room'
                    OR split_part(s.session_key, ':', 4) = ANY(%s::text[]))
             ORDER BY m.embedding <=> %s::vector

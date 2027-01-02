@@ -10,7 +10,7 @@ Follows brain/memory_system/conftest.py patterns:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -59,6 +59,25 @@ def sessions_stand(request, monkeypatch):
     from robothor.auth import session_standing
 
     monkeypatch.setattr(session_standing, "stands", lambda user_id, home_tenant_id: True)
+
+
+@pytest.fixture
+def current_chat_cache(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """In-memory store for channel tests. An explicit refresh reads its current rows."""
+    from robothor.engine import chat
+    from robothor.engine.chat_history import HistoryRead
+
+    sessions: dict[str, Any] = {}
+
+    def current(session_key: str, *, limit: int, tenant_id: str, refresh: bool = False):
+        read = HistoryRead(tenant_id, session_key, 1, 0)
+        if not refresh:
+            return read, None
+        session = sessions.get(session_key) or chat._sessions.get(session_key)
+        return read, list(session.history[-limit:]) if session and limit else []
+
+    monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", current)
+    return sessions
 
 
 @pytest.fixture(autouse=True)

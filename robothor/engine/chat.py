@@ -1,10 +1,8 @@
 """
 HTTP chat endpoints — SSE-streaming webchat for the Helm.
 
-In-memory session store with conversation history.
-Mirrors the Telegram bot's pattern: one active response per session,
-conversation history trimmed to MAX_HISTORY entries.
-
+In-memory session store with conversation history. Mirrors the Telegram bot's
+pattern: one active response per session, history trimmed to MAX_HISTORY entries.
 Endpoints:
   POST /chat/send       — Accept message, return SSE stream (delta/done/error)
   GET  /chat/history    — Return session conversation history
@@ -19,14 +17,10 @@ Endpoints:
   POST /chat/deep/start   — Start deep reasoning (RLM), return SSE stream
   GET  /chat/deep/status  — Check active deep reasoning state
 
-The in-memory ``_sessions`` dict is a bounded cache over the PostgreSQL store,
-not the truth. Each session's *history* is capped at MAX_HISTORY, and the
-number of sessions is capped at MAX_SESSIONS: creating a key past the cap
-evicts the least-recently-used session that has no running task, no pending
-plan and no deep run (the main session is never evicted). An evicted key is
-rehydrated from the store on its next message, so nothing a member said is
-lost — only the memory it occupied while idle. ``evict_idle_sessions`` is the
-TTL sweep for callers that want one.
+The in-memory ``_sessions`` dict caches PostgreSQL rows. History is capped at
+MAX_HISTORY and sessions at MAX_SESSIONS. LRU eviction spares running, planned
+and deep sessions as well as main. Evicted keys reload on the next message.
+``evict_idle_sessions`` also sweeps idle entries.
 """
 
 from __future__ import annotations
@@ -49,8 +43,21 @@ from robothor.engine.chat_attachments import AttachmentRefusal, prepare_turn
 from robothor.engine.chat_delivery import deliver_interruption, deliver_plan_interruption
 from robothor.engine.chat_delivery import final_result as delivery_result
 from robothor.engine.chat_history import MAX_HISTORY as _MAX_HISTORY
-from robothor.engine.chat_history import ChatHistory, append_turn, as_history
+from robothor.engine.chat_history import (
+    ChatHistory,
+    append_turn,
+    as_history,
+    model_exploration_output,
+    model_history,
+    retain_local,
+)
 from robothor.engine.chat_history_page import history_response, shown_messages
+from robothor.engine.chat_identity import (
+    _resolve_webchat_identity as _resolve_webchat_identity,
+)
+from robothor.engine.chat_identity import (
+    derive_user_session_key as derive_user_session_key,
+)
 from robothor.engine.chat_live import (
     drop_live_inbox,
     join_running_turn,
@@ -102,7 +109,6 @@ if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
     from robothor.engine.models import AgentRun
     from robothor.engine.runner import AgentRunner
-    from robothor.identity import IdentityContext
 
 logger = logging.getLogger(__name__)
 
@@ -134,32 +140,6 @@ def _auth_context(request: Request) -> Any:
     from robothor.engine.auth import request_context
 
     return request_context(request)
-
-
-def _resolve_webchat_identity(auth: Any) -> IdentityContext | None:
-    """Resolve the CURRENT USER identity for a webchat request's auth context.
-
-    Service-typ tokens (engine/agent → bridge calls) have no human on the
-    other end, so they get identity=None rather than a resolution attempt.
-    """
-    if getattr(auth, "is_service", False):
-        return None
-
-    from robothor.identity import resolve_identity
-
-    return resolve_identity("webchat", auth.user_id, auth.tenant_id)
-
-
-def derive_user_session_key(agent_id: str, user_id: str) -> str:
-    """The session key one member's conversation with ``agent_id`` lives under.
-
-    The ONE place this shape is written. Two callers need it — the request path
-    below and :class:`~robothor.engine.channels.webchat.WebchatChannel`, which
-    has to write a delivery into the same session the member's own requests land
-    in. Derived twice, they would drift the first time either changed and a
-    briefing would land in a session nobody reads.
-    """
-    return f"agent:{agent_id or 'main'}:user:{user_id}"
 
 
 def _effective_session_key(auth: Any, requested_key: str) -> str:
@@ -236,7 +216,7 @@ class ChatSession:
     # `session.history.append(...)` anywhere in the engine is covered without
     # being edited — including the Telegram ones round 1 missed, and the next
     # channel's. See robothor/engine/chat_history.py.
-    history: list[dict[str, Any]] = field(default_factory=ChatHistory)
+    history: ChatHistory = field(default_factory=ChatHistory)
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Assigning ``history`` wraps it; a plain list cannot be stored here.
@@ -435,7 +415,11 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 on_tool=on_tool,
                 on_status=on_status,
                 model_override=session.model_override,
-                conversation_history=target.for_model(session.history),
+                conversation_history=target.for_model(
+                    await model_history(
+                        session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                    )
+                ),
                 tenant_id=auth.tenant_id,
                 user_id=auth.user_id,
                 user_role=auth.role,
@@ -478,8 +462,12 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 )
                 if target.room is None:
                     saved = early.spawn(saving, name=f"chat-save:{session_key}")
+                    session.history.track_save(saved)
                 else:
                     await chat_rooms.saved(target, saving)
+
+            elif not final_text and target.room is None:
+                await retain_local(session.history, 1, session_key, auth.tenant_id)
 
             if _config:  # conversation memory (fire-and-forget), every exchange
                 remember_exchange(
@@ -506,8 +494,8 @@ async def chat_send(request: Request) -> StreamingResponse | JSONResponse:
                 user_message=turn,
                 assistant_text=f"[Internal error — run failed: {e}]",
             )
-            if len(session.history) > MAX_HISTORY:
-                session.history[:] = session.history[-MAX_HISTORY:]
+            if target.room is None:
+                await retain_local(session.history, 2, session_key, auth.tenant_id)
             await queue.put({"event": "error", "data": {"error": str(e)}})
         finally:
             pending.extend(seal_live_inbox(session, inbox))
@@ -567,7 +555,8 @@ async def chat_inject(request: Request) -> JSONResponse:
 
     session.history.append({"role": "system", "content": _redact_text(message)})
 
-    # Finish the ordered write before the next history request reads the store.
+    # A follow-up history page reads the store. Finish the ordered write
+    # first and let it complete even if the caller disconnects.
     if _config:
         await asyncio.shield(
             save_message_async(
@@ -650,7 +639,8 @@ async def chat_clear(request: Request) -> JSONResponse:
     session.active_plan = None
     session.plan_mode = False
 
-    # Finish the ordered write before the next history request reads the store.
+    # A follow-up history page reads the store. Finish the ordered write
+    # first and let it complete even if the caller disconnects.
     if _config:
         await asyncio.shield(
             clear_session_async(
@@ -763,7 +753,12 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 model_override=session.model_override,
                 # Limit history for plan exploration to avoid anchoring on
                 # rejected plans. Keep only the last 4 messages for context.
-                conversation_history=list(session.history[-4:]) if session.history else None,
+                conversation_history=(
+                    await model_history(
+                        session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                    )
+                )[-4:]
+                or None,
                 readonly_mode=True,
                 deep_plan=deep_plan,
                 tenant_id=auth.tenant_id,
@@ -784,7 +779,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                 user_extras=room_author,
             )
             if output and _config:
-                asyncio.create_task(
+                session.history.create_save(
                     save_exchange_async(
                         session_key,
                         message,
@@ -793,7 +788,7 @@ async def plan_start(request: Request) -> StreamingResponse | JSONResponse:
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
                         user_extras=service_sender(auth, room_author),
-                    )
+                    ),
                 )
 
             if plan_text:
@@ -907,7 +902,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
             user_extras=approved.request_room_author,
         )
         if text and _config:
-            asyncio.create_task(
+            session.history.create_save(
                 save_exchange_async(
                     session_key,
                     approved.original_message,
@@ -916,7 +911,7 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
                     model_override=session.model_override,
                     tenant_id=auth.tenant_id,
                     user_extras=plan_request_sender(approved),
-                )
+                ),
             )
         await finish_plan(session, approved, auth.tenant_id, session_key)
 
@@ -926,11 +921,9 @@ async def plan_approve(request: Request) -> StreamingResponse | JSONResponse:
             if plan.deep_plan:
                 # ── Deep plan: route to execute_deep with rich context ──
                 # Build context from plan + exploration output (last assistant message)
-                exploration_output = ""
-                for msg in reversed(session.history):
-                    if msg.get("role") == "assistant" and msg.get("content"):
-                        exploration_output = msg["content"]
-                        break
+                exploration_output = await model_exploration_output(
+                    session_key, session.history, tenant_id=auth.tenant_id
+                )
 
                 context = (
                     f"Original request: {plan.original_message}\n\n"
@@ -1180,7 +1173,9 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
                 on_tool=on_tool,
                 on_status=on_status,
                 model_override=session.model_override,
-                conversation_history=list(session.history),
+                conversation_history=await model_history(
+                    session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                ),
                 readonly_mode=True,
                 tenant_id=auth.tenant_id,
                 user_id=auth.user_id,
@@ -1192,6 +1187,7 @@ async def plan_iterate(request: Request) -> StreamingResponse | JSONResponse:
                 session, original, plan, run, feedback, auth.tenant_id, session_key
             )
             append_turn(session, user_message=feedback, assistant_text=output)
+            await retain_local(session.history, 2 if output else 1, session_key, auth.tenant_id)
             if revised:
                 await queue.put(
                     {
@@ -1307,7 +1303,9 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
             run = await _runner.execute_deep(
                 query=query,
                 on_progress=on_progress,
-                conversation_history=list(session.history),
+                conversation_history=await model_history(
+                    session_key, session.history, tenant_id=auth.tenant_id, channel="webchat"
+                ),
                 trigger_type=TriggerType.WEBCHAT,
                 tenant_id=auth.tenant_id,
                 user_id=auth.user_id,
@@ -1352,7 +1350,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
 
             # Persist to DB
             if run.output_text and _config:
-                asyncio.create_task(
+                session.history.create_save(
                     save_exchange_async(
                         session_key,
                         f"/deep {query}",
@@ -1361,7 +1359,7 @@ async def deep_start(request: Request) -> StreamingResponse | JSONResponse:
                         model_override=session.model_override,
                         tenant_id=auth.tenant_id,
                         user_extras=service_sender(auth),
-                    )
+                    ),
                 )
 
             # Signal completion

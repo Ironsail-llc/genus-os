@@ -21,7 +21,7 @@ from robothor.engine.telegram_handlers import _extract_pdf_text
 
 
 @pytest.fixture
-def bot(engine_config):
+def bot(engine_config, current_chat_cache):
     """Create a TelegramBot with mocked dependencies."""
     _sessions.clear()
     with patch("robothor.engine.telegram.Bot") as mock_bot_cls:
@@ -127,9 +127,20 @@ class TestContextPersistenceOnFailure:
         assert "Connection reset" in session.history[1]["content"]
 
     @pytest.mark.asyncio
-    async def test_error_context_carries_to_next_run(self, bot):
+    async def test_error_context_carries_to_next_run(self, bot, monkeypatch):
         """After a failed run, the next run receives the error context in its
         conversation history, so the agent knows what was previously attempted."""
+        from robothor.engine.chat_history import HistoryRead
+
+        create = MagicMock(return_value=1)
+
+        def current(key, *, tenant_id, limit):
+            return (HistoryRead(tenant_id, key, 1, 0), None) if create.called else None
+
+        monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", current)
+        monkeypatch.setattr("robothor.engine.chat_store.open_chat_session", create)
+        monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+
         # First run: failure
         bot.runner.execute = AsyncMock(
             return_value=_make_run(
@@ -143,17 +154,19 @@ class TestContextPersistenceOnFailure:
         session = get_shared_session(session_key)
 
         with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
-            await bot._run_interactive("12345", session_key, session, "Send email to Mazen")
-            await asyncio.sleep(0.05)
+            await bot._run_interactive("12345", session_key, session, "Check the inventory count")
+            await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
+
+        create.assert_called_once()
 
         # Second run: success — should see the first attempt in history
         bot.runner.execute = AsyncMock(
-            return_value=_make_run(output_text="Email sent successfully.")
+            return_value=_make_run(output_text="Inventory count checked.")
         )
 
         with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
-            await bot._run_interactive("12345", session_key, session, "Try sending the email again")
-            await asyncio.sleep(0.05)
+            await bot._run_interactive("12345", session_key, session, "Try the count again")
+            await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
 
         # The runner should have received conversation_history with the failed attempt
         call_args = bot.runner.execute.call_args
@@ -165,8 +178,107 @@ class TestContextPersistenceOnFailure:
         # the retry user msg is passed as `message`, not in history.
         # History should have the 2 entries from the failed run.
         assert len(history_passed) == 2
-        assert history_passed[0]["content"] == "Send email to Mazen"
+        assert history_passed[0]["content"] == "Check the inventory count"
         assert "Tool exec failed" in history_passed[1]["content"]
+
+    @pytest.mark.asyncio
+    async def test_first_failed_turn_retries_only_while_its_session_exists(self, bot, monkeypatch):
+        """A first failed attempt gains a current session, not a deleted history."""
+        from robothor.engine.chat_history import HistoryRead
+
+        active_ids: list[int] = []
+        next_id = iter([1, 2])
+
+        def reserve(session_key, *, channel, tenant_id):
+            assert not active_ids and channel == "telegram"
+            active_ids.append(next(next_id))
+            return active_ids[0]
+
+        def current(session_key, *, limit, tenant_id):
+            if not active_ids:
+                return None
+            return HistoryRead(tenant_id, session_key, active_ids[0], 0), None
+
+        monkeypatch.setattr("robothor.engine.chat_store.open_chat_session", reserve)
+        monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", current)
+        monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+
+        bot.runner.execute = AsyncMock(
+            return_value=_make_run(
+                output_text=None, error_message="Count unavailable", status=RunStatus.FAILED
+            )
+        )
+        session_key = bot._session_key("12345")
+        session = get_shared_session(session_key)
+        with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
+            await bot._run_interactive("12345", session_key, session, "Check the inventory count")
+            await asyncio.sleep(0.05)
+        assert active_ids == [1]
+
+        bot.runner.execute = AsyncMock(return_value=_make_run(output_text="Count checked."))
+        with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
+            await bot._run_interactive("12345", session_key, session, "Try the count again")
+            await asyncio.sleep(0.05)
+        history = bot.runner.execute.call_args.kwargs["conversation_history"]
+        assert [row["role"] for row in history] == ["user", "assistant"]
+        assert history[0]["content"] == "Check the inventory count"
+        assert "Count unavailable" in history[1]["content"]
+
+        active_ids.clear()  # A later clear must not be reversed by the hot cache.
+        bot.runner.execute = AsyncMock(return_value=_make_run(output_text="Fresh reply."))
+        with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
+            await bot._run_interactive("12345", session_key, session, "Check a fresh count")
+            await asyncio.sleep(0.05)
+        assert bot.runner.execute.call_args.kwargs["conversation_history"] is None
+        assert active_ids == [2]  # A fresh id, never the deleted one.
+        assert not any("Count unavailable" in row["content"] for row in session.history)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("held", [False, True])
+    async def test_first_failed_turn_without_delivery_does_not_verify_cache(
+        self, bot, monkeypatch, held
+    ):
+        """An unseen error reply cannot authorize hot-history reuse."""
+        from robothor.engine.agent_mode import SHADOW_DELIVERY_STATUS
+        from robothor.engine.chat_history import HistoryRead, telegram_history
+
+        reserve = MagicMock(return_value=3)
+        upsert = MagicMock()
+
+        def current(session_key, *, limit, tenant_id, refresh=False):
+            if not reserve.called:
+                return None
+            return HistoryRead(tenant_id, session_key, 3, 0), [] if refresh else None
+
+        monkeypatch.setattr("robothor.engine.chat_store.upsert_session", upsert)
+        monkeypatch.setattr("robothor.engine.chat_store.open_chat_session", reserve)
+        monkeypatch.setattr("robothor.engine.chat_store.load_model_history_if_withdrawn", current)
+        monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+        run = _make_run(
+            output_text=None, error_message="Count unavailable", status=RunStatus.FAILED
+        )
+        run.delivery_status = SHADOW_DELIVERY_STATUS if held else None
+        bot.runner.execute = AsyncMock(return_value=run)
+        if not held:
+            bot.send_message = AsyncMock(return_value=[])
+
+        session_key = bot._session_key("12345")
+        with patch("robothor.engine.telegram.save_exchange_async", new_callable=AsyncMock):
+            await bot._run_interactive(
+                "12345", session_key, get_shared_session(session_key), "Check the inventory count"
+            )
+            await asyncio.sleep(0.05)
+        upsert.assert_not_called()
+        reserve.assert_called_once()
+        history = get_shared_session(session_key).history
+        assert (
+            await telegram_history(
+                session_key, history, tenant_id=reserve.call_args.kwargs["tenant_id"]
+            )
+            == []
+        )
+        assert not history
+        reserve.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_no_output_no_error_records_user_message(self, bot):
@@ -297,3 +409,54 @@ class TestWebchatContextPersistence:
         # Error entries are the most recent, so they survive
         assert session.history[-1]["content"] == "[Run failed: LLM error]"
         assert session.history[-2]["content"] == "failed request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "raises"), [(True, True), (False, True), (False, False)])
+async def test_telegram_retry_never_brings_back_withdrawn_context(bot, monkeypatch, first, raises):
+    from robothor.engine import chat_store
+    from robothor.engine.chat_history import HistoryRead
+
+    exists = not first
+    revision = 0 if first else 1
+
+    def current(key, *, limit, tenant_id):
+        if not exists:
+            return None
+        return HistoryRead(tenant_id, key, 41, revision), None if not revision else []
+
+    def upsert(key, *, tenant_id, channel):
+        nonlocal exists
+        assert channel == "telegram"
+        exists = True
+        return 41
+
+    monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", current)
+    monkeypatch.setattr(chat_store, "open_chat_session", upsert)
+    monkeypatch.setattr("robothor.engine.telegram.remember_exchange", lambda **kwargs: None)
+    monkeypatch.setattr("robothor.engine.telegram.save_exchange_async", AsyncMock(return_value=[]))
+    bot.send_message = AsyncMock(return_value=[MagicMock(message_id=1)])
+    key = bot._session_key("12345")
+    session = get_shared_session(key)
+    if not first:
+        session.history.append({"role": "user", "content": "Withdrawn request"})
+    failure = (
+        RuntimeError("Connection reset")
+        if raises
+        else _make_run(error_message="Not available", status=RunStatus.FAILED)
+    )
+    bot.runner.execute = AsyncMock(
+        side_effect=[failure, _make_run(output_text="OK"), _make_run(output_text="Next")]
+    )
+
+    async def ask(message):
+        await bot._run_interactive("12345", key, session, message)
+        await asyncio.wait_for(bot._active_tasks["12345"], timeout=3)
+        return bot.runner.execute.await_args.kwargs["conversation_history"] or []
+
+    await ask("Check the shelves")
+    history = await ask("Try again")
+    assert [row["role"] for row in history] == ["user", "assistant"]
+    assert history[0]["content"] == "Check the shelves"
+    revision += 1
+    assert await ask("New question") == []

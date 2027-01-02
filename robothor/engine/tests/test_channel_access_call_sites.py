@@ -111,6 +111,7 @@ async def test_a_refused_slack_sender_in_a_room_is_answered_with_nothing(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_a_paired_slack_sender_runs_as_the_bound_user(monkeypatch):
     monkeypatch.setenv("ROBOTHOR_SLACK_ACCESS", "pairing")
     bound = IdentityContext(
@@ -135,6 +136,7 @@ async def test_a_paired_slack_sender_runs_as_the_bound_user(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_an_open_slack_channel_still_runs_an_unknown_sender(monkeypatch):
     monkeypatch.setenv("ROBOTHOR_SLACK_ACCESS", "open")
     bot = _slack_bot()
@@ -185,6 +187,7 @@ async def test_an_explicit_pairing_mode_beats_a_legacy_user_allowlist(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_an_unset_mode_with_a_legacy_allowlist_stays_on_allowlist(monkeypatch):
     """The compatibility clause, in the one case it is for.
 
@@ -228,6 +231,7 @@ async def test_an_unset_mode_with_no_allowlist_is_pairing(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_an_explicit_allowlist_mode_with_no_allowlist_configured(monkeypatch):
     """``allowlist`` with neither list set is ``_authorized``'s allow case, and
     the operator asked for it by name. That is different from it being the

@@ -231,6 +231,7 @@ class TestWhatItStillRefuses:
 
 class TestTheDetailIsWrittenByThePipeline:
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("current_chat_cache")
     async def test_the_shared_inbound_pipeline_records_the_channel_and_the_target(self):
         """The one thing that makes the above generic: `channels.inbound` writes
         the detail, so every channel that receives gets `ask` without the tool

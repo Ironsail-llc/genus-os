@@ -187,7 +187,7 @@ async def deliver_interruption(
         user_extras=plan_request_sender(plan) if plan is not None else service_sender(auth, extras),
     )
     if target is None:
-        asyncio.create_task(saving)
+        session.history.create_save(saving)
     else:
         from robothor.engine import chat_rooms
 

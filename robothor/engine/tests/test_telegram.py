@@ -19,7 +19,7 @@ from robothor.engine.telegram import MAX_MESSAGE_LENGTH, TelegramBot
 
 
 @pytest.fixture
-def bot(engine_config):
+def bot(engine_config, current_chat_cache):
     """Create a TelegramBot with mocked dependencies."""
     _sessions.clear()
     with patch("robothor.engine.telegram.Bot") as mock_bot_cls:
@@ -2213,6 +2213,7 @@ class TestResolveUserAttachesTelegramUserId:
         assert identity.identifier == "999888"
 
 
+@pytest.mark.usefixtures("current_chat_cache")
 class TestPerSenderIdentityThreading:
     """Task 4 — the group-chat attribution race. Identity is resolved once
     per incoming message (in the handler, where message.from_user.id is

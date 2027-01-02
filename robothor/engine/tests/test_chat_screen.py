@@ -17,7 +17,7 @@ SCREEN = {"place": "chat", "selection": [{"type": "person", "id": "x"}]}
 
 
 @pytest.fixture
-async def client(engine_config):
+async def client(engine_config, current_chat_cache):
     from fastapi import FastAPI
 
     _sessions.clear()

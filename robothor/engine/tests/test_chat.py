@@ -23,7 +23,7 @@ def mock_runner(engine_config):
 
 
 @pytest.fixture
-def chat_app(engine_config, mock_runner):
+def chat_app(engine_config, mock_runner, current_chat_cache):
     """Create a FastAPI app with chat router mounted."""
     from fastapi import FastAPI
 
@@ -792,7 +792,7 @@ class TestIdentityThreading:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["plan", "approved", "deep-approved", "deep"])
     async def test_service_turns_keep_their_origin_outside_normal_chat(
-        self, client, mock_runner, kind
+        self, client, mock_runner, kind, current_chat_cache
     ):
         from robothor.auth.deps import AuthContext
 
@@ -1084,3 +1084,95 @@ async def test_a_plan_keeps_the_service_that_wrote_the_request(client, mock_runn
         assert "Please review." in exported.text
         assert writer.user_id not in exported.text
         assert "sender_is_service" not in exported.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raises", "empty"])
+@pytest.mark.parametrize("revision", [0, 1])
+async def test_webchat_retry_uses_only_the_current_attempt(
+    client, mock_runner, monkeypatch, failure, revision
+):
+    from robothor.engine import chat, chat_store
+    from robothor.engine.chat_history import HistoryRead
+
+    exists = bool(revision)
+
+    def current(key, *, tenant_id, limit):
+        if not exists:
+            return None
+        return HistoryRead(tenant_id, key, 31, revision), [] if revision else None
+
+    def upsert(key, *, tenant_id, channel):
+        nonlocal exists
+        assert channel == "webchat"
+        exists = True
+        return 31
+
+    monkeypatch.setattr(chat_store, "open_chat_session", upsert)
+    monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", current)
+    monkeypatch.setattr(chat, "remember_exchange", lambda **kwargs: None)
+    monkeypatch.setattr(chat, "deliver_interruption", AsyncMock(return_value=False))
+    monkeypatch.setattr(chat, "save_exchange_async", AsyncMock(return_value=[]))
+    empty = AgentRun(status=RunStatus.COMPLETED, output_text="", trigger_type=TriggerType.WEBCHAT)
+    valid = AgentRun(
+        status=RunStatus.COMPLETED, output_text="Ready", trigger_type=TriggerType.WEBCHAT
+    )
+    outcomes = ([valid] if revision else []) + [
+        ValueError("Offline") if failure == "raises" else empty,
+        valid,
+        valid,
+    ]
+    mock_runner.execute = AsyncMock(side_effect=outcomes)
+
+    async def ask(message):
+        response = await client.post(
+            "/chat/send", json={"session_key": "test:main:web", "message": message}
+        )
+        assert response.status_code == 200
+
+    if revision:
+        await ask("Retired request")
+    await ask("Check the stock")
+    await ask("Please try again")
+    history = mock_runner.execute.await_args.kwargs["conversation_history"] or []
+    contents = [row["content"] for row in history]
+    assert "Check the stock" in contents
+    assert "Retired request" not in contents
+    exists = False
+    await ask("Start over")
+    assert not mock_runner.execute.await_args.kwargs["conversation_history"]
+
+
+@pytest.mark.asyncio
+async def test_rejection_feedback_expires_with_the_next_withdrawal(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from robothor.engine import chat_plan_changes, chat_store
+    from robothor.engine.chat import ChatSession
+    from robothor.engine.chat_history import HistoryRead, model_history
+    from robothor.engine.models import PlanState
+
+    session = ChatSession()
+    session.history.append({"role": "assistant", "content": "A retired draft."})
+    session.active_plan = PlanState(
+        plan_id="draft",
+        plan_text="Start",
+        original_message="Help",
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    monkeypatch.setattr(chat_plan_changes, "replace_pending_async", AsyncMock(return_value=True))
+    revision = 1
+
+    def current(key, *, tenant_id, limit):
+        return HistoryRead(tenant_id, key, 10, revision), []
+
+    monkeypatch.setattr(chat_store, "load_model_history_if_withdrawn", current)
+    reply = await chat_plan_changes.reject_plan(
+        session, SimpleNamespace(tenant_id="sample"), "session", "draft", "Use the short template"
+    )
+    assert reply.status_code == 200
+    rows = await model_history("session", session.history, tenant_id="sample")
+    assert len(rows) == 1 and "short template" in rows[0]["content"]
+    revision += 1
+    assert await model_history("session", session.history, tenant_id="sample") == []

@@ -134,7 +134,7 @@ class FakeRooms:
 
 
 @pytest.fixture
-def fake(monkeypatch) -> FakeRooms:
+def fake(monkeypatch, current_chat_cache) -> FakeRooms:
     fake = FakeRooms()
     monkeypatch.setattr("robothor.rooms.dal.get_room", fake.get_room)
     monkeypatch.setattr("robothor.rooms.dal.get_member", fake.get_member)

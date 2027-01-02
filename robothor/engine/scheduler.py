@@ -720,24 +720,24 @@ class CronScheduler:
         """Run agent, deliver output, update schedule state."""
         payload = self._build_payload(agent_config)
 
-        # Load prior session for persistent agents (like Telegram does)
         conversation_history = None
+        session_data = None
         if agent_config.session_target == "persistent":
             try:
-                from robothor.engine.chat_store import load_session
+                from robothor.engine.chat_store import load_model_session
 
                 session_key = f"cron:{dedup_key}"
-                hist_limit = (
-                    agent_config.persistent_history_limit
-                    if agent_config.persistent_history_limit > 0
-                    else 20
+                limit = agent_config.persistent_history_limit
+                session_data = await asyncio.to_thread(
+                    load_model_session,
+                    session_key,
+                    limit=limit if limit > 0 else 20,
+                    tenant_id=self.config.tenant_id,
+                    reserve_channel="cron",
                 )
-                session_data = await asyncio.to_thread(load_session, session_key, limit=hist_limit)
                 if session_data and session_data.get("history"):
                     raw_history = session_data["history"]
-                    # Drop any mid-thought assistant turns before they reach the
-                    # runner — defence against legacy poison persisted before
-                    # the save-gate existed.
+                    # Older sessions may contain incomplete assistant turns.
                     conversation_history = _filter_poisoned_history(raw_history, dedup_key)
                     logger.info(
                         "Loaded %d prior messages for persistent session %s",
@@ -760,7 +760,8 @@ class CronScheduler:
         # Mid-thought fragments and budget-capped runs would poison the next beat
         # by making the model continue a stale chain-of-thought. See
         # delivery._beat_incomplete / _looks_like_mid_thought for the heuristics.
-        if agent_config.session_target == "persistent" and run.output_text:
+        read = session_data.get("read") if session_data else None
+        if read is not None and run.output_text:
             skip_reason = _persistent_save_skip_reason(run)
             if skip_reason:
                 logger.info("Skipped persistent-save for cron:%s: %s", dedup_key, skip_reason)
@@ -768,15 +769,16 @@ class CronScheduler:
                 try:
                     from robothor.engine.chat_store import save_exchange
 
-                    session_key = f"cron:{dedup_key}"
-                    await asyncio.to_thread(
+                    if await asyncio.to_thread(
                         save_exchange,
-                        session_key,
+                        f"cron:{dedup_key}",
                         payload,
                         run.output_text,
                         channel="cron",
-                    )
-                    logger.debug("Saved persistent session for %s", session_key)
+                        tenant_id=self.config.tenant_id,
+                        source_read=read,
+                    ):
+                        logger.debug("Saved persistent session for %s", dedup_key)
                 except Exception as e:  # noqa: BLE001 - the run already happened; saving is best-effort
                     logger.warning("Failed to save persistent session for %s: %s", dedup_key, e)
 
@@ -1024,7 +1026,7 @@ class CronScheduler:
             conversation_history = None
             try:
                 from robothor.engine.chat import get_main_session_key
-                from robothor.engine.chat_store import load_session
+                from robothor.engine.chat_store import load_model_session
 
                 session_key = get_main_session_key()
                 hist_limit = (
@@ -1033,7 +1035,7 @@ class CronScheduler:
                     else 40
                 )
                 session_data = await asyncio.to_thread(
-                    load_session, session_key, limit=hist_limit, tenant_id=tenant_id
+                    load_model_session, session_key, limit=hist_limit, tenant_id=tenant_id
                 )
                 if session_data and session_data.get("history"):
                     conversation_history = session_data["history"]

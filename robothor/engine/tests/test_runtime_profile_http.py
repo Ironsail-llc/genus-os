@@ -30,6 +30,7 @@ from robothor.identity import IdentityContext
 
 
 @pytest.mark.timeout(60)
+@pytest.mark.usefixtures("current_chat_cache")
 async def test_chat_ack_progress_stop_and_audit_during_profile_lookup(
     request,
     audit_store,  # noqa: F811

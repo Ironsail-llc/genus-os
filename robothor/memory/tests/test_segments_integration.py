@@ -30,8 +30,6 @@ from psycopg2.extras import RealDictCursor, execute_values  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 MIGRATION = "187_memory_segments"
-# Indexing also checks that its source turns have not been withdrawn.
-THROUGH = "212_chat_memory_withdrawal"
 SQL_FILE = REPO / "crm" / "migrations" / f"{MIGRATION}.sql"
 MANIFEST = REPO / "robothor" / "migrations" / "manifest.txt"
 
@@ -65,7 +63,10 @@ def test_the_migration_is_in_the_manifest() -> None:
 
 @pytest.fixture
 def pg(scratch_db, monkeypatch):
-    db, dsn = scratch_db(through=THROUGH)
+    # Exercise the current session writer as well as the segment indexer.
+    from robothor.db.migrate import _discover
+
+    db, dsn = scratch_db(through=list(_discover())[-1].migration_id)
 
     from robothor.db.connection import _apply_ann_scan_mode
 

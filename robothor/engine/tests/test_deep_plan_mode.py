@@ -352,7 +352,7 @@ class TestPlanApproveDeepBranch:
         return runner
 
     @pytest.fixture
-    def app(self, mock_runner):
+    def app(self, mock_runner, current_chat_cache):
         """Create a minimal FastAPI test app with chat endpoints."""
         from fastapi import FastAPI
 
@@ -395,7 +395,7 @@ class TestPlanApproveDeepBranch:
             assert call_kwargs.kwargs.get("readonly_mode") is True
 
     @pytest.mark.asyncio
-    async def test_plan_approve_routes_to_deep(self, app, mock_runner):
+    async def test_plan_approve_routes_to_deep(self, app, mock_runner, current_chat_cache):
         """Approving a deep plan should call execute_deep with context_override."""
         from datetime import UTC, datetime
 
