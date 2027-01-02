@@ -128,6 +128,10 @@ def _isolated_settings(monkeypatch):
             name.startswith(("ROBOTHOR_", "GENUS_"))
             or name.endswith(("_API_KEY", "_API_TOKEN"))
             or name in DEPRECATED_ALIASES
+            # Service-registry URL overrides are not ROBOTHOR_/GENUS_-prefixed,
+            # and a host that sets one (a split-deployment shell or a CI step)
+            # would otherwise redirect the doctor checks under test.
+            or name in {"BRIDGE_URL", "ORCHESTRATOR_URL", "VISION_URL", "VISION_SERVICE_URL"}
         ):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ROBOTHOR_WORKSPACE", tempfile.mkdtemp(prefix="genus-doctor-"))
