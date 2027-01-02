@@ -78,6 +78,10 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/chat_recovery.py::read_outcome": 1,
     # ── The durable effect ledger and run controls, in the run's OWN tenant
     # (context.tenant_id), or a record read back in the tenant that wrote it ──
+    # Resume admission, setup and restore use the active run's tenant. The
+    # daemon uses the tenant of the run it selected. The checkpoint cannot
+    # supply a tenant, and the run owner is checked again before returning.
+    "robothor/engine/checkpoint.py::CheckpointManager.load_latest": 1,
     "robothor/engine/runtime/chat_effect_recovery.py::reconcile_record": 1,
     "robothor/engine/runtime/classification_audit.py::_has_run": 1,
     "robothor/engine/runtime/classified_deadline.py::_persist": 1,

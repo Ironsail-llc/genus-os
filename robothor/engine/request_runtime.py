@@ -53,7 +53,8 @@ def prepare_loop(
     guardrail_engine = runner._create_guardrails(agent_config)
 
     # ── v2: Initialize in-conversation todo list ──
-    if agent_config.todo_list_enabled:
+    # Checkpoint recovery can already have restored the checklist and reminder state.
+    if agent_config.todo_list_enabled and session.todo_list is None:
         from robothor.engine.todolist import TodoList
 
         session.todo_list = TodoList(items=[])

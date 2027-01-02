@@ -69,8 +69,14 @@ The child must treat that block as the goal — not whatever the surface message
 **2. Plan with `todo_write` if the run has ≥3 steps.**
 Call `todo_write` early in the run with the concrete steps. Mark `in_progress`/`completed` as you go. The list drives the runner's reminder injection every ~10 turns and surfaces to Telegram for human-facing runs.
 
-**3. Don't silently drop unfinished work.**
-If the run exhausts iterations/budget with `pending` or `in_progress` items AND `parent_task_id` was passed in, the runtime automatically writes `Continue: <first unfinished item>` to the parent's `next_action` and promotes the parent to a thread if not already tagged. This is `_escalate_unfinished_todos` in `robothor/engine/runner.py` — the agent doesn't have to do anything. But the agent DOES have to (a) actually use `todo_write` for this to work, and (b) leave items in the list truthfully — a `completed` status means the work is actually done.
+**3. Leave unfinished work visible.**
+Mark each item complete only after verifying the result. An assigned task stays open when its own checklist has pending items or a worker reports unfinished items to the same parent run and task. A second worker finishing its list cannot clear the first worker's hold.
+
+A worker that fails, times out or is cancelled can leave pending work even before it writes its first checklist. When a worker result includes `task_hold`, the lead's turn can finish while the task stays open. Check the current task and verify the outstanding item against the underlying record. If authorized, call `resolve_task` once the work is complete. Otherwise record the next step and arrange follow-up. The hold itself does not schedule a run.
+
+If a run stops at a limit, verify the last action against the system that owns the result before continuing. A closing summary can describe partial progress. Check the current task before repeating any action or reporting success.
+
+With the default escalation setting, a worker given `parent_task_id` also writes its first unfinished item to the task's `next_action` and adds the `thread` tag. When the main heartbeat sees an eligible thread, it can use `get_task` with that ID to check the current owner, status and next step. Check the recorded result of earlier actions before continuing. Completion of a parent run does not schedule another assignment.
 
 **4. (Opt-in) Promote leftover items to real CRM subtasks.**
 When the manifest sets both `todo_list_enabled: true` AND `task_protocol: true`, AND the engine env carries `ROBOTHOR_TODO_PROMOTE_SUBTASKS_ENABLED=1`, unfinished todo items at run-end are ALSO converted into real CRM subtasks under the parent thread (up to `MAX_PROMOTIONS_PER_RUN = 5`). Promoted subtasks carry the `promoted_todo` tag, the parent's `assigned_to_agent` and `priority`, and a content-hash body marker that makes the operation idempotent across retries. A parent already tagged `promoted_todo` is skipped (one-level cycle guard). The Helm task board renders the queue and the planner gets discrete units to re-plan instead of one free-text hint. Implemented in `robothor/engine/todo_promotion.py`.

@@ -634,6 +634,7 @@ class RunLifecycleMixin:
         try:
             from robothor.engine.checkpoint import CheckpointManager
             from robothor.engine.scratchpad import Scratchpad
+            from robothor.engine.task_completion import restore_delegation
 
             checkpoint_data = CheckpointManager.load_latest(run_id, tenant_id=session.run.tenant_id)
             if not checkpoint_data:
@@ -658,11 +659,10 @@ class RunLifecycleMixin:
 
                 session.run.task_text = task_text_for_column(record["request"])
 
-            # Restore scratchpad
             scratchpad_data = checkpoint_data.get("scratchpad")
             todo_data: dict[str, Any] | None = None
             if scratchpad_data and isinstance(scratchpad_data, dict):
-                # Phase 5: extract embedded TodoList before scratchpad rebuild.
+                restore_delegation(session.run, run_id, scratchpad_data)
                 todo_data = scratchpad_data.pop("_todo_list", None)
 
             # Phase 5: rebuild the in-conversation TodoList from the saved

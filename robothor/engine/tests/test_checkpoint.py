@@ -50,6 +50,28 @@ class TestCheckpointManager:
             result = CheckpointManager.load_latest("nonexistent")
         assert result is None
 
+    def test_load_checks_the_run_in_its_own_tenant_before_using_saved_state(self):
+        from robothor.db.connection import current_tenant_scope
+        from robothor.engine.checkpoint import CHECKPOINT_SCHEMA_VERSION
+
+        opened = []
+
+        def acquire():
+            opened.append(current_tenant_scope())
+            conn = MagicMock()
+            conn.__enter__.return_value.cursor.return_value.fetchone.side_effect = [
+                {"schema_version": CHECKPOINT_SCHEMA_VERSION, "scratchpad": {}},
+                {"tenant_id": "owner"},
+            ]
+            return conn
+
+        before = current_tenant_scope()
+        with patch("robothor.db.connection.get_connection", side_effect=acquire):
+            assert CheckpointManager.load_latest("prior", tenant_id="other") is None
+            assert CheckpointManager.load_latest("prior", tenant_id="owner") is not None
+        assert opened == ["other", "owner"]
+        assert current_tenant_scope() == before
+
 
 class TestCheckpointImages:
     """A turn's image blocks are not copied into every checkpoint row."""

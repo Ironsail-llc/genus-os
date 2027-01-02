@@ -652,39 +652,19 @@ Converts raw log data into prioritized actions, with an LLM gatekeeper controlli
 
 Every task lives in one of two tiers, and flows between them automatically.
 
-**Short list (in-run, ephemeral) — `todo_write`.**
-Implemented in `robothor/engine/todolist.py`. An agent inside a single LLM loop calls `todo_write` with the steps it's about to execute, marks them `in_progress`/`completed` as it goes, and the runner injects a reminder every ~10 turns. The list evaporates when the run ends — it's per-run working memory, not persistent state.
+**Run checklist.**
+Agents record steps with `todo_write`. A saved checkpoint can restore the list when the run resumes. At finalization, pending or in-progress items prevent automatic task resolution, including when a direct worker reports unfinished work for the same tenant, parent run and task. A worker on a separate task cannot hold the parent open this way.
+
+A run that reaches an engine limit or ends with an error can still return a final summary. The engine leaves its assignment open and keeps its failure tags. When the task still belongs to the agent and has no plan or scheduled follow-up, the engine records a verification step against the version it read. A concurrent edit wins. A failed, timed-out or cancelled worker signals the hold to its parent on the same assignment, even if it never created a checklist. The parent alone updates the task at finalization. It saves any verification step and removes old failure tags in one version-checked write. An explicitly resolved task stays closed.
 
 **Long list (cross-beat, persistent) — the THREAD POOL.**
 Tasks tagged `thread` in `crm_tasks`. Lives across heartbeats. Every main heartbeat, the warmup hook runs `auto_close_completed_threads()` → `plan_all_stalled()` → renders the pool (`robothor/engine/thread_pool.py:_thread_pool_context`). The forward planner (`robothor/engine/thread_planner.py`, Stage 4) reads each stalled thread's history and either writes a concrete `next_action` (heuristic matched) or `question_for_operator` (needs the operator). Autonomy decisions go through `robothor/engine/autonomy.py::classify_action` where objective vetoes beat numeric budgets.
 
-**Connecting wire — auto-escalation (Stage 5).**
-When a worker spawn carries `parent_task_id`, that ID is stored on `SpawnContext` (`robothor/engine/models.py`). At run end, `_escalate_unfinished_todos` (`robothor/engine/runner.py`) inspects `session.todo_list`. If any items are `pending` or `in_progress`:
+**Handoff to the thread pool.**
+By default, `todo_escalation.py` writes the first unfinished item to the parent task's `next_action` and adds the `thread` tag. This write runs separately from the decision to keep the task open. The main heartbeat can see eligible threads by ID and title. It needs permission to read the task to fetch the next step. A completed run does not automatically trigger a new run on the owning agent.
 
-1. Writes `Continue: <first unfinished item>` as the parent's `next_action` via `dal.set_next_action`
-2. Adds `thread` tag if missing; seeds `objective` from the title if empty
-
-Next heartbeat, the task appears in the pool with a concrete next step — closed loop.
-
-```
-create_task ──▶ worker run (todo_write)
-                     │
-                     ├─ all completed ──▶ resolve_task
-                     │
-                     └─ items pending ──▶ parent gets next_action + thread tag
-                                              │
-                                              ▼
-                                        THREAD POOL
-                                              │
-                                 (next heartbeat) forward planner
-                                              │
-                                   ┌──────────┴──────────┐
-                                   ▼                     ▼
-                           main spawns worker      set_question →
-                           with parent_task_id     operator decides
-                                   │                     │
-                                   └──────── loop ──────┘
-```
+**Resuming an interrupted assignment.**
+When checkpointing is enabled, the first pending handoff requests a save before the usual interval. On restart the runtime checks the recorded root run, tenant, task and agent against the current assignment. A missing or conflicting binding requires reconciliation. A closed task that was reopened after the saved run began is a new assignment, even if its ID and owner are unchanged. At finalization the resumed run checks the assignment again and records progress or failure only if the task revision still matches. A newer edit wins. No worker text in the checkpoint grants authority. A crash before the save commits can still leave the earlier checkpoint as the last one available.
 
 **Flags.**
 | Env var | Default | Controls |

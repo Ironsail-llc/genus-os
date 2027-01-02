@@ -359,7 +359,7 @@ class RunFinalizationMixin:
         log_run_end(run, trace)
         sync_final_run_cost(run)
 
-        capture_pending_items(run, session)
+        capture_pending_items(run, session, spawn_context)
         # ── [GUARDRAIL] Post-run checks (require finished run + config) ──
         if agent_config is not None:
             try:
@@ -857,23 +857,25 @@ class RunFinalizationMixin:
             from robothor.engine.models import RunStatus
             from robothor.engine.task_completion import (
                 close_run_task,
-                handed_off,
+                finalization_revision,
                 keep_completed_task_open,
                 read_run_task,
             )
 
-            if handed_off(run):
+            allowed, revision = finalization_revision(run)
+            if not allowed:
                 return
             if run.status in _ERROR_STATUSES:
                 from robothor.engine.run_task_outcome import record_unsuccessful_run
 
-                record_unsuccessful_run(run, dal_update_task)
+                guarded = functools.partial(dal_update_task, expected_rev=revision)
+                record_unsuccessful_run(run, guarded if revision is not None else dal_update_task)
                 return
             if run.status != RunStatus.COMPLETED:
                 return
 
             task = read_run_task(run)
-            if keep_completed_task_open(run, task):
+            if keep_completed_task_open(run, task, expected_rev=revision):
                 return
             mode = run_verification_mode()
             if mode in ("off", "observe"):

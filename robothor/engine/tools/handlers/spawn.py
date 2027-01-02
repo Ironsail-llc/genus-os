@@ -12,10 +12,14 @@ from typing import TYPE_CHECKING, Any
 from robothor.engine.models import SpawnContext
 from robothor.engine.sanitize import sanitize_log
 from robothor.engine.spawn_cancel import ChildRunWatch, finalize_abandoned_child
+from robothor.engine.task_completion import worker_delegation
 from robothor.engine.tools.constants import OPT_IN_TOOLS
+
+_TASK_HOLD = "Verify pending work before resolving. Arrange follow-up if unfinished."
 
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
+    from robothor.engine.models import AgentRun
     from robothor.engine.runner import AgentRunner
     from robothor.engine.tools.dispatch import ToolContext
 
@@ -299,7 +303,6 @@ async def _handle_spawn_agent(
             else spawn_ctx.allowed_agents & child_targets
         )
 
-    # Build child SpawnContext
     child_spawn_ctx = SpawnContext(
         parent_run_id=spawn_ctx.parent_run_id,
         parent_agent_id=agent_id,
@@ -310,6 +313,7 @@ async def _handle_spawn_agent(
         allowed_agents=child_targets,
         fleet_release_id=spawn_ctx.fleet_release_id,
         spawn_limits=child_limits,
+        delegation=spawn_ctx.delegation,
         remaining_token_budget=spawn_ctx.remaining_token_budget,
         remaining_cost_budget_usd=spawn_ctx.remaining_cost_budget_usd,
         parent_trace_id=spawn_ctx.parent_trace_id,
@@ -402,6 +406,13 @@ async def _handle_spawn_agent(
             0.0, spawn_ctx.remaining_cost_budget_usd - run.total_cost_usd
         )
 
+    return _worker_result(run, child_agent_id, child_spawn_ctx, elapsed_ms)
+
+
+def _worker_result(
+    run: AgentRun, child_agent_id: str, child_spawn_ctx: SpawnContext, elapsed_ms: int
+) -> dict[str, Any]:
+    """Keep the actionable fields visible even when the result is shortened."""
     result: dict[str, Any] = {
         "agent_id": child_agent_id,
         "run_id": run.id,
@@ -413,6 +424,15 @@ async def _handle_spawn_agent(
         "total_cost_usd": run.total_cost_usd,
         "steps": len(run.steps),
     }
+    owner = worker_delegation(run, child_spawn_ctx)
+    if owner is not None and owner.pending:
+        # Retained summaries show three fields. Keep the hold, agent and status visible.
+        result = {
+            "task_hold": _TASK_HOLD,
+            "agent_id": child_agent_id,
+            "status": run.status.value,
+            **result,
+        }
     if run.error_message:
         result["error"] = run.error_message
 
@@ -494,12 +514,20 @@ async def _handle_spawn_agents(
             else:
                 results.append({"status": "completed", "result": str(r)})
 
-    return {
+    summary: dict[str, Any] = {
         "results": results,
         "total": len(agents_list),
         "completed": completed,
         "failed": failed,
     }
+    if any(isinstance(r, dict) and r.get("task_hold") == _TASK_HOLD for r in results):
+        summary = {
+            "task_hold": _TASK_HOLD,
+            "completed": completed,
+            "total": len(agents_list),
+            **summary,
+        }
+    return summary
 
 
 # Register handlers — wrap to extract agent_id from ctx
