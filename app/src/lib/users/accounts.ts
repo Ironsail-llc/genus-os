@@ -83,12 +83,22 @@ export interface BindingGrant {
   expires_at: string | null;
   /** The one IdP that may spend it, or `null` for any configured issuer. */
   issuer: string | null;
+  /** Why the sign-in will be refused all the same, in the bridge's words. */
+  warning: string | null;
 }
 
-export function normalizeGrant(raw: unknown): BindingGrant | null {
+/** The grant in a route's reply, with the warning the reply carries beside it. */
+export function normalizeGrant(body: unknown): BindingGrant | null {
+  const reply = body as { grant?: unknown; warning?: unknown } | null | undefined;
+  const raw = reply?.grant;
   if (!raw || typeof raw !== "object") return null;
   const row = raw as Record<string, unknown>;
   const id = text(row.id);
   if (!id) return null;
-  return { id, expires_at: maybeText(row.expires_at), issuer: maybeText(row.issuer) };
+  return {
+    id,
+    expires_at: maybeText(row.expires_at),
+    issuer: maybeText(row.issuer),
+    warning: maybeText(reply?.warning),
+  };
 }

@@ -181,6 +181,11 @@ authority via the `/api/auth/sso` exchange:
 - **Generic OIDC** — set `AUTH_OIDC_ISSUER` + `AUTH_OIDC_CLIENT_ID` (+ secret,
   name) for a standard IdP redirect flow (Okta / Entra / Google / Keycloak…).
 
+With `GENUS_SSO_INVITATION_ONLY` on at the bridge, a refused exchange carries
+`code: invitation_required`. `lib/auth.ts` raises it as a `CredentialsSignin`
+(the only Auth.js error whose `code` reaches the page), and `/signin` tells the
+person to ask for an invitation.
+
 **`AUTH_URL` must be the public origin** — the scheme+host a browser actually
 uses (`https://helm.example.com`), alongside `CF_ACCESS_TEAM_DOMAIN` /
 `CF_ACCESS_AUD` and `AUTH_SECRET`. Next's standalone server binds

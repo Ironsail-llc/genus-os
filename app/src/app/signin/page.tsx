@@ -10,6 +10,7 @@ import {
   cfAccessEnabled,
   resolveSignInMode,
 } from "@/lib/cf-access";
+import { isInvitationRequired } from "@/lib/sign-in-refusal";
 
 /**
  * Sign-in page. When the deployment trusts Cloudflare Access and the edge
@@ -32,12 +33,16 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Your sign-in could not be completed. Your account may not be set up for SSO yet: ask your administrator to invite you again or to enable SSO for your address. If sign-in fails for everyone, the dashboard cannot reach its sign-in service.",
 };
 
+// Shown for every refused account alike, so it does not claim to know why.
+const INVITATION_MESSAGE =
+  "You do not have access yet. Ask your administrator to invite you, then sign in again.";
+
 export default async function SignInPage({
   searchParams,
 }: {
-  searchParams: Promise<{ callbackUrl?: string; error?: string }>;
+  searchParams: Promise<{ callbackUrl?: string; error?: string; code?: string }>;
 }) {
-  const { callbackUrl, error } = await searchParams;
+  const { callbackUrl, error, code } = await searchParams;
   const requestHeaders = await headers();
   const cfEnabled = cfAccessEnabled();
   const hasCfHeader = Boolean(requestHeaders.get(CF_JWT_HEADER));
@@ -57,11 +62,8 @@ export default async function SignInPage({
     errorParam: error,
   });
 
-  if (mode === "cf-redirect") {
-    redirect(
-      `/signin/cloudflare?callbackUrl=${encodeURIComponent(callbackUrl || "/")}`,
-    );
-  }
+  const cloudflareSignIn = `/signin/cloudflare?callbackUrl=${encodeURIComponent(callbackUrl || "/")}`;
+  if (mode === "cf-redirect") redirect(cloudflareSignIn);
 
   async function doSignIn() {
     "use server";
@@ -69,7 +71,9 @@ export default async function SignInPage({
   }
 
   const errorMessage = error
-    ? (ERROR_MESSAGES[error] ?? "Sign-in failed. Please try again.")
+    ? isInvitationRequired({ code })
+      ? INVITATION_MESSAGE
+      : (ERROR_MESSAGES[error] ?? "Sign-in failed. Please try again.")
     : null;
 
   return (
@@ -91,6 +95,17 @@ export default async function SignInPage({
         </div>
         {errorMessage && (
           <p className="text-center text-sm text-destructive">{errorMessage}</p>
+        )}
+        {/* The error in the address suppresses the automatic hand-off, so offer
+            it by hand. A plain link: the route signs in, and must not be
+            prefetched. */}
+        {errorMessage && cfEnabled && hasCfHeader && (
+          <a
+            href={cloudflareSignIn}
+            className="text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+          >
+            Sign in again
+          </a>
         )}
         {localEnabled && <LocalSignInForm callbackUrl={callbackUrl || "/"} />}
 

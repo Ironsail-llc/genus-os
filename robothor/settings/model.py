@@ -2121,6 +2121,19 @@ class AuthSettings(SettingsGroup):
         "still spent by one verified sign-in for exactly that address.",
         since="1.117.0",
     )
+    sso_invitation_only: bool = declare(
+        False,
+        "GENUS_SSO_INVITATION_ONLY",
+        "People join by invitation only: a first SSO sign-in with no live "
+        "invitation (binding grant) creates no account, and the sign-in page "
+        "says to ask an administrator for one. People who already sign in "
+        "with SSO are unaffected. Off by default: a first sign-in from an "
+        "accepted issuer creates a member account in the tenant that claims "
+        "the address's domain, else in the default tenant.",
+        since="1.167.0",
+        restart_required=True,
+        restart_units=("robothor-bridge",),
+    )
     trusted_proxies: str = declare(
         "",
         "GENUS_TRUSTED_PROXIES",

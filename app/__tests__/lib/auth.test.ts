@@ -100,6 +100,47 @@ describe("dashboard OIDC and Bridge session binding", () => {
     },
   );
 
+  it("names an uninvited person's refusal so the sign-in page can explain it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        response(false, {
+          error: "account not eligible for SSO",
+          code: "invitation_required",
+        }),
+      ),
+    );
+
+    // A CredentialsSignin, because Auth.js carries only that error's `code`
+    // to the sign-in page; every other error arrives as `Configuration`.
+    await expect(
+      bridgeJwtCallback({
+        token: {},
+        account,
+        profile: verifiedProfile,
+        trigger: "signIn",
+      }),
+    ).rejects.toMatchObject({
+      type: "CredentialsSignin",
+      code: "invitation_required",
+    });
+  });
+
+  it("does not repeat a code it does not know", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(response(false, { code: "something_else" })),
+    );
+    await expect(
+      bridgeJwtCallback({
+        token: {},
+        account,
+        profile: verifiedProfile,
+        trigger: "signIn",
+      }),
+    ).rejects.toThrow("bridge sign-in exchange failed");
+  });
+
   it("binds a usable session only after a successful verified exchange", async () => {
     const fetchMock = vi.fn().mockResolvedValue(response(true, exchangeResult));
     vi.stubGlobal("fetch", fetchMock);

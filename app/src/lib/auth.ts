@@ -36,6 +36,7 @@ import {
   verifyCfAccessJwt,
 } from "@/lib/cf-access";
 import { getServiceUrl, rootTenant } from "@/lib/services/registry";
+import { INVITATION_REQUIRED, isInvitationRequired } from "@/lib/sign-in-refusal";
 
 const OIDC_ISSUER = process.env.AUTH_OIDC_ISSUER;
 const BRIDGE_URL = () => getServiceUrl("bridge") || "http://localhost:9100";
@@ -140,6 +141,15 @@ export class MfaRequiredError extends CredentialsSignin {
   code = "mfa_required";
 }
 
+/**
+ * Thrown when the bridge admits invited people only and this person is not.
+ * A `CredentialsSignin` even for OIDC: it is the only Auth.js error whose
+ * `code` reaches the sign-in page. Others arrive there as `Configuration`.
+ */
+export class InvitationRequiredError extends CredentialsSignin {
+  code = INVITATION_REQUIRED;
+}
+
 // Credentials-style providers carry no `profile`; the authorize() return value
 // arrives as `user`. Re-validate here so the jwt callback never trusts a
 // malformed object — same reasoning as cfClaimsFromUser above.
@@ -187,10 +197,14 @@ async function bridgeSsoExchange(claims: {
       },
       body: JSON.stringify(claims),
     });
-    if (!res.ok) return null;
     const result: unknown = await res.json();
+    if (!res.ok) {
+      if (isInvitationRequired(result)) throw new InvitationRequiredError();
+      return null;
+    }
     return isSsoResult(result) ? result : null;
-  } catch {
+  } catch (error) {
+    if (error instanceof InvitationRequiredError) throw error;
     return null;
   }
 }

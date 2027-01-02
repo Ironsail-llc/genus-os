@@ -53,10 +53,9 @@ automatically, so it works with RLS enforcing.
 4a. Add the child's people (see [Add people to a child](#add-people-to-a-child)).
     A binding grant armed by the root operator signs the person in to the
     tenant that holds the account; grants armed by a child admin apply only
-    to addresses routed to that child. A routing-override grant for a CHILD
-    account is armed from the CLI (`genus auth grant-binding`); dashboard
-    invites arm grants that apply only to addresses routed to the inviting
-    tenant.
+    to addresses routed to that child. The root operator arms one from the CLI
+    (`genus auth grant-binding`) or by switching into the child in the
+    dashboard and inviting there.
 5. Move any account that already exists in the wrong tenant, BEFORE claiming
    its domain (see [Move an account](#move-an-account-to-another-tenant)).
 6. Optional: claim the child's SSO domains, so that NEW people nobody has
@@ -316,13 +315,13 @@ binds the account to their IdP identity, and signs them in to the child.
 
 A binding grant armed by the root operator signs the person in to the tenant
 that holds the account; grants armed by a child admin apply only to addresses
-routed to that child. A routing-override grant for a CHILD account is armed
-from the CLI (`genus auth grant-binding`); dashboard invites arm grants that
-apply only to addresses routed to the inviting tenant. The dashboard's invite
-and re-arm routes create a grant in the tenant the caller is acting in, so a
-root owner who switches into a child and invites there gets a grant with the
-child's rules, and that sign-in is refused unless the address routes to the
-child. A root grant overrides domain
+routed to that child. "Root operator" means a shell on the appliance
+(`genus auth grant-binding`), or an owner or admin whose home is the platform
+tenant using the dashboard, at home or switched into the child. The dashboard's
+invite and re-arm routes create the grant in the tenant the caller is acting
+in, and read a switched-in operator's account again at that moment: one
+disabled or demoted since switching arms a grant with the child's rules. A root
+grant overrides domain
 routing only when the tenant the address routes to has no account for it at
 all, so it can never take a sign-in that routing already names an account
 for. When it does override, the bridge writes an `auth.sso.grant_bound` audit
@@ -349,11 +348,53 @@ WHERE tenant_id = 'acme-child-a' AND email = 'alice@example.com';
 The person can then sign in with their password, and is signed in to the
 child.
 
+### When a root invitation cannot work
+
+The dashboard tells a root operator, who may see every tenant, when an SSO
+invitation would be wasted. A tenant's own admin is never told any of this.
+
+- **The person has an account in another tenant** that decides where they sign
+  in: one in the tenant their address routes to, or one already bound to the
+  identity provider. The invite is refused and nothing is created. Move the
+  account instead (`genus tenant move-account --email alice@example.com --to
+  acme-child-a`), then choose **Arm an SSO grant** on its row if they have
+  never signed in with SSO.
+- **Another tenant has an open root invitation for them.** With both open,
+  neither is used. List the other with `genus auth grants --tenant <id>` and
+  cancel it with `genus auth revoke-binding <grant id> --tenant <id>`.
+
+**One person, two accounts.** When both tenants already have an account for the
+address, `move-account` refuses. To keep the other one, disable this one. To
+bring the person here, first delete the account here, only if nobody has ever
+used it, as the application role:
+
+```sql
+DELETE FROM user_accounts a
+WHERE a.tenant_id = 'acme-child-a' AND a.email = 'alice@example.com'
+  AND a.idp_issuer IS NULL AND a.password_hash IS NULL AND a.last_login_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM tenant_users t
+    WHERE t.tenant_id = a.tenant_id AND t.telegram_user_id IS NOT NULL
+      AND (t.user_id = a.id::text OR t.person_id = a.person_id))
+  AND NOT EXISTS (
+    SELECT 1 FROM user_channel_identities c
+    WHERE c.tenant_id = a.tenant_id AND c.revoked_at IS NULL
+      AND (c.user_id = a.id::text OR c.user_id IN (
+        SELECT t.user_id FROM tenant_users t
+        WHERE t.tenant_id = a.tenant_id AND t.person_id = a.person_id)));
+```
+
+`DELETE 1` means the account had no password, no dashboard sign-in, no Telegram
+link and no live channel pairing, and is gone: run `move-account`. `DELETE 0`
+means it has at least one of those, or no account matched, so find out which
+account the person needs before changing either.
+
 ## SSO domains: where a new user lands
 
 A brand-new SSO user (someone nobody has added) is provisioned into the tenant
 that **claims their email domain**, and into the default tenant
-(`ROBOTHOR_DEFAULT_TENANT` of the bridge) when no tenant does. Claims are
+(`ROBOTHOR_DEFAULT_TENANT` of the bridge) when no tenant does, unless the
+instance admits people [by invitation only](#joining-by-invitation-only). Claims are
 optional, and only matter for people like that: anyone the root operator
 added with `genus user add --sso` and armed a binding grant for signs in to
 the tenant that holds their account, provided the tenant the address routes
@@ -403,9 +444,41 @@ The same list is `settings.sso_domains` on `PATCH /api/tenants/{id}`.
   acme-child-a`) from a root shell, for an account added with `--sso`, is
   spent by that person's first SSO sign-in, which signs them in to
   `acme-child-a` whatever any claim says, unless the tenant the address routes
-  to already holds an account for it. A grant armed from the dashboard (by
-  anyone, including a root owner acting in a child) is spent only when the
-  address routes to the tenant it was armed in.
+  to already holds an account for it. A grant a root owner or admin arms from
+  the dashboard while switched into `acme-child-a` does the same. One that
+  tenant's own admin arms is spent only when the address routes to it, and the
+  dashboard warns when it does not.
+
+### Joining by invitation only
+
+With `GENUS_SSO_INVITATION_ONLY=true` on the bridge, a first SSO sign-in
+never creates an account. A domain claim then lets nobody in by itself; it
+decides whose invitations count:
+
+| Invitation armed by | Honoured |
+|---|---|
+| The root operator: from a root shell, or an owner or admin of the platform tenant switched into the child in the dashboard | Whatever the address's domain, unless the tenant the address routes to already holds an account for it |
+| A tenant's own admin, from the dashboard | Only when the address routes to that tenant: the tenant claims the domain, or it is the default tenant and nobody does |
+
+So for a child's admins to invite their own people, claim the child's domain
+first. For one person on any other domain, a root owner or admin switches into
+the child and invites them there. If the child's admin has already invited
+them, the account exists: switch in and choose **Arm an SSO grant** on their
+row instead. The dashboard tells the child's admin this when they make an
+invitation that will be refused. It does not say whether another tenant claims
+the domain.
+
+A child admin's invitation to any other address is refused even when it is the
+only one and the person has no account elsewhere. The first sign-in binds the
+person's identity to one account for the whole deployment. If any child could
+invite any address, the first to type one would receive that person's sign-in
+from then on, and a later invitation from the tenant they belong to could not
+reach them.
+
+A refusal writes `auth.sso.refused` to the platform tenant's audit log, with
+the routed tenant and the reason (`not_invited`, `binding_required` or
+`inactive`) but not the address. `binding_required` means an account exists
+for the address but no live grant this sign-in could spend.
 
 ## Move an account to another tenant
 

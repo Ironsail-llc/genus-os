@@ -36,6 +36,13 @@ global:
   # another way in.
   ownerMfaRequired: true
 
+  # People join by invitation only. Off by default: a first SSO sign-in from an
+  # accepted issuer creates a member account in the tenant that claims the
+  # address's domain, else in the root tenant. On, a first sign-in with no live
+  # invitation creates nothing and the sign-in page says to ask an
+  # administrator. People who already sign in with SSO are unaffected.
+  ssoInvitationOnly: false
+
   # Peers allowed to speak for someone else's client address via X-Client-IP,
   # as comma-separated addresses or CIDR ranges. The dashboard calls the
   # bridge server-side, so without this the bridge's per-IP sign-in limiter

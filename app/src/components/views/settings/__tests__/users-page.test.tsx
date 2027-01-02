@@ -438,6 +438,55 @@ describe("UsersPage", () => {
     expect(grant.textContent).toContain(window.location.origin);
   });
 
+  const REFUSED_LATER =
+    "This person's SSO sign-in will be refused. Ask an owner or admin of the root tenant.";
+  const GRANT = {
+    id: "44444444-4444-4444-8444-444444444444",
+    expires_at: "2026-06-15T13:00:00+00:00",
+    issuer: null,
+  };
+
+  it("says an invitation cannot work instead of giving sign-in instructions", async () => {
+    const bridge = mockBridge();
+    bridge.reply(
+      "/api/users",
+      201,
+      {
+        user: { ...MEMBER, id: "33333333-3333-4333-8333-333333333333", email: "carol@example.com" },
+        grant: GRANT,
+        warning: REFUSED_LATER,
+      },
+      "POST"
+    );
+    await renderPage();
+
+    fireEvent.click(screen.getByTestId("users-invite-open"));
+    fireEvent.change(screen.getByTestId("invite-email"), {
+      target: { value: "carol@example.com" },
+    });
+    await waitFor(() => expect(ssoBox().checked).toBe(true));
+    fireEvent.click(screen.getByTestId("invite-submit"));
+
+    const panel = await screen.findByTestId("invite-grant");
+    expect(panel.textContent).toContain(REFUSED_LATER);
+    // Instructions that would be refused are worse than none.
+    expect(panel.textContent).not.toContain(window.location.origin);
+    expect(panel.textContent).not.toMatch(/can sign in once/i);
+    expect(screen.queryByTestId("invite-grant-copy")).toBeNull();
+  });
+
+  it("says the same when a grant armed for an existing account cannot work", async () => {
+    const bridge = mockBridge();
+    bridge.reply("/binding-grant", 201, { grant: GRANT, warning: REFUSED_LATER });
+    await renderPage();
+
+    fireEvent.click(screen.getByTestId(`user-grant-arm-${MEMBER.id}`));
+    const panel = await screen.findByTestId(`user-grant-${MEMBER.id}`);
+    expect(panel.textContent).toContain(REFUSED_LATER);
+    expect(panel.textContent).not.toContain(window.location.origin);
+    expect(screen.queryByTestId(`user-grant-copy-${MEMBER.id}`)).toBeNull();
+  });
+
   it("renders the grant refusal for an already-bound account verbatim", async () => {
     const bridge = mockBridge();
     bridge.reply("/binding-grant", 409, {

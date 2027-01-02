@@ -41,7 +41,7 @@ Column meanings:
 
 Run `genus config schema` for the same information as JSON Schema.
 
-560 settings in 18 groups.
+561 settings in 18 groups.
 
 ## autonomy
 
@@ -459,6 +459,7 @@ Who may reach the bridge and the dashboard, and how that is proven.
 | `GENUS_ORG_REMOTE_ATTESTATIONS` | str | _(empty)_ | `robothor-bridge`, `robothor-engine` | no | 1.141.0 | Comma-separated attestation tokens this deployment vouches for when it calls a descendant tenant's remote tools (each matching ^[a-z][a-z0-9_]{0,31}$). A remote tool that requires a token not listed here is refused. The bridge presents its own value; a value in a request is ignored. Malformed tokens are dropped and logged. |
 | `GENUS_OWNER_MFA_REQUIRED` | bool | `true` | `robothor-bridge`, `robothor-app` | no | 1.69.0 | Tell an owner account with no second factor to enrol one while local login is on. Setting it false gives up the only compensating control for a public password endpoint: one argon2-verified password then becomes the entire authentication for the instance and its stored credentials, and the operator is never prompted. |
 | `GENUS_SETUP_TOKEN_TTL_SECONDS` | int | `1800` | `robothor-bridge`, `robothor-app` | no | 1.69.0 | How long the first-run setup link printed by `genus init` stays usable. The link reaches a page that creates the owner account, so a long window turns a terminal scrollback into a standing credential; raise it only for an install someone has to walk away from. |
+| `GENUS_SSO_INVITATION_ONLY` | bool | `false` | `robothor-bridge` | no | 1.167.0 | People join by invitation only: a first SSO sign-in with no live invitation (binding grant) creates no account, and the sign-in page says to ask an administrator for one. People who already sign in with SSO are unaffected. Off by default: a first sign-in from an accepted issuer creates a member account in the tenant that claims the address's domain, else in the default tenant. |
 | `GENUS_TENANT_ENGINE_URLS` | str | _(empty)_ | `robothor-bridge`, `robothor-app` | no | 1.127.0 | Optional JSON object mapping a tenant id to the base URL of that tenant's engine, e.g. {"acme-child-a": "http://127.0.0.1:18801"}. An explicit entry wins over GENUS_TENANT_ENGINE_URL_TEMPLATE; meant for local development and one-off overrides. Empty means none. Also read from `ROBOTHOR_TENANT_ENGINE_URLS`. |
 | `GENUS_TENANT_ENGINE_URL_TEMPLATE` | str | _(empty)_ | `robothor-bridge`, `robothor-app` | no | 1.127.0 | Base URL of a child tenant's engine, with the literal {tenant} placeholder the bridge and dashboard substitute with the tenant id, e.g. http://engine-{tenant}:18800. Empty means every tenant is served by the instance's own engine. Also read from `ROBOTHOR_TENANT_ENGINE_URL_TEMPLATE`. |
 | `GENUS_TENANT_SWITCH_ALLOW_INERT_RLS` | bool | `false` | `robothor-bridge` | no | 1.127.0 | Let tenant switching issue tokens while row-level security is inert (ROBOTHOR_RLS_ENABLED unset, or a superuser connection). A deliberate escape hatch: without RLS the acting tenant is enforced only by each query's own WHERE clause. Also read from `ROBOTHOR_TENANT_SWITCH_ALLOW_INERT_RLS`. |

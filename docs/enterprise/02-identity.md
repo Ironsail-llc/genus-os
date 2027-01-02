@@ -97,6 +97,33 @@ exactly one, and the first verified sign-in for that address spends it. The
 grant carries no secret to re-read, which is why the Helm shows its expiry and
 issuer once and never again.
 
+### Who may join with SSO
+
+By default a first SSO sign-in from an accepted issuer creates a `member`
+account: in the tenant that claims the address's domain, else in the default
+tenant. That suits an identity provider that holds only your own staff.
+
+Set `GENUS_SSO_INVITATION_ONLY=true` on the Bridge (chart:
+`global.ssoInvitationOnly`) and restart it to admit **invited people only**:
+
+- A first sign-in with no live invitation creates nothing. The sign-in page
+  says "Ask your administrator to invite you".
+- An invitation is an account plus its binding grant, as made by
+  [Inviting people](#inviting-people) with SSO, or by `genus user add --sso`
+  and `genus auth grant-binding`. The person joins the tenant that invited
+  them. In an instance with child tenants,
+  an owner or admin of the root tenant can switch into a child and invite
+  anyone there, while a child's own admin can invite only addresses on the
+  child's claimed domains; `docs/runbooks/TENANT_HIERARCHY.md` in the
+  repository has the detail.
+- People already bound to the identity provider sign in as before.
+- An expired, used or revoked invitation, one pinned to another issuer, a
+  disabled account and an unknown address all get the same answer, so a
+  refusal never says which addresses exist. The reason is in the platform
+  tenant's audit log as `auth.sso.refused`, without the address.
+
+Password sign-in is not affected: it never creates an account.
+
 If you put the Helm on the internet, put it behind your edge. A reverse proxy
 changes what the Bridge sees as the client address, and two allowlists have to
 agree before a forwarded address is believed:
@@ -156,9 +183,9 @@ from; the other five:
 | Route | What it does |
 |---|---|
 | `GET /api/users` | Every account in the tenant: address, name, role, status, whether it is bound to an identity provider, whether MFA is enrolled, last sign-in. Never a hash, a secret or an IdP subject |
-| `POST /api/users` | Creates the account row. `{"sso": true}` also arms a one-shot binding grant |
+| `POST /api/users` | Creates the account row. `{"sso": true}` also arms a one-shot binding grant, and the reply carries a `warning` when that sign-in will be refused |
 | `PATCH /api/users/{id}` | Role, display name, `status: active` or `disabled` |
-| `POST /api/users/{id}/binding-grant` | Arms a fresh one-hour grant for an existing account |
+| `POST /api/users/{id}/binding-grant` | Arms a fresh grant for an existing account (seven days unless `GENUS_INVITE_GRANT_TTL_SECONDS` says otherwise), with the same `warning` |
 | `GET /api/users/{id}/binding-grants` | Every grant armed for that account, live or spent |
 
 **Nothing here sends mail.** An invited person has to be told out of band —

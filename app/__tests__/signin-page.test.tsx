@@ -14,8 +14,9 @@
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+let requestHeaders = new Headers();
 vi.mock("next/headers", () => ({
-  headers: async () => new Headers(),
+  headers: async () => requestHeaders,
 }));
 vi.mock("next/navigation", () => ({
   redirect: vi.fn(),
@@ -105,5 +106,57 @@ describe("the sign-in page", () => {
     expect(screen.getByText(/may not be set up/i)).toBeInTheDocument();
     expect(screen.getByText(/fails for everyone/i)).toBeInTheDocument();
     expect(screen.queryByText(/not set up for sign-in yet/i)).not.toBeInTheDocument();
+  });
+
+  it("tells an uninvited person to ask for an invitation", async () => {
+    stubMethods({ local: false, oidc: ["https://idp.example.com"], cloudflare_access: false });
+
+    const element = await SignInPage({
+      searchParams: Promise.resolve({
+        error: "CredentialsSignin",
+        code: "invitation_required",
+      }),
+    } as Parameters<typeof SignInPage>[0]);
+    render(element);
+
+    expect(screen.getByText(/ask your administrator to invite you/i)).toBeInTheDocument();
+    expect(screen.queryByText(/please try again/i)).not.toBeInTheDocument();
+  });
+
+  describe("after a refusal behind Cloudflare Access", () => {
+    afterEach(() => {
+      requestHeaders = new Headers();
+    });
+
+    async function renderRefusal(withHeader: boolean) {
+      vi.stubEnv("CF_ACCESS_TEAM_DOMAIN", "https://team.example.com");
+      vi.stubEnv("CF_ACCESS_AUD", "aud-tag-1");
+      if (withHeader) requestHeaders = new Headers({ "cf-access-jwt-assertion": "jwt" });
+      stubMethods({ local: false, oidc: [], cloudflare_access: true });
+      render(
+        await SignInPage({
+          searchParams: Promise.resolve({
+            error: "CredentialsSignin",
+            code: "invitation_required",
+            callbackUrl: "/fleet?tab=a&b=c",
+          }),
+        } as Parameters<typeof SignInPage>[0]),
+      );
+    }
+
+    it("offers a way to sign in again", async () => {
+      // The error in the address suppresses the automatic hand-off, and there
+      // is no SSO button here, so without a link the page is a dead end.
+      await renderRefusal(true);
+      expect(screen.getByRole("link", { name: /sign in again/i })).toHaveAttribute(
+        "href",
+        "/signin/cloudflare?callbackUrl=%2Ffleet%3Ftab%3Da%26b%3Dc",
+      );
+    });
+
+    it("offers no link that could not work", async () => {
+      await renderRefusal(false);
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    });
   });
 });

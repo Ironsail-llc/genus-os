@@ -15,6 +15,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
+from robothor.auth.runtime import sso_invitation_only
 from robothor.constants import DEFAULT_TENANT, PLATFORM_TENANT
 from robothor.db.connection import (
     get_connection,
@@ -36,8 +37,8 @@ GRANT_OVERRODE_ROUTING = "_grant_overrode_routing"
 #: operator's, the only grants SSO sign-in honours against domain routing:
 #: ``cli`` (older CLI grants) and ``cli:<user>`` from ``genus auth
 #: grant-binding`` (a shell on the appliance), and ``root:<actor>`` from the
-#: bridge when the caller's home and acting tenant are both the platform
-#: tenant. Mirrored in ``_jit_provision``'s SQL.
+#: bridge for an operator whose home is the platform tenant, at home or
+#: switched into a tenant below it. Mirrored in ``_jit_provision``'s SQL.
 ROOT_GRANT_PREFIX = "root:"
 JIT_PROVISIONABLE_ROLES = frozenset({"member", "viewer"})
 
@@ -59,13 +60,26 @@ def canonical_email(email: str | None) -> str:
 class AccountProvisioningError(RuntimeError):
     """Base class for fail-closed SSO account resolution failures."""
 
+    #: Why, as an id for the audit row. Never part of the sign-in answer.
+    reason = "refused"
+
 
 class AccountInactiveError(AccountProvisioningError):
     """The IdP identity is bound to an account that is not active."""
 
+    reason = "inactive"
+
 
 class AccountBindingRequiredError(AccountProvisioningError):
     """An existing email identity needs an explicit administrator binding."""
+
+    reason = "binding_required"
+
+
+class InvitationRequiredError(AccountProvisioningError):
+    """Nobody invited this person, and this instance admits invited people only."""
+
+    reason = "not_invited"
 
 
 class UnsafeProvisioningRoleError(AccountProvisioningError):
@@ -426,7 +440,10 @@ def jit_provision(
     """Resolve (or create) the account for a verified SSO identity, just-in-time.
 
     Resolution order: (1) an active account already bound to ``(issuer,
-    subject)``; (2) a new, non-privileged account when the email is unused.
+    subject)``; (2) an existing account whose live binding grant this sign-in
+    spends; (3) a new, non-privileged account when the email is unused, unless
+    ``GENUS_SSO_INVITATION_ONLY`` is on, which refuses instead
+    (``InvitationRequiredError``).
 
     Email equality is deliberately *not* an identity-binding mechanism.  An
     existing account (including the owner bootstrap account and invitations)
@@ -477,7 +494,12 @@ def _jit_provision(
         #     grant for any address in its own tenant; honouring that against
         #     routing would be a per-address domain claim without the root
         #     gate that claims have. A child admin's grant keeps the old rule:
-        #     it is spent only when the address routes to that child.
+        #     it is spent only when the address routes to that child. This
+        #     holds under GENUS_SSO_INVITATION_ONLY too, even when that grant
+        #     is the only one and no other account exists: a bind is permanent
+        #     and platform-wide, so the first child to type an address would
+        #     own that person's every later sign-in, and a later invitation
+        #     from the tenant they belong to could no longer reach them.
         #   * the routed tenant has no account for the address at all, so a
         #     grant elsewhere can never capture a sign-in that routing already
         #     names an account for (the platform's bootstrap owner, before its
@@ -593,6 +615,11 @@ def _jit_provision(
                 "existing account must be explicitly bound to the SSO identity"
             )
 
+        # Asked here, at the only INSERT a sign-in can reach, so that no caller
+        # can forget it.
+        if sso_invitation_only():
+            raise InvitationRequiredError("no live invitation for this SSO identity")
+
         cur.execute(
             """INSERT INTO user_accounts
                    (tenant_id, email, idp_issuer, idp_subject, display_name,
@@ -677,6 +704,64 @@ def create_binding_grant(
         row = cur.fetchone()
         conn.commit()
         return dict(row)
+
+
+@dataclass(frozen=True)
+class InvitationObstacle:
+    """What in another tenant stops a root grant from signing the person in."""
+
+    kind: str  #: ``account`` or ``grant``
+    tenant_id: str
+    #: The inviting tenant already has an account for the address.
+    account_here: bool
+
+
+def root_invitation_obstacle(
+    email: str, tenant_id: str, issuer: str | None
+) -> InvitationObstacle | None:
+    """Why a ROOT grant for ``email`` in ``tenant_id`` would not be honoured.
+
+    ``_jit_provision``'s rules, asked before the sign-in rather than at it:
+
+    * an account in the tenant the address routes to wins over any grant
+      elsewhere, and an account already bound to the identity provider, in any
+      tenant, is where the person signs in;
+    * off-route, two tenants holding a live root grant cancel each other out.
+
+    ``issuer`` is the new grant's pin. Unbound, because the answer is in
+    another tenant; it reads one address's rows. For a root operator only: it
+    names the other tenant.
+    """
+    email = canonical_email(email)
+    routed = tenant_for_email(email)
+    with unbound_scope(), get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """SELECT ua.tenant_id, ua.idp_issuer,
+                      ua.status = 'active' AND ua.idp_issuer IS NULL AND EXISTS (
+                          SELECT 1 FROM sso_binding_grants g
+                          WHERE g.tenant_id = ua.tenant_id AND g.email = ua.email
+                            AND g.used_at IS NULL AND g.revoked_at IS NULL
+                            AND g.expires_at > NOW()
+                            AND (g.issuer IS NULL OR %s::text IS NULL OR g.issuer = %s)
+                            AND (g.created_by = 'cli' OR g.created_by LIKE 'cli:%%'
+                                 OR g.created_by LIKE 'root:%%')
+                      ) AS root_grant
+               FROM user_accounts ua WHERE ua.email = %s ORDER BY ua.tenant_id""",
+            (issuer, issuer, email),
+        )
+        rows = cur.fetchall()
+    here = any(r["tenant_id"] == tenant_id for r in rows)
+    elsewhere = [r for r in rows if r["tenant_id"] != tenant_id]
+    for row in elsewhere:
+        bound = row["idp_issuer"] and issuer in (None, row["idp_issuer"])
+        if row["tenant_id"] == routed or bound:
+            return InvitationObstacle("account", str(row["tenant_id"]), here)
+    if routed != tenant_id:
+        for row in elsewhere:
+            if row["root_grant"]:
+                return InvitationObstacle("grant", str(row["tenant_id"]), here)
+    return None
 
 
 def list_binding_grants(

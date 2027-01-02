@@ -372,37 +372,131 @@ def _load(user_id: str, tenant_id: str) -> dict[str, Any]:
 def _grant_creator(request: Request, actor: str) -> str:
     """How a grant records who armed it.
 
-    ``root:<actor>`` only when the caller's home AND acting tenant are both
-    the platform tenant: SSO sign-in honours such a grant even where the
-    address routes elsewhere (``accounts._jit_provision``). Any other
-    operator's grant is spent only when the address routes to its tenant.
+    ``root:<actor>`` for an operator whose HOME is the platform tenant, at
+    home or switched into a tenant below it: SSO sign-in honours such a grant
+    even where the address routes elsewhere (``accounts._jit_provision``). Any
+    other operator's grant is spent only when the address routes to its tenant.
+
+    Switched in, the operator's account is read again now (``acting_role``:
+    active, still owner or admin at home, this tenant still below it). The
+    token says only what was true when the switch was made, and the grant it
+    would arm outlives the token by days. A failed read is not root.
     """
+    from robothor.auth import acting
     from routers import _operator
 
     auth = getattr(request.state, "auth", None)
-    is_root = (
-        auth is not None
-        and not auth.is_service
-        and auth.tenant_id == _operator.PLATFORM_TENANT
-        and getattr(auth, "home_tenant_id", auth.tenant_id) == _operator.PLATFORM_TENANT
+    if auth is None or auth.is_service:
+        return actor
+    home = getattr(auth, "home_tenant_id", None) or auth.tenant_id
+    is_root = home == _operator.PLATFORM_TENANT and (
+        auth.tenant_id == home
+        or acting.acting_role(str(auth.user_id), home, str(auth.tenant_id)) is not None
     )
     return f"{accounts.ROOT_GRANT_PREFIX}{actor}" if is_root else actor
 
 
-def _arm_grant(request: Request, email: str, tenant_id: str, actor: str) -> dict[str, Any]:
-    """Arm one binding grant, turning the DAL's refusals into answers.
+#: Said when a grant is armed that sign-in will not honour. It names no tenant
+#: and does not say whether one claims the domain: that is not the inviting
+#: tenant's to know. The account exists by now, so the remedy is a new grant,
+#: not a second invite (which would be a duplicate).
+GRANT_WILL_BE_REFUSED = (
+    "This person's SSO sign-in will be refused: their email domain is not one of "
+    "this tenant's. Ask an owner or admin of the root tenant to switch to this "
+    'tenant and choose "Arm an SSO grant" for this person.'
+)
+
+
+#: Said when the grant is armed but the check on it failed.
+GRANT_NOT_CHECKED = (
+    "The invitation was made, but we could not check whether it will work. Choose "
+    '"Arm an SSO grant" for this person to make it again and check.'
+)
+
+
+def _is_root_grant(creator: str) -> bool:
+    return creator.startswith(accounts.ROOT_GRANT_PREFIX)
+
+
+def _root_obstacle(email: str, tenant_id: str) -> accounts.InvitationObstacle | None:
+    """What would stop a ROOT invitation here. Root operators only: the answer
+    names another tenant."""
+    return accounts.root_invitation_obstacle(email, tenant_id, _issuer_pin())
+
+
+def _grant_warning(creator: str, email: str, tenant_id: str) -> str | None:
+    """Why sign-in will not honour a grant ``creator`` arms here, or None."""
+    if not _is_root_grant(creator):
+        routed_here = accounts.tenant_for_email(email) == tenant_id
+        return None if routed_here else GRANT_WILL_BE_REFUSED
+    obstacle = _root_obstacle(email, tenant_id)
+    if obstacle is None:
+        return None
+    other = obstacle.tenant_id
+    if obstacle.kind == "account":
+        return (
+            f'This invitation will not work: this person also has an account in tenant "{other}", '
+            "which decides where they sign in. Only one of the two can be kept. See "
+            '"One person, two accounts" in docs/runbooks/TENANT_HIERARCHY.md.'
+        )
+    return (
+        f'This invitation will not work yet: tenant "{other}" also has an open invitation for '
+        "this person, and with both open neither is used. To cancel the other one, find its id "
+        f"on the box with `genus auth grants --tenant {other}` and run "
+        f"`genus auth revoke-binding <id> --tenant {other}`."
+    )
+
+
+def _refuse_an_invitation_that_needs_a_move(
+    request: Request, email: str, tenant_id: str, creator: str, role: str
+) -> None:
+    """409 when a root operator invites someone whose account is elsewhere.
+
+    Refused, not warned about, because creating the account is what breaks the
+    remedy: ``move-account`` will not move into a tenant that already has one
+    for the address. An address that already has an account HERE falls through
+    to the ordinary duplicate answer.
+    """
+    if not _is_root_grant(creator):
+        return
+    try:
+        obstacle = _root_obstacle(email, tenant_id)
+    except (psycopg2.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    if obstacle is None or obstacle.kind != "account" or obstacle.account_here:
+        return
+    audited(
+        request, "user.invite", action="-", status="denied", role=role, reason="account_elsewhere"
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f'This person already has an account in tenant "{obstacle.tenant_id}", so an '
+            "invitation here would not work. Nothing was created. To bring them here, run "
+            f"`genus tenant move-account --email {email} --to {tenant_id}` on the box. If they "
+            'have never signed in with SSO, then choose "Arm an SSO grant" on their row here.'
+        ),
+    )
+
+
+def _arm_grant(email: str, tenant_id: str, creator: str) -> dict[str, Any]:
+    """Arm one binding grant and describe it: ``{"grant": …}``, plus
+    ``"warning"`` when ``accounts._jit_provision`` will refuse the sign-in or
+    sign the person in elsewhere (:func:`_grant_warning`).
+
+    Turns the DAL's refusals into answers.
 
     ``GrantTargetError`` is a 409 and its message does NOT travel: two of the
     three refusals name the account's own address, and the third says nothing
     the operator cannot see on the page already.
     """
     try:
-        return accounts.create_binding_grant(
+        grant = accounts.create_binding_grant(
             tenant_id=tenant_id,
             email=email,
             ttl_seconds=_grant_ttl_seconds(),
             reason="armed from the Helm",
-            created_by=_grant_creator(request, actor),
+            created_by=creator,
             issuer=_issuer_pin(),
         )
     except accounts.GrantTargetError as exc:
@@ -420,6 +514,21 @@ def _arm_grant(request: Request, email: str, tenant_id: str, actor: str) -> dict
         ) from exc
     except (psycopg2.Error, OSError) as exc:
         raise _unavailable(exc) from exc
+    armed: dict[str, Any] = {"grant": _grant_payload(grant)}
+    # The grant is committed. A failed check must not turn it into a 503: the
+    # caller would leave it unaudited, and a retry would answer "duplicate".
+    try:
+        warning = _grant_warning(creator, email, tenant_id)
+    except (psycopg2.Error, OSError) as exc:
+        logger.warning(
+            "could not check whether a binding grant in %s will work: %s",
+            tenant_id,
+            type(exc).__name__,
+        )
+        warning = GRANT_NOT_CHECKED
+    if warning:
+        armed["warning"] = warning
+    return armed
 
 
 # ── Roles ───────────────────────────────────────────────────────────────
@@ -498,6 +607,9 @@ def invite_user(body: InviteRequest, request: Request) -> JSONResponse:
     )
     display_name = (body.display_name or "").strip() or email.split("@", 1)[0]
     status = "active" if body.sso else "invited"
+    creator = _grant_creator(request, actor) if body.sso else actor
+    if body.sso:
+        _refuse_an_invitation_that_needs_a_move(request, email, tenant_id, creator, role)
 
     try:
         created = accounts.create_account(
@@ -524,7 +636,7 @@ def invite_user(body: InviteRequest, request: Request) -> JSONResponse:
 
     payload: dict[str, Any] = {"user": _account_payload(created)}
     if body.sso:
-        payload["grant"] = _grant_payload(_arm_grant(request, email, tenant_id, actor))
+        payload.update(_arm_grant(email, tenant_id, creator))
 
     audited(
         request,
@@ -708,15 +820,16 @@ def arm_binding_grant(user_id: str, request: Request) -> JSONResponse:
             detail="only an owner may arm a binding grant on the owner account",
         )
 
-    grant = _arm_grant(request, accounts.canonical_email(row.get("email")), tenant_id, actor)
+    email = accounts.canonical_email(row.get("email"))
+    armed = _arm_grant(email, tenant_id, _grant_creator(request, actor))
     audited(
         request,
         "user.binding_grant",
         action=target_id,
-        grant_id=str(grant["id"]),
+        grant_id=armed["grant"]["id"],
         ttl_seconds=_grant_ttl_seconds(),
     )
-    return JSONResponse(content={"grant": _grant_payload(grant)}, status_code=201)
+    return JSONResponse(content=armed, status_code=201)
 
 
 @router.get("/api/users/{user_id}/binding-grants")

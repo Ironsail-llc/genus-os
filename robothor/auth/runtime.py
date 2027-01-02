@@ -95,6 +95,13 @@ def local_login_enabled() -> bool:
     return bool(get_settings().auth.local_login)
 
 
+def sso_invitation_only() -> bool:
+    """Whether a first SSO sign-in needs a live invitation (binding grant)."""
+    from robothor.settings import get_settings
+
+    return bool(get_settings().auth.sso_invitation_only)
+
+
 #: The values ``GENUS_TENANT_SWITCH_MODE`` may take. Anything else reads as off.
 TENANT_SWITCH_MODES = frozenset({"off", "observe", "enforce"})
 
