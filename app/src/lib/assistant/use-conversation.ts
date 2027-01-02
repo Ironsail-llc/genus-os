@@ -22,6 +22,8 @@ import { notSent } from "./words";
 export interface LiveAnswer {
   text: string;
   steps: Step[];
+  /** The model refuses for now, and is asked again. Over at the next words or step. */
+  waiting?: boolean;
 }
 const NO_MESSAGES: Message[] = [];
 const NOTHING_YET: LiveAnswer = { text: "", steps: [] };
@@ -188,11 +190,12 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
           return true;
         }
         if (event === "turn" && data.message) await amend(client, chatId, adding(data.message as Message));
-        else if (event === "delta") answer = { ...answer, text: answer.text + String(data.text ?? "") };
+        else if (event === "delta") answer = { ...answer, waiting: false, text: answer.text + String(data.text ?? "") };
+        else if (event === "model_waiting") answer = { ...answer, waiting: true };
         else if (event === "step") {
           const step = data as unknown as Step;
           const begun = answer.steps.some((s) => s.id === step.id);
-          answer = { ...answer, steps: begun ? answer.steps.map((s) => (s.id === step.id ? step : s)) : [...answer.steps, step] };
+          answer = { ...answer, waiting: false, steps: begun ? answer.steps.map((s) => (s.id === step.id ? step : s)) : [...answer.steps, step] };
         }
         if (signal.aborted) return true;
         setLive(answer);

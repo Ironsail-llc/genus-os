@@ -8,6 +8,7 @@ import { TypingDots } from "@/components/chat/typing-dots";
 import { useThrottle } from "@/hooks/use-throttle";
 import type { Message, SheetItem, Step } from "@/lib/assistant/types";
 import type { LiveAnswer } from "@/lib/assistant/use-conversation";
+import { MODEL_BUSY } from "@/lib/assistant/words";
 import { cn } from "@/lib/utils";
 import { Notice } from "./notice";
 import { ItemCards } from "./sheet";
@@ -85,10 +86,13 @@ export function LiveRow({ answer, reconnecting }: { answer: LiveAnswer; reconnec
     <div data-testid="live-answer" className="[&_.prose]:text-foreground">
       <Steps steps={answer.steps} />
       {text ? <ChatMarkdown content={text} /> : <TypingDots />}
-      {reconnecting && (
+      {reconnecting ? (
         <p role="status" className="mt-2 text-[13px] text-muted-foreground">
           The connection was lost. Connecting again.
         </p>
+      ) : (
+        // The chat's own status says it to a screen reader, once.
+        answer.waiting && <p aria-hidden="true" className="mt-2 text-[13px] text-muted-foreground">{MODEL_BUSY}</p>
       )}
     </div>
   );

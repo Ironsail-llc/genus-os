@@ -12,6 +12,7 @@ import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import { handOffFrom } from "@/lib/assistant/handoff";
 import { sendAgain, sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
 import type { SheetItem } from "@/lib/assistant/types";
+import { MODEL_BUSY } from "@/lib/assistant/words";
 import { Composer } from "./composer";
 import { LiveRow, MessageRow } from "./message";
 import { CHAT_NAME } from "./names";
@@ -145,7 +146,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
             ))}
             {live && <LiveRow answer={live} reconnecting={reconnecting} />}
             {refused && <Notice onRetry={follow}>You are signed out. Sign in again to see the answer.</Notice>}
-            <p role="status" className="sr-only">{finished && "Answer finished"}</p>
+            <p role="status" className="sr-only">{live?.waiting ? MODEL_BUSY : finished && "Answer finished"}</p>
           </div>
         </div>
         <div className="shrink-0 px-3 pb-3 md:px-6 md:pb-[18px]">

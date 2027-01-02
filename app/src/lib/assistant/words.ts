@@ -1,5 +1,7 @@
 import { AssistantError } from "./api";
 
+export const MODEL_BUSY = "The AI model is busy. Still trying.";
+
 /** Why a message was not sent, for the person who wrote it. */
 export function notSent(error: unknown): string {
   const status = error instanceof AssistantError ? error.status : -1;
