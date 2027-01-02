@@ -61,9 +61,12 @@ def previous_receipt(
     requests = list(context.resumed_request_ids)
     # A second continuation can start from the same old checkpoint as the
     # first. Its sibling's work is visible only in the persisted run records.
+    # Children in this new request also carry that history. A repeat by
+    # the same owner here can use its own result, never an earlier child's.
     cur.execute(
         """SELECT id, state,
-                  run_id=ANY(%s) AND principal_id=%s AND agent_id=%s
+                  (run_id=ANY(%s) OR (request_id=%s AND request_id<>ALL(%s)))
+                     AND principal_id=%s AND agent_id=%s
                      AND goal_id IS NOT DISTINCT FROM %s
                      AND budget_id IS NOT DISTINCT FROM %s AS same_owner
            FROM agent_runtime_effects e
@@ -78,6 +81,8 @@ def previous_receipt(
            ORDER BY created_at DESC LIMIT 1 FOR SHARE""",
         (
             direct,
+            context.request_id,
+            requests,
             context.principal_id,
             agent_id,
             context.goal_id,

@@ -285,6 +285,24 @@ def _lock(cur: Any, context: ExecutionContext) -> None:
     cur.execute("SELECT pg_advisory_xact_lock(%s)", (key,))
 
 
+def _refresh_on_resume(tool: str, args: Any) -> bool:
+    """A prior host response cannot describe this run's workspace or browser session."""
+    if tool == "browser":
+        # Interactions, evaluation and durable browser workflows can submit writes.
+        return isinstance(args, dict) and args.get("action") in (
+            "start",
+            "stop",
+            "navigate",
+            "status",
+            "screenshot",
+            "snapshot",
+            "tabs",
+            "pdf",
+            "console",
+        )
+    return tool in HOST_LOCAL_TOOLS
+
+
 def begin(
     context: ExecutionContext,
     run_id: str,
@@ -327,7 +345,16 @@ def begin(
             if context.resumed_run_ids or context.resumed_request_ids:
                 from robothor.engine.runtime.resume_effects import previous_receipt
 
-                previous = previous_receipt(cur, context, run_id, agent_id, digest, refresh)
+                # Only a reported response gets refreshed. Verified results,
+                # operator decisions and pending actions keep their normal guards.
+                previous = previous_receipt(
+                    cur,
+                    context,
+                    run_id,
+                    agent_id,
+                    digest,
+                    refresh or _refresh_on_resume(tool_name, arguments),
+                )
                 if previous is not None:
                     return previous
             cur.execute(
