@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from robothor.assistant import files, store
+from robothor.assistant import files, handoff, store
 from robothor.assistant.errors import AssistantNotFound
 from robothor.auth import accounts
 from robothor.auth.tests.test_move_account_integration import world  # noqa: F401 - fixture
@@ -60,6 +60,18 @@ def test_what_stays_is_counted_and_comes_back_with_the_person(world, alice) -> N
         files.get_file(there, _file(world))
     accounts.move_account(alice.user_id, world["parent"], actor="cli:test")
     assert len(store.list_chats(alice)["chats"]) == 2
+
+
+def test_a_job_handed_over_stays_and_is_counted(world, alice, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr("robothor.events.bus.publish", lambda *_, **__: "1-0")
+    cur, chat = world["cur"], store.list_chats(alice)["chats"][0]["id"]
+    sent = handoff.hand_off(alice, chat, agent_id="a", agent_name="A", text="Chase it")
+    try:
+        moved = accounts.move_account(alice.user_id, world["child"], actor="cli:test")
+        assert moved.left_behind["assistant_handoffs"] == 1
+    finally:
+        cur.execute("DELETE FROM assistant_handoffs WHERE id = %s", (sent["id"],))
+        cur.execute("DELETE FROM crm_tasks WHERE id = %s", (sent["taskId"],))
 
 
 def test_connected_apps_are_deleted_and_what_was_done_in_them_stays(world, alice) -> None:  # noqa: F811
