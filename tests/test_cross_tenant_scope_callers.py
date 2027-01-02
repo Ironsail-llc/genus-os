@@ -69,6 +69,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/benchmark_sandbox.py::teardown_sandbox": 1,
     "robothor/engine/benchmark_sandbox.py::update_row": 1,
     # ── The authenticated chat caller's OWN tenant (auth.tenant_id) ──
+    # A private chat's own reads and writes: the tenant of the verified token,
+    # which engine/auth.py pins to this engine. Nothing in a request names one.
+    "robothor/engine/assistant_chat.py::_off_loop": 1,
     "robothor/engine/chat_delivery.py::_saved_request": 1,
     "robothor/engine/chat_delivery.py::_saved_result": 1,
     "robothor/engine/chat_plan_changes.py::replace_pending": 1,

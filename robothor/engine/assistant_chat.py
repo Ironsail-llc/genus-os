@@ -1,0 +1,276 @@
+"""A turn in a private Assistant chat: ``/chat/assistant/{chat_id}/...``.
+
+Beside ``chat.py`` and not in it, because nothing here is shared: the chat is
+named by its id, only the person who owns it reaches it (``robothor.assistant.
+store``, 404 for everyone else), and the store is the only copy of its words.
+
+- The person's message is saved before the answer starts, so it is there
+  whatever happens to the answer.
+- The turn belongs to the chat, not to the request: a reader who leaves ends
+  only their own stream, and ``GET .../stream`` replays the running turn from
+  its start and follows it. One turn at a time in a chat (409 ``busy``).
+- It runs inside ``private_chat()``, which is what keeps its words out of the
+  trace, the log, shared memory and everybody else's pages.
+
+Every refusal is ``{"detail": {"error", "message", "field"}}``, as the bridge's.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from starlette.responses import StreamingResponse  # noqa: TC002 - FastAPI reads route annotations
+
+from robothor.assistant import store
+from robothor.assistant.errors import AssistantInvalid, AssistantNotFound
+from robothor.assistant.keys import ASSISTANT_AGENT, assistant_session_key
+from robothor.assistant.privacy import private_chat
+from robothor.db.connection import tenant_scope
+from robothor.engine import chat, chat_store
+from robothor.engine.chat_history import MAX_HISTORY
+from robothor.engine.chat_sse import outlive_stream, sse_response
+from robothor.engine.models import RunStatus, TriggerType
+from robothor.engine.runtime.chat_control import start, stop
+from robothor.rooms.access import Actor
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/chat/assistant", dependencies=[Depends(chat._require_chat_auth)])
+
+NOT_FINISHED = "I could not finish this answer. Please try again."
+STOPPED = "Stopped."
+
+
+@dataclass
+class _Turn:
+    """One running answer, and everybody following it."""
+
+    events: list[dict[str, Any]] = field(default_factory=list)
+    followers: list[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=list)
+    said: str = ""
+    # What ``chat_control.start``/``stop`` keep on a session.
+    active_task: asyncio.Task[Any] | None = None
+    active_request_id: str | None = None
+
+    def tell(self, event: str, data: dict[str, Any]) -> None:
+        item = {"event": event, "data": data}
+        self.events.append(item)
+        for queue in self.followers:
+            queue.put_nowait(item)
+
+    def end(self) -> None:
+        for queue in self.followers:
+            queue.put_nowait(None)
+
+    def follow(self, task: asyncio.Task[Any]) -> StreamingResponse:
+        """The turn from its start, then as it goes on."""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        for item in self.events:
+            queue.put_nowait(item)
+        self.followers.append(queue)
+        return sse_response(queue, task, chat.SSE_KEEPALIVE_INTERVAL)
+
+
+#: Chat id -> its running turn. One engine process serves a tenant.
+_turns: dict[str, _Turn] = {}
+
+
+def _problem(status: int, code: str, message: str) -> JSONResponse:
+    detail = {"error": code, "message": message, "field": None}
+    return JSONResponse({"detail": detail}, status_code=status)
+
+
+async def _off_loop(auth: Any, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """``call`` in a worker thread, under the caller's own tenant."""
+    with tenant_scope(auth.tenant_id):
+        return await asyncio.to_thread(call, *args, **kwargs)
+
+
+async def _owned(auth: Any, chat_id: str) -> str:
+    """The chat's id, when it is the caller's. ``AssistantNotFound`` when not."""
+    found = await _off_loop(auth, store.get_chat, Actor.from_auth(auth), chat_id)
+    return str(found["id"])
+
+
+def _done(
+    text: str, status: str, message_id: int | None = None, run_id: str | None = None
+) -> dict[str, Any]:
+    return {"text": text, "status": status, "messageId": message_id, "runId": run_id}
+
+
+def _for_model(context: dict[str, str], message: str) -> str:
+    """The message with the instructions it is answered under. Stored nowhere."""
+    parts = []
+    if context["personal"]:
+        parts.append(f"[My instructions for every chat]\n{context['personal']}")
+    if context["project"]:
+        parts.append(
+            f"[Instructions of the project {context['projectName']}]\n{context['project']}"
+        )
+    return "\n\n".join([*parts, message])
+
+
+@router.post("/{chat_id}/messages", response_model=None)
+async def send(chat_id: str, request: Request) -> StreamingResponse | JSONResponse:
+    """Keep the person's message and stream the answer: ``{"content"}``."""
+    if chat._runner is None:
+        return _problem(503, "unavailable", "The assistant is not ready yet. Try again.")
+    auth = chat._auth_context(request)
+    try:
+        chat_id = await _owned(auth, chat_id)
+        body = await request.json()
+        message = store.message_text(body.get("content") if isinstance(body, dict) else None)
+    except AssistantNotFound as exc:
+        return _problem(404, exc.code, exc.message)
+    except AssistantInvalid as exc:
+        return _problem(422, exc.code, exc.message)
+    except ValueError:
+        return _problem(422, "invalid_request", "The request is not valid.")
+    if chat_id in _turns:
+        return _problem(409, "busy", "The assistant is still answering in this chat.")
+    turn = _turns[chat_id] = _Turn()  # claimed before the next await
+    try:
+        task = await _begin(turn, auth, chat_id, message)
+    except AssistantNotFound as exc:  # deleted meanwhile
+        return _problem(404, exc.code, exc.message)
+    except Exception as exc:  # noqa: BLE001 - answered generically; the log has the kind
+        logger.error("A private chat's message could not be kept: %s", type(exc).__name__)
+        return _problem(500, "internal_error", "Your message could not be saved. Try again.")
+    finally:
+        if turn.active_task is None:
+            _turns.pop(chat_id, None)
+    return turn.follow(task)
+
+
+async def _begin(turn: _Turn, auth: Any, chat_id: str, message: str) -> asyncio.Task[Any]:
+    """Keep the message and start its answer. Nothing is running if this raises."""
+    key = assistant_session_key(chat_id)
+    identity = await _off_loop(auth, chat._resolve_webchat_identity, auth)
+    context = await _off_loop(auth, store.turn_context, Actor.from_auth(auth), chat_id)
+    earlier = await _off_loop(
+        auth, chat_store.load_session, key, limit=MAX_HISTORY, tenant_id=auth.tenant_id
+    )
+    message_id = await _keep(auth, key, "user", message)
+    if message_id is None:
+        raise AssistantNotFound
+    kept = {"id": message_id, "role": "user", "content": message}
+    turn.tell(
+        "turn",
+        {"chatId": chat_id, "message": {**kept, "timestamp": datetime.now(UTC).isoformat()}},
+    )
+    asked = {
+        "message": _for_model(context, message),
+        "typed_message": message,
+        "conversation_history": earlier.get("history", []),
+        "identity": identity,
+    }
+
+    async def answer() -> None:
+        await _answer(turn, auth, key, asked)
+
+    def over(_task: asyncio.Task[Any]) -> None:
+        _turns.pop(chat_id, None)
+        if turn.events[-1]["event"] != "done":  # stopped before its first step
+            turn.tell("done", _done(STOPPED, "stopped"))
+        turn.end()
+
+    with private_chat():  # the turn's task copies it
+        task = start(turn, answer, auth, key)
+    task.add_done_callback(over)  # however it ends, a task cancelled unstarted included
+    outlive_stream(task)
+    return task
+
+
+async def _keep(auth: Any, key: str, role: str, text: str) -> int | None:
+    """Save one message. None when the chat was deleted meanwhile."""
+    found = await _off_loop(
+        auth, chat_store.save_message, key, role, text, channel="webchat", tenant_id=auth.tenant_id
+    )
+    return None if found is None else int(found)
+
+
+async def _answer(turn: _Turn, auth: Any, key: str, asked: dict[str, Any]) -> None:
+    async def on_content(cumulative: str) -> None:
+        # A later model call in the same turn starts its text over.
+        new = cumulative.removeprefix(turn.said)
+        turn.said = cumulative
+        if new:
+            turn.tell("delta", {"text": new})
+
+    async def on_event(event: dict[str, Any]) -> None:
+        turn.tell(event["event"], event)
+
+    run_id = None
+    try:
+        run = await chat._runner.execute(  # type: ignore[union-attr]
+            agent_id=ASSISTANT_AGENT,
+            trigger_type=TriggerType.WEBCHAT,
+            trigger_detail=f"webchat:{key}",
+            on_content=on_content,
+            on_tool=on_event,
+            on_status=on_event,
+            tenant_id=auth.tenant_id,
+            user_id=auth.user_id,
+            user_role=auth.role,
+            **asked,
+        )
+        run_id = run.id
+        text = (run.output_text or "").strip()
+        status = "completed" if text and run.status == RunStatus.COMPLETED else "failed"
+        text = text if status == "completed" else NOT_FINISHED
+        if run.status == RunStatus.CANCELLED:
+            status, text = "stopped", turn.said or STOPPED
+    except asyncio.CancelledError:
+        status, text = "stopped", turn.said or STOPPED
+    except Exception as exc:  # noqa: BLE001 - its text may quote the chat
+        logger.error("An answer in a private chat failed: %s", type(exc).__name__)
+        status, text = "failed", NOT_FINISHED
+    message_id = None
+    try:
+        message_id = await _keep(auth, key, "assistant", text)
+    except Exception as exc:  # noqa: BLE001 - the person still gets the answer
+        logger.error("A private chat's answer could not be kept: %s", type(exc).__name__)
+    turn.tell("done", _done(text, status, message_id, run_id))
+
+
+@router.get("/{chat_id}/stream", response_model=None)
+async def stream(chat_id: str, request: Request) -> StreamingResponse | JSONResponse:
+    """Pick up the running answer from its start, or one ``idle`` event."""
+    auth = chat._auth_context(request)
+    try:
+        chat_id = await _owned(auth, chat_id)
+    except AssistantNotFound as exc:
+        return _problem(404, exc.code, exc.message)
+    turn = _turns.get(chat_id)
+    if turn is not None and turn.active_task is not None:
+        return turn.follow(turn.active_task)
+    idle: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    idle.put_nowait({"event": "idle", "data": {}})
+    idle.put_nowait(None)
+    return sse_response(idle, asyncio.create_task(asyncio.sleep(0)), chat.SSE_KEEPALIVE_INTERVAL)
+
+
+@router.post("/{chat_id}/stop", response_model=None)
+async def stop_answer(chat_id: str, request: Request) -> dict[str, bool] | JSONResponse:
+    """Stop the running answer. What was said so far stays in the chat."""
+    auth = chat._auth_context(request)
+    try:
+        chat_id = await _owned(auth, chat_id)
+    except AssistantNotFound as exc:
+        return _problem(404, exc.code, exc.message)
+    turn = _turns.get(chat_id)
+    if turn is None or turn.active_task is None:
+        return {"stopped": False}
+    if turn.active_task.cancelling():  # its words are being saved: leave it to finish
+        return {"stopped": True}
+    result = await stop(turn, auth, assistant_session_key(chat_id))
+    return {"stopped": bool(result["aborted"])}

@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from robothor.assistant.keys import not_private_sql
 from robothor.db.connection import get_connection, read_only_scope, tenant_scope
 from robothor.memory.block_budget import estimate_tokens
 
@@ -414,12 +415,13 @@ def questions_from_runs(
     return pick_questions(out, limit=limit, sample=sample, seed=seed)
 
 
-_CHAT_TURNS_SQL = """
+_CHAT_TURNS_SQL = f"""
     SELECT m.id, m.created_at, m.message->>'content' AS content,
            s.id AS session_id, s.session_key, s.person_id::text AS person_id
       FROM chat_messages m
       JOIN chat_sessions s ON s.id = m.session_id
      WHERE s.tenant_id = %s
+       AND {not_private_sql("s.session_key")}
        AND m.message->>'role' = 'user'
        AND jsonb_typeof(m.message->'content') = 'string'
        AND (%s::timestamptz IS NULL OR m.created_at >= %s::timestamptz)

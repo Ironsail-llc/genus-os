@@ -123,7 +123,7 @@ genus agent scaffold reporter --description "Weekly rollup for the leadership te
 genus agent install --preset standard
 ```
 
-`minimal` is three agents with almost nothing scheduled; `standard` adds email
+`minimal` is four agents with almost nothing scheduled; `standard` adds email
 triage, calendar watch and briefings; `full` is the whole catalogue. The wizard
 installs one of these, and so can you afterwards — the same code path either
 way.

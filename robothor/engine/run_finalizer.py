@@ -37,6 +37,7 @@ import threading
 from collections import OrderedDict
 from typing import Any
 
+from robothor.assistant.privacy import WITHHELD, is_private_run
 from robothor.engine.analytics import is_benchmark_run
 from robothor.engine.early_done import apply_output_policies
 from robothor.engine.fleet_breakers import sync_final_run_cost
@@ -327,6 +328,7 @@ class RunFinalizationMixin:
             attrs, usage = run_token_telemetry(run)
             attrs["run.status"] = status
             if failed:
+                reason = WITHHELD if is_private_run(run) else reason
                 attrs["error.message"] = reason
             with trace.span("run_summary", **attrs) as span:
                 if failed:
@@ -358,6 +360,9 @@ class RunFinalizationMixin:
         self._publish_run_telemetry(trace, run)
         log_run_end(run, trace)
         sync_final_run_cost(run)
+
+        if is_private_run(run):  # nothing below may read a private chat's words
+            return self._save_finished_run(run)
 
         capture_pending_items(run, session)
         # ── [GUARDRAIL] Post-run checks (require finished run + config) ──
@@ -475,7 +480,10 @@ class RunFinalizationMixin:
         # the run, so it runs off the loop beside the persistence below.
         _off_loop(self._verify_metric_trends, run, label="metric trend check")
 
-        # Spawn DB persistence as a background task so the caller gets the run back immediately.
+        return self._save_finished_run(run)
+
+    def _save_finished_run(self, run: AgentRun) -> AgentRun:
+        """Persist in the background, so the caller gets the run back immediately."""
         try:
             asyncio.get_running_loop()
             from robothor.engine.task_registry import get_task_registry

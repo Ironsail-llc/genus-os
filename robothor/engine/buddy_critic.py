@@ -305,6 +305,7 @@ def sample_runs_to_review(
               AND r.tenant_id = %s
               AND {prod_filter_r}
               AND r.status IN ('completed', 'failed', 'timeout')
+              AND NOT r.private
               AND r.started_at > NOW() - (%s || ' hours')::interval
               AND NOT EXISTS (
                   SELECT 1 FROM agent_reviews ar

@@ -1271,7 +1271,7 @@ Usage: `genus agent export <agent_id> [--out OUT] [--include-adapters] [--export
 
 ### `genus agent remove`
 
-Remove an installed agent.
+Remove an installed agent (assistant comes back at the next start: docs/ASSISTANT.md).
 
 Usage: `genus agent remove <agent_id> [--archive]`
 

@@ -733,6 +733,16 @@ agent can draw, change and save a view, and cannot run an action: the actions
 have no agent tool, and the route refuses a service token. Saved views live in
 `saved_views` (migration 210) under forced row-level security.
 
+### Private Assistant chats
+
+A person's own chats ([Private Assistant chats](ASSISTANT.md)). The bridge serves
+them at `/api/assistant` (`crm/bridge/routers/assistant.py`) and passes a message
+on to the engine (`robothor/engine/assistant_chat.py`) with the person's own
+token. Chats, projects, prompts and preferences are in `assistant_*` tables
+(migration 214); the words stay in `chat_sessions`/`chat_messages` under a key
+only the server writes. Every lookup names the person, so an admin gets the same
+404 as a stranger, and triggers keep the words out of run records.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.

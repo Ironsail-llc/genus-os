@@ -1054,6 +1054,36 @@ def _room_memberships(cur: Any, source: str, user_id: str, *, remove: bool) -> i
     return int(cur.fetchone()["n"])
 
 
+#: A person's private chats and what goes with them. They stay: the answers in
+#: them quote the source tenant's records. Every table has ``tenant_id`` and ``user_id``.
+LEFT_BEHIND_TABLES = (
+    "assistant_chats",
+    "assistant_projects",
+    "assistant_prompts",
+    "assistant_preferences",
+)
+
+
+def _left_behind(cur: Any, source: str, user_id: str) -> dict[str, int]:
+    """How many rows the account leaves in each. Only the non-zero ones.
+
+    A table this database does not have yet (an unapplied migration) has none.
+    """
+    found = {}
+    for table in LEFT_BEHIND_TABLES:
+        cur.execute("SELECT 1 AS present WHERE to_regclass(%s) IS NOT NULL", (table,))
+        if not cur.fetchone():
+            continue
+        cur.execute(
+            f"SELECT COUNT(*) AS n FROM {table} "  # noqa: S608
+            "WHERE tenant_id = %s AND user_id = %s::uuid",
+            (source, user_id),
+        )
+        if n := int(cur.fetchone()["n"]):
+            found[table] = n
+    return found
+
+
 #: Roles a move may assign. Never ``owner``: a move must not mint a second
 #: owner, and a child tenant has none at all.
 MOVE_ROLES = frozenset({"admin", "member", "viewer"})
@@ -1075,6 +1105,9 @@ class MoveReport:
     #: Room memberships in the source tenant, removed (not moved): a room
     #: belongs to its tenant, so the account leaves the rooms behind.
     room_memberships_removed: int = 0
+    #: ``table`` -> the account's private rows that stay in the source tenant,
+    #: where nobody else can open them. Only the non-zero ones, and only counts.
+    left_behind: dict[str, int] = dataclass_field(default_factory=dict)
     audit_id: int | None = None
     #: Set by ``detach_person``: the fresh CRM contact made in the target.
     new_person_id: str | None = None
@@ -1416,6 +1449,7 @@ def move_account(
                 dry_run=dry_run,
                 counts=dict.fromkeys(MOVED_TABLES, 0),
             )
+            report.left_behind = _left_behind(cur, source, report.user_id)
             groups = _linked_rows(account, source, detach_person=detach)
             if old_person and not detach:
                 cur.execute(

@@ -5,7 +5,7 @@ departments:
   core:
     name: Core Interactive
     description: Primary chat agent with heartbeat and self-configuration
-    agents: [main, concierge]
+    agents: [main, assistant, concierge]
   email:
     name: Email Pipeline
     description: Classify, analyze, and respond to emails
@@ -45,12 +45,13 @@ departments:
 
 presets:
   minimal:
-    description: "Interactive chat + concierge + canary (3 agents)"
-    agents: [main, concierge, canary]
+    description: "Interactive chat + private assistant + concierge + canary (4 agents)"
+    agents: [main, assistant, concierge, canary]
   standard:
-    description: "Email pipeline + calendar + briefings (10 agents)"
+    description: "Email pipeline + calendar + briefings (11 agents)"
     agents:
       - main
+      - assistant
       - concierge
       - email-classifier
       - email-analyst

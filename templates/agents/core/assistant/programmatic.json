@@ -1,0 +1,9 @@
+{
+  "name": "Assistant",
+  "id": "assistant",
+  "version": "2027-01-01",
+  "format": "robothor-native/v1",
+  "department": "core",
+  "description": "Answers one person in their private chats, as that person",
+  "tags": ["interactive", "private", "core"]
+}

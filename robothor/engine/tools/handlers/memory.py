@@ -6,6 +6,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
+from robothor.assistant.privacy import in_private_chat
 from robothor.constants import SANDBOX_DENIAL_PREFIX
 from robothor.memory.recall import row_text, superseded_fields
 
@@ -77,6 +78,11 @@ def _handler(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
                     return {
                         "error": f"{SANDBOX_DENIAL_PREFIX} {_name} writes are disabled",
                         "guard": "is_benchmark",
+                    }
+                if in_private_chat():
+                    return {
+                        "error": "Nothing said in a private chat is saved to shared memory.",
+                        "guard": "private_chat",
                     }
                 return cast("dict[str, Any]", await _fn(args, ctx))
 
