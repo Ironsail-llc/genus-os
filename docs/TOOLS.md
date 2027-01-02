@@ -2985,11 +2985,28 @@ installed.
 `read_file` returns a text file as it is, and turns the common document formats
 into text: PDF (pypdf; the `pdftotext` command, when installed, is tried
 instead if pypdf is missing, raises on a malformed file or finds no text),
-Word `.docx` and macro-enabled `.docm` (paragraphs, tables and body-level
-content controls in document order; macros are never run), Excel `.xlsx` /
-`.xlsm` (every sheet, rows tab-separated, capped per sheet) and PowerPoint
-`.pptx` / `.pptm` (text per slide, including grouped shapes, with speaker
-notes). Extraction stops once the 50,000-character cap is reached, so a long
+Word `.docx` and macro-enabled `.docm` (headings, clause and list numbers,
+tables, notes, comments, page headers and footers, as they stand with tracked
+changes accepted; macros are never run), Excel `.xlsx` / `.xlsm` (every sheet,
+rows tab-separated, capped per sheet; percentages, currencies and dates as the
+sheet shows them, a formula with no stored result as the formula, comments under
+their sheet) and
+PowerPoint `.pptx` / `.pptm` (titles, bullets, tables and chart numbers per
+slide, including grouped shapes, with speaker notes). The value of a merged
+table cell is repeated in each cell it covers, struck-out text stands between
+`~~` marks, ticked and unticked boxes differ, and hidden sheets, rows and
+columns are marked. A PDF page whose words line up in columns comes back as
+tab-separated rows; the second line of a wrapped cell is a row of its own, under
+its column. A row whose columns are not certain comes without tabs, so that no amount
+stands under a wrong heading. Filled-in form fields are listed with their own name
+and the stored answer, tick boxes and options as `☑` or `☐`; the words beside a
+field are added when it is clear that they belong to it. Text set sideways or right to
+left is read, and a line says that its columns may be lost. A page that is
+scanned, damaged or without text is named instead of left out. A damaged part
+(a chart, a comment, a paragraph) is replaced by `[Not read: ...]` and the rest is
+still read. What was not read (pictures, slide comments) is said in a `[Note: ...]` at the end. A
+password-protected file, or one that unpacks to an unreasonable size, is an
+error that says so. Extraction stops once the 50,000-character cap is reached, so a long
 document is not parsed whole: such a result ends with an
 `[... extraction stopped at ...]` note and carries `"truncated": true`, and its
 `chars` is the length returned, not the document's. The result carries a
