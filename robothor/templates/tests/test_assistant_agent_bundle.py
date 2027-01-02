@@ -56,6 +56,20 @@ def test_it_installs_and_passes_the_manifest_checks(workspace) -> None:
     assert "{{" not in words and len(words.split()) < 500
 
 
+def test_it_looks_up_what_is_missing_and_hands_over_a_text_that_is_ready() -> None:
+    template = REPO / "templates" / "agents" / "core" / "assistant" / "instructions.template.md"
+    parts = template.read_text(encoding="utf-8").split("\n## ")
+    sections = {part.split("\n", 1)[0]: part for part in parts}
+    work = sections["How you work"]
+    assert "without a look-up" in work, "what the message holds is not searched for again"
+    assert "Look up what is missing" in work
+    assert "Name the source" in work and "say so; never guess" in work, "still honest"
+    writing = sections["Writing for them"]
+    assert "ready to paste" in writing
+    assert "Never add that you searched" in writing
+    assert "State only what they or the material say" in writing
+
+
 def test_it_changes_no_record_and_a_member_may_run_all_of_it(workspace) -> None:
     ensure_assistant_agent(workspace, workspace / "docs" / "agents")
     manifest = yaml.safe_load((workspace / "docs" / "agents" / "assistant.yaml").read_text())
