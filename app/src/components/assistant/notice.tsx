@@ -17,7 +17,7 @@ export function Notice({ children, onRetry, retry = "Try again", className }: {
         <button
           type="button"
           onClick={onRetry}
-          className="min-h-9 rounded font-medium text-foreground underline underline-offset-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="min-h-9 rounded font-medium text-foreground underline underline-offset-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
         >
           {retry}
         </button>
