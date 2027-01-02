@@ -745,6 +745,22 @@ class TestSharedExtractor:
         file_extract.extract_bytes(out.getvalue(), "pdf", max_chars=1000)
         assert time.monotonic() - started < 30
 
+    @pytest.mark.parametrize("words", ["ab ", "a", "a 1.2 ", "12 ", "1.1,", "a  b "])
+    def test_a_very_long_line_does_not_hold_up_the_reader(self, words: str) -> None:
+        from reportlab.pdfgen.canvas import Canvas
+
+        out = io.BytesIO()
+        canvas = Canvas(out)
+        for y, left, right in (700, "Order", "Cost"), (680, words * (60_000 // len(words)), ""):
+            canvas.drawString(50, y, left)
+            canvas.drawString(300, y, right)
+        canvas.drawString(50, 660, "1")
+        canvas.drawString(300, 660, "2.00")
+        canvas.save()
+        started = time.monotonic()
+        file_extract.extract_bytes(out.getvalue(), "pdf", max_chars=1000)
+        assert time.monotonic() - started < 5
+
     def test_a_password_is_asked_for_not_called_damage(self) -> None:
         raw = _OLE + "EncryptedPackage".encode("utf-16-le") + b"\x00" * 100
         for kind in ("docx", "xlsx", "pptx"):
