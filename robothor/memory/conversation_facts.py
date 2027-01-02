@@ -926,6 +926,13 @@ def _stem(word: str) -> str:
 _CESSATION = re.compile(
     r"\b(gave|give|gives|giving|given)\s+up\b|\b(stopped|stop|stops|stopping|quit|quits)\b"
 )
+_GROUPED_DIGITS = re.compile(r"(?<![\w,])\d{1,3}(?:,\d{3})+\b(?!,\d)")
+
+
+def _ungroup(text: str) -> str:
+    if "," not in text:
+        return text
+    return _GROUPED_DIGITS.sub(lambda m: m[0].replace(",", ""), text)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -934,7 +941,7 @@ def _content(text: str) -> frozenset[str]:
     folded and stemmed, Han and kana as character pairs, the words in
     :data:`_NO_CONTENT` and single letters left out."""
     out: set[str] = set()
-    folded = _CESSATION.sub(" ", text.casefold().replace("’", "'"))
+    folded = _CESSATION.sub(" ", _ungroup(text).casefold().replace("’", "'"))
     for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
         if _CJK.search(word):
             chars = "".join(c for c in word if _CJK.match(c))
@@ -1379,7 +1386,7 @@ def _keys(text: str) -> frozenset[str]:
     ("three", "3rd", "500mg"), any other word by the first five letters of its
     stem ("diabetes" and "diabetic" meet). Function words are left out."""
     out: set[str] = set()
-    folded = text.casefold().replace("’", "'")
+    folded = _ungroup(text).casefold().replace("’", "'")
     for word in re.findall(r"\w+", re.sub(r"'s\b", "", folded)):
         if _CJK.search(word):
             chars = "".join(c for c in word if _CJK.match(c))
@@ -1608,9 +1615,15 @@ def _read_turns(turns: list[ConversationTurn]) -> _Turns:
     )
 
 
+_AMPM = re.compile(r"(?<![\w:])(0?[1-9]|1[0-2])(?::([0-5]\d))?[ \t]*([ap])m\b", re.IGNORECASE)
 _MODEL_DATES = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?\b|\b\d{1,2}:\d{2}\b"
 )
+
+
+def _clock(match: re.Match[str]) -> str:
+    hour = int(match[1]) % 12 + (12 if match[3].lower() == "p" else 0)
+    return f"{hour:02d}:{match[2] or '00'}"
 
 
 def _has_statement(fact_text: str, cited: list[str]) -> bool:
@@ -1652,6 +1665,16 @@ def _trust(
     else's (a cited guest turn, a quote inside a relayed span)."""
     # The model writes dates as ISO days and times as hh:mm, as the prompt
     # asks: those digits are its normalisation, not the owner's words.
+    if _AMPM.search(fact_text):
+        # Treat "PM" as part of a clock only when the owner supplied that
+        # time. Keep the original quote for the independent citation check.
+        supplied = {value for text in read.own_text for value in _numbers(text)}
+
+        def supplied_clock(match: re.Match[str]) -> str:
+            clock = _clock(match)
+            return clock if clock in supplied else match[0]
+
+        fact_text = _AMPM.sub(supplied_clock, fact_text)
     fact = _content(_MODEL_DATES.sub(" ", fact_text))
     cited_set = set(cited)
     own_turns = [i for i in cited if read.own_words[i]]
@@ -2154,11 +2177,14 @@ def _is_prompt_example(text: str, cited: list[ConversationTurn]) -> bool:
 
 def _source_keys(text: str) -> frozenset[str]:
     """Compare whole dates and clocks. The same digits can name two different days."""
+    text = _AMPM.sub(_clock, text)
     stamps = _MODEL_DATES.findall(text)
     if not stamps:
         return _keys(text)
     return _keys(_MODEL_DATES.sub(" ", text)) | {
-        part for stamp in stamps for part in stamp.replace("T", " ").split()
+        "0" + part if part[1:2] == ":" else part
+        for stamp in stamps
+        for part in stamp.replace("T", " ").split()
     }
 
 
@@ -2235,6 +2261,23 @@ def _value_evidence(
     return values
 
 
+def _list_items(text: str) -> list[str]:
+    """Nested bullets describe the parent recommendation."""
+    lines = [
+        (len(item[1]), item[2])
+        for line in text.expandtabs().splitlines()
+        if (item := re.fullmatch(r"( *)(?:[-*•]|\d+[.)])\s+(.+)", line.rstrip()))
+    ]
+    outer = min((indent for indent, _ in lines), default=0)
+    items: list[list[str]] = []
+    for indent, detail in lines:
+        if indent == outer:
+            items.append([detail])
+        elif items:
+            items[-1].append(detail)
+    return [" ".join(item) for item in items]
+
+
 def _cited_values(
     fact: dict[str, Any], quote: Any, cited: list[ConversationTurn], numbers: dict[int, set[str]]
 ) -> bool:
@@ -2271,11 +2314,7 @@ def _cited_values(
         return True
     if fact["kind"] == "recommendation" and len(cited) == 1 and cited[0].role == "assistant":
         # The prompt asks for a count even when the reply only lists the items.
-        items = [
-            item[1]
-            for line in cited[0].text.splitlines()
-            if (item := re.fullmatch(r"(?:[-*•]|\d+[.)])\s+(.+)", line.strip()))
-        ]
+        items = _list_items(cited[0].text)
         if claim & uncited == {str(len(items))} and items and all(_keys(i) & claim for i in items):
             return True
     direct = claim & cited_keys
