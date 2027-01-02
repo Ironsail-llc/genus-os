@@ -851,8 +851,8 @@ class TestPersistentSessionSaveGate:
 
         save_calls: list[tuple] = []
 
-        def fake_save_exchange(session_key, user_msg, assistant_msg, channel="cron"):
-            save_calls.append((session_key, user_msg, assistant_msg, channel))
+        def fake_save_exchange(session_key, user_msg, assistant_msg, channel="cron", *, tenant_id):
+            save_calls.append((session_key, user_msg, assistant_msg, channel, tenant_id))
 
         with (
             patch("robothor.engine.config.load_agent_config", return_value=parent_config),
@@ -873,8 +873,11 @@ class TestPersistentSessionSaveGate:
     @pytest.mark.asyncio
     async def test_clean_beat_is_saved(self, tmp_path):
         """Sanity: a normal, completed, clean heartbeat IS persisted."""
+        from robothor.constants import DEFAULT_TENANT
+
         save_calls = await self._run_beat_and_capture_save(tmp_path, mutate_run=lambda r: None)
         assert len(save_calls) == 1, f"clean beat should save, got {save_calls}"
+        assert save_calls[0][-1] == DEFAULT_TENANT
 
     @pytest.mark.asyncio
     async def test_timeout_beat_is_not_saved(self, tmp_path):

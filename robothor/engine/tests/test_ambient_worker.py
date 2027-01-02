@@ -299,3 +299,32 @@ class TestUnstructuredOutput:
         h = _harness(tmp_path, output="### nudge_thread inbox:999\nMade up.\n")
         result = await h.worker.run_pass(_agent())
         assert result.proposals == []
+
+
+async def test_no_automatic_dispatch_without_a_saved_composing_run(
+    tmp_path, monkeypatch, engine_config
+):
+    from robothor.engine import tracking
+    from robothor.engine.runtime.current import runtime_entrypoint
+
+    class Worker:
+        config = engine_config
+
+        @runtime_entrypoint
+        async def execute(self, agent_id, message, trigger_type, **kwargs):
+            return AgentRun(
+                agent_id=agent_id,
+                trigger_type=trigger_type,
+                tenant_id=engine_config.tenant_id,
+                status=RunStatus.COMPLETED,
+                output_text=MODEL_OUTPUT,
+            )
+
+    h = _harness(tmp_path, approver=FakeApprover(answer=True))
+    monkeypatch.setattr(h.worker, "_runner", Worker())
+    monkeypatch.setattr(tracking, "get_run", lambda *a, **k: None)
+    result = await h.worker.run_pass(_agent())
+    assert result.run_status == "failed"
+    assert result.proposals == []
+    assert h.channel.sends == [] and h.replies == []
+    assert h.approver.requests == []

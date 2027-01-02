@@ -100,7 +100,7 @@ import functools
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -432,14 +432,6 @@ def _normalised(text: str) -> str:
     return text.translate(_INVISIBLE).replace("&gt;", ">   ")
 
 
-def _lines(text: str) -> list[tuple[int, str]]:
-    out, pos = [], 0
-    for line in text.splitlines(keepends=True):
-        out.append((pos, line))
-        pos += len(line)
-    return out
-
-
 def _lead_in_end(
     line: str, labels: frozenset[str] = frozenset(), next_line: str = ""
 ) -> int | None:
@@ -499,7 +491,7 @@ def _lead_in_end(
     return None
 
 
-def _quotation_spans(text: str) -> list[tuple[int, int]]:
+def _quotation_spans(text: str, lines: list[str]) -> list[tuple[int, int]]:
     """Quotations: from the first double mark of the turn to its last, one
     unclosed opening mark to the end, single quotes, 「」, backticks and code
     fences. Long enough to be a message (:data:`QUOTATION_MIN_WORDS`), or
@@ -521,14 +513,18 @@ def _quotation_spans(text: str) -> list[tuple[int, int]]:
             for m in pattern.finditer(text)
             if pattern is _CJK_QUOTED or len(m.group(0).split()) >= QUOTATION_MIN_WORDS
         ]
+    if "```" not in text:
+        return out
     fence_open = None
-    for pos, line in _lines(text):
+    pos = 0
+    for line in lines:
         if line.lstrip().startswith("```"):
             if fence_open is None:
                 fence_open = pos
             else:
                 out.append((fence_open, pos + len(line)))
                 fence_open = None
+        pos += len(line)
     if fence_open is not None and text[fence_open:].strip().strip("`").strip():
         out.append((fence_open, len(text)))
     return out
@@ -544,19 +540,22 @@ def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
     headers = 0
     first_header = 0
     ends_with_lead_in = False
-    lines = _lines(norm)
+    lines = norm.splitlines(keepends=True)
     # Names labelling two or more lines: a transcript's speakers.
     seen: dict[str, int] = {}
-    for _, line in lines:
+    for line in lines:
         m = _SPEAKER_LABEL.match(line[:_LINE_PROBE])
         if m is not None:
             name = " ".join(m.group("name").casefold().replace(".", " ").split())
             seen[name] = seen.get(name, 0) + 1
     labels = frozenset(k for k, v in seen.items() if v > 1)
-    for n, (pos, line) in enumerate(lines):
+    line_end = 0
+    for n, line in enumerate(lines):
+        pos = line_end
+        line_end += len(line)
         body = line.strip()
         if body.startswith(">"):
-            spans.append((pos, pos + len(line)))
+            spans.append((pos, line_end))
             continue
         probe = line[:_LINE_PROBE]
         if _FROM_HEADER.match(probe) or _SEPARATOR_LINE.search(probe):
@@ -570,18 +569,18 @@ def _spans(text: str) -> tuple[tuple[tuple[int, int], ...], bool]:
                 to_end = first_header
                 break
             continue
-        nxt = lines[n + 1][1] if n + 1 < len(lines) else ""
+        nxt = lines[n + 1] if n + 1 < len(lines) else ""
         end = _lead_in_end(line, labels, nxt)
         if end is not None:
             if norm[pos + end :].strip():
                 to_end = pos + end
                 break
-            last = n == len(lines) - 1 or not "".join(r for _, r in lines[n + 1 :]).strip()
+            last = not norm[line_end:].strip()
             if last and line.rstrip().endswith((":", "-", "–", "—")):
                 ends_with_lead_in = True
     if to_end is not None:
         spans.append((to_end, len(text)))
-    spans += _quotation_spans(norm)
+    spans += _quotation_spans(norm, lines)
     return tuple(sorted(set(spans))), ends_with_lead_in
 
 
@@ -1551,6 +1550,15 @@ class _Turns:
     sources: tuple[_Source, ...]
     relaying: frozenset[int]  # owner turns with a relayed span, or relayed whole
     turn_dates: tuple[date | None, ...] = ()
+    _clauses_by_position: dict[int, tuple[_Clause, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def clauses(self, position: int) -> tuple[_Clause, ...]:
+        """Read an owner's clauses once per cited turn, only for this response."""
+        if position not in self._clauses_by_position:
+            self._clauses_by_position[position] = tuple(_clauses(self.own_text[position]))
+        return self._clauses_by_position[position]
 
 
 #: How far apart, at the least, the owner's next message must be from one that
@@ -1626,12 +1634,12 @@ def _clock(match: re.Match[str]) -> str:
     return f"{hour:02d}:{match[2] or '00'}"
 
 
-def _has_statement(fact_text: str, cited: list[str]) -> bool:
+def _has_statement(fact_text: str, cited: list[int], read: _Turns) -> bool:
     """A standalone reply can confirm earlier context. When a question
     shares words with the proposed answer, it cannot supply the whole claim
     or license a concrete value that no cited turn contains.
     """
-    clauses = [clause for text in cited for clause in _clauses(text)]
+    clauses = [clause for pos in cited for clause in read.clauses(pos)]
     questions = " ".join(c.text for c in clauses if c.question)
     if not questions:
         return bool(clauses)
@@ -1645,7 +1653,7 @@ def _has_statement(fact_text: str, cited: list[str]) -> bool:
     if not fact_words - question_words:
         return False  # The supposed statement adds nothing the question did not ask.
     specifics, _ = _specifics(fact_text)
-    if specifics - _keys(" ".join(cited)):
+    if specifics - _keys(" ".join(read.own_text[pos] for pos in cited)):
         return False  # A concrete value may not be invented by the model.
     return not _unsaid_specific(fact_text, statements, "")
 
@@ -1731,7 +1739,7 @@ def _trust(
             cited_own_text=cited_own_text,
             anchors=anchors,
         )
-        and _asserted(fact_text, fact, [read.own_text[i] for i in own_turns], strict=strict)
+        and _asserted(fact_text, fact, own_turns, read, strict=strict)
     ):
         return "user"
     # Not the owner's: the lowest label any evidence points to. A fact drawn
@@ -1771,7 +1779,12 @@ def _same_polarity(fact: str, clauses: list[_Clause]) -> bool:
 
 
 def _asserted(
-    fact_text: str, fact: frozenset[str], own_texts: list[str], *, strict: bool = False
+    fact_text: str,
+    fact: frozenset[str],
+    own_turns: list[int],
+    read: _Turns,
+    *,
+    strict: bool = False,
 ) -> bool:
     """Each clause of the fact is asserted by the owner's clause that carries
     it best (the first on a tie): not a question, not someone else's account,
@@ -1780,7 +1793,7 @@ def _asserted(
     carries "The user has diabetes"; "not vegan but happy to cook vegan" is
     two clauses, each matched with its own). In strict mode every clause of
     the fact must be carried by an own clause."""
-    own_clauses = [(turn_idx, c) for turn_idx, text in enumerate(own_texts) for c in _clauses(text)]
+    own_clauses = [(pos, c) for pos in own_turns for c in read.clauses(pos)]
     plain = _MODEL_DATES.sub(" ", fact_text)
     fact_parts = [p for p in _CLAUSE_SPLIT.split(plain) if _content(p)] or [plain]
     carried_any = False
@@ -2400,9 +2413,10 @@ def parse_conversation_response(
             t.role == "user" and (not t.author_is_owner or _from_relayed_span(t, item.get("quote")))
             for t in cited
         )
+        positions = [offset + p for p in cites.positions]
         speaker_role = _trust(
             text,
-            [offset + p for p in cites.positions],
+            positions,
             read,
             model_says_user=item.get("speaker") == "user",
             lowered_external=lowered,
@@ -2461,7 +2475,7 @@ def parse_conversation_response(
             speaker_role == "assistant"
             and item.get("speaker") == "user"
             and cites.all_user
-            and _has_statement(text, [read.own_text[offset + pos] for pos in cites.positions])
+            and _has_statement(text, positions, read)
         ):
             fact["unconfirmed_statement"] = True
         if not _cited_values(fact, item.get("quote"), cited, numbers):
