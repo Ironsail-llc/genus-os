@@ -24,6 +24,9 @@ class Worker:
         self.writes = []
         self.answers = []
         self.requests = []
+        self.call = None
+        self.leave_pending = False
+        self.siblings = ()
 
     def save(self, run, identity):
         with self.connect() as conn, conn.cursor() as cur:
@@ -64,28 +67,30 @@ class Worker:
         # result in the saved messages: only the real journal can supply it.
         await asyncio.to_thread(self.save, run, run_identity(run))
         if delegates:
-            await self.execute(
-                delegates[0],
-                message,
-                user_id=user_id,
-                tenant_id=tenant_id,
-                trigger_type=TriggerType.SUB_AGENT,
-                correlation_id=correlation_id,
-                spawn_context=SimpleNamespace(parent_run_id=run.id),
-                delegates=delegates[1:],
-                confirmed=confirmed,
-            )
+            for target in (delegates[0], *self.siblings):
+                await self.execute(
+                    target,
+                    message,
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    trigger_type=TriggerType.SUB_AGENT,
+                    correlation_id=correlation_id,
+                    spawn_context=SimpleNamespace(parent_run_id=run.id),
+                    delegates=delegates[1:],
+                    confirmed=confirmed,
+                )
             return run
         tool = ToolContext(agent_id=agent_id, tenant_id=tenant_id, user_id=user_id, run_id=run.id)
 
         async def write():
             self.writes.append(run.id)
+            if self.call and not confirmed:
+                return {"status": "started", "observed_in": run.id}
             return {"id": "original-note"} if not confirmed else {"outcome_unknown": True}
 
-        answer = await effect_dispatch.invoke(
-            "append_fixture_entry", {"body": message}, tool, write
-        )
-        if answer.get("outcome_unknown") and run.id in self.writes:
+        name, args = self.call or ("append_fixture_entry", {"body": message})
+        answer = await effect_dispatch.invoke(name, args, tool, write)
+        if not self.leave_pending and answer.get("outcome_unknown") and run.id in self.writes:
             assert effects.resolve(
                 context,
                 answer["effect_id"],
@@ -192,3 +197,84 @@ async def test_legacy_parent_correlation_still_identifies_its_childs_write(worke
     assert len(worker.writes) == 1
     assert worker.answers[-1]["not_sent"]
     assert "original-note" not in str(worker.answers[-1])
+
+
+@pytest.mark.parametrize("delegates", [(), ("helper",)])
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("browser", {"action": "start"}),
+        ("browser", {"action": "snapshot"}),
+        ("exec", {"command": "git status"}),
+        ("execute_code", {"code": "print(1)"}),
+        ("write_file", {"path": "draft.txt", "content": "one"}),
+    ],
+)
+async def test_resume_gets_fresh_host_results(worker, name, args, delegates):
+    worker.call = name, args
+    first = await worker.execute("worker", "one", delegates=delegates, confirmed=False)
+    await worker.execute(
+        "worker", "one", delegates=delegates, resume_from_run_id=first.id, confirmed=False
+    )
+    assert len(set(worker.writes)) == 2
+    assert [answer["observed_in"] for answer in worker.answers] == worker.writes
+
+
+async def test_resumed_browser_starts_for_new_principal_without_prior_response(worker):
+    worker.call = "browser", {"action": "start"}
+    first = await worker.execute("worker", "one", confirmed=False)
+    later = await worker.execute(
+        "worker", "one", user_id="operator", resume_from_run_id=first.id, confirmed=False
+    )
+    assert worker.writes == [first.id, later.id]
+    assert worker.answers[-1]["observed_in"] == later.id
+
+
+@pytest.mark.parametrize("pending", [True, False])
+async def test_resume_still_checks_unresolved_and_verified_commands(worker, pending):
+    worker.call = "exec", {"command": "run-job"}
+    worker.leave_pending = pending
+    first = await worker.execute("worker", "one")
+    await worker.execute("worker", "one", resume_from_run_id=first.id)
+    assert worker.writes == [first.id]
+    if pending:
+        assert worker.answers[-1]["not_sent"]
+    else:
+        assert worker.answers[-1]["recovered"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"action": "autonomy", "request": {"kind": "workflow_execute"}},
+        {"action": "act", "request": {"kind": "click", "ref": "@1"}},
+        {"action": "evaluate", "request": {"expression": "submit()"}},
+    ],
+)
+async def test_resume_protects_durable_browser_work(worker, args):
+    worker.call = "browser", args
+    first = await worker.execute("worker", "one", user_id="operator", confirmed=False)
+    await worker.execute(
+        "worker", "one", user_id="operator", confirmed=False, resume_from_run_id=first.id
+    )
+    assert worker.writes == [first.id]
+    assert worker.answers[-1]["recovered"]
+
+
+@pytest.mark.parametrize("user", ["", "operator"])
+@pytest.mark.parametrize("sibling", ["helper", "other"])
+async def test_resumed_request_reuses_its_own_child_receipt_only_for_the_same_owner(
+    worker, sibling, user
+):
+    first = await worker.execute("worker", "one", user_id=user)
+    worker.siblings = (sibling,)
+    await worker.execute(
+        "worker", "two", user_id=user, delegates=("helper",), resume_from_run_id=first.id
+    )
+    assert worker.requests[-1] == worker.requests[-2] != worker.requests[0]
+    assert len(worker.writes) == 2
+    if sibling == "helper":
+        assert worker.answers[-1]["recovered"] and worker.answers[-1]["id"] == "original-note"
+    else:
+        assert worker.answers[-1]["not_sent"]
+        assert "original-note" not in str(worker.answers[-1])
