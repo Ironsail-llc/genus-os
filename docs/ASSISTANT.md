@@ -57,8 +57,19 @@ answer.
 | In one chat, or one project | 100 files |
 | Everything one person keeps | 1 GB |
 
-They are constants in `robothor/assistant/files.py`. A proxy in front of the
-dashboard has to let a request of 25 MB through.
+They are constants in `robothor/assistant/files.py`.
+
+**The way in.** Files are added and saved from the Assistant's own screens, which
+follow in a later release with a route that passes a file on as it is. No other way
+through the dashboard carries files: `/api/bridge` reads what it passes on as text,
+which would damage one. Until the screens are there, a file can only be sent to the
+bridge itself, at `/api/assistant/files`.
+
+**A proxy in front of the dashboard** has to let a request of 26 MB through, the file
+and the form around it, and has to wait for the answer. A file is read before it is
+confirmed, which takes a minute at most. The bridge takes in six at a time and reads
+two; the others wait their turn. Many proxies give up after 60 seconds by default:
+allow 300, which is when the dashboard itself gives up.
 
 **Kinds.** Any kind can be kept and downloaded. Word, Excel, PowerPoint, PDF, CSV,
 plain text and pictures can be read. One that cannot says why in a few words,
