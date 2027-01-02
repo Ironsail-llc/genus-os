@@ -69,6 +69,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     "robothor/engine/benchmark_sandbox.py::teardown_sandbox": 1,
     "robothor/engine/benchmark_sandbox.py::update_row": 1,
     # ── The authenticated chat caller's OWN tenant (auth.tenant_id) ──
+    # A private chat's own reads and writes: the tenant of the verified token,
+    # which engine/auth.py pins to this engine. Nothing in a request names one.
+    "robothor/engine/assistant_chat.py::_off_loop": 1,
     "robothor/engine/chat_delivery.py::_saved_request": 1,
     "robothor/engine/chat_delivery.py::_saved_result": 1,
     "robothor/engine/chat_plan_changes.py::replace_pending": 1,
@@ -132,6 +135,9 @@ EXPECTED_TENANT_SCOPE: dict[str, int] = {
     # other row; neither the tenant nor an id comes from a caller, and the answer
     # goes to an owner or admin of this tenant only.
     "robothor/engine/operator_access.py::named": 1,
+    # The account of the person a tool would act as, in the run's OWN tenant: the
+    # call, the run and the person's identity have all been found to name that one.
+    "robothor/engine/personal_run.py::check": 1,
     # The events a paused workflow keeps, in this engine's OWN tenant: every caller
     # (the hook backlog, the pause, the page's list) passes its config's, and no
     # tool takes a tenant for it.

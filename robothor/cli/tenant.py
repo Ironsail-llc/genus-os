@@ -304,6 +304,10 @@ def _cmd_move_account(args: argparse.Namespace) -> int:
             f"  Company unlinked: {report.company_unlinked} stays in '{report.from_tenant}'; "
             "the moved contact no longer points at it"
         )
+    if report.left_behind:
+        print(f"  Private chats and what goes with them stay in '{report.from_tenant}':")
+        for table, n in report.left_behind.items():
+            print(f"    {table:<23} {n}")
     if report.new_person_id:
         print(f"  New CRM contact: {report.new_person_id} (the old one stays in the source)")
     if not report.dry_run:

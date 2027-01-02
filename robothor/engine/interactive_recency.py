@@ -1,7 +1,10 @@
 """Staleness policy for refreshing interactive agent context."""
 
 import logging
+from typing import Any
 
+from robothor.assistant.privacy import in_private_chat
+from robothor.engine.models import TriggerType
 from robothor.engine.sanitize import sanitize_log as _sanitize
 
 logger = logging.getLogger(__name__)
@@ -55,8 +58,18 @@ def should_warm_interactive(*, history_len: int, seconds_since_warmup: float | N
     never persisted to the session, so there is nothing for a follow-up to
     inherit.
     """
+    if in_private_chat():  # starts from nothing but who is asking
+        return False
     if history_len <= 0:
         return True
     if seconds_since_warmup is None:
         return True
     return seconds_since_warmup > INTERACTIVE_WARMUP_MAX_AGE_S
+
+
+def follow_up_preamble_due(history: list[Any] | None, trigger_type: TriggerType) -> bool:
+    """Whether a turn that skipped warmup still says who is talking: every
+    follow-up in a conversation, and a private chat's first turn too."""
+    return trigger_type in (TriggerType.TELEGRAM, TriggerType.WEBCHAT) and (
+        bool(history) or in_private_chat()
+    )

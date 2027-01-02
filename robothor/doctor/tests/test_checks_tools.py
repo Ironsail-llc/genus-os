@@ -8,11 +8,13 @@ to that instance.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
+from robothor.doctor.checks import tools as tool_checks
 from robothor.doctor.checks.tools import CHECKS, mentioned_tools
 from robothor.doctor.context import DoctorContext
 
@@ -687,6 +689,45 @@ def _yaml_list(raw: str, key: str) -> set[str]:
     return items
 
 
+class TestAPersonsOwnApps:
+    """The engine hands these two to the Assistant and to nobody else, whatever a
+    manifest lists, so no manifest can be asked to grant them."""
+
+    @pytest.mark.parametrize(
+        ("agent", "manifest", "named"),
+        [
+            ("assistant", {"tools_allowed": ["read_file"]}, False),
+            ("steward", {"tools_allowed": ["read_file"]}, True),
+            ("steward", {"tools_allowed": ["read_file", "use_my_app"]}, True),
+            ("steward", {}, True),
+        ],
+    )
+    async def test_only_the_assistant_has_them(
+        self, instance: Path, agent: str, manifest: dict, named: bool
+    ) -> None:
+        _write_agent(instance, agent, manifest, "Call use_my_app(app, tool) to look.")
+        result = await _run("agents.tools_named_but_not_granted")
+        assert ("use_my_app" in str(result)) is named, result
+
+
+@pytest.mark.parametrize(
+    ("agent", "manifest", "named"),
+    [
+        ("assistant", {"tools_allowed": ["get_chat_file"]}, False),
+        ("assistant", {"tools_allowed": ["read_file"]}, True),
+        ("steward", {"tools_allowed": ["get_chat_file"]}, True),
+        ("steward", {}, True),
+    ],
+)
+async def test_only_the_assistant_can_be_granted_a_chats_files(
+    instance: Path, agent: str, manifest: dict, named: bool
+) -> None:
+    """The engine takes them from everybody else, whatever a manifest lists."""
+    _write_agent(instance, agent, manifest, "Call get_chat_file(file_id) to read it.")
+    result = await _run("agents.tools_named_but_not_granted")
+    assert ("get_chat_file" in str(result)) is named, result
+
+
 class TestTheStockTemplatesAreQuiet:
     """A check that fires on a clean install is a check nobody reads.
 
@@ -762,6 +803,9 @@ class TestTheStockTemplatesAreQuiet:
             granted = _yaml_list(raw, "tools_allowed")
             if not granted:
                 continue  # absent/empty tools_allowed grants everything
+            declared_id = re.search(r"^id:\s*(\S+)", raw, re.MULTILINE)
+            assert declared_id, manifest
+            granted |= tool_checks.given_by_the_engine(declared_id[1])
 
             text = instructions.read_text()
             for declared in _yaml_list(raw, "bootstrap_files"):

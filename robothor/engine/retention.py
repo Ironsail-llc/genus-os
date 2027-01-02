@@ -131,6 +131,19 @@ RETENTION_POLICY: OrderedDict[str, dict[str, Any]] = OrderedDict(
         ),
         # ── UPDATE-based policies — hygiene without data loss ──
         (
+            "assistant_handoff_files",
+            # The copies that went with a job from a private chat go when it
+            # ends; this is for the job nobody ever closes.
+            {
+                "days": 90,
+                "timestamp_col": "created_at",
+                "batch_size": 100,
+                "action": "update",
+                "set_clause": "data = NULL",
+                "extra_where": "data IS NOT NULL",
+            },
+        ),
+        (
             "memory_facts",
             # Superseded facts stay for audit, but their embeddings only
             # bloat the HNSW indexes: strip vectors from rows inactive >90d.
@@ -276,12 +289,21 @@ def run_retention_cleanup() -> dict[str, int]:
     # deleting the operator's own work would be a far worse failure than
     # keeping a copy of a screenshot too long.
     try:
+        from robothor.assistant.handoff import drop_old_copies
         from robothor.engine.attachments import prune_inbox
 
         results["inbox"] = prune_inbox()
+        results["inbox"] += drop_old_copies()  # a job's files go when it ends
     except Exception as e:
         logger.warning("Retention cleanup failed for the channel inbox: %s", e)
         results["inbox"] = -1
+
+    try:
+        from robothor.assistant.handoff import answer_missed
+
+        answer_missed()
+    except Exception as e:
+        logger.warning("Could not look for jobs that ended unheard: %s", type(e).__name__)
 
     # The other file-shaped target: `analyze_image` writes a batch's full
     # per-image table to `<workspace>/.robothor/analyze_image/` whenever the

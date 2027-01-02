@@ -98,6 +98,7 @@ ENGINE_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "reschedule_workflow",
         "edit_workflow",
         "restore_workflow",
+        "create_chat_document",
     }
 )
 

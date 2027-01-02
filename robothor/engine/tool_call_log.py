@@ -38,6 +38,7 @@ import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from robothor.assistant.privacy import WITHHELD, in_private_chat
 from robothor.engine.log_fields import kv_line, scope_fields, short_reason
 from robothor.engine.repeat_guard import canonical_key
 
@@ -139,7 +140,7 @@ def log_tool_call(
             fields["error_type"] = error_type
         fields["duration_ms"] = duration_ms
         if outcome != "ok":
-            fields["reason"] = short_reason(reason)
+            fields["reason"] = short_reason(WITHHELD if in_private_chat() else reason)
         fields.update(scope_fields(tenant_id, trace_id))
         level = logging.INFO if outcome == "ok" else logging.WARNING
         line_logger.log(level, "%s", kv_line("tool_call", **fields))

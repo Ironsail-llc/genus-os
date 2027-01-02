@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from robothor.constants import DEFAULT_TENANT
+from robothor.engine import handed_over
 from robothor.engine.config import ROOT_EVENT_GROUP
 from robothor.engine.dedup import is_running, release, try_acquire
 from robothor.engine.deferrals import DeferredRuns
@@ -46,6 +47,10 @@ MAX_RETRIES = 3
 BUSY_REQUEUE_DELAY_SECONDS = 5
 MAX_BUSY_REQUEUE_DELAY_SECONDS = 60
 MAX_BUSY_REQUEUES = 80
+# A job a person handed over that cannot start for any other reason (it cannot be
+# read, or its agent is held back after failures): the seconds before each new
+# try. The person is waiting, so it is given up, and they are told, in minutes.
+TROUBLE_DELAYS = (5, 10, 20, 40, 60, 60)
 
 # Retry copies name the agents they are for, so the agents that already
 # handled the event (and the workflows already dispatched) do not run again.
@@ -125,6 +130,8 @@ TASK_ASSIGNED_DEFAULT_MESSAGE = "A task was assigned to you. Work it."
 STREAM_PREFIX = "robothor:events:"
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from robothor.engine.config import EngineConfig
     from robothor.engine.runner import AgentRunner
 
@@ -262,11 +269,13 @@ def _datadog_in_use() -> bool:
 def platform_streams() -> tuple[str, ...]:
     """The platform streams this engine reads, on top of its manifests' hooks.
 
+    ``crm`` always: a job a person hands to an agent starts it, whether or not
+    any manifest hooks ``task.assigned`` (``engine/handed_over.py``).
     ``datadog`` (monitor alerts) is read once the instance uses Datadog, that
     is once ``ROBOTHOR_DATADOG_SCOPES`` is set; an instance without it adds no
     stream and no consumer group.
     """
-    return ("datadog",) if _datadog_in_use() else ()
+    return (TASK_ASSIGNED_STREAM, *(("datadog",) if _datadog_in_use() else ()))
 
 
 _neutralise_boundary = neutralise_boundary
@@ -820,7 +829,11 @@ class EventHooks:
                 )
                 for k, v in data.items()
             }
-            await self._dead_letter(redis_client, stream, decoded, decoded.get("type", ""))
+            event_type = decoded.get("type", "")
+            await self._dead_letter(redis_client, stream, decoded, event_type)
+            bare_stream = self._prefixed_to_bare.get(stream, stream)
+            only = {a for a in decoded.get(RETRY_AGENTS_FIELD, "").split(",") if a}
+            await self._given_up(bare_stream, event_type, decoded, only or None, stopped=True)
             await redis_client.xack(stream, group, msg_id)
             return
         logger.info("Replaying pending event %s on %s", text_id, stream)
@@ -1065,6 +1078,7 @@ class EventHooks:
 
         failed_agents: list[str] = []
         busy_agents: list[str] = []
+        troubled: list[str] = []
         matched = [
             trigger
             for trigger in triggers
@@ -1073,6 +1087,10 @@ class EventHooks:
             and payload_matches(trigger.get("match"), decoded)
         ]
         if _is_task_assigned(bare_stream, event_type):
+            if handed_over.is_job(_event_payload(decoded)) and (
+                not addressed or _assignment(decoded)[1] in retry_agents
+            ):
+                matched = await self._with_the_job(matched, decoded, troubled)
             matched = await self._task_assigned_runs(
                 matched, decoded, redis_client, msg_id, addressed
             )
@@ -1085,6 +1103,8 @@ class EventHooks:
                 for trigger in matched
             )
         )
+
+        troubled += [t["agent_id"] for t in matched if t.get("held_back")]
 
         # Copies go to this engine's own retry stream; the dead letter to the
         # source stream's DLQ, which no engine reads.
@@ -1112,6 +1132,7 @@ class EventHooks:
                     logger.warning("Failed to re-queue for retry: %s", e)
             else:
                 await self._dead_letter(redis_client, dlq_of, retry_data, event_type)
+                await self._given_up(bare_stream, event_type, decoded, failed_agents)
 
         # Requeue for busy agents on their own budget, off the consumer loop
         if busy_agents:
@@ -1127,12 +1148,66 @@ class EventHooks:
                 )
             else:
                 await self._dead_letter(redis_client, dlq_of, busy_data, event_type)
+                await self._given_up(bare_stream, event_type, decoded, busy_agents)
+
+        # A handed-over job in trouble, on its own short budget
+        if troubled:
+            tried = int(decoded.get("_trouble_count", "0"))
+            again = {**decoded, RETRY_AGENTS_FIELD: ",".join(troubled)}
+            if tried < len(TROUBLE_DELAYS):
+                again["_trouble_count"] = str(tried + 1)
+                get_task_registry().spawn(
+                    self._delayed_requeue(redis_client, requeue_to, again, TROUBLE_DELAYS[tried]),
+                    name=f"hook-requeue:{bare_stream}:{event_type}",
+                )
+            else:
+                await self._dead_letter(redis_client, dlq_of, again, event_type)
+                await self._given_up(bare_stream, event_type, decoded, troubled)
 
         # Acknowledge the original message
         try:
             await redis_client.xack(stream, group, msg_id)
         except Exception as e:
             logger.warning("Failed to ack message %s: %s", msg_id, e)
+
+    async def _given_up(
+        self,
+        stream: str,
+        event_type: str,
+        decoded: dict[str, Any],
+        agents: Collection[str] | None,
+        *,
+        stopped: bool = False,
+    ) -> None:
+        """Tell the person whose job is no longer tried for ``agents`` (None: for all).
+        ``stopped``: the engine that had it is gone, and so is any run of it."""
+        if not _is_task_assigned(stream, event_type):
+            return
+        task_id, assignee = _assignment(decoded)
+        if agents is not None and assignee not in agents:
+            return
+        if handed_over.is_job(_event_payload(decoded)):
+            await handed_over.given_up(self.config.tenant_id, task_id, assignee, stopped=stopped)
+
+    async def _with_the_job(
+        self, matched: list[dict[str, Any]], decoded: dict[str, Any], troubled: list[str]
+    ) -> list[dict[str, Any]]:
+        """``matched``, where the agent of a handed-over job is started with the job.
+
+        One that cannot be read now is tried again after a pause: retries without
+        one would all meet the same failure.
+        """
+        task_id, assignee = _assignment(decoded)
+        others = [t for t in matched if t["agent_id"] != assignee]
+        try:
+            job = await handed_over.trigger_for(
+                self.config.tenant_id, task_id, assignee, self.config.workspace
+            )
+        except Exception as e:
+            logger.warning("Could not read a handed-over job: %s", type(e).__name__)
+            troubled.append(assignee)
+            return others
+        return [*others, job] if job else others
 
     async def _task_assigned_runs(
         self,
@@ -1227,7 +1302,10 @@ class EventHooks:
                         bare_stream,
                         event_type,
                     )
-                    busy_agents.append(agent_id)
+                    if trigger.get("handed_over"):
+                        trigger["held_back"] = True
+                    else:
+                        busy_agents.append(agent_id)
                     return
 
                 agent_config = load_agent_config(
@@ -1256,7 +1334,7 @@ class EventHooks:
                     **task_kwargs,
                 )
 
-                if agent_config:
+                if agent_config and trigger.get("deliver", True):
                     await deliver(agent_config, run)
 
                 failed_flag = run.status.value in ("failed", "timeout")

@@ -329,6 +329,11 @@ ROOM_TOOLS = frozenset(
 # act on a record: that is a signed-in person's request to the bridge.
 VIEW_TOOLS = frozenset({"view_list", "view_read", "view_show", "view_update", "view_save"})
 
+# The files of a private Assistant chat (robothor/engine/tools/handlers/chat_files.py).
+# The assistant agent's and no other's: naming one in another manifest adds nothing
+# (registry._get_filtered_names), and the handlers answer in a private chat only.
+CHAT_FILE_TOOLS = frozenset({"list_chat_files", "get_chat_file", "create_chat_document"})
+
 # Tools that change how an agent or a workflow behaves, for an owner or admin who
 # asks in the chat (robothor/engine/operator_access.py; each handler asks that
 # rule first).
@@ -349,6 +354,10 @@ OPERATOR_ACCESS_TOOLS = frozenset(
         "restore_workflow",
     }
 )
+
+#: A person's own connected apps (``personal_apps``). The Assistant has them in a
+#: private chat; no other agent or run does, whatever its manifest names.
+PERSONAL_APP_TOOLS = frozenset({"list_my_apps", "use_my_app"})
 
 #: What a refusal of one of them advises: neither an allow row for the role nor an
 #: entry in a manifest opens it.
@@ -594,6 +603,9 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         "deep_reason",
         # PDF
         "analyze_pdf",
+        # The files of a private chat (handlers/chat_files.py).
+        "list_chat_files",
+        "get_chat_file",
         # Federation read-only tools
         "federation_query",
         "federation_sync_status",
@@ -665,6 +677,7 @@ READONLY_TOOLS: frozenset[str] = frozenset(
         # Views: likewise.
         "view_list",
         "view_read",
+        "list_my_apps",
         "room_review_list_items",
         "room_review_get_item",
     }
@@ -729,6 +742,9 @@ WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({"run_workflow"})
 # The view tools (`view_*`) follow the workspace tools: the main agent's, with
 # their RBAC half in migration 210 (a viewer is shown views but keeps none).
 #
+# The chat file tools are the assistant agent's alone. Members already run get_*
+# and list_*; migration 218 gives them create_chat_document.
+#
 # Spelled out rather than imported from robothor.sales so this module stays
 # import-light; test_opt_in_tools_are_not_default pins the two together.
 OPT_IN_TOOLS: frozenset[str] = frozenset(
@@ -752,6 +768,7 @@ OPT_IN_TOOLS: frozenset[str] = frozenset(
         *A2A_OPT_IN_TOOLS,
         *ROOM_TOOLS,
         *VIEW_TOOLS,
+        *CHAT_FILE_TOOLS,
         *DATADOG_TOOLS,
     }
 )
@@ -841,6 +858,7 @@ OUTWARD_TOOLS: frozenset[str] = frozenset(
         "mcp_call_tool",
         "federation_trigger",
         "org_tool_write",
+        "use_my_app",
         # A workflow's tool steps belong to no agent and are not shadowed, so
         # starting one from a shadow run would act through it.
         *WORKFLOW_WRITE_TOOLS,

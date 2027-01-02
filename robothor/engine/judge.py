@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from robothor.assistant.keys import not_private_sql
 from robothor.constants import DEFAULT_TENANT
 from robothor.engine.json_utils import parse_llm_json, strip_llm_wrappers
 
@@ -404,6 +405,7 @@ def _fetch_unjudged_runs(
           AND COALESCE(r.started_at, r.created_at) >= %s
           AND COALESCE(r.started_at, r.created_at) <= %s
           AND r.status IN ('completed', 'failed', 'timeout')
+          AND NOT r.private
           AND NOT EXISTS (
               SELECT 1 FROM agent_reviews ar
               WHERE ar.run_id = r.id
@@ -526,20 +528,23 @@ def _fetch_agent_context(
         logger.debug("judge: escalation fetch failed for %s: %s", agent_id, exc)
     # BUG-3: the operator's own words, scoped to THIS agent's chat sessions
     # (session_key 'agent:<agent_id>:%') so an operator message to main never
-    # taints email-classifier's grade. role=user only.
+    # taints email-classifier's grade. role=user only, this tenant's, and never
+    # a private chat's.
     try:
         cur.execute(
-            """
+            f"""
             SELECT cm.message ->> 'content'
             FROM chat_messages cm
             JOIN chat_sessions cs ON cm.session_id = cs.id
             WHERE cs.session_key LIKE %s
+              AND cs.tenant_id = %s
+              AND {not_private_sql("cs.session_key")}
               AND cm.message ->> 'role' = 'user'
               AND cm.created_at >= %s AND cm.created_at <= %s
             ORDER BY cm.created_at DESC
             LIMIT 12
             """,
-            (f"agent:{agent_id}:%", start, end),
+            (f"agent:{agent_id}:%", tenant_id, start, end),
         )
         ctx["operator_messages"] = [r[0] for r in cur.fetchall() if r[0]]
     except Exception as exc:

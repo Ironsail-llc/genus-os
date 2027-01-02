@@ -22,6 +22,11 @@ def _stage(name: str) -> str:
     return match.group(1)
 
 
+def test_every_image_has_the_font_that_created_pdfs_need():
+    # Without it a PDF with a letter outside Latin-1 is refused (documents/create_pdf.py).
+    assert "fonts-dejavu-core" in _stage("base")
+
+
 def test_the_production_image_has_git_and_ssh():
     production = _stage("production")
     assert re.search(r"apt-get install[^\n]*(\\\n[^\n]*)*\bgit\b", production)

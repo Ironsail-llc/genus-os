@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from robothor.assistant.privacy import LogFields
+
 __all__ = ["REASON_CHARS", "kv_line", "scope_fields", "short_reason"]
 
 #: Characters of a reason kept in a log line.
@@ -51,7 +53,7 @@ def kv_line(event: str, **fields: Any) -> str:
     """``event=<event> k1=v1 k2=v2 …``; see the module docstring for quoting."""
     parts = [f"event={_value(event)}"]
     parts += [f"{key}={_value(value)}" for key, value in fields.items()]
-    return " ".join(parts)
+    return LogFields(" ".join(parts))
 
 
 def scope_fields(tenant_id: Any = "", trace_id: Any = "") -> dict[str, str]:

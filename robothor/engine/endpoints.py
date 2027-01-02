@@ -87,6 +87,8 @@ class EndpointSpec:
     protocol: EndpointProtocol = EndpointProtocol.OPENAI
     api_key_env: str = ""
     locality: Locality = Locality.LOCAL
+    #: False when ``locality`` is a guess from the address and the price.
+    locality_declared: bool = False
     models: tuple[str, ...] = ()
     reasoning_dialect: ReasoningDialect = ReasoningDialect.OPENAI
     supports_developer_role: bool = True
@@ -371,6 +373,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
     input_cost = _parse_non_negative_cost(raw.get("input_cost_per_token"), ep_id, "input")
     output_cost = _parse_non_negative_cost(raw.get("output_cost_per_token"), ep_id, "output")
     raw_locality = raw.get("locality")
+    locality_declared = False
     if raw_locality is None or str(raw_locality).strip() == "":
         locality = _infer_locality(protocol, base_url, input_cost, output_cost)
         if base_url and locality is not Locality.LOCAL:
@@ -383,6 +386,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
     else:
         try:
             locality = Locality(str(raw_locality).strip().lower())
+            locality_declared = True
         except ValueError:
             locality = _infer_locality(protocol, base_url, input_cost, output_cost)
             logger.warning(
@@ -448,6 +452,7 @@ def _parse_spec(raw: dict[str, Any], fallback_id: str = "") -> EndpointSpec | No
         protocol=protocol,
         api_key_env=str(raw.get("api_key_env") or "").strip(),
         locality=locality,
+        locality_declared=locality_declared,
         models=models,
         reasoning_dialect=dialect,
         supports_developer_role=supports_developer_role,

@@ -2708,7 +2708,7 @@ def create_task(
             except Exception:
                 logger.warning("Failed to publish task.created event", exc_info=True)
             if assigned_to_agent and publish_assigned:
-                _publish_task_assigned(
+                publish_task_assigned(
                     tenant_id,
                     actor=created_by_agent or "system",
                     task_id=task_id,
@@ -3032,7 +3032,7 @@ def update_task(
                     and fields["assigned_to_agent"]
                     and before["assigned_to_agent"] != fields["assigned_to_agent"]
                 ):
-                    _publish_task_assigned(
+                    publish_task_assigned(
                         tenant_id,
                         actor=changed_by or "system",
                         task_id=task_id,
@@ -3064,7 +3064,7 @@ def _coalesce(value: Any, fallback: Any) -> Any:
     return fallback if value is None else value
 
 
-def _publish_task_assigned(
+def publish_task_assigned(
     tenant_id: str,
     *,
     actor: str,
@@ -3074,18 +3074,21 @@ def _publish_task_assigned(
     person_id: str | None,
     company_id: str | None,
     created_by_agent: str | None,
-) -> None:
+    handed_over: bool = False,
+) -> bool:
     """Publish ``crm:task.assigned``: the task now belongs to ``assigned_to_agent``.
 
     An agent whose manifest hooks this event with ``match:
     {assigned_to_agent: <its id>}`` is started with the task id
     (robothor.engine.hooks). ``actor`` is who assigned it, so an agent that
-    assigns a task to itself does not start itself.
+    assigns a task to itself does not start itself. ``handed_over`` marks a job
+    from a private chat, which the engine starts whatever the manifest hooks.
+    False when it could not be published, which starts nobody.
     """
     try:
         from robothor.events.bus import publish as publish_event
 
-        publish_event(
+        sent = publish_event(
             stream="crm",
             event_type="task.assigned",
             payload={
@@ -3098,25 +3101,35 @@ def _publish_task_assigned(
                 "person_id": person_id,
                 "company_id": company_id,
                 "created_by_agent": created_by_agent,
+                **({"handed_over": True} if handed_over else {}),
             },
             source="crm_dal",
             actor=actor,
             tenant_id=tenant_id,
         )
+        return sent is not None
     except Exception:
         logger.warning(
             "Failed to publish task.assigned for %s", sanitize_log(task_id), exc_info=True
         )
+        return False
 
 
 def _publish_room_task(tenant_id: str, task_id: str) -> None:
-    """Tell every workspace the task is linked to that it changed (ids only)."""
+    """Tell every workspace the task is linked to that it changed (ids only), and
+    the private chat it was handed over from how it ended."""
     try:
         from robothor.rooms.tasks import publish_task_changed
 
         publish_task_changed(tenant_id, task_id)
     except Exception:
         logger.warning("Failed to publish room.task for %s", sanitize_log(task_id), exc_info=True)
+    try:
+        from robothor.assistant.handoff import task_changed
+
+        task_changed(tenant_id, task_id)
+    except Exception as e:  # its text could quote the chat
+        logger.warning("Failed to answer a hand-off: %s", type(e).__name__)
 
 
 def set_next_action(
@@ -4336,6 +4349,7 @@ def answer_question(
                 )
             conn.commit()
             if ok:
+                _publish_room_task(tenant_id, task_id)
                 _safe_audit(
                     "answer_question",
                     "task",

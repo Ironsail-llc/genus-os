@@ -1635,8 +1635,10 @@ async def _scan_fleet_and_warm_prompts(config: Any, clock: StartupClock) -> Any:
     every installed agent's system prompt is built into the cache, so the
     first turn after a deploy does not pay for it.
     """
+    from robothor.assistant.agent import ensure_assistant_agent
     from robothor.engine import config as config_mod
 
+    await asyncio.to_thread(ensure_assistant_agent, config.workspace, config.manifest_dir)
     scan = await asyncio.to_thread(config_mod.load_manifest_dir, config.manifest_dir)
     agent_ids = [str(m.get("id", "")) for m in scan.manifests if m.get("id")]
     await clock.step(

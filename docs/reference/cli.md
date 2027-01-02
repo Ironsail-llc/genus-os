@@ -28,7 +28,7 @@ Where to start, rather than reading this top to bottom:
 Settings are documented in the [configuration reference](configuration.md),
 not here: a flag belongs to one command, a setting to the whole instance.
 
-42 verbs.
+43 verbs.
 
 ## `genus plugin`
 
@@ -1134,9 +1134,69 @@ Usage: `genus vault audit`
 
 ### `genus vault rotate-resources`
 
-Rotate the encryption key for personal vault resources.
+Rotate the encryption key for personal vault resources and connected accounts.
 
 Usage: `genus vault rotate-resources`
+
+## `genus connector`
+
+Manage the apps people may connect their own account to.
+
+Usage: `genus connector {set,secret,list,remove}`
+
+### `genus connector set`
+
+Offer an app, or change one.
+
+Usage: `genus connector set <file> [--tenant TENANT]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `file` | yes | YAML declaration; it must hold no secret |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
+
+### `genus connector secret`
+
+Set an app's client secret, read from stdin and never shown.
+
+Usage: `genus connector secret <id> [--from-env NAME] [--clear] [--tenant TENANT]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `id` | yes | The app's id |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--from-env` | `NAME` | — | Read it from this environment variable instead |
+| `--clear` | — | off | Forget it |
+| `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
+
+### `genus connector list`
+
+List the offered apps.
+
+Usage: `genus connector list [--tenant TENANT]`
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
+
+### `genus connector remove`
+
+Stop offering an app; connections to it stop working at once.
+
+Usage: `genus connector remove <id> [--tenant TENANT]`
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `id` | yes | The app's id |
+
+| Flag | Takes | Default | Description |
+| --- | --- | --- | --- |
+| `--tenant` | `TENANT` | — | Tenant (default: this instance's) |
 
 ## `genus secrets`
 
@@ -1271,7 +1331,7 @@ Usage: `genus agent export <agent_id> [--out OUT] [--include-adapters] [--export
 
 ### `genus agent remove`
 
-Remove an installed agent.
+Remove an installed agent (assistant comes back at the next start: docs/ASSISTANT.md).
 
 Usage: `genus agent remove <agent_id> [--archive]`
 

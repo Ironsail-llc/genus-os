@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 import litellm
 
+from robothor.assistant.privacy import error_text
 from robothor.engine.channel_streaming import in_channel_stream_scope
 from robothor.engine.codex_provider import CodexProviderError, is_codex_model
 from robothor.engine.codex_provider import acompletion as codex_acompletion
@@ -113,6 +114,7 @@ from robothor.engine.model_breaker import (
     get_model_breaker,
     notify_chain_exhausted,
 )
+from robothor.engine.model_waiting import Patience, gave_up, is_last_hope
 from robothor.engine.reasoning_replay import (
     is_reasoning_replay_error,
     merge_streamed_reasoning_details,
@@ -1106,7 +1108,9 @@ def _rotated_for(
     )
 
 
-def _streaming_skip_reason(model: str, pool: KeyPool | None) -> str | None:
+def _streaming_skip_reason(
+    model: str, pool: KeyPool | None, *, last_hope: bool = False
+) -> str | None:
     """Why this model must not be dialled on the streaming path.
 
     The breaker check is here for the same reason ``_call_llm`` has one: a dead
@@ -1117,8 +1121,11 @@ def _streaming_skip_reason(model: str, pool: KeyPool | None) -> str | None:
     open breaker could never clear from the one path that proves a model
     healthy. An exhausted pool is the other: calling anyway would omit api_key
     and let litellm resolve the very key the pool just proved dead.
+
+    A cooldown says what to ask INSTEAD, so a private chat with nothing else
+    left (``last_hope``) asks anyway.
     """
-    if get_model_breaker().is_open(model):
+    if get_model_breaker().is_open(model) and not last_hope:
         return "circuit breaker open"
     if pool is not None and pool.exhausted():
         return "every configured credential for it is retired"
@@ -1225,6 +1232,17 @@ def _streamed_without_an_answer(model: str, shape: CompletionShape) -> EmptyComp
     return error
 
 
+async def _report_exhausted(models: list[str], last_error: BaseException | None) -> str:
+    """Page that no model answered, and return the last error as a log line may have it.
+
+    repr(), not str(): str(TimeoutError()) is "" and produced the infamous
+    blank "last error: " exhaustion log.
+    """
+    last = error_text(last_error, repr(last_error))
+    await asyncio.to_thread(notify_chain_exhausted, list(models), last)
+    return _sanitize(last)
+
+
 def _blame_model(breaker: Any, e: Exception, model: str, attempt_timeout: float) -> None:
     """Record the failure against the model, once per chain advancement.
 
@@ -1242,7 +1260,7 @@ def _blame_model(breaker: Any, e: Exception, model: str, attempt_timeout: float)
         # Local backpressure must not open the breaker: it would blind the
         # fleet's only offline tier for the cooldown, during the outage it
         # exists to cover.
-        breaker.record_failure(model, reason=str(e)[:120])
+        breaker.record_failure(model, reason=error_text(e)[:120])
 
 
 def _spent_credit_leaves_someone_reachable(
@@ -1357,6 +1375,24 @@ async def _before_stream_retry(model: str, e: BaseException, watchdog: Any) -> N
         watchdog.touch(f"stream_retry:{model}")
     if STREAM_RETRY_DELAY_SECONDS > 0:
         await asyncio.sleep(STREAM_RETRY_DELAY_SECONDS)
+
+
+class _StreamRetries:
+    """The in-place tries of one streamed model: one for a channel, whose reader
+    replaces its text, and a private chat's patience with the last model left."""
+
+    def __init__(self, *, channel: bool, last_hope: bool) -> None:
+        self._channel = channel
+        self._patience = Patience(last_hope)
+
+    async def again(self, model: str, e: Exception, begun: bool, watchdog: Any) -> bool:
+        """Whether to ask ``model`` again, after the pause that takes."""
+        if self._channel and _is_transient_stream_error(e):
+            self._channel = False
+            await _before_stream_retry(model, e, watchdog)
+            return True
+        # Words that reached the page would be written there twice.
+        return not begun and await self._patience.wait(model, e, watchdog)
 
 
 #: Retries for a model that emitted tool-call JSON nobody can parse. ONE: a
@@ -2641,13 +2677,13 @@ class LLMClient:
             if is_timeout:
                 reason = "timeout"
             elif is_provider_down:
-                reason = f"provider unavailable: {e}"
+                reason = f"provider unavailable: {error_text(e)}"
             else:
                 # The provider's own words: "failed (403)" alone hid a pairing
                 # rejection for two weeks. Redacted, then cut short.
                 from robothor.secrets.redaction import redact
 
-                reason = f"{status}: {redact(str(e))[:300]}"
+                reason = f"{status}: {redact(error_text(e))[:300]}"
             if is_primary:
                 logger.error(
                     "PRIMARY model %s failed (%s), falling back — primary_model_fallback=True",
@@ -3032,15 +3068,13 @@ class LLMClient:
                         self._active_watchdog.touch(f"model_fallback:{model}")
                     break  # advance to the next model in the chain
 
-        # repr(), not str(): str(TimeoutError()) is "" and produced the
-        # infamous blank "last error: " exhaustion log.
+        last = await _report_exhausted(models, last_error)
         logger.error(
             "All models failed. Models: %s, broken: %s, last error: %s",
             _sanitize(models),
             _sanitize(broken_models or set()),
-            _sanitize(repr(last_error)),
+            last,
         )
-        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
         return None
 
     # ─── Streaming call ──────────────────────────────────────────────
@@ -3065,8 +3099,8 @@ class LLMClient:
         consumers replace rather than append, a transient failure gets ONE
         same-model retry: the partial text is discarded, a ``stream_retry``
         status event goes to the run's status sink, and tool-turn text keeps
-        reaching ``on_content``. Stalled streams fall back via the per-chunk
-        timeout either way.
+        reaching ``on_content``. A private chat waits for its last model
+        (``model_waiting``). Stalled streams fall back via the per-chunk timeout.
 
         Emits structured events to ``on_stream_event`` if provided:
         - ``{"type": "text_delta", "delta": "...", "accumulated": "..."}``
@@ -3084,12 +3118,13 @@ class LLMClient:
         for model in models:
             if broken_models and model in broken_models:
                 continue
-            stream_retries_left = 1 if channel_stream else 0
+            last_hope = is_last_hope(model, models, broken_models)
+            retries = _StreamRetries(channel=channel_stream, last_hope=last_hope)
             # Bounds the initial stream-creation await; subsequent chunk reads
             # are guarded by STREAM_CHUNK_TIMEOUT in the consumption loop below.
             per_call_timeout = _per_call_timeout(model, timeout_override)
             pool = self._key_pool(model)
-            skip = _streaming_skip_reason(model, pool)
+            skip = _streaming_skip_reason(model, pool, last_hope=last_hope)
             if skip:
                 logger.info("skipping %s — %s", _sanitize(model), skip)
                 continue
@@ -3102,6 +3137,7 @@ class LLMClient:
                 per_call_timeout = bound_call_timeout(per_call_timeout, model)
                 attempt_key = None
                 attempt_started = time.monotonic()
+                chunks: list[Any] = []
                 try:
                     kwargs = self._build_llm_kwargs(
                         model,
@@ -3126,7 +3162,6 @@ class LLMClient:
                         async with asyncio.timeout(per_call_timeout):
                             stream = await _gated_acompletion(model, kwargs)
 
-                    chunks: list[Any] = []
                     accumulated_content = ""
                     has_tool_calls = False
                     ttft_logged = False
@@ -3253,9 +3288,7 @@ class LLMClient:
                             continue
                         last_error = e
                         break
-                    if stream_retries_left > 0 and _is_transient_stream_error(e):
-                        stream_retries_left -= 1
-                        await _before_stream_retry(model, e, self._active_watchdog)
+                    if await retries.again(model, e, bool(chunks), self._active_watchdog):
                         continue
                     if _advance_without_blaming_the_model(e, model):
                         last_error = e
@@ -3268,7 +3301,7 @@ class LLMClient:
                         self._active_watchdog.touch(f"stream_error_fallback:{model}")
                     break
 
-        # repr(): str(TimeoutError()) is "" — see _call_llm's exhaustion log.
-        logger.error("All models failed (streaming). Last error: %s", _sanitize(repr(last_error)))
-        await asyncio.to_thread(notify_chain_exhausted, list(models), repr(last_error))
+        await gave_up(last_error)
+        last = await _report_exhausted(models, last_error)
+        logger.error("All models failed (streaming). Last error: %s", last)
         return None
