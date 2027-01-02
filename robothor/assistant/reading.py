@@ -35,6 +35,11 @@ _SHEET_NOTE = re.compile(
 #: A sum in a spreadsheet no program has opened yet: the reader gives the formula.
 _NOT_WORKED_OUT = re.compile(r"=.* \(not calculated\)", re.DOTALL)
 
+#: The mark of a list's item in a PDF: a dot, or a number in a column of its own.
+_LIST_MARK = re.compile(
+    r"^(?:[\x7f\u2022\u25aa\u25cf\u25e6][\t ]|(\d+[.)])\t(?=[^\t\n]+$))", re.MULTILINE
+)
+
 #: A file's own line in a list has room for a few words.
 _FAILED = {
     "encrypted": "Password-protected",
@@ -120,11 +125,12 @@ def _preview(part: DocumentPart) -> dict[str, Any] | None:
         if not text.strip():
             return None
         shown = text[:_PREVIEW_CHARS]
+        # The reader marks headings and lists as Markdown does; a plain file is as it is.
+        plain = part.format == "text"
         return {
             "kind": "text",
-            # The reader marks headings, lists and tables; a plain file is as it is.
-            "format": "text" if part.format == "text" else "markdown",
-            "text": shown,
+            "format": "text" if plain else "markdown",
+            "text": shown if plain else _with_drawn_tables(shown, word=part.format == "docx"),
             "more": more or len(shown) < len(text),
         }
     lines = text.split("\n")
@@ -138,6 +144,43 @@ def _preview(part: DocumentPart) -> dict[str, Any] | None:
     if part.format == "xlsx":
         rows = [[_worked_out(cell) for cell in row] for row in rows]
     return _table(rows, more)
+
+
+def _with_drawn_tables(text: str, *, word: bool) -> str:
+    """The reader's rows of cells, parted by tabs, as Markdown tables.
+
+    A row with nothing after its first cell has no tab. In a Word file a table is
+    a block between blank lines; elsewhere such a row stands between two others.
+    """
+    if not word:
+        text = _LIST_MARK.sub(lambda m: f"{m[1] or '-'} ", text)
+    lines = text.split("\n")
+    tabs = ["\t" in line for line in lines] + [False]
+    out: list[str] = []
+    at = 0
+    while at < len(lines):
+        end = at
+        if word:
+            while end < len(lines) and lines[end]:
+                end += 1
+            if lines[at].startswith("- ") or not any(tabs[at:end]):
+                end = at
+        elif tabs[at]:
+            while tabs[end] or (end < len(lines) and lines[end] and tabs[end + 1]):
+                end += 1
+        if end == at:
+            out.append(lines[at])
+            at += 1
+            continue
+        rows = [line.replace("|", r"\|").split("\t") for line in lines[at:end]]
+        wide = max(map(len, rows))
+        drawn = [f"| {' | '.join(row + [''] * (wide - len(row)))} |" for row in rows]
+        drawn.insert(1, "|" + " --- |" * wide)
+        # Without a blank line before and after, other text would join the table.
+        out += [*([""] if out and out[-1] else []), *drawn]
+        out += [""] if end < len(lines) and lines[end] else []
+        at = end
+    return "\n".join(out)
 
 
 def _worked_out(cell: str) -> str:

@@ -43,7 +43,8 @@ def test_a_table_is_a_markdown_table(kind) -> None:
 
 @pytest.mark.parametrize(("ordered", "marks"), [(False, ("-", "-")), (True, ("1.", "2."))])
 def test_a_list_above_a_table_in_a_pdf_is_not_part_of_it(ordered, marks) -> None:
-    table = {"columns": [{"name": "Order"}, {"name": "Cost"}], "rows": [["1042", "4.00"]]}
+    columns = [{"name": "Order"}, {"name": "Cost"}, {"name": "Note"}]
+    table = {"columns": columns, "rows": [["1042", "4.00", "late"]]}
     blocks = [
         {"type": "list", "items": ["one", "two"], "ordered": ordered},
         {"type": "table", **table},
@@ -51,7 +52,8 @@ def test_a_list_above_a_table_in_a_pdf_is_not_part_of_it(ordered, marks) -> None
     data = create_document({"file_name": "x", "blocks": blocks}, "pdf").data
     first, second = marks
     assert (
-        f"{first} one\n{second} two\n\n| Order | Cost |\n| --- | --- |\n| 1042 | 4.00 |"
+        f"{first} one\n{second} two\n\n| Order | Cost | Note |\n"
+        "| --- | --- | --- |\n| 1042 | 4.00 | late |"
     ) in shown(data, "a.pdf")
 
 
