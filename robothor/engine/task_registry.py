@@ -73,6 +73,12 @@ class TaskRegistry:
         """Number of tasks still running."""
         return len(self._tasks)
 
+    async def wait_for(self, name: str) -> None:
+        """Wait for a named task still in flight without cancelling it or its peers."""
+        task = next((item for item in self._tasks if item.get_name() == name), None)
+        if task is not None:
+            await asyncio.shield(task)
+
     async def drain(self, timeout: float = 10.0) -> None:
         """Wait for all pending tasks to complete (with timeout).
 

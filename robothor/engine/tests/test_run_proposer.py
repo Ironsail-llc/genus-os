@@ -18,6 +18,7 @@ import pytest
 
 from robothor.engine.models import RunStatus, TriggerType
 from robothor.engine.runner import AgentRunner
+from robothor.engine.tests.conftest import recorded_run
 
 USER = str(uuid.uuid4())
 ROOM = str(uuid.uuid4())
@@ -61,9 +62,7 @@ async def _run_once(runner, mock_litellm_response, **execute: Any):
 
     runner.registry.execute = _tool
     with (
-        patch("robothor.engine.runner.create_run"),
-        patch("robothor.engine.runner.update_run"),
-        patch("robothor.engine.run_finalizer.create_step"),
+        recorded_run(),
         patch("litellm.acompletion", side_effect=_completion),
     ):
         run = await runner.execute("test-agent", "go", **execute)

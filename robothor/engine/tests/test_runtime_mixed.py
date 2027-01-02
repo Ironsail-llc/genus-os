@@ -19,6 +19,7 @@ import litellm
 import pytest
 
 from bench.interactive.statistics import summary
+from robothor.engine.tests.conftest import recorded_run
 from robothor.engine.tests.runtime_fixtures import PROMPT, SCHEMA, FixtureGateway
 from robothor.engine.tests.test_runner import runner  # noqa: F401
 from robothor.goals import store
@@ -151,11 +152,12 @@ async def test_native_requests_compete_with_background_goals(
     with (
         patch("litellm.acompletion", side_effect=provider),
         patch("robothor.goals.events.capture"),
-        patch("robothor.engine.runner.create_run"),
-        patch("robothor.engine.runner.update_run"),
-        patch("robothor.engine.run_finalizer.create_step"),
+        recorded_run(),
         patch("robothor.engine.tracking.create_step"),
-        patch("robothor.engine.tracking.create_steps_batch"),
+        # Both the session and the final writer flush steps. Only the goal
+        # store has a database here. Match both imports of the tracking sink.
+        patch("robothor.engine.tracking.create_steps_batch", side_effect=len),
+        patch("robothor.engine.run_finalizer.create_steps_batch", side_effect=len),
     ):
         async with asyncio.TaskGroup() as group:
             for _ in range(tenants):

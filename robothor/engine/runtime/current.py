@@ -256,6 +256,7 @@ def runtime_entrypoint(
     async def wrapped(self: Any, *args: Any, **kwargs: Any) -> AgentRun:
         from datetime import UTC, datetime
 
+        from robothor.engine.models import TriggerType
         from robothor.engine.runtime.profile_admission import prepare, resolved_profile
 
         admitted_at = datetime.now(UTC)
@@ -310,6 +311,13 @@ def runtime_entrypoint(
             acceptance_attempted=acceptance_attempted,
             admitted_at=admitted_at,
         )
-        return (await runtime.run(request)).run
+        run = (await runtime.run(request)).run
+        if values.get("trigger_type") == TriggerType.CRON:
+            # A schedule can publish a report or trigger work as soon as we
+            # return. Confirm the write for every native scheduled caller.
+            from robothor.engine.scheduled_completion import confirm_scheduled_run
+
+            return await confirm_scheduled_run(run, tenant, agent_id)
+        return run
 
     return wrapped
