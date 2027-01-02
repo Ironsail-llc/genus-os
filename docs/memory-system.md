@@ -2026,7 +2026,8 @@ appeared earlier, a sentence about another subject cannot confirm it
 by matching digits alone. This comparison uses words and values.
 It cannot resolve every ambiguous reference. A bulleted or numbered
 list can support a recommendation count when the fact names details
-from each item. The assistant remains the source of that fact.
+from each item. Indented bullets describe the outer item above them.
+Only the outer items count. The assistant remains the source of that fact.
 
 A later reply can expand a weekday such as "Fri." into a calendar date.
 If the user wrote "Fri., May 7", the date must match May 7. An explicit
@@ -2034,7 +2035,9 @@ year must also match. A currency amount such as "$2500" beside a date
 does not supply a year.
 
 The parser compares numbers, ISO dates and clock times in the turns
-supplied for extraction. It checks mentions, relations and event times
+supplied for extraction. For this comparison, `3pm`, `3:00 PM` and
+`15:00` denote the same time, and `2,500` matches `2500`. The original
+quote stays intact. It checks mentions, relations and event times
 even when the sentence contains only the new value. A later message
 can independently confirm an earlier value. The date checks below
 still apply. Existing facts are unchanged.
