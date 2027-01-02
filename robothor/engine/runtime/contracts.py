@@ -27,6 +27,10 @@ class ExecutionContext:
     budget_id: str | None = None
     deadline: datetime | None = None
     parent_goal_id: str | None = None
+    # Trusted checkpoint ancestors, never a replacement for the caller's identity.
+    resumed_run_ids: tuple[str, ...] = ()
+    # Delegates share the request but not receipt ownership. These can only hold a write.
+    resumed_request_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not all((self.tenant_id, self.principal_id, self.request_id)):

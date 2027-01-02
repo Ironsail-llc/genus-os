@@ -129,9 +129,11 @@ class CurrentRuntime:
             if await asyncio.to_thread(stopped, context.tenant_id, request.resume_from):
                 raise ValueError("stopped runs cannot be resumed implicitly")
             from robothor.engine.runtime.resume_deadline import restore
+            from robothor.engine.runtime.resume_effects import continuation
 
             context = restore(context, saved)
             options["resume_from_run_id"] = request.resume_from
+            context = continuation(context, request.resume_from, saved)
         elif "resume_from_run_id" in options:
             raise ValueError("use the explicit resume contract")
         started = time.monotonic()
@@ -226,6 +228,10 @@ def run_identity(run: Any) -> dict[str, Any]:
         "budget_id": context.budget_id if context else (goal.attempt if goal else None),
         "deadline": context.deadline.isoformat() if context and context.deadline else None,
     }
+    if context and context.resumed_run_ids:
+        identity["resumed_run_ids"] = list(context.resumed_run_ids)
+    if context and context.resumed_request_ids:
+        identity["resumed_request_ids"] = list(context.resumed_request_ids)
     if getattr(run, "agent_mode", ""):  # off / shadow / live (robothor/engine/agent_mode.py)
         identity["mode"] = run.agent_mode
     if getattr(run, "capability_tier", ""):
@@ -280,6 +286,7 @@ def runtime_entrypoint(
             budget_id=inherited.budget_id if inherited else None,
             deadline=inherited.deadline if inherited else None,
             parent_goal_id=inherited.parent_goal_id if inherited else None,
+            resumed_request_ids=inherited.resumed_request_ids if inherited else (),
         )
         resume = values.pop("resume_from_run_id", None)
         request = RunRequest(
