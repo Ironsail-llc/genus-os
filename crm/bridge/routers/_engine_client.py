@@ -68,7 +68,7 @@ def _worth_one_retry(method: str, error: httpx.HTTPError) -> bool:
 #: able to be talked into. One check at the sink, so no caller has to remember.
 _SAFE_ENGINE_PATH = re.compile(
     r"/(?:api/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*/?|a2a/v1/[A-Za-z0-9._~:-]+(?:/[A-Za-z0-9._~:-]+)*"
-    r"|chat/assistant/[0-9a-f-]{36}/(?:messages|stream|stop|changes/[0-9a-f-]{36}))"
+    r"|chat/assistant/[0-9a-f-]{36}/(?:messages(?:/[0-9]+/retry)?|stream|stop|changes/[0-9a-f-]{36}))"
 )
 
 

@@ -408,6 +408,31 @@ def save_message(
         return message_id
 
 
+def replace_failed_answer(
+    session_key: str, message_id: int, content: str, extras: dict[str, Any], tenant_id: str
+) -> int | None:
+    """Put a new answer where a private chat's failed one (``failed``) is.
+    None, and nothing saved, when the chat was deleted meanwhile."""
+    from robothor.assistant.store import note_message
+    from robothor.secrets.redaction import redact
+
+    payload = {**extras, "role": "assistant", "content": redact(content)}
+    chat_id = parse_assistant_key(session_key)
+    with get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        if chat_id is None or not note_message(cur, tenant_id, chat_id, None):
+            return None
+        cur.execute(
+            "UPDATE chat_messages m SET message = %s::jsonb, created_at = now() "
+            "FROM chat_sessions s WHERE s.id = m.session_id AND s.tenant_id = %s "
+            "AND s.session_key = %s AND m.id = %s AND m.message ? 'failed' RETURNING m.id",
+            (json.dumps(payload), tenant_id, session_key, message_id),
+        )
+        row = cur.fetchone()
+        conn.commit()
+        return int(row["id"]) if row else None
+
+
 def save_channel_surface(
     session_key: str,
     content: str,

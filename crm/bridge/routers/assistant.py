@@ -267,6 +267,13 @@ async def send_message(chat_id: str, request: Request, body: MessageBody = Body(
     )
 
 
+@router.post("/chats/{chat_id}/messages/{message_id}/retry", response_class=Response)
+async def ask_again(chat_id: str, message_id: int, request: Request) -> Response:
+    """Answer the last question again, in place of the answer that failed."""
+    own = await _own_chat(request, chat_id)
+    return await _engine(request, "POST", own, f"messages/{message_id}/retry")
+
+
 @router.get("/chats/{chat_id}/stream", response_class=Response)
 async def follow_answer(chat_id: str, request: Request) -> Response:
     """The running answer from its start, or one ``idle`` event."""

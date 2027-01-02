@@ -255,6 +255,28 @@ def list_messages(
     return page
 
 
+def failed_question(
+    actor: Actor, chat_id: Any, answer_id: Any, *, limit: int
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The question whose answer failed, and up to ``limit`` messages before it.
+
+    Only the chat's last question: what came after one was said knowing that it
+    had no answer."""
+    from robothor.engine.chat_store import load_history_page
+
+    key = assistant_session_key(get_chat(actor, chat_id)["id"])
+    page = load_history_page(key, limit=limit + 2, tenant_id=actor.tenant_id) or {"messages": []}
+    said = page["messages"]
+    asked = max((i for i, m in enumerate(said) if m["role"] == "user"), default=len(said))
+    if not any(str(m["id"]) == str(answer_id) and m.get("failed") for m in said[asked:]):
+        raise AssistantInvalid("There is no failed answer here to ask for again.")
+    earlier = said[max(0, asked - limit) : asked]
+    return said[asked], [
+        {name: value for name, value in m.items() if name not in ("id", "timestamp")}
+        for m in earlier
+    ]
+
+
 def note_message(cur: Any, tenant_id: str, chat_id: str, said: str | None) -> bool:
     """Mark a chat as just used, inside the transaction that saves a message.
 

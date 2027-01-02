@@ -157,7 +157,7 @@ def test_every_route_with_an_id_is_listed_here(mine) -> None:
         if path.startswith(API) and "{" in path
         for method in item
     }
-    ids = "|".join(mine.values())
+    ids = "|".join([*mine.values(), "(?<=/)7(?=/)"])
     assert named == {
         (method, re.sub(ids, "ID", path))
         for method, path, _ in routes(mine)
