@@ -131,6 +131,7 @@ def routes(ids: dict[str, str]) -> list[tuple[str, str, dict[str, Any] | None]]:
         ("PATCH", chat, {"title": "Mine now"}),
         ("GET", f"{chat}/messages", None),
         ("POST", f"{chat}/messages", {"content": "hi"}),
+        ("POST", f"{chat}/messages/7/retry", None),
         ("GET", f"{chat}/stream", None),
         ("POST", f"{chat}/stop", None),
         ("POST", f"{chat}/handoff", job(fileIds=[ids["file"]])),
@@ -300,6 +301,17 @@ def test_a_message_and_its_answer_go_through_as_the_person(as_role, engine, mine
     assert b"Plan my week" in sent.content
     assert "event: done" in me.get(f"{chat}/stream").text
     assert me.post(f"{chat}/stop").json() == {"stopped": True}
+
+
+def test_asking_again_goes_through_as_the_person(as_role, engine, mine) -> None:
+    me = as_role("member")
+    answer = me.post(f"{API}/chats/{mine['chat']}/messages/7/retry")
+    assert answer.status_code == 200
+    assert answer.headers["content-type"].startswith("text/event-stream")
+    (sent,) = engine
+    assert sent.url.path == f"/chat/assistant/{mine['chat']}/messages/7/retry"
+    assert sent.headers["authorization"] == me.headers["authorization"]
+    assert me.post(f"{API}/chats/{mine['chat']}/messages/x/retry").status_code == 422
 
 
 def test_a_decision_goes_through_as_the_person(as_role, engine, mine) -> None:
