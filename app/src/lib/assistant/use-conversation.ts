@@ -12,12 +12,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { useStableCallback } from "@/components/chat/use-stable-callback";
 import { useAppQueryClient } from "@/lib/query/query-client";
-import { AssistantError, fetchMessages, readAnswer, sendMessage, stopAnswer } from "./api";
+import { AssistantError, fetchMessages, readAnswer, retryAnswer, sendMessage, stopAnswer } from "./api";
 import { redraft, type Drafts } from "./drafts";
 import { look, nextTry, noAnswer, signedOut } from "./look-again";
 import { chatKey, chatQuery, refreshChats } from "./queries";
 import type { ChatDetail, Message, SheetItem, Step } from "./types";
-import { notSent } from "./words";
+import { notAskedAgain, notSent } from "./words";
 
 export interface LiveAnswer {
   text: string;
@@ -39,6 +39,9 @@ const adding = (message: Message, insteadOf?: string) => (messages: Message[]) =
   ...messages.filter((m) => m.id !== message.id && m.id !== insteadOf),
   message,
 ];
+/** Where the one with its id is, for what is written in place of a failed answer. */
+const putting = (message: Message) => (messages: Message[]) =>
+  messages.some((m) => m.id === message.id) ? messages.map((m) => (m.id === message.id ? message : m)) : [...messages, message];
 
 /** How soon to read a chat again for what is going on without an answer being written; false for nothing. */
 function lookAgain(messages: Message[] = []): number | false {
@@ -53,6 +56,13 @@ export function unanswered(messages: Message[]): Message | null {
   const at = messages.findLastIndex((m) => m.role === "user");
   const besides = (m: Message) => m.kind === "handoff_answer" || m.items?.some((i) => i.kind === "handoff" && i.status === "sent");
   return at < 0 || messages.slice(at + 1).some((m) => !besides(m)) ? null : messages[at];
+}
+
+/** The answer to the last question, when it failed and can be asked for again. */
+export function failedAnswer(messages: Message[]): Message | undefined {
+  return messages
+    .slice(messages.findLastIndex((m) => m.role === "user") + 1)
+    .find((m) => m.failed && (m.failed === "lost" || typeof m.id === "number"));
 }
 
 async function deliver(client: QueryClient, chatId: string, content: string, files: Files, unseen: (words: string) => void) {
@@ -127,7 +137,11 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
   const client = useAppQueryClient();
   const query = useQuery({ ...chatQuery(chatId, active), refetchInterval: ({ state }) => lookAgain(state.data?.messages) }, client);
   const loaded = query.data !== undefined;
-  const messages = query.data?.messages ?? NO_MESSAGES;
+  const stored = query.data?.messages ?? NO_MESSAGES;
+  /** The failed answer a new one is being written for. It stays stored until that is, and is not shown meanwhile. */
+  const [replacing, setReplacing] = useState<number | null>(null);
+  const messages = useMemo(() => (replacing === null ? stored : stored.filter((m) => m.id !== replacing)), [stored, replacing]);
+  const [notAsked, setNotAsked] = useState<string | null>(null);
   /** The last thing asked that the server holds. A new one, from here or another tab, is being answered. */
   const asked = messages.findLast((m) => m.role === "user" && typeof m.id === "number")?.id;
   /** The answer being written; null when none is, as far as is known. */
@@ -140,20 +154,19 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
   const [refused, setRefused] = useState(false);
   const [reads, setReads] = useState(0);
 
-  const settle = useStableCallback(async (data: Record<string, unknown>, heard: LiveAnswer) => {
+  const settle = useStableCallback(async (data: Record<string, unknown>, heard: LiveAnswer, replaces: number | null) => {
     // One cut off by the end of the answer went nowhere.
     const steps = heard.steps.filter((s) => s.state !== "running");
-    const failed = data.status === "failed";
     const message: Message = {
-      id: (data.messageId as number | null) ?? `local-${crypto.randomUUID()}`,
+      id: (data.messageId as number | null) ?? replaces ?? `local-${crypto.randomUUID()}`,
       role: "assistant",
-      // What it said before it broke off; the text that comes with it is an apology.
-      content: failed ? heard.text : String(data.text ?? ""),
+      // The whole of it; for one that failed, a sentence that says so.
+      content: String(data.text ?? ""),
       ...(steps.length && { steps }),
       ...(Array.isArray(data.items) && { items: data.items as SheetItem[] }),
-      ...(failed && { failed }),
+      ...(data.status === "failed" && { failed: (data.failed as Message["failed"]) ?? "error" }),
     };
-    await amend(client, chatId, adding(message));
+    await amend(client, chatId, putting(message));
     setFinished(data.status === "completed");
     onAnswer?.(message);
     void refreshChats(client);
@@ -169,7 +182,7 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
     const steps = heard?.steps.filter((s) => s.state !== "running");
     setLost({
       to: question.id,
-      answer: { id: `lost-${question.id}`, role: "assistant", content: heard?.text ?? "", ...(steps?.length && { steps }), failed: true },
+      answer: { id: `lost-${question.id}`, role: "assistant", content: heard?.text ?? "", ...(steps?.length && { steps }), failed: "lost" },
     });
   });
 
@@ -181,16 +194,23 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
     /** Reads to the end of the answer; false when the line dropped before it. */
     const follow = async (heard: () => void): Promise<boolean> => {
       let answer = NOTHING_YET;
+      let replaces: number | null = null;
       for await (const { event, data } of readAnswer(chatId, signal)) {
         if (signal.aborted) return true;
         heard();
         if (event === "idle" || event === "done") {
-          await (event === "done" ? settle(data, answer) : settled());
-          if (!signal.aborted) setLive(null);
+          await (event === "done" ? settle(data, answer, replaces) : settled());
+          if (!signal.aborted) {
+            setLive(null);
+            setReplacing(null);
+          }
           return true;
         }
-        if (event === "turn" && data.message) await amend(client, chatId, adding(data.message as Message));
-        else if (event === "delta") answer = { ...answer, waiting: false, text: answer.text + String(data.text ?? "") };
+        if (event === "turn" && data.message) {
+          replaces = (data.replaces as number | undefined) ?? null;
+          await amend(client, chatId, (replaces === null ? adding : putting)(data.message as Message));
+          if (!signal.aborted) setReplacing(replaces);
+        } else if (event === "delta") answer = { ...answer, waiting: false, text: answer.text + String(data.text ?? "") };
         else if (event === "model_waiting") answer = { ...answer, waiting: true };
         else if (event === "step") {
           const step = data as unknown as Step;
@@ -236,14 +256,39 @@ export function useConversation(chatId: string, active: boolean, onAnswer?: (mes
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `query` is new on every render; its refetch is not
   }, [active, loaded, asked, reads, chatId, client, settle, settled]);
 
+  /** The last answer failed: asks for it again, in its place. */
+  const retry = async (id: number) => {
+    setNotAsked(null);
+    setReplacing(id);
+    try {
+      await retryAnswer(chatId, id);
+    } catch (error) {
+      // Being written already, or nobody knows: looking shows which.
+      const look = noAnswer(error) || (error instanceof AssistantError && error.status === 409);
+      if (!look) {
+        void client.invalidateQueries({ queryKey: chatKey(chatId) });
+        setNotAsked(notAskedAgain(error));
+        setReplacing(null);
+        return;
+      }
+    }
+    setReads((n) => n + 1);
+  };
+
   const waiting = unanswered(messages);
+  const asking = replacing !== null && !refused;
   return {
     query,
     /** What was said, with an answer that was lost in its place. */
     messages: useMemo(() => (lost && lost.to === waiting?.id ? [...messages, lost.answer] : messages), [lost, waiting?.id, messages]),
     /** The answer being written, until it is stored: never both, not for a frame. */
-    live: waiting ? live : null,
+    live: waiting ? (live ?? (asking ? NOTHING_YET : null)) : null,
     answering: live !== null,
+    /** A failed answer was asked for again, and is not being written yet. */
+    asking: asking && live === null,
+    retry,
+    /** Why it was not asked for again. */
+    notAsked: failedAnswer(messages) ? notAsked : null,
     /** The last answer came to its end here. */
     finished: finished && !live,
     reconnecting,

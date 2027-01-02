@@ -18,8 +18,13 @@ which takes its name from your first message. Shift+Enter starts a new line.
 - **What it did on the way** stays above its answer, with a cross where a step did
   not work.
 - **Stop** ends an answer and keeps what was said so far.
-- If an answer breaks off, or never comes, the chat says so and offers **Ask
-  again**. What was already written stays.
+- **When the AI model is busy** the chat says so and goes on trying, for about half
+  a minute. **Stop** works meanwhile.
+- If an answer fails, the chat says why in a sentence and offers **Ask again**, also
+  when you open the chat later. Your question is not sent twice: the new answer takes
+  the failed one's place. What had been written of the failed answer is not kept.
+- If the connection is lost for good and no answer is found, the chat says so, keeps
+  the words that had come, and offers **Ask again**.
 - If your sign-in ends while an answer is being written, the chat says so. Sign in
   again and choose **Try again**: the answer went on without you.
 - A picture in an answer is shown as a link and is not loaded until you open it.

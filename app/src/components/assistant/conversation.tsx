@@ -10,7 +10,7 @@ import { FetchRefused } from "@/lib/query/fetch-refused";
 import { useDraft, useDraftText, type Drafts } from "@/lib/assistant/drafts";
 import { useAttachments, type AttachedFile } from "@/lib/assistant/files";
 import { handOffFrom } from "@/lib/assistant/handoff";
-import { sendAgain, sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
+import { failedAnswer, sendAgain, sendOrKeep, useConversation } from "@/lib/assistant/use-conversation";
 import type { SheetItem } from "@/lib/assistant/types";
 import { MODEL_BUSY } from "@/lib/assistant/words";
 import { Composer } from "./composer";
@@ -47,7 +47,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
     const room = root.current?.clientWidth ?? 0;
     return titled || (room > 0 && room < ROOM_FOR_BOTH);
   };
-  const { query, messages, live, answering, finished, reconnecting, refused, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
+  const { query, messages, live, answering, finished, reconnecting, refused, asking, retry, notAsked, follow, stop, loadEarlier } = useConversation(chatId, active, (answer) => {
     const made = answer.items?.findLast((item) => SHEETS[item.kind]?.opensItself);
     // One that would hide the answer waits to be opened.
     if (made && !sheetCovers()) setOpen({ id: made.id, byPerson: false });
@@ -63,7 +63,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
 
   /** `again`: asked from an answer, so what is in the box stays there. */
   const send = async (words: string, files: AttachedFile[], again = false) => {
-    if (sending || answering) return;
+    if (sending || asking || answering) return;
     setNotStopped(false);
     setSentCount((n) => n + 1);
     if (await (again ? sendAgain : sendOrKeep)(client, drafts, chatId, words, files)) follow();
@@ -85,9 +85,17 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
       setNotStopped(true);
     }
   };
-  const trouble = problem ?? (notStopped ? "The answer could not be stopped." : attachments.problem);
+  const trouble = problem ?? notAsked ?? (notStopped ? "The answer could not be stopped." : attachments.problem);
+  const failed = failedAnswer(messages);
   const openItem = useStableCallback((made: SheetItem) => setOpen({ id: made.id, byPerson: true }));
   const askAgain = useStableCallback(() => {
+    if (typeof failed?.id === "number") {
+      if (sending || asking || answering) return;
+      setNotStopped(false);
+      setSentCount((n) => n + 1);
+      return void retry(failed.id);
+    }
+    // Nothing is stored to take the place of.
     const last = messages.findLast((m) => m.role === "user");
     if (last) void send(last.content, last.files ?? [], true);
   });
@@ -104,7 +112,6 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
   // Gone since it was opened: what is still held is not shown as if it were there.
   if (query.error instanceof FetchRefused && query.error.status === 404) return <Missing titled={titled} onNewChat={onNewChat} />;
 
-  const last = messages.at(-1);
   const item = open && (open.own ?? messages.flatMap((m) => m.items ?? []).find((i) => i.id === open.id));
   const closeSheet = () => {
     setOpen(null);
@@ -141,7 +148,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
                 message={message}
                 openId={message.items?.some((i) => i.id === item?.id) ? item!.id : null}
                 onOpen={openItem}
-                onAskAgain={message.failed && message === last && !answering ? askAgain : undefined}
+                onAskAgain={message === failed && !answering ? askAgain : undefined}
               />
             ))}
             {live && <LiveRow answer={live} reconnecting={reconnecting} />}
@@ -161,7 +168,7 @@ export function Conversation({ chatId, active, drafts, focus, title, titled, onN
               attachments={attachments}
               placeholder={item ? "Ask for a change" : "Ask anything"}
               onStop={answering ? () => void halt() : undefined}
-              waiting={answering ? "You can send this when the answer is finished" : sending || !query.data ? "One moment" : null}
+              waiting={answering ? "You can send this when the answer is finished" : sending || asking || !query.data ? "One moment" : null}
               focus={focus + asks}
             />
           </div>

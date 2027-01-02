@@ -59,18 +59,25 @@ export const MessageRow = memo(function MessageRow({ message, openId, onOpen, on
       </div>
     );
   }
+  // The sentence of one that failed is not what the Assistant said.
+  const said = message.failed && message.failed !== "lost" ? "" : message.content;
   return (
     <div className="group [&_.prose]:text-foreground [contain-intrinsic-size:auto_6rem] [content-visibility:auto]">
       <span className="sr-only">Assistant: </span>
       <Steps steps={message.steps} />
-      {message.content && <ChatMarkdown content={message.content} />}
-      {message.failed && (
-        <Notice onRetry={onAskAgain} retry="Ask again" className={cn("text-muted-foreground", message.content && "mt-2")}>
-          {message.content ? "The answer stopped before it was finished." : "No answer came back."}
+      {said && <ChatMarkdown content={said} />}
+      {message.failed === "lost" ? (
+        <Notice onRetry={onAskAgain} retry="Ask again" className={cn("text-muted-foreground", said && "mt-2")}>
+          {said ? "The answer stopped before it was finished." : "No answer came back."}
         </Notice>
+      ) : message.failed && (onAskAgain || typeof message.id === "string") ? (
+        <Notice onRetry={onAskAgain} retry="Ask again" className="text-muted-foreground">{message.content}</Notice>
+      ) : (
+        // Of an earlier question: nothing to hear about now.
+        message.failed && <p className="text-[13px] text-muted-foreground">{message.content}</p>
       )}
       <ItemCards items={message.items} openId={openId} onOpen={onOpen} />
-      {message.content && (
+      {said && (
         <div className="mt-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
           <MessageActions role="assistant" content={message.content} busy={false} />
         </div>

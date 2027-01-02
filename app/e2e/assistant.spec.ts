@@ -26,6 +26,7 @@ interface Said {
   id: number;
   role: "user" | "assistant";
   content: string;
+  failed?: "model_unavailable" | "error";
 }
 
 async function open(page: Page, path: string) {
@@ -130,6 +131,45 @@ test("a question becomes a chat, with its answer, that a reload keeps", async ({
   await page.reload();
   await expect(page.getByText("Order 1042 is late.")).toHaveCount(1);
 });
+
+for (const width of [1440, 390]) {
+  test(`a model that is down is said, and the answer is asked for again in its place, at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, "/?v=assistant");
+    await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
+    const down = "The AI model is not answering right now. Your question is saved. Try again in a few minutes.";
+    const question: Said = { id: 1, role: "user", content: "Which orders are late?" };
+    let answer: Said = { id: 2, role: "assistant", content: down, failed: "model_unavailable" };
+    let asked = 0;
+    await page.route(`**/api/bridge/api/assistant/chats/${ORDERS}/messages*`, (route) => json(route, { messages: [question, answer], hasMore: false }));
+    await page.route(own("messages/2/retry"), (route) => {
+      asked += 1;
+      return events(route, ["turn", { chatId: ORDERS, message: question, replaces: 2 }]);
+    });
+    await page.route(own("stream"), (route) => {
+      if (!asked || !answer.failed) return events(route, ["idle", {}]);
+      answer = { id: 2, role: "assistant", content: "Order 1042 is late." };
+      return events(
+        route,
+        ["turn", { chatId: ORDERS, message: question, replaces: 2 }],
+        ["model_waiting", { event: "model_waiting", seconds: 1 }],
+        ["delta", { text: answer.content }],
+        ["done", { text: answer.content, status: "completed", messageId: 2 }],
+      );
+    });
+    await page.goto(`/?v=assistant&chat=${ORDERS}`);
+    const notice = page.getByRole("alert").filter({ hasText: down });
+    await expect(notice).toBeVisible();
+    await notice.getByRole("button", { name: "Ask again" }).click();
+    await expect(page.getByText("Order 1042 is late.")).toHaveCount(1);
+    await expect(page.getByText(down)).toHaveCount(0);
+    await expect(page.getByText(question.content)).toHaveCount(1);
+    await page.reload();
+    await expect(page.getByText("Order 1042 is late.")).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Ask again" })).toHaveCount(0);
+    expect(asked).toBe(1);
+  });
+}
 
 test("two chats stay apart, and Back returns to the first", async ({ page }) => {
   await open(page, `/?v=assistant&chat=${ORDERS}`);

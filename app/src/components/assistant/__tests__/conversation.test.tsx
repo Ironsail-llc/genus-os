@@ -393,6 +393,24 @@ describe("an answer that failed", () => {
     expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull();
   });
 
+  it("is not shown to somebody who comes back while the new one is written", async () => {
+    await openFailed();
+    fireEvent.click(again());
+    await stream(A);
+    await goTo("Price sheet");
+    await within(main()).findByText("What does ink cost?");
+    await goTo("Late orders");
+    const live = await stream(A, 2);
+    act(() => live.say("model_waiting", MODEL_WAITING));
+    await waitFor(() => expect(screen.getByTestId("live-answer")).toHaveTextContent("The AI model is busy. Still trying."));
+    expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull();
+    expect(question()).toHaveLength(1);
+    noAgain();
+    act(() => server.finish(A, said(5, "assistant", "", DOWN)));
+    expect(await within(main()).findByText(NOT_ANSWERING)).toBeVisible();
+    expect(again()).toBeEnabled();
+  });
+
   it("is offered again when the request never arrived", async () => {
     await openFailed();
     server.on(`POST ${RETRY}`, () => Promise.reject(new TypeError("offline")));

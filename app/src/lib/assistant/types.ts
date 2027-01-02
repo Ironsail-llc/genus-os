@@ -40,8 +40,12 @@ export interface Message {
   kind?: "handoff_answer";
   /** Files that came with a person's message. */
   files?: Array<{ id: string; name: string }>;
-  /** An answer that did not finish. Known while the chat is open, not stored. */
-  failed?: boolean;
+  /**
+   * An answer that did not come, and why: the model did not answer, or anything
+   * else. Its content is then a sentence for the person. `lost` is the screen's
+   * own: nobody is writing it and it is not stored.
+   */
+  failed?: "model_unavailable" | "error" | "lost";
 }
 
 /** `GET /api/assistant/chats/{id}`. */

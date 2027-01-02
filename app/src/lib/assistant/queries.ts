@@ -23,12 +23,9 @@ function decided(held: SheetItem[] | undefined, latest: SheetItem): SheetItem {
 function joined(held: ChatDetail | undefined, latest: ChatDetail): ChatDetail {
   const first = latest.messages[0]?.id;
   const meets = held?.messages.findIndex((m) => m.id === first) ?? -1;
-  // What only the screen knows of an answer stays with it: its steps, and that it failed.
   const messages = latest.messages.map((m) => {
     const was = held?.messages.find((h) => h.id === m.id);
-    // The server keeps an apology for an answer that broke off; the screen heard its words.
-    const content = was?.failed ? was.content : m.content;
-    return { ...was, ...m, content, ...(m.items && { items: m.items.map((i) => decided(was?.items, i)) }) };
+    return { ...m, ...(m.items && { items: m.items.map((i) => decided(was?.items, i)) }) };
   });
   if (!held || meets < 1) return { ...latest, messages };
   return { ...latest, messages: [...held.messages.slice(0, meets), ...messages], hasMore: held.hasMore };

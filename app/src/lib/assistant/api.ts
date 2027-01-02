@@ -143,14 +143,23 @@ const streamUrl = (id: string, rest: string) => `/api/assistant/chats/${encodeUR
  * stored. The answer then goes on by itself and `readAnswer` follows it, so
  * there is one way to read an answer however it was come by.
  */
-export async function sendMessage(chatId: string, content: string, fileIds: string[] = []): Promise<Message> {
-  const endpoint = streamUrl(chatId, "messages");
+export const sendMessage = (chatId: string, content: string, fileIds: string[] = []): Promise<Message> =>
+  begin(streamUrl(chatId, "messages"), {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content, ...(fileIds.length && { fileIds }) }),
+  });
+
+/** Asks for the failed answer to the last question again. The new one takes its place and its id. */
+export const retryAnswer = (chatId: string, messageId: number): Promise<Message> =>
+  begin(streamUrl(chatId, `messages/${messageId}/retry`));
+
+/** Starts an answer, and resolves with its question as stored. */
+async function begin(endpoint: string, asked: RequestInit = {}): Promise<Message> {
   const enough = new AbortController();
   try {
     const res = await ask(endpoint, {
+      ...asked,
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, ...(fileIds.length && { fileIds }) }),
       signal: enough.signal,
     });
     for await (const { event, data } of readChatStream(res)) {
@@ -166,8 +175,9 @@ export async function sendMessage(chatId: string, content: string, fileIds: stri
 
 /**
  * The answer being written, from its first word, however late the reader
- * comes: `turn {message}` with the question, `delta {text}`, `step {id, label}`,
- * then `done {text, status, messageId}`. `idle` when none is being written. A
+ * comes: `turn {message, replaces}` with the question and the failed answer this
+ * one takes the place of, `model_waiting` while the model refuses, `delta {text}`, `step {id, label}`,
+ * then `done {text, status, messageId, failed}`. `idle` when none is being written. A
  * stream that ends without `done` or `idle` lost its connection.
  */
 export async function* readAnswer(chatId: string, signal: AbortSignal): AsyncGenerator<ChatStreamEvent> {
