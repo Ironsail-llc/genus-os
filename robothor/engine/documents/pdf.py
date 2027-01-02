@@ -47,8 +47,10 @@ _PROSE_WORDS = 3.5
 #: A bullet or clause number standing in a hanging indent.
 _LABEL = re.compile(r"[-–•▪●○]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})(?:\.\d{1,3})*[.)]")
 _RIGHT_TO_LEFT = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
-_WORDS_AND_AMOUNT = re.compile(r"[^\W\d].*\s\S?\d[\d.,]*[.,]\d\d$")
+_AMOUNT = re.compile(r"\S?\d[\d.,]*[.,]\d\d")
 _TWO_NUMBERS = re.compile(r"^\S*\d[.,]\d\d\s+\S?\d")  # of two columns, set close together
+#: More cells in a line than this are no table, and would take very long to compare.
+_MOST_COLUMNS = 200
 #: Text up to a run of blanks, which some programs draw in place of a column.
 _GAP = re.compile(r"\s?(\S(?:\s?\S)*)\s?")
 #: Space between two pieces of text, in heights of the letters: a new word, a new cell.
@@ -164,11 +166,16 @@ def _is_number(text: str) -> bool:
     return any(c.isdigit() for c in text) and not any(c.isalpha() for c in text)
 
 
+def _words_and_amount(text: str) -> bool:
+    words, _, last = text.rpartition(" ")
+    return _AMOUNT.fullmatch(last) is not None and any(c.isalpha() for c in words)
+
+
 def _nearest(span: tuple[float, float], text: str, columns: Spans) -> int | None:
     """The column a cell stands in. A number has to stand in one and only one."""
     shared = [min(span[1], b) - max(span[0], a) for a, b in columns]
     best = max(shared)
-    if _WORDS_AND_AMOUNT.search(text):
+    if _words_and_amount(text):
         return None  # perhaps of two columns, set close together
     if (
         _TWO_NUMBERS.search(text)
@@ -392,7 +399,7 @@ def _with_tables(plain: str, lines: list[_Line]) -> str | None:
     """
     if _letters(plain) - _letters(" ".join(line.text for line in lines)):
         return None
-    if _side_by_side(lines):
+    if any(len(line.spans) > _MOST_COLUMNS for line in lines) or _side_by_side(lines):
         return None
     out: list[str] = []
     table: _Table | None = None
