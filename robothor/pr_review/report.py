@@ -51,6 +51,7 @@ from robothor.pr_review.intake import (
     ASK_REPLY,
     CHAT_RESUME_SOURCE,
     CHAT_SPACES_SOURCE,
+    DRAFT_HOLD_NOTE,
     MAX_ATTEMPTS,
     NO_CHANGES_REPLY,
     chat_targets,
@@ -222,13 +223,17 @@ async def _in_flight(
 
 def _queued(rows: list[PrReviewRow], now: datetime) -> list[dict[str, Any]]:
     """Filed tasks first (a worker takes them next), then requests still waiting
-    for a task — each in request order, as they will run."""
+    for a task, then the rows the intake holds as draft — each in request order,
+    as they will run. A held draft waits on its author, not on a worker, so it
+    is its own stage and never counts toward the queue's oldest-request alert."""
     filed = [r for r in rows if r.status == "queued"]
     waiting = [
         r
         for r in rows
         if r.pending_trigger and r.status not in ACTIVE_STATUSES and r.status != "closed"
     ]
+    held = [r for r in waiting if r.error == DRAFT_HOLD_NOTE]
+    waiting = [r for r in waiting if r.error != DRAFT_HOLD_NOTE]
 
     def order(r: PrReviewRow) -> tuple[bool, datetime]:
         return (r.requested_at is None, r.requested_at or r.updated_at)
@@ -241,7 +246,11 @@ def _queued(rows: list[PrReviewRow], now: datetime) -> list[dict[str, Any]]:
             "trigger": r.pending_trigger,
             "waiting_minutes": _minutes(now - (r.requested_at or r.updated_at)),
         }
-        for stage, group in (("task filed", filed), ("waiting for a task", waiting))
+        for stage, group in (
+            ("task filed", filed),
+            ("waiting for a task", waiting),
+            ("held: draft", held),
+        )
         for r in sorted(group, key=order)
     ]
 
@@ -627,7 +636,10 @@ async def status_report(
         if r.status == "failed" and r.attempts >= MAX_ATTEMPTS
     ]
     dropped = await _dropped(store, rows, github)
-    oldest = max((q["waiting_minutes"] for q in queued), default=0.0)
+    oldest = max(
+        (q["waiting_minutes"] for q in queued if q["stage"] != "held: draft"), default=0.0
+    )
+    held_draft = sum(1 for q in queued if q["stage"] == "held: draft")
 
     alerts = [f"{r['pr']} has been {r['status']} for {r['running_minutes']:.0f} min" for r in stuck]
     alerts += [f"{r['pr']} failed {r['attempts']} times and stopped: {r['error']}" for r in gave_up]
@@ -662,6 +674,7 @@ async def status_report(
             "queued": queued,
             "free_slots": max(0, cfg.workers - len(in_flight)),
             "workers": cfg.workers,
+            "held_draft": held_draft,
         },
         "window": window,
         "problems": {

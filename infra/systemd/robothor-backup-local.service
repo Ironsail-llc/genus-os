@@ -17,8 +17,14 @@
 Description=Robothor — nightly local backup (Postgres dumps to the encrypted volume)
 After=postgresql.service
 Wants=postgresql.service
-# Do not even try if the backup volume is not mounted — and page when it is not.
-RequiresMountsFor=/mnt/robothor-backup
+# No RequiresMountsFor= here. It used to say RequiresMountsFor=/mnt/robothor-backup,
+# which meant that when the USB drive dropped off the bus systemd refused to start
+# this unit AT ALL — so pg_dump never ran and the nightly dump was not merely
+# unmirrored, it did not exist. Nine drops in the eight days to 2026-12-12 each
+# cost a dump generation on a volume-down day. The dump is now written to the NVMe
+# spool first and does not care whether the volume is mounted; backup-ssd.sh
+# decides for itself whether to mirror, and exits 1 only when NEITHER tier could
+# take the dump — which is when OnFailure= below should fire.
 OnFailure=robothor-alert@%n.service
 
 [Service]
@@ -27,22 +33,14 @@ Type=oneshot
 User=robothor
 EnvironmentFile=/etc/robothor/robothor.env
 EnvironmentFile=-/run/robothor/secrets.env
-# The mount existing is not the same as the volume working. When the encrypted
-# USB drive drops off the bus ext4 remounts it `emergency_ro`: stat() still
-# succeeds, so RequiresMountsFor= above is satisfied and the job runs, writes
-# nothing, and fails — and every failure pages. ExecCondition= runs a probe that
-# does a real readdir (and write, for --rw); its exit 1 makes systemd record
-# Result=exec-condition and SKIP this unit without firing OnFailure=, while exit
-# 255 still fails the unit so a broken probe stays loud.
-#
-# The gated path is the MOUNT ROOT, which is created by the mount itself. It
-# used to be /mnt/robothor-backup/robothor — a directory backup-ssd.sh creates
-# AFTER this guard, so on a fresh volume the condition never held, the unit was
-# SKIPPED (silently: a skipped unit does not fire OnFailure=), the directory was
-# never created, and the nightly backup never ran again. Gate on something an
-# earlier actor creates. The probe's separate-mount check is what proves this
-# root is the real volume and not an empty directory on the root filesystem.
-ExecCondition=/opt/robothor/scripts/backup-volume-check.sh --rw /mnt/robothor-backup
+# No ExecCondition= here either, and this one is the subtle half of the fix.
+# The probe is still run — by backup-ssd.sh itself, which is the only place it
+# can be run now that the script has work to do that does not involve the volume.
+# As a unit-level condition it SKIPPED the whole unit on a down volume, and a
+# skipped unit fires no OnFailure= and runs no dump: exactly the silent loss this
+# unit exists to prevent. Keeping the probe inside the script means a dead volume
+# degrades to spool-only instead of skipping, while a BROKEN probe (exit 255)
+# still aborts the script and still pages.
 ExecStart=/opt/robothor/scripts/backup-ssd.sh
 # The dumps are large; do not let a stalled USB link hang the job forever.
 TimeoutStartSec=3600

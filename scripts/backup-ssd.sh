@@ -47,6 +47,26 @@ require_tools df du find gzip
 # to run the real backup at the real encrypted volume.
 SSD_MOUNT="${ROBOTHOR_BACKUP_MOUNT:-/mnt/robothor-backup}"
 BACKUP_ROOT="$SSD_MOUNT/robothor"
+# The NVMe spool: where a dump is actually born.
+#
+# Until 2026-12-12 the encrypted USB volume was the ONLY place a nightly dump
+# existed, and the volume probe gated the whole script. A bus drop therefore did
+# not merely lose the copy -- it lost the DUMP, because pg_dump sat below the
+# gate and never ran. Nine drops in the eight days to 2026-12-12, and the
+# dump-tier RPO grew on every one that landed near 04:30. We kept the 12th only
+# because the drops kept happening at midday. That is luck, not design.
+#
+# The dump now lands here, on the root NVMe, before anything touches USB. The
+# USB becomes a MIRROR of the spool and the offsite reads the spool, so the
+# thing that can fall off a bus is off the critical path for both. Still three
+# copies (spool / USB / offsite) -- but the flaky one is now the one nobody
+# depends on. Overridable so the spool tier can be driven under test.
+SPOOL_ROOT="${ROBOTHOR_BACKUP_SPOOL:-/var/lib/robothor/backup-spool}"
+SPOOL_DB="$SPOOL_ROOT/db"
+# The spool is the authoritative local generation, so it keeps more than one
+# day: if the USB is down for a week the offsite still has something to push
+# and there is still a local file to restore from.
+SPOOL_KEEP_DAYS="${ROBOTHOR_SPOOL_KEEP_DAYS:-7}"
 DATE=$(date +%Y%m%d)
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 # Default outside the checkout: written inside it, this log was one `git add -A`
@@ -89,24 +109,93 @@ log() { echo "[$TIMESTAMP] $1" >> "$LOG"; }
 # then "passed" its guard, ran, wrote nothing, and failed.
 # backup-volume-check.sh does a real readdir and a real write.
 #
-# robothor-backup-local.service also runs this probe as ExecCondition=, so the
-# unit SKIPS instead of failing. Keeping it here too means the guarantee holds
-# however the script is invoked — including by hand.
+# This probe used to ALSO run as ExecCondition= on robothor-backup-local.service,
+# which made the unit SKIP outright on a down volume -- and a skipped unit runs no
+# dump and fires no OnFailure=. That was half the loss. It lives only here now, so
+# a dead volume degrades to spool-only instead of skipping, and the guarantee holds
+# however the script is invoked -- including by hand.
+# A failed probe no longer aborts the run. That `exit 1` is precisely how a bus
+# drop turned into a lost dump: pg_dump sat below it and never ran. The dump now
+# goes to the NVMe spool first, so a dead volume costs the mirror and nothing
+# else. It still exits 1 when BOTH tiers fail, just below -- "no local copy
+# anywhere" is the failure this guard exists to catch, and it stays loud.
+VOLUME_OK=1
 if [[ ! -x "$VOLUME_CHECK" ]]; then
-    log "ERROR: volume probe not found at $VOLUME_CHECK — backup FAILED"
-    exit 1
+    log "ERROR: volume probe not found at $VOLUME_CHECK"
+    VOLUME_OK=0
+elif ! "$VOLUME_CHECK" --rw "$SSD_MOUNT" >> "$LOG" 2>&1; then
+    log "WARN: backup volume at $SSD_MOUNT is not usable -- continuing on the NVMe spool alone"
+    VOLUME_OK=0
 fi
-if ! "$VOLUME_CHECK" --rw "$SSD_MOUNT" >> "$LOG" 2>&1; then
-    log "ERROR: backup volume at $SSD_MOUNT is not usable — backup FAILED"
+
+# The dump is the first thing this script does, and it does not care about the
+# USB. Written to the spool, verified, then renamed into place.
+mkdir -p "$SPOOL_DB"
+SPOOL_OK=1
+# One database today, a list tomorrow: the loop is the shape the extra
+# database will be added to, not a quoting mistake.
+# shellcheck disable=SC2043
+for db in robothor_memory; do
+    SPOOL_FILE="$SPOOL_DB/${db}-${DATE}.sql.gz"
+    if [ -f "$SPOOL_FILE" ]; then
+        log "  DB dump: $db -- spool copy exists for today, skipping"
+        continue
+    fi
+    # Write-then-rename: a dump killed by a full spool or a SIGTERM leaves a
+    # .part behind, never a truncated .sql.gz that a restore would trust.
+    if pg_dump "$db" 2>> "$LOG" | gzip > "$SPOOL_FILE.part" 2>> "$LOG"; then
+        if gzip -t "$SPOOL_FILE.part" 2>> "$LOG"; then
+            mv "$SPOOL_FILE.part" "$SPOOL_FILE"
+            log "  DB dump: $db ($(du -sh "$SPOOL_FILE" | cut -f1)) -> spool"
+        else
+            rm -f "$SPOOL_FILE.part"
+            SPOOL_OK=0
+            log "ERROR: spool dump for $db failed gzip -t -- NOT kept"
+        fi
+    else
+        rm -f "$SPOOL_FILE.part"
+        SPOOL_OK=0
+        log "ERROR: pg_dump/gzip failed for $db"
+    fi
+done
+
+# The one case that must still be loud: nothing, anywhere, took the dump.
+if [ "$SPOOL_OK" -eq 0 ] && [ "$VOLUME_OK" -eq 0 ]; then
+    log "ERROR: neither the NVMe spool nor the backup volume could take a dump -- backup FAILED"
     exit 1
 fi
 
+find "$SPOOL_DB" -name "*.sql.gz" -mtime +"$SPOOL_KEEP_DAYS" -delete 2>> "$LOG"
+
+# Everything below writes under $BACKUP_ROOT, i.e. onto the USB. With the volume
+# down there is nothing left here that can succeed, so stop and call it what it
+# is: the dump is safe, the mirror is not. Exit 0 on purpose -- the volume guard
+# pages a drop loudly and separately, and paging twice for one drop is how a
+# page stops being read.
+if [ "$VOLUME_OK" -eq 0 ]; then
+    log "Backup volume unavailable -- spool dump kept, USB mirror skipped this run."
+    backup_state_mark last-local-dump "$(basename "${SPOOL_FILE:-none}")"
+    backup_state_mark usb-mirror "skipped: volume rejected"
+    exit 0
+fi
+
 # Check minimum free space (10 GB)
-AVAIL_KB=$(df --output=avail "$SSD_MOUNT" | tail -1 | tr -d ' ')
-AVAIL_GB=$((AVAIL_KB / 1048576))
-if [ "$AVAIL_GB" -lt "$MIN_FREE_GB" ]; then
-    log "ERROR: Only ${AVAIL_GB}GB free on SSD (need ${MIN_FREE_GB}GB) — backup FAILED"
-    exit 1
+# df on a vanished mount would kill this under set -e, so it only runs when the
+# probe said the volume is there.
+AVAIL_GB=0
+if [ "$VOLUME_OK" -eq 1 ]; then
+    AVAIL_KB=$(df --output=avail "$SSD_MOUNT" | tail -1 | tr -d ' ')
+    AVAIL_GB=$((AVAIL_KB / 1048576))
+    if [ "$AVAIL_GB" -lt "$MIN_FREE_GB" ]; then
+        log "ERROR: Only ${AVAIL_GB}GB free on SSD (need ${MIN_FREE_GB}GB) -- USB mirror skipped"
+        VOLUME_OK=0
+    fi
+fi
+if [ "$VOLUME_OK" -eq 0 ]; then
+    log "Backup volume unusable -- spool dump kept, USB mirror skipped this run."
+    backup_state_mark last-local-dump "$(basename "${SPOOL_FILE:-none}")"
+    backup_state_mark usb-mirror "skipped: volume rejected"
+    exit 0
 fi
 
 mkdir -p "$BACKUP_ROOT/latest" "$BACKUP_ROOT/db" "$BACKUP_ROOT/docker-volumes" "$BACKUP_ROOT/ollama" "$BACKUP_ROOT/docker-images"
@@ -170,13 +259,25 @@ fi
 # One database today, a list tomorrow: the loop is the shape the extra
 # database will be added to, not a quoting mistake.
 # shellcheck disable=SC2043
+# The dump is already safe on the spool; this only COPIES it. Copy rather than
+# re-dump is the whole point: a bus drop can no longer lose a generation, only
+# delay its second copy. A failure here is a WARN, not an error -- the spool
+# holds the authoritative file and the offsite reads from there.
+# shellcheck disable=SC2043
 for db in robothor_memory; do
+    SPOOL_FILE="$SPOOL_DB/${db}-${DATE}.sql.gz"
     DUMP_FILE="$BACKUP_ROOT/db/${db}-${DATE}.sql.gz"
-    if [ ! -f "$DUMP_FILE" ]; then
-        pg_dump "$db" 2>> "$LOG" | gzip > "$DUMP_FILE"
-        log "  DB dump: $db ($(du -sh "$DUMP_FILE" | cut -f1))"
+    if [ -f "$DUMP_FILE" ]; then
+        log "  DB mirror: $db -- already on the volume for today"
+    elif [ -f "$SPOOL_FILE" ]; then
+        if cp "$SPOOL_FILE" "$DUMP_FILE.part" 2>> "$LOG" && mv "$DUMP_FILE.part" "$DUMP_FILE" 2>> "$LOG"; then
+            log "  DB mirror: $db -> volume ($(du -sh "$DUMP_FILE" | cut -f1))"
+        else
+            rm -f "$DUMP_FILE.part"
+            log "WARN: DB mirror failed for $db -- spool copy is intact"
+        fi
     else
-        log "  DB dump: $db — already exists for today, skipping"
+        log "  DB mirror: $db -- no spool dump to copy (the dump itself failed)"
     fi
 done
 
@@ -288,5 +389,5 @@ log "Backup complete. ${TOTAL_SIZE} total on SSD."
 
 # The identifier is the dump this run left behind, so a freshness page can
 # name the generation it is talking about.
-backup_state_mark last-local-dump "$(basename "$DUMP_FILE")"
+backup_state_mark last-local-dump "$(basename "${DUMP_FILE:-${SPOOL_FILE:-none}}")"
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from robothor.pr_review.config import ReviewerConfig
+from robothor.pr_review.intake import DRAFT_HOLD_NOTE
 from robothor.pr_review.report import status_report
 from robothor.pr_review.store import MemoryStore, PrReviewRow
 from robothor.pr_review.tests.fakes import REPO, FakeGitHub, make_pr
@@ -260,6 +261,34 @@ async def test_stuck_reviews_retries_run_out_and_an_old_queue_raise_alerts():
     assert [r["pr"] for r in problems["gave_up"]] == [f"{REPO}#2"]
     assert problems["queue_oldest_minutes"] == 45.0
     assert len(report["alerts"]) == 3
+
+
+async def test_draft_held_rows_are_not_counted_as_queue_latency():
+    store = MemoryStore()
+    # A draft the author has not marked ready sits in the queue for days; its
+    # age is not queue latency and must not raise the oldest-queued alert.
+    await _row(
+        store,
+        1,
+        status="pending",
+        pending_trigger="ready",
+        error=DRAFT_HOLD_NOTE,
+        requested_at=NOW - timedelta(days=55),
+    )
+    report = await _report(store)
+    assert report["problems"]["queue_oldest_minutes"] == 0.0
+    assert not [a for a in report["alerts"] if "oldest queued" in a]
+    assert report["now"]["held_draft"] == 1
+    assert [q["stage"] for q in report["now"]["queued"]] == ["held: draft"]
+    # An actionable request still counts, and sorts before the held draft.
+    await _row(store, 2, pending_trigger="ready", requested_at=NOW - timedelta(minutes=45))
+    report = await _report(store)
+    assert report["problems"]["queue_oldest_minutes"] == 45.0
+    assert report["now"]["held_draft"] == 1
+    assert [q["stage"] for q in report["now"]["queued"]] == [
+        "waiting for a task",
+        "held: draft",
+    ]
 
 
 async def test_replies_given_are_counted_from_the_recorded_messages():

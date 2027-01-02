@@ -142,7 +142,10 @@ POST_RETRY_COOLDOWN = timedelta(minutes=5)
 #: they are retried on the short cooldown too.
 CHECKOUT_FAILED = "checkout failed:"
 START_FAILED = "claude_code_start failed:"
-_DRAFT_NOTE = "draft: waiting until it is ready for review"
+#: The ``error`` a draft PR's row carries while the author has not marked it
+#: ready. Public because report.py classifies on it: a held draft waits on
+#: its author, not on a worker, and must not count as queue latency.
+DRAFT_HOLD_NOTE = "draft: waiting until it is ready for review"
 #: Re-read this much before the cursor: Chat's createTime filter is strict and
 #: clocks are not; per-message dedupe makes the overlap free.
 _CURSOR_OVERLAP = timedelta(seconds=60)
@@ -1247,8 +1250,8 @@ class Intake:
             return False
         if pr.get("draft"):
             # Stays pending until it is ready for review; say so once.
-            if row.error != _DRAFT_NOTE:
-                row.error = _DRAFT_NOTE
+            if row.error != DRAFT_HOLD_NOTE:
+                row.error = DRAFT_HOLD_NOTE
                 await self.store.save(row)
                 await self._say(row, "This is a draft; I'll review it once it's ready for review.")
             return False

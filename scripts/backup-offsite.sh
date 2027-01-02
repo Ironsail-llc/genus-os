@@ -14,7 +14,9 @@
 # Config (env):
 #   ROBOTHOR_OFFSITE_REMOTE      rclone destination, e.g. "r2:robothor-backups"
 #                                (required — a plain path works too, for tests)
-#   ROBOTHOR_OFFSITE_SOURCE      dump dir (default /mnt/robothor-backup/robothor/db)
+#   ROBOTHOR_OFFSITE_SOURCE      dump dir (default /var/lib/robothor/backup-spool/db,
+#                                the NVMe spool backup-ssd.sh writes first — see
+#                                backup-ssd.sh; it is NOT the USB volume anymore)
 #   ROBOTHOR_OFFSITE_DROPIN_DIR  systemd drop-in dir to preserve
 #   ROBOTHOR_OFFSITE_KEEP        generations to retain offsite (default 7)
 #   ROBOTHOR_OFFSITE_VERIFY_ONLY set to 1 to check the remote without uploading
@@ -58,7 +60,7 @@ require_tools() {
 require_tools find sort tail wc paste mktemp
 
 REMOTE="${ROBOTHOR_OFFSITE_REMOTE:-}"
-SOURCE="${ROBOTHOR_OFFSITE_SOURCE:-/mnt/robothor-backup/robothor/db}"
+SOURCE="${ROBOTHOR_OFFSITE_SOURCE:-/var/lib/robothor/backup-spool/db}"
 DROPIN_DIR="${ROBOTHOR_OFFSITE_DROPIN_DIR:-/etc/systemd/system/robothor-engine.service.d}"
 KEEP="${ROBOTHOR_OFFSITE_KEEP:-7}"
 VERIFY_ONLY="${ROBOTHOR_OFFSITE_VERIFY_ONLY:-0}"
