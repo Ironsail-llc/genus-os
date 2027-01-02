@@ -186,6 +186,33 @@ def encrypted_pdf() -> bytes:
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
 
 
+class TestTextThatBeginsLikeAnotherFormat:
+    """Two letters are no signature: BMI and PK are headings too."""
+
+    @pytest.mark.parametrize("raw", [b"BMI,Weight\n22,70\n", b"PK,Name\n1,A\n"])
+    def test_a_csv_is_a_csv(self, raw) -> None:
+        first, second = raw.decode().split()
+        part = docs().read_document(raw, "a.csv")
+        assert part.text.splitlines()[-2:] == [x.replace(",", "\t") for x in (first, second)]
+
+    @pytest.mark.parametrize("raw", [b"BMI is a number.", b"PK stands for primary key.", b"BM"])
+    def test_a_note_is_not_damaged(self, raw) -> None:
+        from robothor.assistant.reading import read_part
+
+        assert read_part(raw, "a.txt").text == raw.decode()
+
+    def test_a_bitmap_and_an_empty_zip_are_still_known(self) -> None:
+        from PIL import Image
+
+        from robothor.engine.documents.package import detect_format
+
+        out = io.BytesIO()
+        Image.new("RGB", (4, 4)).save(out, "BMP")
+        assert detect_format(out.getvalue(), "a") == "image"
+        with pytest.raises(docs().DocumentError, match="zip archive"):
+            detect_format(zip_bytes({}), "a.docx")
+
+
 class TestRefusals:
     def code(self, raw: bytes, name: str, **kw: Any) -> str:
         with pytest.raises(docs().DocumentError) as err:

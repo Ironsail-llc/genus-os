@@ -363,10 +363,13 @@ def search(
 #: What a form adds around the file it carries.
 _FORM_BYTES = 64 * 1024
 #: Keeping a file takes about ten times its size in memory for a moment, and the
-#: process that reads it up to 640 MB, so only two are kept at a time and the
-#: others wait.
+#: process that reads it up to 640 MB, so only two are kept at a time.
 KEPT_AT_ONCE = 2
 _KEEPING = asyncio.Semaphore(KEPT_AT_ONCE)
+#: A few more are received meanwhile, so that a slow sender holds nobody up. The
+#: others wait with nothing of them read, and so nothing of them in memory.
+UPLOADS_AT_ONCE = 6
+_UPLOADING = asyncio.Semaphore(UPLOADS_AT_ONCE)
 
 
 async def _upload(request: Request) -> tuple[UploadFile, str | None]:
@@ -401,17 +404,18 @@ async def _upload(request: Request) -> tuple[UploadFile, str | None]:
 async def add_file(request: Request) -> dict[str, Any]:
     """Keep a file: a form with ``file``, and ``projectId`` for one a project keeps."""
     person = _person(request)
-    upload, project = await _upload(request)
-    async with _KEEPING:
-        kept = await run_in_threadpool(
-            files.add_file,
-            person,
-            name=upload.filename or "",
-            data=await upload.read(),
-            mime=upload.content_type or "",
-            project_id=project,
-        )
-    await run_in_threadpool(audited, request, "assistant.file.add", action=kept["id"])
+    async with _UPLOADING:
+        upload, project = await _upload(request)
+        async with _KEEPING:
+            kept = await run_in_threadpool(
+                files.add_file,
+                person,
+                name=upload.filename or "",
+                data=await upload.read(),
+                mime=upload.content_type or "",
+                project_id=project,
+            )
+        await run_in_threadpool(audited, request, "assistant.file.add", action=kept["id"])
     return kept
 
 
