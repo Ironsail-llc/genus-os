@@ -125,6 +125,7 @@ from robothor.engine.runtime.setup import (
     bounded_timeout,
     initialize_budget,
     principal,
+    require_native_time,
     restored_context,
 )
 from robothor.engine.sandbox_policy import (
@@ -1326,11 +1327,7 @@ class AgentRunner(
                             on_status=report_status,
                             on_stream_event=on_stream_event,
                         )
-                    if native_window is not None and native_window.expired() is True:
-                        from robothor.engine.runtime.deadlines import require_time
-
-                        require_time()
-                        raise TimeoutError("Native execution deadline expired")
+                    require_native_time(native_window)
                     # A run the watchdog flagged that RETURNED (cooperative
                     # abort, or the loop's own wall-clock self-check) must
                     # finalize as TIMEOUT, exactly like one the cancel
@@ -1387,6 +1384,7 @@ class AgentRunner(
                         from robothor.engine.sandbox import set_current_sandbox
 
                         set_current_sandbox(None)
+                require_native_time(native_window)  # Verification or teardown can finish late too.
 
         except (TimeoutError, asyncio.CancelledError) as _cancel_exc:
             # Prefer the watchdog's structured abort_reason (names the

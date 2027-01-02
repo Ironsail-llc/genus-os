@@ -173,6 +173,59 @@ async def test_native_runner_unwinds_provider_wait_at_host_deadline(
         assert persisted.call_args.args[0].error_message == "Runtime deadline expired at dispatch"
 
 
+@pytest.mark.usefixtures("_mock_run_persistence")
+@pytest.mark.parametrize("late", ["provider", "verification"])
+async def test_swallowed_host_cancellation_never_persists_success(
+    request, sample_agent_config, mock_litellm_response, monkeypatch, late
+):
+    import litellm
+
+    engine = request.getfixturevalue("runner")
+    persisted = MagicMock()
+    monkeypatch.setattr(engine, "_persist_run_sync", persisted)
+    monkeypatch.setattr(engine, "_persist_run", AsyncMock(side_effect=persisted))
+    monkeypatch.setattr(engine, "_should_verify", lambda *_: True)
+    stages = []
+
+    async def finish(stage):
+        stages.append(stage)
+        if stage == late:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stages.append("ignored cancellation")
+        return "Finished."
+
+    async def provider(**kwargs):
+        return mock_litellm_response(await finish("provider"))
+
+    async def verify(*args, **kwargs):
+        return await finish("verification")
+
+    monkeypatch.setattr(litellm, "acompletion", provider)
+    monkeypatch.setattr(engine, "_run_verification", verify)
+    context = ExecutionContext(
+        "test-tenant",
+        "owner",
+        "late-request",
+        deadline=datetime.now(UTC) + timedelta(seconds=1),
+    )
+    with pytest.raises(RuntimeDeadlineError):
+        await CurrentRuntime(engine.execute).run(
+            RunRequest(
+                context,
+                "test-agent",
+                "Check the record",
+                options={"agent_config": sample_agent_config},
+            )
+        )
+    await asyncio.sleep(0)
+    expected = ["provider"] if late == "provider" else ["provider", "verification"]
+    assert stages == [*expected, "ignored cancellation"]
+    persisted.assert_called_once()
+    assert persisted.call_args.args[0].status == RunStatus.CANCELLED
+
+
 async def test_nested_deadline_uses_one_owner_and_cannot_extend_parent(monkeypatch):
     from robothor.engine.runtime.deadlines import execute_before_deadline, require_time
     from robothor.engine.workflow_budget import propagates_to_caller
