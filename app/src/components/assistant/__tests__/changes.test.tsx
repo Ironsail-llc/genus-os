@@ -101,7 +101,7 @@ describe("proposed changes", () => {
       const sheet = await openSheet();
       fireEvent.click(sheet.getAllByRole("checkbox")[0]);
       fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
-      expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. The sign-in to Tracker has ended.");
+      expect(await sheet.findByRole("alert")).toHaveTextContent(/^Nothing was done\. Sign in to Tracker again, then press Create 2 tasks again\.\s*Sign in again$/);
       return sheet;
     };
 
@@ -114,12 +114,19 @@ describe("proposed changes", () => {
       await waitFor(() => expect(opened.location.assign).toHaveBeenCalledWith("https://tracker.example.com/allow"));
       // The other site has no hold on this page.
       expect(opened.opener).toBeNull();
-      expect(await sheet.findByText("Sign in on the page that opened, then come back and approve.")).toBeVisible();
+      expect(await sheet.findByText("Sign in on the page that opened, then come back and press Create 2 tasks again.")).toBeVisible();
       expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
       server.on(ROUTE, (body) => reply(done(body.itemIds)));
       fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
       expect(await sheet.findByText("2 tasks done in Tracker.")).toBeVisible();
       expect(sheet.queryByText(/^Sign in on the page/)).toBeNull();
+    });
+
+    it("name the button as it reads now", async () => {
+      const sheet = await approve();
+      fireEvent.click(sheet.getAllByRole("checkbox")[1]);
+      expect(sheet.getByRole("button", { name: "Create 1 task" })).toBeEnabled();
+      expect(sheet.getByRole("alert")).toHaveTextContent("then press Create 1 task again.");
     });
 
     it("say why when it could not start, and leave no empty page", async () => {
