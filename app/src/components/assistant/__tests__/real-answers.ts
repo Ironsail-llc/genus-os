@@ -17,6 +17,8 @@ export const ANSWERED = { role: "assistant" as const, content: "**Three** are la
 /** robothor/engine/tests/test_assistant_chat.py, and "The API" in the guide for the two that carry more. */
 export const DONE = { text: "Three are late.", status: "completed", messageId: 2, runId: "run-1" };
 export const NOT_FINISHED = "I could not finish this answer. Please try again.";
+/** robothor/engine/tests/test_model_waiting.py: before each pause while the model refuses. */
+export const MODEL_WAITING = { event: "model_waiting", seconds: 4 };
 
 /** crm/bridge/tests/test_assistant_router.py: `test_projects_prompts_and_preferences`. */
 export const PROJECT = { id: "dddddddd-1111-4111-8111-111111111111", name: "Move", instructions: "The budget is 900", createdAt: AT, updatedAt: AT };

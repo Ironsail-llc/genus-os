@@ -3,7 +3,7 @@ import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
-import { ROLE_REFUSAL } from "./real-answers";
+import { MODEL_WAITING, ROLE_REFUSAL } from "./real-answers";
 import { A, B, NEW, chat, fakeServer, refuse, reply, said } from "./server";
 
 vi.mock("@/hooks/use-throttle", () => ({ useThrottle: <T,>(value: T) => value }));
@@ -229,6 +229,65 @@ describe("a conversation", () => {
     fireEvent.click(await within(main()).findByRole("button", { name: "Ask again" }));
     await stream(A, 2);
     expect(server.calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");
+  });
+});
+
+describe("a model that is busy", () => {
+  const BUSY = "The AI model is busy. Still trying.";
+  const seen = () => within(main()).queryAllByText(BUSY).filter((e) => !e.closest("[role=status]"));
+  const heard = () => within(main()).queryAllByText(BUSY).filter((e) => e.closest("[role=status]"));
+  const wait = async () => {
+    server.state.running[A] = true;
+    open(`?v=assistant&chat=${A}`);
+    const live = await stream(A);
+    expect(seen()).toHaveLength(0);
+    act(() => live.say("model_waiting", MODEL_WAITING));
+    await waitFor(() => expect(seen()).toHaveLength(1));
+    return live;
+  };
+
+  it("is said in one quiet line, without a count", async () => {
+    await wait();
+    expect(seen()[0]).toBeVisible();
+    expect(main()).not.toHaveTextContent(/second/);
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
+  it("is heard once, however many pauses there are", async () => {
+    const live = await wait();
+    expect(seen()[0].closest("[aria-hidden=true]")).not.toBeNull();
+    const [region] = heard();
+    const changed = vi.fn();
+    const watch = new MutationObserver(changed);
+    watch.observe(region, { childList: true, characterData: true, subtree: true });
+    act(() => live.say("model_waiting", { ...MODEL_WAITING, seconds: 8 }));
+    act(() => live.say("progress", { event: "progress" }));
+    act(() => live.say("model_waiting", MODEL_WAITING));
+    await act(() => new Promise((done) => setTimeout(done, 50)));
+    watch.disconnect();
+    expect(seen()).toHaveLength(1);
+    expect(heard()).toEqual([region]);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["words", "delta", { text: "Three are" }],
+    ["a step", "step", { id: "s1", label: "Looking at tasks", state: "running" }],
+  ])("is over when %s come", async (_, event, data) => {
+    const live = await wait();
+    act(() => live.say(event, data));
+    await waitFor(() => expect(seen()).toHaveLength(0));
+    expect(heard()).toHaveLength(0);
+    expect(screen.getByTestId("live-answer")).toBeVisible();
+  });
+
+  it("can still be stopped", async () => {
+    await wait();
+    fireEvent.click(within(main()).getByRole("button", { name: /Stop/ }));
+    await waitFor(() => expect(posts()).toContain(`/chats/${A}/stop`));
+    act(() => server.finish(A, said(5, "assistant", "Stopped."), "stopped"));
+    expect(await within(main()).findByText("Stopped.")).toBeVisible();
+    expect(seen()).toHaveLength(0);
   });
 });
 
