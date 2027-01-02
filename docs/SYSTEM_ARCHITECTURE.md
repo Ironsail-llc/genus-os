@@ -733,6 +733,16 @@ agent can draw, change and save a view, and cannot run an action: the actions
 have no agent tool, and the route refuses a service token. Saved views live in
 `saved_views` (migration 210) under forced row-level security.
 
+### Connections: a person's own sign-ins to other apps
+
+`robothor/connections/` ([Connections](CONNECTIONS.md)) signs a person in to
+another app with OAuth and gives `service.usable_token(tenant, user, connector)`
+to whatever acts for them. The bridge serves the sign-in at `/api/connections`
+(`crm/bridge/routers/connections.py`). Migration 216 adds `connector_catalog`
+(the apps an admin offers, and a sealed client secret where one is needed), `user_connections` (sealed tokens) and
+`connection_sign_ins` (sign-ins under way), all under forced row-level security.
+A renewal is claimed in the row, so one process at a time uses a refresh token.
+
 ### Agent Goals — unified persistent objective per agent
 
 The system has **one goal per agent**, persistent across runs, editable at runtime. It absorbs three previously-separate concepts: the operator's session objective, the agent's manifest metric targets, and the typed-evidence completion guard. The same goal task drives prompt injection, the buddy → auto-researcher → auto-agent self-improvement loop, the thread pool / forward planner, and Stage 5 todo escalation.

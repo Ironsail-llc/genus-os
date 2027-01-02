@@ -1161,8 +1161,33 @@ def _build_parser() -> argparse.ArgumentParser:
     vault_sub.add_parser("export-env", help="Export all secrets as KEY=VALUE")
     vault_sub.add_parser("audit", help="Audit secret usage across the codebase")
     vault_sub.add_parser(
-        "rotate-resources", help="Rotate the encryption key for personal vault resources"
+        "rotate-resources",
+        help="Rotate the encryption key for personal vault resources and connected accounts",
     )
+
+    # connector — the apps people may connect their own account to
+    connector_parser = subparsers.add_parser(
+        "connector", help="Manage the apps people may connect their own account to"
+    )
+    connector_sub = connector_parser.add_subparsers(dest="connector_command")
+    connector_set_p = connector_sub.add_parser("set", help="Offer an app, or change one")
+    connector_set_p.add_argument("file", help="YAML declaration; it must hold no secret")
+    connector_secret_p = connector_sub.add_parser(
+        "secret", help="Set an app's client secret, read from stdin and never shown"
+    )
+    connector_secret_p.add_argument("id", help="The app's id")
+    connector_secret_from = connector_secret_p.add_mutually_exclusive_group()
+    connector_secret_from.add_argument(
+        "--from-env", metavar="NAME", help="Read it from this environment variable instead"
+    )
+    connector_secret_from.add_argument("--clear", action="store_true", help="Forget it")
+    connector_list_p = connector_sub.add_parser("list", help="List the offered apps")
+    connector_remove_p = connector_sub.add_parser(
+        "remove", help="Stop offering an app; connections to it stop working at once"
+    )
+    connector_remove_p.add_argument("id", help="The app's id")
+    for connector_p in (connector_set_p, connector_secret_p, connector_list_p, connector_remove_p):
+        connector_p.add_argument("--tenant", default=None, help="Tenant (default: this instance's)")
 
     # secrets — the two stores, and how to move between them. Distinct from
     # `vault`, which operates on rows: these answer "what does this instance
@@ -2002,6 +2027,10 @@ def main(argv: list[str] | None = None) -> int:
         from robothor.cli.vault import cmd_vault
 
         return cmd_vault(args)
+    if args.command == "connector":
+        from robothor.cli.connector import cmd_connector
+
+        return cmd_connector(args)
     if args.command == "secrets":
         from robothor.cli.secrets_cmd import cmd_secrets
 
