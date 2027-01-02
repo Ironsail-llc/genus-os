@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSession } from "next-auth/react";
 import { Menu, Plus } from "lucide-react";
+import { visiblePlaces } from "@/components/layout/nav-config";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useViewRoute } from "@/hooks/use-view-route";
@@ -25,6 +27,12 @@ import { ProjectPage } from "./project-page";
  * in the address (`?v=assistant&chat=`, `&project=`).
  */
 export function AssistantPlace({ visible }: { visible: boolean }) {
+  const { data, status } = useSession();
+  // Until the role is known nothing is asked for.
+  if (status === "loading") return null;
+  if (!visiblePlaces(data?.role).some((p) => p.id === "assistant")) {
+    return <p hidden={!visible} className="p-8 text-sm text-muted-foreground">The Assistant is not available for your role.</p>;
+  }
   return (
     <QueryProvider>
       <Assistant visible={visible} />

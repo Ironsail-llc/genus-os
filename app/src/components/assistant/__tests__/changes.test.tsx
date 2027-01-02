@@ -236,11 +236,11 @@ describe("proposed changes", () => {
   });
 
   it("says why it was refused and leaves the ticks as they were", async () => {
-    server.on(ROUTE, () => refuse(409, "not_connected", "Sign in to Tracker first."));
+    server.on(ROUTE, () => refuse(409, "conflict", "These were already decided."));
     const sheet = await openSheet();
     fireEvent.click(sheet.getAllByRole("checkbox")[0]);
     fireEvent.click(sheet.getByRole("button", { name: "Create 2 tasks" }));
-    expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. Sign in to Tracker first.");
+    expect(await sheet.findByRole("alert")).toHaveTextContent("Nothing was done. These were already decided.");
     expect(sheet.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
   });
 

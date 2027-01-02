@@ -55,7 +55,7 @@ When the Assistant wants to change something in one of your apps, it shows a lis
 first, and whose account it would use. Untick what you do not want, then approve the rest. Nothing is done before
 that. Afterwards each line says how it went; where nobody knows, it says that too.
 If your sign-in has ended, nothing is sent: **Sign in again** opens the app beside
-the list, and the list waits.
+the list, and the list waits. Once signed in, press the same button again.
 
 ## Giving a job to an agent
 

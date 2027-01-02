@@ -68,15 +68,18 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
       const { status = 0, said = null, code = null } = error instanceof AssistantError ? error : {};
       setFate({
         deciding: false,
-        // It goes on waiting: once signed in, the same press works.
+        // It goes on waiting: once signed in, the same press works, and is what to say.
         ...(code === "not_connected" && { signIn: "needed" }),
-        problem:
-          status === 0 || status >= 500
+        problem: code === "not_connected" ? null
+          : status === 0 || status >= 500
             ? `There was no answer, and nothing shows as done. Look in ${set.app} before you try again.`
             : `Nothing was done.${said ? ` ${said}` : ""}`,
       });
     }
   };
+
+  const button = `${set.verb} ${count(set, ticked.length)}`;
+  const trouble = problem ?? (signIn === "needed" ? `Nothing was done. Sign in to ${set.app} again, then press ${button} again.` : null);
 
   const signInAgain = async () => {
     const tab = leaveInNewTab();
@@ -151,10 +154,10 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
           <>
             <div className="min-w-0 md:flex-1">
               {before(set)}
-              {problem && (
-                <Notice className="mt-1" retry="Sign in again" onRetry={signIn === "needed" ? () => void signInAgain() : undefined}>{problem}</Notice>
+              {trouble && (
+                <Notice className="mt-1" retry="Sign in again" onRetry={signIn === "needed" ? () => void signInAgain() : undefined}>{trouble}</Notice>
               )}
-              {signIn === "begun" && <p role="status" className="mt-1">Sign in on the page that opened, then come back and approve.</p>}
+              {signIn === "begun" && <p role="status" className="mt-1">Sign in on the page that opened, then come back and press {button} again.</p>}
             </div>
             <Button variant="ghost" disabled={deciding} onClick={() => void send({ decision: "cancel" })} className="order-3 h-11 rounded-[9px] md:order-none">
               Cancel
@@ -164,7 +167,7 @@ export function ChangesSheet({ chatId, item, onAskForChange }: SheetProps) {
               onClick={() => void send({ decision: "approve", itemIds: ticked.map((i) => i.id) })}
               className="h-11 rounded-[9px] px-[17px]"
             >
-              {set.verb} {count(set, ticked.length)}
+              {button}
             </Button>
             <Button variant="outline" onClick={onAskForChange} className="h-11 rounded-[9px] bg-card md:hidden">
               Ask for a change
