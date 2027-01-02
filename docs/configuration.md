@@ -795,7 +795,9 @@ lane is capped and a turn is waiting, a background run asking for a slot holds
 back for up to `ROBOTHOR_LANE_BACKGROUND_YIELD_MS` (default 200): this frees no
 interactive slot, but leaves the loop, the CPU and local inference to the turns
 already running. On a device with two or more local inference slots, one is kept for interactive requests, and a waiting
-interactive request is served first.
+interactive request is served first. A shared gateway can be told the same
+thing per request: see
+[Answering People First](INFERENCE_DEPLOYMENT.md#answering-people-first-service_class).
 
 A run waiting for its lane has not started: no timeout or budget is touched
 while it waits, and a queued workflow's run row is `pending`, with no start
@@ -804,7 +806,9 @@ and the workflow engine take the slot before starting their own clocks (a cron r
 `timeout_seconds`), so a run queued behind a burst is never timed out, or
 counted toward its circuit breaker, for waiting. A whole workflow holds one
 background slot and its steps share it. `ROBOTHOR_MAX_CONCURRENT_BACKGROUND`
-never goes below 1. A sub-agent a run waits on shares its parent's slot.
+never goes below 1. A sub-agent a run waits on shares its parent's slot. While the parent has
+given its slot up to wait on another agent, or after such a wait ran out of
+time, the sub-agent takes a slot of its own in the parent's lane.
 Work a turn leaves running after it ends, such as the background review fork,
 is background: its thread calls go to background workers, and a run it starts
 takes its own background slot. Hook runs also still share the fleet's

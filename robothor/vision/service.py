@@ -406,6 +406,7 @@ class VisionService:
         from robothor.engine.endpoints import (
             inference_profile,
             is_endpoint_model,
+            service_class_headers_for_url,
             vision_endpoint_config,
         )
 
@@ -434,6 +435,7 @@ class VisionService:
                 "max_tokens": 1024,
             }
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            headers.update(service_class_headers_for_url(base_url))
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     f"{base_url.rstrip('/')}/chat/completions",
@@ -1244,8 +1246,13 @@ class VisionService:
             camera.release()
             if frame is not None:
                 snapshot_path = self.save_snapshot(frame)
+                from robothor.engine.lanes import Lane, in_lane
+
+                # A person is waiting unless the caller says its run has nobody.
+                unattended = req_data.get("service_class") == "background"
                 try:
-                    description = await self.analyze_vlm(frame, prompt)
+                    with in_lane(Lane.BACKGROUND if unattended else Lane.INTERACTIVE):
+                        description = await self.analyze_vlm(frame, prompt)
                     return self._json_response(
                         "200 OK",
                         {

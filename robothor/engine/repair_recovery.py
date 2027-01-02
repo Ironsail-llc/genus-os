@@ -51,6 +51,7 @@ async def _resume(job_id: str, runner: Any, config: Any) -> dict[str, Any]:
     from robothor.engine.config import load_agent_config
     from robothor.engine.models import DeliveryMode, TriggerType
     from robothor.engine.run_identity import REPAIR_RESUME_DETAIL
+    from robothor.engine.service_class import unattended_run
     from robothor.engine.task_registry import get_task_registry
     from robothor.identity import resolve_identity
 
@@ -98,6 +99,8 @@ async def _resume(job_id: str, runner: Any, config: Any) -> dict[str, Any]:
         )
 
         async def continue_task() -> None:
+            # Carries the owner's trigger for its authority; the owner is not waiting.
+            unattended_run.set(True)
             try:
                 run = await runner.execute(
                     agent_id="main",

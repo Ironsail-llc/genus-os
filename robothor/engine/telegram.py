@@ -410,12 +410,14 @@ class TelegramBot(
         if last > 0 and (now - last) > self._idle_timeout:
             try:
                 from robothor.engine.context import maybe_compress
+                from robothor.engine.lanes import Lane, in_lane
 
                 async with self._get_session_lock(chat_id):
                     if len(session.history) > 5:
                         history_snapshot = list(session.history)
                         original_count = len(session.history)
-                        compressed = await maybe_compress(history_snapshot, threshold=20_000)
+                        with in_lane(Lane.INTERACTIVE):  # the sender waits for this
+                            compressed = await maybe_compress(history_snapshot, threshold=20_000)
                         if (
                             len(compressed) < original_count
                             and len(session.history) == original_count

@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from robothor.engine.auth import request_context
+from robothor.engine.lanes import Lane, in_lane
 from robothor.engine.llm_client import llm_call
 
 logger = logging.getLogger(__name__)
@@ -195,7 +196,8 @@ async def dashboard_completion(request: Request) -> DashboardCompletionResponse:
         )
         # One deadline for the whole chain, so nothing is still dialling a
         # provider after the client has stopped waiting.
-        response = await asyncio.wait_for(call, timeout=budget)
+        with in_lane(Lane.INTERACTIVE):
+            response = await asyncio.wait_for(call, timeout=budget)
         return DashboardCompletionResponse(content=_completion_content(response))
     except Exception as error:
         # Provider response bodies can contain request details and must not be

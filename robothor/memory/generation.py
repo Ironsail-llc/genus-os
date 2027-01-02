@@ -839,7 +839,7 @@ async def _openai_compat_chat(
     reasoning_effort: str | None = None,
 ) -> str:
     """One OpenAI-compatible chat-completions call (local server or self-hosted gateway)."""
-    from robothor.engine.endpoints import local_profile_allows_url
+    from robothor.engine.endpoints import local_profile_allows_url, service_class_headers_for_url
 
     base_url = _base_url()
     if not local_profile_allows_url(base_url):
@@ -882,6 +882,7 @@ async def _openai_compat_chat(
         headers["Authorization"] = f"Bearer {api_key}"
 
     url = _chat_completions_url(_base_url())
+    headers.update(service_class_headers_for_url(url))
     async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_S) as client:
         resp = await client.post(url, json=payload, headers=headers)
         if api_key is not None and resp.status_code in (401, 402, 403):

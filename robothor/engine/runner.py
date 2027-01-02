@@ -653,7 +653,7 @@ class AgentRunner(
 
         from robothor.engine.model_registry import apply_run_model_settings, set_prompt_cache_key
 
-        apply_run_model_settings(agent_config)
+        apply_run_model_settings(agent_config, trigger_type)
         set_prompt_cache_key(resolved_tenant, agent_id)
 
         session = AgentSession(

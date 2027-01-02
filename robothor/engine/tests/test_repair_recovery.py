@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from types import SimpleNamespace
@@ -50,15 +51,22 @@ async def test_verified_repair_resumes_original_request_once(tmp_path, monkeypat
         lambda: SimpleNamespace(spawn=lambda coro, **kw: coroutines.append(coro)),
     )
     config = SimpleNamespace(workspace=tmp_path, manifest_dir=tmp_path)
-    runner = SimpleNamespace(
-        execute=AsyncMock(
-            return_value=SimpleNamespace(id="new-run", output_text="Resumed", error_message=None)
-        )
-    )
+    attended = []
+
+    async def execute(**_kwargs):
+        from robothor.engine.lanes import Lane, in_lane
+        from robothor.engine.service_class import current_service_class
+
+        with in_lane(Lane.INTERACTIVE):  # what its MANUAL trigger gets from the lanes
+            attended.append(current_service_class())
+        return SimpleNamespace(id="new-run", output_text="Resumed", error_message=None)
+
+    runner = SimpleNamespace(execute=AsyncMock(side_effect=execute))
     assert (await repair_recovery.resume(job_id, runner, config))["status"] == "scheduled"
     assert (await repair_recovery.resume(job_id, runner, config))["status"] == "scheduled"
     assert len(coroutines) == 1
-    await coroutines[0]
+    await asyncio.create_task(coroutines[0])  # a task of its own, as the registry gives it
+    assert attended == ["background"], "nobody waits for a run the repair started"
     kwargs = runner.execute.await_args.kwargs
     assert "Finish the original browser task" in kwargs["message"]
     assert "do not duplicate" in kwargs["message"]

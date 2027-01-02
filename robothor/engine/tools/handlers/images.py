@@ -184,6 +184,7 @@ async def describe_image_bytes(
     from robothor.engine.endpoints import (
         inference_profile,
         is_endpoint_model,
+        service_class_headers_for_url,
         vision_endpoint_config,
     )
     from robothor.settings import get_settings
@@ -215,6 +216,7 @@ async def describe_image_bytes(
             "max_tokens": 1024,
         }
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        headers.update(service_class_headers_for_url(base_url))
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
                 f"{base_url.rstrip('/')}/chat/completions",

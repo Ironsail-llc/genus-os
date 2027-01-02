@@ -28,6 +28,7 @@ def remember_exchange(
 
     Ingest reads committed stored turns under the same tenant as the save.
     """
+    from robothor.engine.lanes import detached
     from robothor.engine.task_registry import get_task_registry
     from robothor.memory.conversation_ingest import ingest_conversation_session
 
@@ -46,4 +47,5 @@ def remember_exchange(
             tenant_id=tenant_id,
         )
 
-    get_task_registry().spawn(ingest(), name=name)
+    with detached():  # an early answer spawns this while its turn still holds the lane
+        get_task_registry().spawn(ingest(), name=name)

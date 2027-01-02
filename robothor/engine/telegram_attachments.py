@@ -381,10 +381,12 @@ class TelegramAttachmentsMixin:
             # beat an 11B local model's paragraph. The note still names the
             # path and tells it to call view_image.
             return
+        from robothor.engine.lanes import Lane, in_lane
         from robothor.engine.tools.handlers.images import describe_image_bytes
 
         try:
-            noted.vision = await describe_image_bytes(raw)
+            with in_lane(Lane.INTERACTIVE):  # no run yet, and the sender waits for this
+                noted.vision = await describe_image_bytes(raw)
         except Exception as exc:  # noqa: BLE001 - a description is never invented
             logger.info("local vision model unavailable for an inbound photo: %s", exc)
             noted.error = (

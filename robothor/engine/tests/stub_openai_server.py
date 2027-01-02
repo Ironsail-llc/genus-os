@@ -28,6 +28,8 @@ class StubOpenAIServer:
     def __init__(self) -> None:
         self.bodies: list[dict[str, Any]] = []
         self.paths: list[str] = []
+        #: Request headers, names lowercased, one dict per request.
+        self.headers: list[dict[str, str]] = []
         self._replies: deque[dict[str, Any] | int] = deque()
         self._failing: dict[str, int] = {}
         stub = self
@@ -41,6 +43,7 @@ class StubOpenAIServer:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 stub.bodies.append(body)
                 stub.paths.append(self.path)
+                stub.headers.append({k.lower(): v for k, v in self.headers.items()})
                 reply: dict[str, Any] | int
                 if self.path != "/v1/chat/completions":
                     reply = 404

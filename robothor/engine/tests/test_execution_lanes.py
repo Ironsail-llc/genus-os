@@ -12,6 +12,7 @@ So each lane gets its own concurrency limit and its own thread executor.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from types import SimpleNamespace
 
@@ -574,6 +575,91 @@ class TestLendingASlot:
             await asyncio.wait_for(first, timeout=2)
             assert self._active(pool) == 1
         assert self._active(pool) == 0
+
+
+class TestASubAgentWhoseParentLentItsSlot:
+    """It is waited on exactly when its parent is, so it runs in its parent's lane.
+
+    With the slot lent, or lost to a wait that gave up, the sub-agent takes a
+    slot of its own. Its trigger alone would put that one in the background
+    lane, queuing a person's turn behind scheduled work.
+    """
+
+    @staticmethod
+    def _runner(pool: ExecutionLanes, seen: list[tuple[object, dict[str, int]]]):
+        class FakeRunner:
+            @lanes.lane_gated
+            async def execute(self, agent_id, message, trigger_type=TriggerType.MANUAL):
+                active = {name: state["active"] for name, state in pool.snapshot().items()}
+                seen.append((lanes.current_lane(), {k: v for k, v in active.items() if v}))
+
+        return FakeRunner()
+
+    @staticmethod
+    async def _give_up() -> None:
+        with contextlib.suppress(TimeoutError):
+            async with lanes.lend_slot():
+                raise TimeoutError
+
+    @pytest.mark.parametrize("lane", list(Lane))
+    async def test_after_a_wait_that_gave_up(self, monkeypatch, lane):
+        pool = ExecutionLanes(yield_ms=0)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        seen: list[tuple[object, dict[str, int]]] = []
+        async with lanes.run_slot(lane):
+            await self._give_up()
+            await self._runner(pool, seen).execute("sub", "x", trigger_type=TriggerType.SUB_AGENT)
+        assert seen == [(lane, {lane.value: 1})]
+        assert not any(state["active"] for state in pool.snapshot().values())
+
+    async def test_a_persons_sub_agent_does_not_queue_behind_background_runs(self, monkeypatch):
+        pool = ExecutionLanes(background_limit=1, yield_ms=0)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        seen: list[tuple[object, dict[str, int]]] = []
+        await pool.acquire(Lane.BACKGROUND)  # a scheduled run has the only slot
+        async with lanes.run_slot(Lane.INTERACTIVE):
+            await self._give_up()
+            await asyncio.wait_for(
+                self._runner(pool, seen).execute("sub", "x", trigger_type=TriggerType.SUB_AGENT),
+                timeout=1.0,
+            )
+        assert [lane for lane, _ in seen] == [Lane.INTERACTIVE]
+
+    async def test_while_the_wait_is_still_open(self, monkeypatch):
+        """A parallel branch, with the interactive lane capped at one slot."""
+        pool = ExecutionLanes(interactive_limit=1, yield_ms=0)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        seen: list[tuple[object, dict[str, int]]] = []
+        lent, answered = asyncio.Event(), asyncio.Event()
+
+        async def wait_on_a_peer() -> None:
+            async with lanes.lend_slot():
+                lent.set()
+                await answered.wait()
+
+        async def parent() -> None:
+            async with lanes.run_slot(Lane.INTERACTIVE):
+                waiting = asyncio.create_task(wait_on_a_peer())
+                await lent.wait()
+                await self._runner(pool, seen).execute(
+                    "sub", "x", trigger_type=TriggerType.SUB_AGENT
+                )
+                answered.set()
+                await waiting
+                assert pool.snapshot()["interactive"]["active"] == 1  # taken back
+
+        await asyncio.wait_for(parent(), timeout=1.0)
+        assert seen == [(Lane.INTERACTIVE, {"interactive": 1})]
+        assert pool.snapshot()["interactive"]["active"] == 0
+
+    async def test_a_scheduled_run_keeps_the_lane_of_its_own_trigger(self, monkeypatch):
+        pool = ExecutionLanes(yield_ms=0)
+        monkeypatch.setattr(lanes, "_LANES", pool)
+        seen: list[tuple[object, dict[str, int]]] = []
+        async with lanes.run_slot(Lane.INTERACTIVE):
+            await self._give_up()
+            await self._runner(pool, seen).execute("job", "x", trigger_type=TriggerType.CRON)
+        assert seen == [(Lane.BACKGROUND, {"background": 1})]
 
 
 # Each test gives a fresh interpreter up to 120 s to import the engine; pytest

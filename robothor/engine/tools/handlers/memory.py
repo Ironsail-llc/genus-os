@@ -639,9 +639,11 @@ async def _store_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             "guard": "is_benchmark",
         }
 
+    from robothor.engine.lanes import detached
     from robothor.engine.task_registry import get_task_registry
 
-    get_task_registry().spawn(process_write_job(job_id), name=f"memory-write:{job_id}")
+    with detached():  # the caller is answered now and does not wait for the extraction
+        get_task_registry().spawn(process_write_job(job_id), name=f"memory-write:{job_id}")
 
     # facts_stored is deliberately absent rather than guessed. It cannot be
     # known synchronously, and reporting a number here would guarantee the model

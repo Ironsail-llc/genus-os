@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 # installed. ``metrics`` (prometheus_client) is imported on first use; the daemon's
 # ``install_lane_executor`` makes that first use happen at start, not in a run.
 from robothor.engine.agent_priority import _INTERACTIVE_TRIGGERS
+from robothor.engine.models import TriggerType
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -137,6 +138,19 @@ def detached() -> Iterator[None]:
 
 def lane_for_trigger(trigger_type: Any) -> Lane:
     return Lane.INTERACTIVE if trigger_type in _INTERACTIVE_TRIGGERS else Lane.BACKGROUND
+
+
+def _lane_for_run(trigger_type: Any) -> Lane:
+    """The lane a run needing a slot of its own takes.
+
+    A sub-agent is waited on exactly when its parent is. Its parent holds no
+    slot to share while lending it, or after a wait that gave up, so the
+    sub-agent takes one in the parent's lane, not its trigger's.
+    """
+    holder = _HOLDING.get()
+    if trigger_type == TriggerType.SUB_AGENT and holder is not None and not holder.released:
+        return holder.lane
+    return lane_for_trigger(trigger_type)
 
 
 def _publish(lane: Lane, active: int, waiting: int) -> None:
@@ -398,7 +412,8 @@ async def lend_slot() -> AsyncIterator[None]:
 
     Left by an exception (cancelled, or a wait that gave up), the run does not
     queue for the slot again: it holds none for the rest of the run, any run
-    it starts takes its own, and its own release frees none.
+    it starts takes its own (a sub-agent's in this run's lane), and its own
+    release frees none.
     """
     holder = _HOLDING.get()
     if holder is None or holder.released:
@@ -448,7 +463,7 @@ def lane_gated(
             bound = parameters.bind_partial(*args, **kwargs).arguments
         except TypeError:
             return await fn(*args, **kwargs)
-        async with run_slot(lane_for_trigger(bound.get("trigger_type", default))):
+        async with run_slot(_lane_for_run(bound.get("trigger_type", default))):
             return await fn(*args, **kwargs)
 
     gated.__lane_gated__ = True  # type: ignore[attr-defined]
