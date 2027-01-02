@@ -1,0 +1,27 @@
+{
+  "$comment": "Harness-level guardrails for Claude Code, tracked so they apply in every clone rather than per-machine. Source of truth was the operator's user-level ~/.claude/settings.json; the machine-specific 'Bash(sudo systemctl:*)' allow was dropped for the repo copy.",
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(/run/robothor/secrets.env)",
+      "Read(/etc/robothor/secrets*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Bash(rm -rf*)",
+      "Bash(git * --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git clean *)",
+      "Bash(git stash drop*)",
+      "Bash(git push --force*)",
+      "Bash(git branch -D *)",
+      "Bash(git tag -d *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh api *merge*)"
+    ],
+    "allow": [
+      "Bash(git push *)"
+    ]
+  }
+}
