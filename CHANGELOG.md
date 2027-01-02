@@ -1,3 +1,9 @@
+## [1.166.6](https://github.com/Ironsail-llc/genus-os/compare/v1.166.5...v1.166.6) (2027-01-02)
+
+### Bug Fixes
+
+* **engine:** verify saved results and reuse action receipts (GEN-1474) ([#1161](https://github.com/Ironsail-llc/genus-os/issues/1161)) ([8edfe23](https://github.com/Ironsail-llc/genus-os/commit/8edfe23a5e0fef404eeeefa5d63a128daaa7a270))
+
 ## [1.166.5](https://github.com/Ironsail-llc/genus-os/compare/v1.166.4...v1.166.5) (2027-01-02)
 
 ### Performance Improvements
