@@ -46,7 +46,7 @@ def handed(monkeypatch) -> dict[str, Any]:
         return JOB if (task, agent) == (TASK_ID, "shipping") else None
 
     monkeypatch.setattr("robothor.assistant.handoff.job_for", job_for)
-    monkeypatch.setattr("robothor.assistant.handoff.files_for", lambda *_a: iter(()))
+    monkeypatch.setattr("robothor.assistant.handoff.next_file", lambda *_a: None)
     monkeypatch.setattr(
         "robothor.assistant.handoff.could_not_finish", lambda *a: seen["failed"].append(a)
     )
@@ -109,7 +109,7 @@ async def test_an_ordinary_task_needs_nothing_more_than_before(
     def refused(*_: Any) -> None:
         raise ConnectionError("no database")
 
-    for name in ("job_for", "files_for", "could_not_finish"):
+    for name in ("job_for", "next_file", "could_not_finish"):
         monkeypatch.setattr(f"robothor.assistant.handoff.{name}", MagicMock(side_effect=refused))
     hooks, redis = _hooks(engine_config, _trigger("desk")), FakeRedis()
     hooks.runner.execute.return_value = _make_run(ending)
@@ -160,7 +160,8 @@ async def test_it_is_told_where_its_copies_are(engine_config, handed, monkeypatc
         handoff.HandedFile("1", "order.csv", "text/csv", b"id\n1042"),
         handoff.HandedFile("2", ".env", "", b"K=v"),
     ]
-    monkeypatch.setattr("robothor.assistant.handoff.files_for", lambda *_a: iter(copies))
+    left = iter(copies)
+    monkeypatch.setattr("robothor.assistant.handoff.next_file", lambda *_a: next(left, None))
     hooks = _hooks(engine_config)
     await _fire(hooks, _job("shipping"), FakeRedis())
     message = hooks.runner.execute.await_args.kwargs["message"]
@@ -175,8 +176,8 @@ async def test_a_copy_that_cannot_be_kept_is_tried_again(
     engine_config, handed, monkeypatch
 ) -> None:
     monkeypatch.setattr(
-        "robothor.assistant.handoff.files_for",
-        lambda *_a: iter([handoff.HandedFile("1", "a.txt", "", b"a")]),
+        "robothor.assistant.handoff.next_file",
+        lambda *_a: handoff.HandedFile("1", "a.txt", "", b"a"),
     )
     monkeypatch.setattr(
         "robothor.engine.attachments.save_attachment", MagicMock(side_effect=OSError("full"))

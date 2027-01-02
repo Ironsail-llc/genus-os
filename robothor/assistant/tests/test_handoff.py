@@ -246,7 +246,7 @@ def test_the_answer_is_the_whole_of_what_the_agent_said(ours, db_conn, chat) -> 
 def test_a_job_that_failed_and_one_that_was_deleted_are_said_too(ours, db_conn, chat) -> None:
     sent = send(ours.actor("member"), chat)
     handoff.could_not_finish(ours.tenant, sent["taskId"], "shipping")
-    assert "could not finish" in said(ours, chat)[-1]["content"]
+    assert "could not start on" in said(ours, chat)[-1]["content"], "no run of it yet"
     assert dal.delete_task(sent["taskId"], tenant_id=ours.tenant)
     assert "was deleted" in said(ours, chat)[-1]["content"]
     assert handoff.job_for(ours.tenant, sent["taskId"], "shipping") is None
@@ -295,7 +295,11 @@ def papers(ours, chat) -> dict[str, str]:
 
 
 def copies(ours, sent) -> list[tuple[str, bytes]]:
-    return [(f.name, f.data) for f in handoff.files_for(ours.tenant, sent["taskId"])]
+    found, after = [], -1
+    while file := handoff.next_file(ours.tenant, sent["taskId"], after):
+        found.append((file.name, file.data))
+        after = file.position
+    return found
 
 
 def nothing_was_sent(ours, db_conn, told, chat) -> bool:
@@ -409,4 +413,4 @@ def test_copies_left_on_another_machine_go_with_the_daily_clean_up(
 
 def test_another_company_gets_no_copy(ours, firms, db_conn, chat, papers) -> None:
     sent = send(ours.actor("member"), chat, file_ids=[papers["a.txt"]])
-    assert list(handoff.files_for(firms.theirs.tenant, sent["taskId"])) == []
+    assert handoff.next_file(firms.theirs.tenant, sent["taskId"]) is None

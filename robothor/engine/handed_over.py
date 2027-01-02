@@ -48,12 +48,14 @@ async def _put_in_inbox(
     tenant_id: str, task_id: str, workspace: Path
 ) -> list[attachments.NotedAttachment]:
     """The job's files where the agent finds every file it is sent."""
-    from robothor.assistant.handoff import TAG, files_for
+    from robothor.assistant.handoff import TAG, next_file
     from robothor.engine.chat_attachments import Incoming, enrich
 
-    noted = []
-    copies = files_for(tenant_id, task_id)
-    while file := await asyncio.to_thread(next, copies, None):
+    noted: list[attachments.NotedAttachment] = []
+    after = -1
+    # Each read opens and closes its tenant scope in one thread call.
+    while file := await asyncio.to_thread(next_file, tenant_id, task_id, after):
+        after = file.position
         row = await asyncio.to_thread(
             attachments.save_attachment,
             chat_id=task_id,

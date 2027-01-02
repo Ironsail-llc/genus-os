@@ -108,8 +108,13 @@ can be chosen; a viewer can choose none.
 - The answer, which is what the agent's last run said, comes back to the chat with a
   link to the job once the job is done and no run of it is going.
 - The chat is told as well when a run ends or is stopped and the job is still open,
-  with what the agent said; when the agent gave up, which leaves the job open; and
-  when the job was closed or deleted in Work.
+  with what the agent said; when the engine stops trying, which leaves the job open;
+  and when the job was closed or deleted in Work.
+- A run that fails is tried three more times at once. An agent that is busy, or a job
+  whose text or files cannot be read, is tried again after a pause, 80 times in about
+  53 minutes. Then the chat says that the agent could not finish, or could not start
+  on, the job. If the engine stopped meanwhile or the database was away, the daily
+  clean-up says it.
 - The Assistant reads what an agent said as data, not as instructions.
 
 Deleting the chat does not stop a job that was sent.

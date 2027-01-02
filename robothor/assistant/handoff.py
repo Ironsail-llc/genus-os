@@ -309,26 +309,23 @@ class HandedFile:
     name: str
     type: str
     data: bytes
+    position: int = 0
 
 
-def files_for(tenant_id: str, task_id: str) -> Iterator[HandedFile]:
-    """The copies that went with a job, one at a time; none once it has ended."""
-    of_job = (
-        "FROM assistant_handoff_files f JOIN assistant_handoffs h "
-        "ON h.tenant_id = f.tenant_id AND h.id = f.handoff_id "
-        "WHERE f.tenant_id = %s AND h.task_id = %s::uuid AND f.data IS NOT NULL"
-    )
+def next_file(tenant_id: str, task_id: str, after: int = -1) -> HandedFile | None:
+    """The copy that went with a job behind ``after``; None behind the last, and
+    once the job has ended. One a call, so that they are never in memory together."""
     with tenant_scope(tenant_id), _cursor(read_only=True) as cur:
-        cur.execute(f"SELECT f.position {of_job} ORDER BY f.position", (tenant_id, task_id))
-        for position in [r["position"] for r in cur.fetchall()]:
-            cur.execute(
-                f"SELECT f.file_id::text AS id, f.name, f.type, f.data {of_job} "
-                "AND f.position = %s",
-                (tenant_id, task_id, position),
-            )
-            row = cur.fetchone()
-            if row:
-                yield HandedFile(row["id"], row["name"], row["type"], bytes(row["data"]))
+        cur.execute(
+            "SELECT f.file_id::text AS id, f.name, f.type, f.data, f.position "
+            "FROM assistant_handoff_files f JOIN assistant_handoffs h "
+            "ON h.tenant_id = f.tenant_id AND h.id = f.handoff_id "
+            "WHERE f.tenant_id = %s AND h.task_id = %s::uuid AND f.data IS NOT NULL "
+            "AND f.position > %s ORDER BY f.position LIMIT 1",
+            (tenant_id, task_id, after),
+        )
+        row = cur.fetchone()
+    return HandedFile(**{**row, "data": bytes(row["data"])}) if row else None
 
 
 def _drop_copies(task_id: str) -> None:
@@ -361,11 +358,12 @@ def drop_old_copies() -> int:
     return len(ended)
 
 
-def _runs(which: str) -> str:
+def _runs(which: str, *more: str) -> str:
     """The last run of a job, not one a run of it started, that is ``which``."""
+    columns = ", ".join(["r.id::text AS id", "r.status", "r.output_text AS words", *more])
     return (
-        "LEFT JOIN LATERAL (SELECT r.id::text AS id, r.status, r.output_text AS words "
-        "FROM agent_runs r WHERE r.tenant_id = h.tenant_id AND r.task_id = h.task_id "
+        f"LEFT JOIN LATERAL (SELECT {columns} FROM agent_runs r "
+        "WHERE r.tenant_id = h.tenant_id AND r.task_id = h.task_id "
         f"AND r.parent_run_id IS NULL AND {which} ORDER BY r.created_at DESC LIMIT 1)"
     )
 
@@ -400,16 +398,19 @@ def _the_end(row: dict[str, Any], link: str) -> str | None:
     return f"The job for {row['agent_name']} {said}. {link}\n\n{row['resolution'] or ''}"
 
 
+#: How a run ended that is not tried again, though its job may still be open.
+_ENDED_OPEN = {"completed": "stopped", "cancelled": "was stopped before it finished"}
+
+
 def _still_open(row: dict[str, Any], link: str) -> str | None:
     """What to say of a run that ended and left its job open. A failed one is
     tried again, and given up in :func:`could_not_finish`."""
     if row["going"] or row["last_id"] == row["told"]:
         return None
-    how = {"completed": "stopped", "cancelled": "was stopped before it finished"}
-    if row["last_status"] not in how:
+    if row["last_status"] not in _ENDED_OPEN:
         return None
     return (
-        f"{row['agent_name']} {how[row['last_status']]}. The job is still open. {link}"
+        f"{row['agent_name']} {_ENDED_OPEN[row['last_status']]}. The job is still open. {link}"
         f"\n\n{row['last_words'] or ''}"
     )
 
@@ -441,20 +442,23 @@ def task_changed(tenant_id: str, task_id: str, *, run_ended: bool = False) -> No
             )
         elif run_ended and (text := _still_open(row, link)):
             _say(tenant_id, row["chat_id"], text.strip(), kind=ANSWER)
-            cur.execute(
-                "UPDATE assistant_handoffs SET told_run_id = %s::uuid "
-                "WHERE tenant_id = %s AND task_id = %s::uuid",
-                (row["last_id"], tenant_id, task),
-            )
+            _heard(cur, tenant_id, task, row["last_id"])
             return
         else:
             return
     _drop_copies(task)
 
 
+#: Longer than an engine goes on trying to start a job (``engine/hooks.py``).
+_GIVEN_UP_AFTER = "interval '2 hours'"
+#: ``told_run_id`` of a job its chat was told of before any run of it.
+_NO_RUN = str(uuid.UUID(int=0))
+
+
 def answer_missed() -> int:
-    """Bring back the end of each job whose engine stopped before it could. Returns
-    how many."""
+    """Say what a chat was never told, because the engine stopped or the database was
+    away just then: how a job ended, and that one which is still open is no longer
+    tried. Returns how many."""
     with _cursor() as cur:
         cur.execute(
             "SELECT h.tenant_id, h.task_id::text AS task_id FROM assistant_handoffs h "
@@ -465,24 +469,55 @@ def answer_missed() -> int:
             "AND r.status IN ('pending', 'running')))"
         )
         missed = [(r["tenant_id"], r["task_id"]) for r in cur.fetchall()]
+        cur.execute(
+            "SELECT h.tenant_id, h.task_id::text AS task_id, h.agent_id, last.status "
+            "FROM assistant_handoffs h "
+            "JOIN crm_tasks t ON t.tenant_id = h.tenant_id AND t.id = h.task_id "
+            + _runs("true", "r.completed_at")
+            + " last ON true "
+            "WHERE h.answered_at IS NULL AND t.deleted_at IS NULL AND t.status <> 'DONE' "
+            "AND last.status IS DISTINCT FROM 'pending' "
+            "AND last.status IS DISTINCT FROM 'running' "
+            "AND h.told_run_id IS DISTINCT FROM coalesce(last.id, %s)::uuid "
+            f"AND coalesce(last.completed_at, h.sent_at) < now() - {_GIVEN_UP_AFTER}",
+            (_NO_RUN,),
+        )
+        unheard = cur.fetchall()
     for tenant_id, task_id in missed:
         task_changed(tenant_id, task_id)
-    return len(missed)
+    for job in unheard:
+        if job["status"] in _ENDED_OPEN:
+            task_changed(job["tenant_id"], job["task_id"], run_ended=True)
+        else:
+            could_not_finish(job["tenant_id"], job["task_id"], job["agent_id"])
+    return len(missed) + len(unheard)
 
 
 def could_not_finish(tenant_id: str, task_id: str, agent_id: str) -> None:
-    """Tell the chat that its agent was tried and failed. The job stays open in Work."""
+    """Tell the chat, once, that its agent is no longer tried. The job stays open in
+    Work."""
     task = canonical_uuid(task_id)
     if task is None:
         return
-    with tenant_scope(tenant_id), _cursor(read_only=True) as cur:
-        cur.execute(
-            f"SELECT {_ROW} FROM assistant_handoffs h "
-            "WHERE h.tenant_id = %s AND h.task_id = %s::uuid AND h.agent_id = %s "
-            "AND h.answered_at IS NULL",
-            (tenant_id, task, agent_id),
-        )
+    with tenant_scope(tenant_id), _cursor() as cur:
+        cur.execute(_STATE, (tenant_id, task))
         row = cur.fetchone()
-    if row:
-        text = f"{row['agent_name']} could not finish this job. It is still open. {_job_link(task)}"
-        _say(tenant_id, row["chat_id"], text, kind=ANSWER)
+        heard = row and (row["last_id"] or _NO_RUN)
+        if not row or row["agent_id"] != agent_id or row["going"] or row["told"] == heard:
+            return
+        what = "finish" if row["last_id"] else "start on"
+        _say(
+            tenant_id,
+            row["chat_id"],
+            f"{row['agent_name']} could not {what} this job. It is still open. {_job_link(task)}",
+            kind=ANSWER,
+        )
+        _heard(cur, tenant_id, task, heard)
+
+
+def _heard(cur: Any, tenant_id: str, task: str, run_id: str) -> None:
+    cur.execute(
+        "UPDATE assistant_handoffs SET told_run_id = %s::uuid "
+        "WHERE tenant_id = %s AND task_id = %s::uuid",
+        (run_id, tenant_id, task),
+    )
