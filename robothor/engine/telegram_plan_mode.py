@@ -39,6 +39,7 @@ from robothor.engine.chat_store import (
 )
 from robothor.engine.models import PlanState, TriggerType
 from robothor.engine.task_registry import get_task_registry
+from robothor.engine.telegram_gate import known_sender
 
 if TYPE_CHECKING:
     from robothor.engine.config import EngineConfig
@@ -117,8 +118,6 @@ class PlanModeMixin:
 
         async def _record_interactive_delivery(self, run: Any, sent: Any) -> None: ...
 
-        def _resolve_user(self, chat_id: str, message: Any) -> dict[str, Any] | None: ...
-
         async def send_message(self, chat_id: str, text: str, **_ignored: Any) -> list[Any]: ...
 
     async def _run_plan_mode(
@@ -151,9 +150,9 @@ class PlanModeMixin:
         """
         import uuid
 
-        user = (
-            sender_info if sender_info is not None else (self._resolve_user(chat_id, message) or {})
-        )
+        user = await known_sender(self, chat_id, message, sender_info)
+        if user is None:
+            return
         tenant_id = user.get("tenant_id") or self.config.tenant_id
         _identity = self._build_identity(user, chat_id, tenant_id)
 
@@ -286,9 +285,9 @@ class PlanModeMixin:
         any await) and never re-read from the shared, chat_id-keyed
         ``_chat_user_info`` cache.
         """
-        user = (
-            sender_info if sender_info is not None else (self._resolve_user(chat_id, message) or {})
-        )
+        user = await known_sender(self, chat_id, message, sender_info)
+        if user is None:
+            return
         tenant_id = user.get("tenant_id") or self.config.tenant_id
         _identity = self._build_identity(user, chat_id, tenant_id)
 

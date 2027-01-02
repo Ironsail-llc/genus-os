@@ -93,6 +93,12 @@ def lookup_user(telegram_user_id: str, tenant_id: str | None = None) -> dict[str
     return None
 
 
+def remembered_user(telegram_user_id: str, tenant_id: str | None = None) -> bool:
+    """Whether :func:`lookup_user` would answer with a person from memory alone."""
+    found, expires_at = _cache.get((telegram_user_id, tenant_id), (None, 0.0))
+    return found is not None and time.monotonic() < expires_at
+
+
 def forget_user(telegram_user_id: str, tenant_id: str | None = None) -> None:
     """Drop one cached lookup, so the next one reads the row as it is now."""
     _cache.pop((telegram_user_id, tenant_id), None)

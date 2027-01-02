@@ -19,6 +19,7 @@ sender doesn't hit the database every time.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid as _uuid
 from typing import TYPE_CHECKING, Any
@@ -175,35 +176,109 @@ def _resolve_webchat(identifier: str, tenant_id: str) -> IdentityContext | None:
     )
 
 
+def _account_of(
+    user_id: str | None, person_id: str | None, tenant_id: str
+) -> dict[str, Any] | None:
+    """The dashboard account behind a ``tenant_users`` row, or None.
+
+    The one its ``user_id`` names (approving a pairing by email writes the
+    account's id there), else its person's: one in use before a disabled one.
+    """
+    wanted = [("person_id", person_id)] if person_id else []
+    if user_id and re.fullmatch(_UUID_TEXT, user_id):
+        wanted.insert(0, ("id", user_id))
+    for column, value in wanted:
+        with get_connection() as conn:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "SELECT id, email, status FROM user_accounts "
+                f"WHERE {column} = %s AND tenant_id = %s "
+                "ORDER BY status = 'disabled', created_at LIMIT 1",
+                (value, tenant_id),
+            )
+            if row := cur.fetchone():
+                return dict(row)
+    return None
+
+
+#: Who was last read as shut out. Consulted only while the database does not answer.
+_shut_out: dict[tuple[str, str, str], str] = {}
+
+
+def access_ended(channel: str, identifier: str, tenant_id: str) -> str:
+    """``"disabled"``, ``"revoked"``, ``"unread"``, or ``""`` for anybody else.
+
+    ``resolve_identity`` answers None for them and for a stranger alike, and a
+    stranger may be let in: by an ``open`` channel, or by a Telegram group.
+
+    Read each time, so that disabling or enabling an account counts from the
+    next message. When it cannot be read, somebody last read as shut out still
+    is, and anybody else is ``"unread"``: the caller decides, knowing what it
+    gives a stranger.
+    """
+    key = (channel, identifier, tenant_id)
+    try:
+        ended = _read_access_ended(*key)
+    except Exception as error:  # noqa: BLE001 - see above
+        logger.warning("Could not check a %s sender's account: %s", channel, type(error).__name__)
+        return _shut_out.get(key, "unread")
+    if ended:
+        _shut_out[key] = ended
+    else:
+        _shut_out.pop(key, None)
+    return ended
+
+
+def _read_access_ended(channel: str, identifier: str, tenant_id: str) -> str:
+    with get_connection() as conn:
+        cur = conn.cursor()
+        if channel == "telegram":
+            cur.execute(
+                "SELECT user_id, person_id::TEXT, is_active FROM tenant_users "
+                "WHERE telegram_user_id = %s AND tenant_id = %s",
+                (identifier, tenant_id),
+            )
+        else:
+            cur.execute(
+                "SELECT uci.user_id, tu.person_id::TEXT, uci.revoked_at IS NULL "
+                "FROM user_channel_identities uci "
+                "LEFT JOIN tenant_users tu "
+                "  ON tu.tenant_id = uci.tenant_id AND tu.user_id = uci.user_id "
+                "WHERE uci.native_id = %s AND uci.tenant_id = %s AND uci.channel = %s "
+                "ORDER BY uci.revoked_at DESC NULLS FIRST LIMIT 1",  # a live one, else the last
+                (identifier, tenant_id, channel),
+            )
+        row = cur.fetchone()
+    if row is None:
+        return ""
+    account = _account_of(row[0], row[1], tenant_id) or {}
+    if account.get("status") == "disabled":
+        return "disabled"
+    return "" if row[2] else "revoked"
+
+
 def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None:
-    """telegram identifier = the sender's Telegram user id."""
+    """telegram identifier = the sender's Telegram user id.
+
+    Nobody, when every dashboard account of that person is disabled: disabling
+    one changes ``user_accounts`` alone and leaves their Telegram row.
+    """
     info = lookup_user(identifier, tenant_id=tenant_id)
     if info is None:
         return None
 
     person_id = info.get("person_id")
-    email: str | None = None
-    user_account_id: str | None = None
-    if person_id:
-        # Opportunistic single-query join — best-effort, never fails the
-        # overall resolution if user_accounts has no matching row.
-        try:
-            with get_connection() as conn:
-                cur = conn.cursor(cursor_factory=RealDictCursor)
-                cur.execute(
-                    "SELECT id, email FROM user_accounts "
-                    "WHERE person_id = %s AND tenant_id = %s LIMIT 1",
-                    (person_id, tenant_id),
-                )
-                row = cur.fetchone()
-            if row:
-                user_account_id = str(row["id"])
-                email = row["email"]
-        except Exception:
-            logger.exception(
-                "_resolve_telegram: opportunistic user_accounts join failed for person_id %s",
-                person_id,
-            )
+    account: dict[str, Any] = {}
+    try:
+        account = _account_of(info.get("user_id"), person_id, tenant_id) or {}
+    except Exception:
+        # Best-effort: who they are is known without it.
+        logger.exception(
+            "_resolve_telegram: opportunistic user_accounts join failed for person_id %s",
+            person_id,
+        )
+    if account.get("status") == "disabled":
+        return None
 
     return IdentityContext(
         tenant_id=tenant_id,
@@ -214,8 +289,8 @@ def _resolve_telegram(identifier: str, tenant_id: str) -> IdentityContext | None
         role=info.get("role") or "",
         tenant_user_id=info.get("user_id"),
         person_id=str(person_id) if person_id else None,
-        user_account_id=user_account_id,
-        email=email,
+        user_account_id=str(account["id"]) if account else None,
+        email=account.get("email"),
     )
 
 
@@ -289,6 +364,9 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
 
     ``verified`` is True: unlike a vision face match, a binding is a row an
     operator wrote on purpose.
+
+    Nobody, when the account behind the binding is disabled: the one it names,
+    or every account of the person whose ``tenant_users`` row it names.
     """
 
     def _resolve(identifier: str, tenant_id: str) -> IdentityContext | None:
@@ -306,7 +384,11 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
                     "         NULLIF(tu.display_name, ''), '') AS display_name, "
                     "ua.id::TEXT AS user_account_id, ua.email, "
                     "COALESCE(ua.person_id::TEXT, tu.person_id::TEXT) AS person_id, "
-                    "tu.user_id AS tenant_user_id "
+                    "tu.user_id AS tenant_user_id, "
+                    "COALESCE(ua.status = 'disabled', "
+                    "         (SELECT bool_and(a.status = 'disabled') FROM user_accounts a "
+                    "          WHERE a.tenant_id = tu.tenant_id "
+                    "            AND a.person_id = tu.person_id)) AS disabled "
                     "FROM user_channel_identities uci "
                     # The cast goes on the TEXT side, not on `ua.id`:
                     # `ua.id::TEXT = uci.user_id` casts an indexed UUID primary
@@ -341,7 +423,7 @@ def _resolve_generic(channel: str) -> Callable[[str, str], IdentityContext | Non
             )
             return None
 
-        if not match:
+        if not match or match["disabled"]:
             return None
         return IdentityContext(
             tenant_id=tenant_id,

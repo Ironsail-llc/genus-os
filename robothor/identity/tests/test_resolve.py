@@ -220,6 +220,24 @@ def test_resolve_identity_telegram_found_with_opportunistic_account_join():
     assert ctx.email == "bob@example.com"
 
 
+def test_resolve_identity_telegram_disabled_account_returns_none():
+    """Against the real schema, and for paired channels: test_disabled_accounts.py."""
+    user_info = {
+        "tenant_id": TENANT,
+        "display_name": "Bob",
+        "role": "owner",
+        "user_id": "stable-user-id",
+        "person_id": "person-9",
+    }
+    account = {"id": "acct-9", "email": "bob@example.com", "status": "disabled"}
+    conn, _cur = _mock_conn(fetchone_seq=[account])
+    with (
+        patch("robothor.identity.resolvers.lookup_user", return_value=user_info),
+        patch("robothor.identity.resolvers.get_connection", return_value=conn),
+    ):
+        assert resolvers.resolve_identity("telegram", "999", TENANT) is None
+
+
 def test_resolve_identity_telegram_unregistered_returns_none():
     with patch("robothor.identity.resolvers.lookup_user", return_value=None):
         assert resolvers.resolve_identity("telegram", "999", TENANT) is None

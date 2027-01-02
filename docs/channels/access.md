@@ -58,8 +58,7 @@ should follow when the inbound pipeline moves behind `Channel.inbound_router`.
 Neither is a per-message flood: the operator notification is rate-limited to once
 per sender per hour, and the pairing reply itself to three per sender per hour.
 
-A **known identity short-circuits every mode**, checked before the mode is even
-read. Turning a channel to `pairing` is a decision about strangers, not a
+A **known identity short-circuits every mode**. Turning a channel to `pairing` is a decision about strangers, not a
 re-decision about the people already bound to it — a gate that made everyone
 re-pair would be one whose safe setting nobody dares turn on.
 
@@ -232,3 +231,40 @@ answer.
 - **Slack and every plugin channel** resolve out of `user_channel_identities`
   through `_resolve_generic`. A channel earns resolution by having rows, not by
   shipping code.
+
+A **disabled account** is nobody here. Disabling somebody changes
+`user_accounts.status` and leaves their `tenant_users` row and their pairings in
+place, so both lookups read that status too: the account the pairing names, or
+the accounts of the person it belongs to.
+
+Nor are they a stranger the channel's mode decides on, since a stranger may run
+with more than they had: an unknown sender under `open` runs as `user`, which is
+allowed tools a `viewer` is denied. So they are refused in every mode, by
+`access.ended`. In a 1:1 chat they are told that their access is off and who can
+turn it on; in a shared room they get silence. Approving a new pairing does not
+help; enabling the account does.
+
+A **revoked pairing** is refused the same way on every channel, even for
+somebody the channel's allowlist names, unless they have been paired again since.
+Under `pairing` the person is offered a new code. In the other modes no code is
+ever sent, so pairing them again means turning `pairing` on first. On Telegram,
+revoking also deactivates the `tenant_users` row the approval wrote, which is the
+one the bot reads; migration 219 does that for pairings revoked before it did.
+
+- **Telegram** asks before any handler runs (`engine/telegram_gate.py`), so it
+  covers commands, buttons, files, reactions and messages into a live run as well
+  as plain messages. The instance owner cannot approve a pending plan whose
+  author's access ended either, because a plan runs as its author. When the
+  author's account cannot be read, the owner is asked to try again.
+- **Slack and plugin channels** ask in `access.evaluate`, which decides `/steer`
+  and `/stop` too.
+
+The account is read each time, past the caches above: disabling or enabling it
+counts from the next message. Work accepted before is not stopped: a run that has
+started finishes, and a message already waiting behind it gets its turn.
+
+If the account **cannot be read**, somebody last seen disabled stays out. Anybody
+else is refused, in silence, wherever a stranger could get a role, unless a cache
+still knows who they are. The exception is a private Telegram chat, where a
+stranger gets nothing anyway: it stays open, so that a database fault does not
+take the bot away from the operator.

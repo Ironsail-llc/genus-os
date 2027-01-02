@@ -59,6 +59,7 @@ from robothor.engine.telegram_format import (
     rich_payload,
     telegram_chunks,
 )
+from robothor.engine.telegram_gate import TelegramGate
 from robothor.engine.telegram_progress import TelegramProgress, deliver_reply
 from robothor.sanitize import sanitize_preview
 
@@ -242,6 +243,7 @@ class TelegramBot(
         preserved exactly (aiogram matches in order; stacked decorators
         registered bottom-up, so the table applies them reversed).
         """
+        self.dp.update.outer_middleware(TelegramGate(self.config.tenant_id))
         self.dp.message(Command("help"))(self.cmd_help)
         self.dp.message(Command("model"))(self.cmd_model)
         self.dp.message(Command("goal"))(self.cmd_goal)
