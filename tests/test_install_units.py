@@ -366,6 +366,12 @@ EXPECTED_DROPINS: dict[str, set[str]] = {
         "upgrade-rip-flags.conf",
         "zz-claude-code.conf",
         "zz-sandbox.conf",
+        # Background lane for cron/workflow/hook runs. Live since 2026-12-04,
+        # hand-written in /etc/systemd/system and mirrored nowhere, so doctor
+        # filed host.unit_drift:unmirrored-dropin against it. Two slots starved
+        # the PR review intake whenever a long agent run and a review were both
+        # in flight; the count is this box tuning, not a platform default.
+        "zzzzzzz-background-lane.conf",
     },
     "robothor-bridge.service.d": {
         "onfailure.conf",

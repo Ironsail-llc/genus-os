@@ -1,0 +1,54 @@
+# Local LLM server — llama.cpp serving Qwen4-35B-A3B.
+#
+# The local fallback tier for chat completions. `genus doctor`'s
+# models.local_fallback_ready check reads it over http://127.0.0.1:11435/v1, and
+# it is the tier the fleet actually ran on during the 2026-12-11 hosted-routing
+# degradation — which is the reason this unit being unversioned mattered: the
+# single point of failure behind degraded routing existed only on this host, and
+# `genus doctor` reported host.unit_drift:no-template for it.
+#
+# Rendered by scripts/render-unit.sh (see infra/systemd/README.md):
+#   User=robothor  -> $ROBOTHOR_SERVICE_USER
+#   Group=robothor -> $ROBOTHOR_SERVICE_GROUP
+#
+# INSTANCE-SPECIFIC — this box's model digests, ports and VRAM-sized context:
+#   --model / --mmproj  Ollama content-addressed blob digests; a new box gets
+#                     different digests for the same model.
+#   --ctx-size 393216  sized to this GPU's memory. Smaller VRAM needs less.
+#   --port 11435     must match the engine's local-llama endpoint config.
+# Install-units.sh installs every robothor-*.service but does not enable it, so
+# a box without the model or the GPU simply leaves this disabled (same pattern as
+# robothor-xvfb.service / robothor-autonomy.service).
+[Unit]
+Description=Robothor Local LLM Server (llama.cpp CUDA SM121 — Qwen4-35B-A3B)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=robothor
+Group=robothor
+Environment=LD_LIBRARY_PATH=/opt/llama.cpp/bin
+ExecStart=/opt/llama.cpp/bin/llama-server \
+  --model /usr/share/ollama/.ollama/models/blobs/sha256-daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5 \
+  --mmproj /usr/share/ollama/.ollama/models/blobs/sha256-fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e \
+  --alias qwen4-35b-a3b \
+  --host 127.0.0.1 \
+  --port 11435 \
+  --parallel 4 \
+  --kv-unified \
+  --ctx-size 393216 \
+  --flash-attn on \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --cache-idle-slots \
+  --jinja \
+  --metrics \
+  --slots
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
