@@ -18,6 +18,12 @@ export const ANSWERED = { role: "assistant" as const, content: "**Three** are la
 export const DONE = { text: "Three are late.", status: "completed", messageId: 2, runId: "run-1" };
 export const NOT_FINISHED = "I could not finish this answer. Please try again.";
 /** robothor/engine/tests/test_model_waiting.py: before each pause while the model refuses. */
+export const NOT_ANSWERING = "The AI model is not answering right now. Your question is saved. Try again in a few minutes.";
+/** robothor/engine/tests/test_assistant_ask_again.py: why an answer failed, on `done` and on its message in `/messages`. */
+export const DOWN = { content: NOT_ANSWERING, failed: "model_unavailable" as const };
+export const BROKEN = { content: NOT_FINISHED, failed: "error" as const };
+/** The same file: nothing there to ask for again. */
+export const NOT_FAILED = { detail: { error: "invalid_request", message: "There is no failed answer here to ask for again.", field: null } };
 export const MODEL_WAITING = { event: "model_waiting", seconds: 4 };
 
 /** crm/bridge/tests/test_assistant_router.py: `test_projects_prompts_and_preferences`. */

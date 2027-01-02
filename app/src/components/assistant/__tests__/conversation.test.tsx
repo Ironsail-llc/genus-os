@@ -3,7 +3,7 @@ import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { AssistantPlace } from "../assistant-place";
-import { MODEL_WAITING, ROLE_REFUSAL } from "./real-answers";
+import { BROKEN, DOWN, MODEL_WAITING, NOT_ANSWERING, NOT_FAILED, NOT_FINISHED, ROLE_REFUSAL } from "./real-answers";
 import { A, B, NEW, chat, fakeServer, refuse, reply, said } from "./server";
 
 vi.mock("@/hooks/use-throttle", () => ({ useThrottle: <T,>(value: T) => value }));
@@ -187,23 +187,6 @@ describe("a conversation", () => {
     expect(sent.map((c) => c.body)).toEqual([{ content: "And the rest?" }, { content: "And the rest?" }]);
   });
 
-  it("keeps the words of an answer that broke off, and says that it did", async () => {
-    server.state.running[A] = true;
-    open(`?v=assistant&chat=${A}`);
-    const live = await stream(A);
-    // All at once, as a line that was slow delivers it.
-    act(() => {
-      live.say("delta", { text: "Three are late, and " });
-      server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed");
-    });
-    const alert = await within(main()).findByRole("alert");
-    await within(alert).findByRole("button", { name: "Ask again" });
-    expect(alert).toHaveTextContent(/^The answer stopped before it was finished\.\s*Ask again$/);
-    const words = within(main()).getByText("Three are late, and");
-    expect(alert).not.toContainElement(words);
-    expect(within(main()).queryByText(/I could not finish/)).toBeNull();
-  });
-
   it("ticks a step once it has worked, and only then", async () => {
     server.state.running[A] = true;
     open(`?v=assistant&chat=${A}`);
@@ -217,18 +200,6 @@ describe("a conversation", () => {
     act(() => live.say("step", { id: "s2", label: "Using Tracker", state: "running" }));
     act(() => live.say("step", { id: "s2", label: "Tracker was busy", state: "failed" }));
     expect((await step("Tracker was busy")).dataset.state).toBe("failed");
-  });
-
-  it("says an answer did not finish, and asks again", async () => {
-    server.state.running[A] = true;
-    open(`?v=assistant&chat=${A}`);
-    await stream(A);
-    act(() => server.finish(A, said(5, "assistant", "I could not finish this answer. Please try again."), "failed"));
-    expect(await within(main()).findByRole("alert")).toHaveTextContent("No answer came back.");
-    expect(within(main()).queryByText(/I could not finish/)).toBeNull();
-    fireEvent.click(await within(main()).findByRole("button", { name: "Ask again" }));
-    await stream(A, 2);
-    expect(server.calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))?.body.content).toBe("Which orders are late?");
   });
 });
 
@@ -288,6 +259,168 @@ describe("a model that is busy", () => {
     act(() => server.finish(A, said(5, "assistant", "Stopped."), "stopped"));
     expect(await within(main()).findByText("Stopped.")).toBeVisible();
     expect(seen()).toHaveLength(0);
+  });
+});
+
+describe("an answer that failed", () => {
+  const again = () => within(main()).getByRole("button", { name: "Ask again" });
+  const noAgain = () => expect(within(main()).queryByRole("button", { name: "Ask again" })).toBeNull();
+  const RETRY = `/chats/${A}/messages/5/retry`;
+  const question = () => within(main()).getAllByText("Which orders are late?");
+  /** A question whose answer failed, as the chat is found later. */
+  const openFailed = async (why: typeof DOWN | typeof BROKEN = DOWN) => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?"), said(5, "assistant", "", why)];
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText(why.content);
+  };
+
+  it.each([DOWN, BROKEN])("says the server's sentence and offers it again, now and after reopening ($failed)", async (why) => {
+    server.state.messages[A] = [said(1, "user", "Which orders are late?")];
+    server.state.running[A] = true;
+    const view = open(`?v=assistant&chat=${A}`);
+    const live = await stream(A);
+    act(() => {
+      live.say("delta", { text: "Three are late, and " });
+      server.finish(A, said(5, "assistant", "", why));
+    });
+    const same = async () => {
+      const alert = await within(main()).findByRole("alert");
+      expect(alert).toHaveTextContent(new RegExp(`^${why.content}\\s*Ask again$`));
+      expect(within(main()).getAllByText(why.content)).toHaveLength(1);
+      expect(within(main()).queryByText(/Three are late, and|No answer came back|stopped before/)).toBeNull();
+    };
+    await waitFor(() => expect(screen.queryByTestId("live-answer")).toBeNull());
+    await same();
+    await comeBack();
+    await same();
+    view.unmount();
+    open(`?v=assistant&chat=${A}`);
+    await same();
+  });
+
+  it("is asked for again in its place, without the question twice", async () => {
+    await openFailed();
+    write("Next question");
+    fireEvent.click(again());
+    const live = await stream(A);
+    expect(posts()).toEqual([RETRY]);
+    await waitFor(() => expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull());
+    noAgain();
+    act(() => live.say("delta", { text: "Three are" }));
+    expect(await within(main()).findByText("Three are")).toBeVisible();
+    // The failed one is stored until the new one is: reading the chat now does not bring it back.
+    await comeBack();
+    expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull();
+    expect(within(main()).getByText("Three are")).toBeVisible();
+    act(() => server.finish(A, said(5, "assistant", "Three are late.")));
+    expect(await within(main()).findByText("Three are late.")).toBeVisible();
+    expect(screen.queryByTestId("live-answer")).toBeNull();
+    expect(question()).toHaveLength(1);
+    expect(within(main()).queryByRole("alert")).toBeNull();
+    expect(box()).toHaveValue("Next question");
+    await comeBack();
+    expect(within(main()).getByText("Three are late.")).toBeVisible();
+    noAgain();
+  });
+
+  it("can fail again, and be asked for again", async () => {
+    await openFailed(BROKEN);
+    fireEvent.click(again());
+    await stream(A);
+    act(() => server.finish(A, said(5, "assistant", "", DOWN)));
+    expect(await within(main()).findByText(NOT_ANSWERING)).toBeVisible();
+    expect(within(main()).queryByText(NOT_FINISHED)).toBeNull();
+    fireEvent.click(again());
+    await stream(A, 2);
+    expect(posts()).toEqual([RETRY, RETRY]);
+    expect(question()).toHaveLength(1);
+  });
+
+  it("keeps its place when something else has come after it", async () => {
+    server.state.messages[A] = [
+      said(1, "user", "Which orders are late?"), said(5, "assistant", "", DOWN),
+      said(6, "assistant", "Shipping agent has finished.", { kind: "handoff_answer" }),
+    ];
+    open(`?v=assistant&chat=${A}`);
+    await within(main()).findByText(NOT_ANSWERING);
+    fireEvent.click(again());
+    await stream(A);
+    act(() => server.finish(A, said(5, "assistant", "Three are late.")));
+    const answer = await within(main()).findByText("Three are late.");
+    const after = within(main()).getByText("Shipping agent has finished.");
+    expect(answer.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(question()[0].compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("is only offered for the last question", async () => {
+    server.state.messages[A] = [
+      said(1, "user", "Which orders are late?"), said(5, "assistant", "", DOWN),
+      said(6, "user", "Never mind"), said(7, "assistant", "All right."),
+    ];
+    open(`?v=assistant&chat=${A}`);
+    expect(await within(main()).findByText(NOT_ANSWERING)).toBeVisible();
+    noAgain();
+    expect(within(main()).queryByRole("alert")).toBeNull();
+  });
+
+  it("shows the new answer when it came before anybody looked", async () => {
+    await openFailed();
+    server.on(`POST ${RETRY}`, () => {
+      server.state.messages[A][1] = said(5, "assistant", "Three are late.");
+      return new Response(`event: turn\ndata: ${JSON.stringify({ chatId: A, message: server.state.messages[A][0], replaces: 5 })}\n\n`);
+    });
+    fireEvent.click(again());
+    expect(await within(main()).findByText("Three are late.")).toBeVisible();
+    await waitFor(() => expect(screen.queryByTestId("live-answer")).toBeNull());
+    expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull();
+  });
+
+  it.each([
+    ["another tab had asked", () => refuse(409, "busy", "The assistant is still answering in this chat.")],
+    ["the reply was lost", () => Promise.reject(new TypeError("offline"))],
+  ])("shows the answer being written when %s", async (_, answer) => {
+    await openFailed();
+    server.on(`POST ${RETRY}`, () => {
+      server.state.running[A] = true;
+      server.state.replaces[A] = 5;
+      return answer();
+    });
+    fireEvent.click(again());
+    const live = await stream(A);
+    act(() => live.say("delta", { text: "Three are" }));
+    expect(await within(main()).findByText("Three are")).toBeVisible();
+    expect(within(main()).queryByRole("alert")).toBeNull();
+    expect(within(main()).queryByText(NOT_ANSWERING)).toBeNull();
+  });
+
+  it("is offered again when the request never arrived", async () => {
+    await openFailed();
+    server.on(`POST ${RETRY}`, () => Promise.reject(new TypeError("offline")));
+    fireEvent.click(again());
+    await waitFor(() => expect(posts()).toEqual([RETRY]));
+    expect(await within(main()).findByText(NOT_ANSWERING)).toBeVisible();
+    expect(again()).toBeEnabled();
+  });
+
+  it("says why it was refused, and offers it still", async () => {
+    await openFailed();
+    server.on(`POST ${RETRY}`, () => refuse(503, "unavailable", "The assistant is not ready yet. Try again."));
+    fireEvent.click(again());
+    expect(await within(main()).findByText("It was not asked again. The assistant is not ready yet. Try again.")).toBeVisible();
+    expect(within(main()).getByText(NOT_ANSWERING)).toBeVisible();
+    expect(again()).toBeEnabled();
+  });
+
+  it("reads the chat again when it is not a failed answer any more", async () => {
+    await openFailed();
+    server.on(`POST ${RETRY}`, () => {
+      server.state.messages[A][1] = said(5, "assistant", "Three are late.");
+      return reply(NOT_FAILED, 422);
+    });
+    fireEvent.click(again());
+    expect(await within(main()).findByText("Three are late.")).toBeVisible();
+    expect(within(main()).queryByRole("alert")).toBeNull();
+    noAgain();
   });
 });
 

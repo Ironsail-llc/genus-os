@@ -39,6 +39,8 @@ export function fakeServer() {
     /** Chats with more before the page they answer with. */
     earlier: {} as Record<string, Message[]>,
     projects: [] as Project[],
+    /** The failed answer a running one is written in place of. */
+    replaces: {} as Record<string, Message["id"] | undefined>,
     prompts: [] as Prompt[],
     results: [] as SearchResult[],
   };
@@ -60,7 +62,7 @@ export function fakeServer() {
     const body = new ReadableStream<Uint8Array>({ start: (c) => void (out = c) });
     // As the engine does: a running answer is told from its start, and no answer is said too.
     const asked = state.messages[id]?.findLast((m) => m.role === "user");
-    if (state.running[id]) out.enqueue(event("turn", { chatId: id, message: asked }));
+    if (state.running[id]) out.enqueue(event("turn", { chatId: id, message: asked, replaces: state.replaces[id] }));
     else {
       out.enqueue(event("idle", {}));
       out.close();
@@ -91,7 +93,7 @@ export function fakeServer() {
     const taken = overrides[`${method} ${path}`]?.(body, url);
     if (taken) return taken;
 
-    const [, kind, id, rest] = path.split("/");
+    const [, kind, id, rest, messageId, again] = path.split("/");
     if (kind === "chats" && !id && method === "GET") {
       const project = url.searchParams.get("projectId");
       const archived = url.searchParams.get("archived") === "true";
@@ -106,6 +108,15 @@ export function fakeServer() {
       return reply(made, 201);
     }
     if (kind === "chats" && rest === "stream") return openAnswer(id, init.signal);
+    if (kind === "chats" && again === "retry") {
+      if (state.running[id]) return refuse(409, "busy", "The assistant is still answering in this chat.");
+      const asked = state.messages[id].findLastIndex((m) => m.role === "user");
+      const failed = state.messages[id].slice(asked).find((m) => String(m.id) === messageId && m.failed);
+      if (!failed) return reply(REAL.NOT_FAILED, 422);
+      state.running[id] = true;
+      state.replaces[id] = failed.id;
+      return new Response(event("turn", { chatId: id, message: state.messages[id][asked], replaces: failed.id }));
+    }
     if (kind === "chats" && rest === "messages" && method === "POST") {
       const message = said(1000 + calls.length, "user", String(body.content));
       (state.messages[id] ??= []).push(message);
@@ -166,10 +177,14 @@ export function fakeServer() {
     answers: (id: string) => answers[id] ?? [],
     /** Take one route over: `on("PATCH /chats/…", () => reply(…, 500))`. Return nothing to let it through. */
     on: (route: string, handler: Handler) => void (overrides[route] = handler),
-    finish(id: string, message: Message, status = "completed") {
-      (state.messages[id] ??= []).push(message);
+    finish(id: string, message: Message, status = message.failed ? "failed" : "completed") {
+      const held = (state.messages[id] ??= []);
+      const at = held.findIndex((m) => m.id === message.id);
+      if (at < 0) held.push(message);
+      else held[at] = message;
       state.running[id] = false;
-      answers[id]?.at(-1)?.say("done", { ...REAL.DONE, text: message.content, status, messageId: message.id, items: message.items });
+      delete state.replaces[id];
+      answers[id]?.at(-1)?.say("done", { ...REAL.DONE, text: message.content, status, messageId: message.id, items: message.items, failed: message.failed });
     },
   };
 }
