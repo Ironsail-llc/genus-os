@@ -34,6 +34,11 @@ logger = logging.getLogger(__name__)
 scheduled_workflow_call: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
     "scheduled_workflow_call", default=None
 )
+# That step's tool, and the event it is called for (effects.begin). None for any
+# other run's call, and for one whose arguments do not come from the event alone.
+scheduled_workflow_event: ContextVar[tuple[str, tuple[str, str]] | None] = ContextVar(
+    "scheduled_workflow_event", default=None
+)
 
 
 def _bypass(name: str, args: dict[str, Any], ctx: ToolContext) -> bool:
@@ -206,6 +211,23 @@ async def invoke(
     ctx: ToolContext,
     dispatch: Callable[[], Awaitable[dict[str, Any]]],
 ) -> dict[str, Any]:
+    # The event vouches for the step's own call only. What its handler calls in
+    # turn has arguments of the handler's making, so the event is taken down here.
+    step_tool, event = scheduled_workflow_event.get() or ("", None)
+    token = scheduled_workflow_event.set(None)
+    try:
+        return await _invoke(name, args, ctx, dispatch, event if name == step_tool else None)
+    finally:
+        scheduled_workflow_event.reset(token)
+
+
+async def _invoke(
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    dispatch: Callable[[], Awaitable[dict[str, Any]]],
+    event: tuple[str, str] | None,
+) -> dict[str, Any]:
     context = active_context.get()
     if context is None or _bypass(name, args, ctx):
         return await dispatch()
@@ -244,7 +266,7 @@ async def invoke(
         delay = 0.1
         while True:
             try:
-                record = await _reserve(context, name, args, ctx)
+                record = await _reserve(context, name, args, ctx, event)
                 break
             except effects.EffectPendingError as exc:
                 if (
@@ -302,7 +324,12 @@ async def invoke(
 
 
 def _begin_outcome(
-    context: ExecutionContext, run_id: str, agent_id: str, name: str, args: dict[str, Any]
+    context: ExecutionContext,
+    run_id: str,
+    agent_id: str,
+    name: str,
+    args: dict[str, Any],
+    event: tuple[str, str] | None = None,
 ) -> dict[str, Any] | effects.EffectPendingError:
     from robothor.engine.runtime.effect_tools import is_standing_pass
 
@@ -315,19 +342,25 @@ def _begin_outcome(
     try:
         if scheduled and is_standing_pass(name, args):
             return effects.begin(context, run_id, agent_id, name, args, standing_pass=True)
+        if scheduled and event:
+            return effects.begin(context, run_id, agent_id, name, args, event=event)
         return effects.begin(context, run_id, agent_id, name, args)
     except effects.EffectPendingError as exc:
         return exc
 
 
 async def _reserve(
-    context: ExecutionContext, name: str, args: dict[str, Any], ctx: ToolContext
+    context: ExecutionContext,
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    event: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     from robothor.engine.task_registry import get_task_registry
 
     registry = get_task_registry()
     pending = registry.spawn(
-        asyncio.to_thread(_begin_outcome, context, ctx.run_id, ctx.agent_id, name, args),
+        asyncio.to_thread(_begin_outcome, context, ctx.run_id, ctx.agent_id, name, args, event),
         name="effect-admission",
     )
     try:

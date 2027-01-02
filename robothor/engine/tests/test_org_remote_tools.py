@@ -613,7 +613,7 @@ def ledger():
     reserved: list[dict[str, Any]] = []
     state = SimpleNamespace(record={"state": "prepared", "id": "eff-1"}, reserved=reserved)
 
-    async def _reserve(context, name, args, ctx):
+    async def _reserve(context, name, args, ctx, event=None):
         reserved.append({"name": name, "args": dict(args)})
         return state.record
 
