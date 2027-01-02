@@ -208,6 +208,7 @@ and cannot write. A refusal is `{"detail": {"error", "message", "field"}}`.
 | `GET`, `PATCH`, `DELETE /chats/{id}` | `PATCH` takes `title`, `projectId` (null takes it out) and `archived` |
 | `GET /chats/{id}/messages?limit=&before=` | `{messages, hasMore}`, oldest first; `before` is a message id |
 | `POST /chats/{id}/messages` `{content, fileIds?}` | Keeps the message, makes the files the chat's, and streams the answer |
+| `POST /chats/{id}/messages/{messageId}/retry` | Answers the last question again, its files included, and streams the answer. `messageId` is the failed answer, whose place and id the new one takes. 422 when that is not a failed answer to the last question, 409 `busy` while one is being written |
 | `GET /chats/{id}/stream` | The running answer from its start, or one `idle` event |
 | `POST /chats/{id}/stop` | `{stopped}`. What was said so far stays |
 | `POST /files`, a form with `file` and `projectId?` | Keeps a file (201). Without a project it waits for the message that sends it. Over the limit is 413 |
@@ -228,6 +229,19 @@ tasks"; a later one with the same `id` replaces it) and the tool and status even
 other chats, and `done` last (`text`, `status`, `messageId`, `runId`). `status` is
 `completed`, `stopped` or `failed`. `text` in `done` is the whole answer and
 replaces what the deltas built up.
+
+When the model refuses because it is overloaded or cannot be reached, and there is no
+other model to ask, the chat asks it again for up to about 30 seconds. `model_waiting`
+(`{seconds}`) comes before each pause. It is over at the next `delta`, `step` or
+`done`; a `progress` event may come in between. Stop ends it at once. An error that
+waiting does not mend, such as a refused key, is not tried again.
+
+An answer that failed has `failed`, on `done` and on its message in `/messages`:
+`model_unavailable` when the model did not answer, and `error` for anything else. The
+text is a sentence for the person, the same in both places. Such a message, as the answer
+to the last question, can be asked for again with `retry`. That stream's `turn` has
+the question as it was kept, and `replaces`: the id of the failed answer, which the
+new answer takes.
 
 A file is `{id, name, type, size, state, detail, projectId, preview, createdAt}`.
 `state` is `ready` or `failed`, and `detail` is a few words, such as `12 pages`,

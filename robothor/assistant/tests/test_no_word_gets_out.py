@@ -110,6 +110,7 @@ def turn(ours, db_conn, engine_config, monkeypatch, logged):  # noqa: F811
     monkeypatch.setattr("robothor.engine.model_breaker._BREAKER._models", {})
     monkeypatch.setattr("robothor.engine.llm_client._retry_delay", lambda *a, **k: 0)
     monkeypatch.setattr("robothor.engine.llm_client.STREAM_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr("robothor.engine.model_waiting._sleep", AsyncMock())
 
     async def run(
         model: AsyncMock,
